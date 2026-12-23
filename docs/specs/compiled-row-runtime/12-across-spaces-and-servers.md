@@ -621,7 +621,12 @@ fields may carry.
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
   taken by its position, and a missing field is never filled from another
-  one.
+  one. A record inside a value has names and no identifiers, so its fields
+  are matched by name at each of these checks and at each read. Where one
+  of the two plans states no field names, such a record matches only a
+  record with the same field types in the same positions. That check does
+  not tell a tuple from a record: a plan whose only records are tuples
+  states no field names.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.
@@ -744,8 +749,11 @@ Label identifiers are local to a space
   server and on another server.
 - **T-XSPACE-2. Contract.** An export whose fields are reordered binds and
   reads correctly. An export that lacks a field, or changes a field's type,
-  or changes what identifies a row, fails the binding. A foreign left join
-  distinguishes no match from a match whose field is empty.
+  or changes what identifies a row, fails the binding. Replacing a field
+  of an exported record with another of the same type and position fails
+  it too, and a save that would do so is refused with the name of a consumer
+  bound in the provider's space. A foreign left join distinguishes no match
+  from a match whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the

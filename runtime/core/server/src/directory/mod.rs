@@ -322,6 +322,7 @@ pub use application::{Child, attach};
 mod calls;
 pub mod catalog;
 pub mod catchup;
+mod clock;
 #[path = "../config.rs"]
 pub mod config;
 mod create;

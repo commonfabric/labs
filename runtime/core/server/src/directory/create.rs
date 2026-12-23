@@ -61,6 +61,11 @@ pub struct CreationPolicy {
     pub upload_lifetime_ms: u64,
     #[serde(default)]
     pub file_retention_ms: u64,
+    /// How long the restore journal keeps a request after it has expired, 30
+    /// days if absent (SERVER-48). An older backup no longer gets its answer.
+    #[serde(default)]
+    pub journal_retention_ms: Option<u64>,
+
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
@@ -862,7 +867,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
-    weak: std::sync::Weak<Self>,
+    pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
@@ -912,6 +917,9 @@ pub(crate) struct Shared {
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
+    pub(super) view_timers: Mutex<super::clock::Timers>,
+    /// Limits the spaces that wait for `deliveries` at the end of a period.
+    pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1225,6 +1233,8 @@ impl Directory {
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
             calling: Default::default(),
+            view_timers: Default::default(),
+            view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1610,6 +1620,7 @@ impl SpaceSlot {
                 || !reader
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
+            application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
         application.restore_calls(&mut reader)?;

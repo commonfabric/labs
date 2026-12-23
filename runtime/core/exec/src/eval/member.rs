@@ -3,7 +3,11 @@
 
 use super::*;
 use commonfabric_core_verify::{MemberResult, Translation};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 /// Methods and plain fields use independent ordinal spaces.
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -192,6 +196,12 @@ fn translate(
                 .map(|v| translate(v, ty, labels, remaining))
                 .collect::<Result<_, _>>()?,
         ),
+        (Translation::Map(ty), Value::Map(entries)) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), translate(v, ty, labels, remaining)?)))
+                .collect::<Result<_, _>>()?,
+        ),
         (Translation::Union(cases), Value::Union { tag, payload }) => Value::Union {
             tag: *tag,
             payload: translate(
@@ -204,15 +214,30 @@ fn translate(
         (Translation::Record(columns), Value::Record(fields)) => {
             let mut result = PlanTable::new();
             for column in columns {
-                if let Some(v) = fields.get(&column.source) {
-                    result.insert(
-                        column.target,
-                        translate(v, &column.value, labels, remaining)?,
-                    );
-                } else if !column.optional {
-                    return Err(Refusal::Missing);
-                } else {
-                    *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                match fields.get(&column.source) {
+                    // A computed field can be present and `undefined`.
+                    Some(v) if column.optional && *v.value == Value::Undefined => {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                        result.insert(column.target, v.clone());
+                    }
+                    Some(v) => {
+                        let next = match (&*v.value, &column.value) {
+                            (_, Translation::Optional(_) | Translation::OptionalColumn(_)) => None,
+                            // An optional column of a row has a wrapper.
+                            (Value::Some(inner), _) if column.optional => Some(inner),
+                            _ => None,
+                        };
+                        let mut value =
+                            translate(next.unwrap_or(v), &column.value, labels, remaining)?;
+                        if next.is_some() {
+                            value.label = join(labels, &value.label, &v.label)?;
+                        }
+                        result.insert(column.target, value);
+                    }
+                    None if column.optional => {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                    }
+                    None => return Err(Refusal::Missing),
                 }
             }
             Value::Record(result)
@@ -223,6 +248,183 @@ fn translate(
         .without_authorship(&value.label)
         .map_err(|_| Refusal::Refused)?;
     Ok(Datum::new(data, label))
+}
+
+/// Puts every optional record field of a provider's rows in the form an input
+/// holds: the bare value, or no value. A pattern computes such a field as
+/// `Some`, whose label moves to the value it holds. Each value that it visits
+/// counts in `remaining`.
+pub fn bare_fields(
+    plan: &ExecutablePlan,
+    query: QueryId,
+    output: &mut QueryOutput,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<(), Refusal> {
+    let row_type = plan.queries[&query].output.row_type;
+    if !has_optional_fields(&plan.types, row_type) {
+        return Ok(());
+    }
+    let mut bare = Bare::new(&plan.types, labels, remaining);
+    for row in &mut output.rows {
+        if let Some(record) = bare.datum(row_type, &row.record)? {
+            row.record = record;
+        }
+    }
+    Ok(())
+}
+
+fn has_optional_fields(types: &[TypeDef], root: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &types[ty.0 as usize] {
+            TypeDef::Record { fields } => {
+                if fields.values().any(|field| field.optional) {
+                    return true;
+                }
+                pending.extend(fields.values().map(|field| field.ty));
+            }
+            TypeDef::Row { fields } => pending.extend(fields.values().map(|field| field.ty)),
+            TypeDef::Array { element } | TypeDef::Set { element } => pending.push(*element),
+            TypeDef::Map { key, value } => pending.extend([*key, *value]),
+            TypeDef::Optional { value } | TypeDef::Available { value } => pending.push(*value),
+            TypeDef::Union { cases } => pending.extend(cases.values().copied()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A shared value and its changed form. Keeping the value here prevents
+/// another one from taking its address.
+type Shared = (Rc<Value>, Option<Datum>);
+
+struct Bare<'a> {
+    types: &'a [TypeDef],
+    labels: &'a mut LabelDictionary,
+    remaining: &'a mut u64,
+    /// The results for values that several places share. A few nested records
+    /// can hold one value at exponentially many places.
+    shared: BTreeMap<(TypeId, *const Value), Shared>,
+}
+
+impl<'a> Bare<'a> {
+    fn new(types: &'a [TypeDef], labels: &'a mut LabelDictionary, remaining: &'a mut u64) -> Self {
+        Self {
+            types,
+            labels,
+            remaining,
+            shared: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `None` for a value that has the form already.
+    fn datum(&mut self, ty: TypeId, value: &Datum) -> Result<Option<Datum>, Refusal> {
+        *self.remaining = self.remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+        let key = (ty, Rc::as_ptr(&value.value));
+        let changed = if let Some((_, changed)) = self.shared.get(&key) {
+            changed.clone()
+        } else {
+            let changed = self
+                .data(ty, &value.value)?
+                .map(|data| Datum::new(data, value.label.clone()));
+            if Rc::strong_count(&value.value) > 1 {
+                let entry = (value.value.clone(), changed.clone());
+                self.shared.insert(key, entry);
+            }
+            changed
+        };
+        Ok(changed.map(|changed| value.with_data(changed)))
+    }
+
+    fn list(&mut self, element: TypeId, items: &[Datum]) -> Result<Option<Vec<Datum>>, Refusal> {
+        let mut changed = None;
+        for (i, item) in items.iter().enumerate() {
+            if let Some(item) = self.datum(element, item)? {
+                changed.get_or_insert_with(|| items.to_vec())[i] = item;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn data(&mut self, ty: TypeId, value: &Value) -> Result<Option<Value>, Refusal> {
+        let types = self.types;
+        Ok(match (&types[ty.0 as usize], value) {
+            (
+                TypeDef::Optional { value: ty } | TypeDef::Available { value: ty },
+                Value::Some(inner),
+            ) => self.datum(*ty, inner)?.map(Value::Some),
+            // An optional column of a row keeps its wrapper.
+            (_, Value::Some(inner)) => self.datum(ty, inner)?.map(Value::Some),
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                let mut changed = None;
+                for (&id, value) in values {
+                    let Some(field) = fields.get(&FieldId(id)) else {
+                        continue;
+                    };
+                    if let Some(value) = self.datum(field.ty, value)? {
+                        changed
+                            .get_or_insert_with(|| values.clone())
+                            .insert(id, value);
+                    }
+                }
+                changed.map(Value::Record)
+            }
+            (TypeDef::Record { fields }, Value::Record(values)) => {
+                let mut changed = None;
+                for (id, value) in values {
+                    let Some(field) = fields.get(id) else {
+                        continue;
+                    };
+                    let wrapped = matches!(types[field.ty.0 as usize], TypeDef::Optional { .. });
+                    let next = match &*value.value {
+                        Value::Some(inner) if field.optional && !wrapped => {
+                            let next = self.datum(field.ty, inner)?;
+                            let mut next = next.unwrap_or_else(|| inner.clone());
+                            next.label = join(self.labels, &next.label, &value.label)?;
+                            Some(next)
+                        }
+                        _ => self.datum(field.ty, value)?,
+                    };
+                    if let Some(next) = next {
+                        changed
+                            .get_or_insert_with(|| values.clone())
+                            .insert(*id, next);
+                    }
+                }
+                changed.map(Value::Record)
+            }
+            (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+                let ty = cases.get(tag).ok_or(Refusal::InvalidInput)?;
+                self.datum(*ty, payload)?
+                    .map(|payload| Value::Union { tag: *tag, payload })
+            }
+            (TypeDef::Array { element }, Value::Array(items)) => {
+                self.list(*element, items)?.map(Value::Array)
+            }
+            (TypeDef::Set { element }, Value::Set(items)) => {
+                self.list(*element, items)?.map(Value::Set)
+            }
+            (TypeDef::Map { key, value }, Value::Map(entries)) => {
+                let mut changed = None;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let next = (self.datum(*key, k)?, self.datum(*value, v)?);
+                    if let (None, None) = next {
+                        continue;
+                    }
+                    let entry = &mut changed.get_or_insert_with(|| entries.clone())[i];
+                    entry.0 = next.0.unwrap_or_else(|| k.clone());
+                    entry.1 = next.1.unwrap_or_else(|| v.clone());
+                }
+                changed.map(Value::Map)
+            }
+            _ => None,
+        })
+    }
 }
 
 /// The rows that one projected list can hold.
@@ -433,11 +635,18 @@ impl QuerySource {
         let plan = self.plan.plan();
         let (shape, argument, window) = match member {
             Member::Method(id) => {
+                let query = &contract.queries[&id];
                 let binding = reader
                     .plan
-                    .member_query(&contract.queries[&id], &plan)
+                    .member_query(query, &plan)
                     .ok_or(Refusal::InvalidInput)?;
-                let argument = translate(&args[0], &binding.argument, labels, remaining)?;
+                let [parameter] = query.parameters.as_slice() else {
+                    return Err(Refusal::InvalidInput);
+                };
+                let changed = Bare::new(&reader.plan.types, labels, remaining)
+                    .datum(parameter.ty, &args[0])?;
+                let argument = changed.as_ref().unwrap_or(&args[0]);
+                let argument = translate(argument, &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
             }
             Member::Window(id) => {
@@ -488,7 +697,7 @@ impl QuerySource {
             *remaining = remaining
                 .checked_sub(counters.fuel_used)
                 .ok_or(Refusal::Limit)?;
-            let output = match output {
+            let mut output = match output {
                 Err(error) if reader.isolated && error != Refusal::Limit => {
                     let mut failed = counters.take_failure_or_bound().ok_or(error)?;
                     if let Some(floor) = floor {
@@ -498,6 +707,13 @@ impl QuerySource {
                 }
                 output => output?,
             };
+            bare_fields(
+                plan.executable(),
+                view.query,
+                &mut output,
+                dictionary,
+                remaining,
+            )?;
             let answer = window_result(
                 &shape,
                 &output,
@@ -546,6 +762,7 @@ mod tests {
     };
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+    use commonfabric_core_verify::MemberColumn;
 
     #[test]
     fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {
@@ -585,6 +802,222 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    // Storage has the bare value or no field where a pattern computes `Some`
+    // or `Undefined`. The label of each part survives the selection.
+    #[test]
+    fn a_selected_record_keeps_absent_fields_and_the_label_of_each_value() {
+        use commonfabric_core_kernel::{IntegrityAtom, Label};
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str, authored: bool| {
+            let represents = IntegrityAtom::RepresentsPrincipal {
+                subject: reader.into(),
+            };
+            let author = IntegrityAtom::AuthoredBy {
+                sender: reader.into(),
+                message_id: None,
+            };
+            let mut integrity = vec![represents];
+            integrity.extend(authored.then_some(author));
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            labels
+                .intern(Label {
+                    confidentiality,
+                    integrity,
+                })
+                .unwrap()
+        };
+        let [whole, presence, inner, load, dropped] =
+            ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
+        let bare_whole = label("whole", false);
+        let joined = labels.join_ids(&inner, &presence).unwrap();
+        let bare_joined = labels.without_authorship(&joined).unwrap();
+        let bare_inner = labels.without_authorship(&inner).unwrap();
+        let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
+            Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
+        };
+        let column = |source, target, optional, value| MemberColumn {
+            source,
+            target,
+            optional,
+            value,
+        };
+        let shape = Translation::Record(vec![column(1, 0, false, Translation::Copy)]);
+        let shape = Translation::Record(vec![column(3, 0, true, shape)]);
+        let field = |ty, optional| FieldType {
+            ty: TypeId(ty),
+            optional,
+            requires_integrity: None,
+        };
+        let types = [
+            TypeDef::Int,
+            TypeDef::Record {
+                fields: [(0, field(0, false)), (1, field(0, false))].into(),
+            },
+            TypeDef::Record {
+                fields: [(3, field(1, true)), (4, field(0, true))].into(),
+            },
+        ];
+        assert!(has_optional_fields(&types, TypeId(2)));
+        assert!(!has_optional_fields(&types, TypeId(1)));
+        let int = |n, label: &TimedLabel| Datum::new(Value::Int(n), label.clone());
+        let held = |label| record(vec![(0, int(9, &dropped)), (1, int(7, &load))], label);
+        let selected = |label| record(vec![(0, int(7, &load))], label);
+        let absent = Datum::new(Value::Undefined, presence.clone());
+        let computed = Datum::new(Value::Some(held(&inner)), presence.clone());
+        for (given, input, read) in [
+            (None, None, None),
+            (Some(absent.clone()), None, Some(absent)),
+            (Some(held(&inner)), None, Some(selected(&bare_inner))),
+            (
+                Some(computed),
+                Some(held(&joined)),
+                Some(selected(&bare_joined)),
+            ),
+        ] {
+            let source = |v: Option<Datum>| {
+                let field = v.map(|v| (3, v)).into_iter();
+                record(field.chain([(4, int(5, &dropped))]).collect(), &whole)
+            };
+            // Only a computed value that is present changes.
+            let given = source(given);
+            let changed = Bare::new(&types, &mut labels, &mut 20)
+                .datum(TypeId(2), &given)
+                .unwrap();
+            assert_eq!(changed, input.map(|v| source(Some(v))));
+            let expected = read.map(|v| (0, v)).into_iter().collect();
+            let expected = record(expected, &bare_whole);
+            for input in [Some(given), changed].into_iter().flatten() {
+                let result = translate(&input, &shape, &mut labels, &mut 20).unwrap();
+                assert_eq!(result, expected);
+            }
+        }
+    }
+
+    // Forty records hold the first one at 2^40 places.
+    #[test]
+    fn a_value_that_many_places_share_is_changed_once() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let new = |value| Datum::new(value, public.clone());
+        let field = |ty, optional| FieldType {
+            ty: TypeId(ty),
+            optional,
+            requires_integrity: None,
+        };
+        let mut types = vec![
+            TypeDef::Int,
+            TypeDef::Record {
+                fields: [(0, field(0, true))].into(),
+            },
+        ];
+        let some = new(Value::Some(new(Value::Int(7))));
+        let mut value = new(Value::Record([(0, some)].into()));
+        for ty in 1..=40 {
+            types.push(TypeDef::Record {
+                fields: [(0, field(ty, false)), (1, field(ty, false))].into(),
+            });
+            value = new(Value::Record([(0, value.clone()), (1, value)].into()));
+        }
+        // The outer record, two places in each of forty, and the number.
+        let mut change = |mut remaining| {
+            Bare::new(&types, &mut labels, &mut remaining).datum(TypeId(41), &value)
+        };
+        assert!(matches!(change(81), Err(Refusal::Limit)));
+        let mut value = change(82).unwrap().unwrap();
+        for _ in 1..=40 {
+            let Value::Record(fields) = &*value.value else {
+                panic!("not a record");
+            };
+            assert!(Rc::ptr_eq(&fields[&0].value, &fields[&1].value));
+            let next = fields[&0].clone();
+            value = next;
+        }
+        assert_eq!(value, new(Value::Record([(0, new(Value::Int(7)))].into())));
+    }
+
+    #[test]
+    fn an_absent_value_counts_whether_or_not_its_field_is_present() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 3,
+            target: 0,
+            optional: true,
+            value: Translation::Copy,
+        }]);
+        let present = (3, Datum::new(Value::Undefined, public.clone()));
+        for fields in [[].into(), [present].into()] {
+            let record = Datum::new(Value::Record(fields), public.clone());
+            assert!(matches!(
+                translate(&record, &shape, &mut labels, &mut 1),
+                Err(Refusal::Limit)
+            ));
+            assert!(translate(&record, &shape, &mut labels, &mut 2).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_record_that_can_be_null_keeps_the_label_of_each_part() {
+        use commonfabric_core_kernel::Label;
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str| {
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            let label = Label {
+                confidentiality,
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        };
+        let [whole, inner, number] = ["whole", "inner", "number"].map(&mut label);
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 1,
+            target: 0,
+            optional: false,
+            value: Translation::Copy,
+        }]);
+        let shape = Translation::Union([(0, Translation::Copy), (1, shape)].into());
+        let case = |tag, value| {
+            let payload = Datum::new(value, inner.clone());
+            Datum::new(Value::Union { tag, payload }, whole.clone())
+        };
+        let record = |fields: &[(u32, i64)]| {
+            let datum = |n| Datum::new(Value::Int(n), number.clone());
+            Value::Record(fields.iter().map(|&(id, n)| (id, datum(n))).collect())
+        };
+        let wide = record(&[(0, 9), (1, 7)]);
+        for (given, expected) in [
+            (case(0, Value::Null), Ok(case(0, Value::Null))),
+            (case(1, wide.clone()), Ok(case(1, record(&[(0, 7)])))),
+            (case(2, wide), Err(Refusal::InvalidInput)),
+        ] {
+            let result = translate(&given, &shape, &mut labels, &mut 20);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn a_map_keeps_its_keys_and_translates_each_value() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::OptionalColumn(Box::new(Translation::Copy));
+        let shape = Translation::Map(Box::new(shape));
+        let datum = |value| Datum::new(value, public.clone());
+        let map = datum(Value::Map(vec![(
+            datum(Value::Int(3)),
+            datum(Value::Int(7)),
+        )]));
+        assert!(matches!(
+            translate(&map, &shape, &mut labels, &mut 2),
+            Err(Refusal::Limit)
+        ));
+        let read = translate(&map, &shape, &mut labels, &mut 3).unwrap();
+        let present = datum(Value::Some(datum(Value::Int(7))));
+        assert_eq!(
+            *read.value,
+            Value::Map(vec![(datum(Value::Int(3)), present)])
+        );
     }
 
     #[test]
