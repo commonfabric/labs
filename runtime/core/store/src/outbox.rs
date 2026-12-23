@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     LabelClassId,
-    binding::{Error, Result, Store, Writer},
+    binding::{Error, ReadOnlyDb, Result, Snapshot, Store, Writer},
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
     labels::{GrantId, LabelStore},
     log::LoggedArgument,
@@ -17,20 +17,42 @@ use crate::{
 /// Reports unfinished deliveries or responses without installing a dispatcher.
 pub fn has_pending(store: &Store) -> Result<bool> {
     let db = store.db();
-    if db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
+    if !installed(&db)? {
         return Ok(false);
     }
     Ok(!db
         .query(
             "SELECT 1 FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
         UNION ALL SELECT 1 FROM events WHERE outcome IS NULL AND retry_key IS NULL LIMIT 1",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
+/// Finds the oldest batch that sent a request whose answer is not applied.
+/// Applying the answer reads the request's origin from the log, so history
+/// keeps this batch for as long as the request waits.
+pub fn oldest_unanswered(snapshot: &Snapshot<'_>) -> Result<Option<u64>> {
+    let db = snapshot.db().read_only();
+    if !installed(&db)? {
+        return Ok(None);
+    }
+    let batches = db.query(
+        "SELECT min(batch) FROM (
+            SELECT batch FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
+            UNION ALL SELECT batch FROM events WHERE outcome IS NULL
+                AND ingress IN (SELECT ingress FROM outbox_responses))",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(batches.into_iter().next().flatten())
+}
+
+fn installed(db: &ReadOnlyDb<'_>) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'",
             [],
             |_| Ok(()),
         )?
