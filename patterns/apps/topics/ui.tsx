@@ -15,6 +15,7 @@ import {
   citeTopic,
   comment,
   file,
+  forgetMode,
   link,
   mention,
   openLinked,
@@ -231,6 +232,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
             placeholder="Search titles and bodies"
             value={query}
             oncf-input={setQuery(state)}
+            onInput={forgetMode(state)}
           />
           <cf-input
             aria-label="Display name"

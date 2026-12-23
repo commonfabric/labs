@@ -372,6 +372,17 @@ export const setMode = handler<
   state.listQuery = query;
 });
 
+/**
+ * Forgets the chosen list when the search text is edited, so that typing the
+ * same text again shows its matches.
+ */
+export const forgetMode = handler<void, Pick<Board, "list" | "listQuery">>(
+  (_event, state) => {
+    state.list = "activity";
+    state.listQuery = "";
+  },
+);
+
 export const selectTopic = handler<
   { number: number },
   Pick<Board, "selectedNumber" | "commentDraft" | "url">
