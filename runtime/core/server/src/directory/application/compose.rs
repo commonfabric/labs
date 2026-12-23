@@ -1780,8 +1780,6 @@ pub(super) struct Effects {
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
     pub settles: Option<super::event::calls::Settled>,
-    /// Whether the event is a call from another space.
-    pub received: bool,
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,

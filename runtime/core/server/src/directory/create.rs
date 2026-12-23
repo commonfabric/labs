@@ -24,7 +24,7 @@ use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
     layout,
-    routing::Subscriber,
+    routing::{HeldBy, Subscriber},
 };
 use crate::{
     HostResult,
@@ -1230,7 +1230,7 @@ impl Directory {
         };
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
-            shared.schedule_issue(id, ingress, deadline, Default::default());
+            shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
         }
         for id in resume {
             shared.deliver_once_admitted(id);
@@ -2342,7 +2342,7 @@ impl Shared {
             let mut deadlines = vec![];
             reconcile(self, active, &mut deadlines)?;
             for (id, ingress, deadline) in deadlines {
-                self.schedule_issue(id, ingress, deadline, Default::default());
+                self.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         turn.slot.record = Registration::Unknown;
@@ -2377,7 +2377,7 @@ impl Shared {
         // Opening an ungated directory schedules these.
         if let Some(shared) = self.weak.upgrade() {
             for (id, ingress, deadline) in deadlines {
-                shared.schedule_issue(id, ingress, deadline, Default::default());
+                shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         let mut recovering = self.recovering.lock().unwrap();

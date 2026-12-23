@@ -1274,7 +1274,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   writer in the space scope and that user in the user scope
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
-  that holds a refusal's reason, and a refused event is not sent again. An
+  that holds a refusal's reason, and a refused event is not sent again. The
+  error carries the label of what the refusal depends on (LABEL-32), as the
+  result carries that of what the verb returned. An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.

@@ -2289,6 +2289,7 @@ describe("row-assets", () => {
       const activity = await topics.allTextContents();
       await search.pressSequentially("lun");
       await settled(page);
+      expect(await search.inputValue()).toBe("lun");
       expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
       await search.fill("  SAL  ");
       await settled(page);
