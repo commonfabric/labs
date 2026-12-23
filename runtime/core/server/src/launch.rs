@@ -43,10 +43,12 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// The bound address and deployment identity for a local client.
+/// What a local client needs from a server that has started.
 pub struct Ready {
     pub address: SocketAddr,
     pub identity: String,
+    /// The longest lifetime of an agent's delegation that this server accepts.
+    pub acts_for_ms: u64,
     pub stop: oneshot::Sender<()>,
 }
 
@@ -244,6 +246,7 @@ pub async fn serve(
         policy.acts_for_ms = config.acts_for_ms.unwrap_or(policy.acts_for_ms);
         policy.reads_for_ms = config.reads_for_ms.unwrap_or(policy.reads_for_ms);
     }
+    let acts_for_ms = settings.delegations.as_ref().map_or(0, |p| p.acts_for_ms);
 
     let mut auth = Auth::from_file(&seed, &public, settings)?;
     auth.dev_reload = config.dev_reload || options.dev_reload;
@@ -313,6 +316,7 @@ pub async fn serve(
                 let _ = sender.send(Ready {
                     address,
                     identity,
+                    acts_for_ms,
                     stop,
                 });
             }
