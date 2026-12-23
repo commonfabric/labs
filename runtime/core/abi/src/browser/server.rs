@@ -562,6 +562,7 @@ mod tests {
                 params: vec![Literal::Array {
                     elements: vec![
                         Literal::Unit,
+                        Literal::Null,
                         Literal::None,
                         Literal::Array { elements: vec![] },
                         Literal::Record {
