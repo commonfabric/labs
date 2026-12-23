@@ -177,6 +177,7 @@ impl App {
             args.iter().map(oracle_value).collect(),
             &Environment {
                 origin: Default::default(),
+                delegate: None,
                 world: &world,
                 clearance: sender.clearance(),
                 reader: None,
