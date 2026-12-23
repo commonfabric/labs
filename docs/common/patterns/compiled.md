@@ -120,7 +120,9 @@ value as optional. Tuples and the members of a tagged union are matched whole,
 so adding a field to one member stops its readers in the same way. A wish also
 matches whole records. Keep the order and the tags of a union's members when you
 change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types.
+tag, or a swap of members whose fields have the same types. When a field of an
+exported record cannot be computed, a reader on the same server still gets the
+other fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.

@@ -333,14 +333,13 @@ that holds its plan's hash and its owner.
   the reader's type too. The cases of a tagged union are compared in the
   order the source declares them. A plan does not state their tags, so the
   check does not find a source that renames a tag, or that reorders cases
-  whose fields have the same types. Where a union has one record and its
-  other cases are plain values, such as `null`, the fields of that record
-  are matched by name. No registry
-  of field identifiers is shared between patterns. The binding stores the map
-  from each of the reader's field identifiers to the source's, and from
-  then on the two agree by identifier, so a rename that either lock
-  records keeps the binding. A binding that fails the check is refused
-  when it is made.
+  whose fields have the same types. Where only one case of a union
+  holds records, as in a record or `null`, their fields are matched by
+  name. No registry of field identifiers is shared between patterns. The
+  binding stores the map from each of the reader's field identifiers to
+  the source's, and from then on the two agree by identifier, so a rename
+  that either lock records keeps the binding. A binding that fails the
+  check is refused when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
   through a binding that has no source, return a refusal to the reader. They
   never return an empty collection or a row of defaults.

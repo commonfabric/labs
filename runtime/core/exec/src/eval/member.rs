@@ -944,6 +944,45 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_can_be_null_keeps_the_label_of_each_part() {
+        use commonfabric_core_kernel::Label;
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str| {
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            let label = Label {
+                confidentiality,
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        };
+        let [whole, inner, number] = ["whole", "inner", "number"].map(&mut label);
+        let shape = Translation::Record(vec![MemberColumn {
+            source: 1,
+            target: 0,
+            optional: false,
+            value: Translation::Copy,
+        }]);
+        let shape = Translation::Union([(0, Translation::Copy), (1, shape)].into());
+        let case = |tag, value| {
+            let payload = Datum::new(value, inner.clone());
+            Datum::new(Value::Union { tag, payload }, whole.clone())
+        };
+        let record = |fields: &[(u32, i64)]| {
+            let datum = |n| Datum::new(Value::Int(n), number.clone());
+            Value::Record(fields.iter().map(|&(id, n)| (id, datum(n))).collect())
+        };
+        let wide = record(&[(0, 9), (1, 7)]);
+        for (given, expected) in [
+            (case(0, Value::Null), Ok(case(0, Value::Null))),
+            (case(1, wide.clone()), Ok(case(1, record(&[(0, 7)])))),
+            (case(2, wide), Err(Refusal::InvalidInput)),
+        ] {
+            let result = translate(&given, &shape, &mut labels, &mut 20);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
     fn a_map_keeps_its_keys_and_translates_each_value() {
         let mut labels = LabelDictionary::new();
         let public = labels.public();

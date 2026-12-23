@@ -265,9 +265,16 @@ fn a_case_matches_the_case_with_the_same_tag() {
         provide(&mut provider, "items", &[("items", field(supplied))]);
         let found = [texts, records].map(|ty| resolve(&reader, ty, &provider).is_some());
         assert_eq!(found, [text, record], "{cases:?}");
-        // Both cases fit, but nothing says which record belongs to which.
+        // Two cases that need names are matched whole, so a field that one of
+        // them gained makes them differ.
         assert_eq!(resolve(&reader, several, &provider), None, "{cases:?}");
     }
+    let mut same = fixture();
+    let title = named(&mut same, &[("title", STRING)]);
+    let count = named(&mut same, &[("count", NUMBER)]);
+    let supplied = items(&mut same, &[title, count]);
+    provide(&mut same, "items", &[("items", field(supplied))]);
+    assert!(resolve(&reader, several, &same).is_some());
 }
 
 #[test]

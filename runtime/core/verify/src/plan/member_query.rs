@@ -300,7 +300,10 @@ impl VerifiedPlan<'_> {
                     || !field.ty.optional
                     || !matches!(
                         self.types[value.0 as usize],
-                        TypeDef::Array { .. } | TypeDef::Record { .. } | TypeDef::Map { .. }
+                        TypeDef::Array { .. }
+                            | TypeDef::Record { .. }
+                            | TypeDef::Map { .. }
+                            | TypeDef::Union { .. }
                     )
                 {
                     return None;
