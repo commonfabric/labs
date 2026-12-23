@@ -261,6 +261,37 @@ impl Spaces {
         self.call(false, name, arguments.into())
     }
 
+    /// The event of a button that runs one of the view's handlers.
+    fn press(&mut self, name: &str) -> EventMessage {
+        let handler = self.view_lock.handlers.active[&format!("entry#{name}")];
+        let plan = self.view_shape.plan_hash;
+        self.event(self.view, plan, handler, BTreeMap::new())
+    }
+
+    /// The same event from a page that holds a draft.
+    fn submit(&mut self, page: &Socket, name: &str, draft: f64) -> EventMessage {
+        use commonfabric_core_exec::{Datum, Value, client};
+        use commonfabric_core_ir::plan::{FieldId, HandlerId, RelationId};
+        let pressed = self.press(name);
+        let plan = self.view_shape.plan_hash;
+        let mut event = socket::browser_event(page, 11, plan, &pressed.client_event_id);
+        event.space = pressed.space;
+        event.handler = HandlerId(pressed.handler);
+        event.arguments.clear();
+        let relation = self.view_lock.relations.active["entry#View/PerSession"];
+        let field = self.view_lock.fields[&relation].active["draft"];
+        let partition = u32::from_le_bytes(id(2)[..4].try_into().unwrap()).max(1);
+        let row = client::session_key(self.view.1, RelationId(relation), partition);
+        let public = commonfabric_core_kernel::LabelDictionary::new().public();
+        let draft = Datum::new(Value::Number(Number::new(draft)), public);
+        event.session_values.insert((row, FieldId(field)), draft);
+        let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+        match ClientMessage::decode(&bytes).unwrap() {
+            ClientMessage::Event(event) => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
     async fn verb<const N: usize>(&mut self, name: &str, arguments: [Argument; N]) -> Outcome {
         let event = self.exported(name, arguments);
         reply(&mut self.tab, event).await
@@ -388,7 +419,7 @@ async fn a_view_calls_a_board_in_another_space() {
     spaces.count(1.0).await;
 
     let mut page = spaces.page(2).await;
-    let press = spaces.exported("addOne", []);
+    let press = spaces.press("addOne");
     let called = reply(&mut page, press).await;
     assert_eq!(refused(&called), None, "a handler on a page: {called:?}");
     spaces.count(2.0).await;
@@ -417,6 +448,81 @@ async fn a_call_carries_typed_input_and_the_boards_own_data() {
 }
 
 #[tokio::test]
+async fn a_call_carries_a_structured_argument() {
+    let item = "{items:{name:string;n:number}[];note?:string}";
+    let put = format!(
+        "const put = handler<{item},State>(({{items,note}},s)=>{{
+            let sum = note===\"double\" ? 1 : 0;
+            for (const item of items) sum += item.name===\"b\" ? item.n*10 : item.n;
+            s.n=s.n+sum;
+        }});
+        const reset ="
+    );
+    let board = BOARD
+        .replace("const reset =", &put)
+        .replace("add:add(s),", "add:add(s),put:put(s),");
+    let view = VIEW
+        .replace("reset:Verb<", &format!("put:Verb<{item}>;reset:Verb<"))
+        .replace(
+            "const reset =",
+            r#"const put = handler<void,State>((_,{board})=>{
+                if (board===undefined) throw new Error("Not connected.");
+                board.put({items:[{name:"a",n:2},{name:"b",n:3}],note:"double"});
+            });
+            const reset ="#,
+        )
+        .replace("reset:reset(s),", "reset:reset(s),put:put(s),");
+    let mut spaces = Spaces::with(&board, &view).await;
+    let called = spaces.verb("put", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(33.0).await;
+    spaces.stop().await;
+}
+
+/// A page sends what the person typed with its event. The handler's change to
+/// the draft takes effect only if the board accepts the call.
+#[tokio::test]
+async fn a_draft_changes_only_with_a_call_that_commits() {
+    let view = VIEW
+        .replace("type Default,", "type Default,type PerSession,")
+        .replace(
+            "saved:Default<number,5>};",
+            "saved:Default<number,5>;draft:PerSession<Default<number,0>>};",
+        )
+        .replace(
+            "const reset =",
+            r#"const send = handler<void,State>((_,s)=>{
+                if (s.board===undefined) throw new Error("Not connected.");
+                s.board.add({by:s.draft});
+                s.draft=9;
+            });
+            const reset ="#,
+        )
+        .replace(
+            "<button onClick={addOne(s)}>Handler</button>",
+            "<button onClick={send(s)}>Send {s.draft}</button>",
+        );
+    let mut spaces = Spaces::new(&view).await;
+    let mut page = spaces.page(2).await;
+    let press = spaces.submit(&page, "send", 13.0);
+    let called = reply(&mut page, press).await;
+    assert!(refused(&called).is_some(), "{called:?}");
+    let press = spaces.press("send");
+    reply(&mut page, press).await;
+    spaces.count(0.0).await;
+
+    let press = spaces.submit(&page, "send", 4.0);
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(4.0).await;
+    let press = spaces.press("send");
+    let called = reply(&mut page, press).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(13.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
 async fn a_call_needs_the_persons_own_access_to_the_board() {
     let mut spaces = Spaces::new(VIEW).await;
     let mut page = spaces.page(2).await;
@@ -430,6 +536,9 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
         assert!(direct.is_some(), "{role:?} may not call the board");
         let called = spaces.verb("addOne", []).await;
         assert_eq!(refused(&called), direct, "{role:?} calls with a handler");
+        let press = spaces.press("addOne");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), direct, "{role:?} presses the handler");
         let press = spaces.button(1.0);
         let called = reply(&mut page, press).await;
         assert_eq!(refused(&called), direct, "{role:?} calls with a button");
@@ -550,7 +659,7 @@ async fn a_view_calls_a_board_that_the_persons_home_names() {
     let called = reply(&mut spaces.owner, event).await;
     assert_eq!(refused(&called), None, "a handler: {called:?}");
     let mut page = spaces.page(1).await;
-    let press = spaces.exported("addOne", []);
+    let press = spaces.press("addOne");
     let called = reply(&mut page, press).await;
     assert_eq!(refused(&called), None, "a handler on a page: {called:?}");
     let press = spaces.button(1.0);
@@ -716,6 +825,26 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     let state = settled(&mut spaces, &event).await;
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
     spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_person_can_have_32_calls_without_an_outcome() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    for _ in 0..32 {
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    }
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
+    let repaired = |s: &Spaces| repair(&s.database(s.board));
+    spaces.restart(repaired).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(33.0).await;
     spaces.stop().await;
 }
 
