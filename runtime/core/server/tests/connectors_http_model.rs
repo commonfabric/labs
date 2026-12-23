@@ -599,6 +599,59 @@ async fn both_the_host_timeout_and_remaining_delivery_lifetime_bound_an_unrespon
 }
 
 #[tokio::test]
+async fn an_http_response_can_be_as_large_as_the_limit() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.http();
+    let head = br#"{"headers":{},"status":200}"#.len() + 1;
+    for (size, whole) in [(3072, true), (4096 - head, true), (4097 - head, false)] {
+        let mut effect = Effect::commit(fetch());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/items?q=one", b"{}").await;
+        let body = "a".repeat(size);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{body}");
+        socket.write_all(response.as_bytes()).await.unwrap();
+        while let Progress::Chunk(..) = effect.next(&connector).await {}
+        match effect.outcome() {
+            OutboxResponse::Ok(bytes) if whole => {
+                assert_eq!(HttpResponse::decode(&bytes).unwrap().1, body.as_bytes());
+            }
+            outcome => assert_eq!(
+                (outcome, whole),
+                (OutboxResponse::Error(Failure::Decode), false),
+                "{size}"
+            ),
+        }
+    }
+}
+
+/// The limit holds for the bytes that the model's server sends.
+#[tokio::test]
+async fn a_streamed_model_response_can_be_as_large_as_the_limit() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    let event = |text: &str| format!("{{\"token\":\"{text}\"}}\n");
+    let around = 2 * event("").len();
+    for (size, whole) in [(3072, true), (4096 - around, true), (4097 - around, false)] {
+        let mut effect = Effect::commit(generate());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+        let text = "a".repeat(size);
+        let (first, second) = text.split_at(size / 2);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close";
+        let response = format!("{head}\r\n\r\n{}{}", event(first), event(second));
+        socket.write_all(response.as_bytes()).await.unwrap();
+        drop(socket);
+        while let Progress::Chunk(..) = effect.next(&connector).await {}
+        let expected = if whole {
+            OutboxResponse::Ok(serde_json::to_vec(&json!({ "text": text })).unwrap())
+        } else {
+            OutboxResponse::Error(Failure::Decode)
+        };
+        assert_eq!(effect.outcome(), expected, "{size}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_http_responses_and_split_credential_echoes_fail_closed() {
     let peer = Peer::bind().await;
     let mut config = peer.config("/");

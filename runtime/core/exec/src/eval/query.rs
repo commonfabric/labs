@@ -33,6 +33,8 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod slice;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
@@ -92,28 +94,47 @@ impl QueryOutput {
         input: InputId,
         array: Datum,
     ) -> Option<Self> {
+        Self::array_rows(identity, collection, input, &array, false)
+    }
+
+    // Only a direct projection carries provider occurrence identities.
+    // Ordinary arrays can repeat a copied element at several positions.
+    pub(super) fn array_rows(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: &Datum,
+        member: bool,
+    ) -> Option<Self> {
         let Value::Array(items) = &*array.value else {
             return None;
         };
         let rows = items
             .iter()
             .enumerate()
-            .map(|(index, record)| OutputRow {
-                id: mint(
-                    identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal: index as u64,
-                    },
-                ),
-                record: record.clone(),
-                order: ordinal(index),
+            .map(|(index, record)| {
+                let occurrence = record.query_cursor().filter(|_| member);
+                OutputRow {
+                    id: mint(
+                        identity,
+                        &Cause::Occurrence {
+                            collection: occurrence.map_or(collection, |cursor| cursor.id),
+                            ingress: u64::from(input.0),
+                            ordinal: if occurrence.is_some() {
+                                0
+                            } else {
+                                index as u64
+                            },
+                        },
+                    ),
+                    record: record.clone(),
+                    order: ordinal(index),
+                }
             })
             .collect();
         Some(Self {
             rows,
-            existence: array.label,
+            existence: array.label.clone(),
             cursors: Default::default(),
         })
     }
@@ -241,22 +262,27 @@ impl Evaluator<'_> {
     ) -> Option<Vec<Id>> {
         let id = self.plan.views.get(&view)?.query;
         let query = self.plan.queries.get(&id)?;
+        let reads = |id: FunctionId| &self.plan.functions[id.0 as usize].effects.reads;
         // A second scan or a nested query would see only the candidates.
         for node in query.nodes.iter().skip(1) {
             let function = match &node.operator {
                 Operator::Project {
-                    sources, function, ..
-                } if sources.is_empty() => function,
+                    sources,
+                    function,
+                    arguments,
+                    ..
+                } if sources.is_empty()
+                    && QueryArgument::shared_function(arguments).is_none_or(|shared| {
+                        reads(shared).queries.is_empty() && reads(shared).relations.is_empty()
+                    }) =>
+                {
+                    function
+                }
                 Operator::Sort { compare, .. } => compare,
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if !self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-                .is_empty()
-            {
+            if !reads(*function).queries.is_empty() {
                 return None;
             }
         }
@@ -473,7 +499,7 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             if matches!(*value.value, Value::Reason(_))
-                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+                && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
                     parameter: parameter.id,
@@ -925,30 +951,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = vec![
-            NodeUse {
-                uses: 0,
-                windowed: true,
-                fused: None
-            };
-            end + 1
-        ];
-        demand[end].uses = 1;
-        demand[end].windowed = false;
-        for index in (0..=end).rev() {
-            if demand[index].uses != 0 {
-                let op = &query.nodes[index].operator;
-                // A final one-to-one map feeds a paged output directly.
-                let windowed = demand[index].windowed
-                    || matches!(op, Operator::Window { .. })
-                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-                visit_inputs(op, |edge| {
-                    let source = &mut demand[edge.node.0 as usize];
-                    source.uses += 1;
-                    source.windowed &= windowed;
-                });
-            }
-        }
+        let mut demand = node_uses(query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -1436,6 +1439,51 @@ impl Read<'_, '_> {
                 ),
             ),
             Operator::Input { input, arguments } => {
+                self.evaluator.world.withheld.read_input(input);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = self.evaluator.world.member_arrays.get(input) {
+                    use crate::runtime::ArraySource;
+                    let (handle, array, member) = match source {
+                        ArraySource::Member(handle, interface, field) => (
+                            *handle,
+                            self.evaluator
+                                .world
+                                .member_values
+                                .get(&(*handle, *interface, Some(*field)))
+                                .ok_or(Refusal::Refused)?,
+                            true,
+                        ),
+                        ArraySource::Passed(handle, value) => (*handle, value, true),
+                        ArraySource::Capture(parent, value) => (*parent, value, false),
+                    };
+                    let declaration = &self.evaluator.plan.inputs[input];
+                    if !self.meets_integrity(declaration.requires_integrity, array)? {
+                        return Err(Refusal::Refused);
+                    }
+                    // The optional discriminator controls whether there can be rows.
+                    let array = if matches!(
+                        self.evaluator.plan.types[declaration.ty.0 as usize],
+                        TypeDef::Optional { .. }
+                    ) {
+                        self.observe(&array.label)?;
+                        match &*array.value {
+                            Value::Some(value) => value,
+                            Value::Undefined => return Ok(vec![]),
+                            _ => return Err(Refusal::InvalidInput),
+                        }
+                    } else {
+                        array
+                    };
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        handle,
+                        *input,
+                        array,
+                        member,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
                 }
@@ -1629,15 +1677,21 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let (args, guarded, inputs) = match operator {
+        let mut later = None;
+        let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
                 sources,
                 arguments,
                 ..
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
-                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                let mut guarded = self.append_arguments(&mut args, fixed, params)?;
+                if !input.is_empty() && !shared.is_empty() {
+                    later = Some(self.shared.clone());
+                    self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
                     && !args.is_empty()
@@ -1670,7 +1724,12 @@ impl Read<'_, '_> {
             // The row is here because of what its label covers, even if the
             // function does not read it.
             self.depend(&row.record.label)?;
-            self.transform_row(operator, row, (&args, &guarded, &inputs), &mut output)?;
+            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+            // Only the row changes after the first call. Checking a large
+            // array again would cost its length for every row.
+            if checked.len() != args.len() {
+                checked = (0..args.len()).collect();
+            }
             for row in &mut output[start..] {
                 row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
             }
@@ -1679,6 +1738,13 @@ impl Read<'_, '_> {
             } else if !output.is_empty() {
                 break;
             }
+        }
+        // The rows of this operator depend on the values they share. The rows
+        // of a later one do not, unless a first match let them through.
+        if let Some(later) = later
+            && !first
+        {
+            self.shared = later;
         }
         Ok(output)
     }
@@ -1877,6 +1943,41 @@ impl Read<'_, '_> {
             args.push(self.argument(argument, params)?);
         }
         Ok(guarded)
+    }
+
+    /// Calculates the values that every row of a projection reads. Each keeps
+    /// the label it would have in the row's own function. A projection without
+    /// rows skips this, so it observes nothing on their behalf.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn append_shared(
+        &mut self,
+        args: &mut Vec<Datum>,
+        shared: &[QueryArgument],
+        checked: &mut Vec<usize>,
+        inputs: &mut QueryInputs,
+    ) -> Result<(), Refusal> {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let handed = crate::runtime::Handed::default();
+        let calculation = QueryInputs {
+            handed: Some(handed.clone()),
+            ..inputs.clone()
+        };
+        self.call_observed(*function, args.clone(), checked, calculation)?;
+        let values = handed.0.take();
+        for argument in shared {
+            let QueryArgument::Shared { field, .. } = argument else {
+                return Err(Refusal::InvalidInput);
+            };
+            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
+            let (value, rows) = value.clone();
+            inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
+            // The verifier fixed the type that this function returns.
+            checked.push(args.len());
+            args.push(value);
+        }
+        Ok(())
     }
 
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
@@ -2181,7 +2282,8 @@ impl Read<'_, '_> {
         if relation.is_some_and(|rel| rel != key.relation) {
             return Err(Refusal::InvalidInput);
         }
-        self.existence(key.relation)?;
+        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        self.observe(&label)?;
         if !self.evaluator.in_scope(key) {
             return Ok(None);
         }
@@ -2212,7 +2314,9 @@ impl Read<'_, '_> {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } => Err(Refusal::InvalidInput),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(Refusal::InvalidInput)
+            }
         }
     }
 
@@ -3065,6 +3169,36 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     edges
 }
 
+/// How the nodes up to the output use each other. The output counts as one use.
+fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+    let end = query.output.node.0 as usize;
+    let mut demand = vec![
+        NodeUse {
+            uses: 0,
+            windowed: true,
+            fused: None
+        };
+        end + 1
+    ];
+    demand[end].uses = 1;
+    demand[end].windowed = false;
+    for index in (0..=end).rev() {
+        if demand[index].uses != 0 {
+            let op = &query.nodes[index].operator;
+            // A final one-to-one map feeds a paged output directly.
+            let windowed = demand[index].windowed
+                || matches!(op, Operator::Window { .. })
+                || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
+            visit_inputs(op, |edge| {
+                let source = &mut demand[edge.node.0 as usize];
+                source.uses += 1;
+                source.windowed &= windowed;
+            });
+        }
+    }
+    demand
+}
+
 /// Visits dependencies in declaration order without a per-node allocation.
 fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
     match operator {
@@ -3187,6 +3321,7 @@ impl Evaluator<'_> {
             | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
             QueryArgument::Constant { .. }
             | QueryArgument::Compute { .. }
+            | QueryArgument::Shared { .. }
             | QueryArgument::Column { .. } => None,
         };
         let ids = [

@@ -100,9 +100,9 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     "QuestionQuestionToken",
     admitted(
       `function fallback(): never { throw new Error("unreachable"); }
-      function keep(value: number | null) { return value ?? fallback(); }
-      function replace(value: number | null) { return value ?? 7; }
-      export function probe() { return [keep(0), replace(null)]; }`,
+      function keep(value: number | undefined) { return value ?? fallback(); }
+      function replace(value: number | undefined) { return value ?? 7; }
+      export function probe() { return [keep(0), replace(undefined)]; }`,
       [0, 7],
     ),
   ),
