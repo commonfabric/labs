@@ -661,9 +661,9 @@ pub struct FollowHandle {
 }
 
 impl FollowHandle {
-    /// The columns of a row, as the interface describes them.
-    pub(crate) fn schema(&self) -> Option<&Type> {
-        self.export.as_ref()?.rows.as_ref()
+    /// The description of the export, once it has arrived.
+    pub(crate) fn export(&self) -> Option<&Export> {
+        self.export.as_ref()
     }
 
     /// Waits for the next baseline or delta. Idle views have no deadline.

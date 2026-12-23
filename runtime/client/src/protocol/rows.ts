@@ -321,18 +321,22 @@ export function decodeRows(
  * Returns the items of an exported list from all its rows in order. A pattern
  * delivers a list as one row whose only column holds an array, or as a row per
  * item. Such a row holds the item in its only column, or each field of the item
- * in a column of its own. An array numbers the fields of a record in the order
- * of their names, so an item assembled from columns has them numbered that way.
- * An item that is itself an array is not supported, since its rows cannot be
- * told from one array.
+ * in a column of its own. An only column that holds the array or the item has the
+ * name of the list. An array numbers the fields of a record in the order of their
+ * names, so an item assembled from columns has them numbered that way.
+ *
+ * The rows of two kinds of lists cannot be told from another form, so they are
+ * not supported: lists of arrays, and lists of items with a single field that
+ * has the name of the list.
  */
 export function listItems(
+  name: string,
   type: StructuralType,
   rows: readonly RowColumns[],
 ): readonly (ResultValue | undefined)[] {
   if (type.kind !== "record") throw new TypeError("Expected an exported list");
-  if (type.fields.length === 1) {
-    const [column] = type.fields;
+  const [column] = type.fields;
+  if (type.fields.length === 1 && column.name === name) {
     const values = rows.map((row) => row.get(column.id)?.value);
     const { kind } = column.type.kind === "optional"
       ? column.type.element

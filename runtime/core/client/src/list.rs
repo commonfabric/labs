@@ -2,7 +2,8 @@
 //!
 //! The form depends on the pattern's plan. The list can be one row whose only
 //! column holds an array, or a row per item. A row then holds the item in its
-//! only column, or each field of the item in a column of its own.
+//! only column, or each field of the item in a column of its own. An only
+//! column that holds the array or the item has the name of the list.
 
 use std::collections::BTreeMap;
 
@@ -60,14 +61,17 @@ impl Rows {
         Ok(())
     }
 
-    /// Returns the items in order. `schema` describes the columns of a row.
-    fn items(&self, schema: &[Field]) -> ClientResult<Items> {
+    /// Returns the items of the list `name` in order. `schema` describes the
+    /// columns of a row.
+    fn items(&self, name: &str, schema: &[Field]) -> ClientResult<Items> {
         let mut rows = self.order.iter().map(|id| {
             self.columns
                 .get(id)
                 .ok_or_else(|| malformed("Row without columns"))
         });
-        if let [column] = schema {
+        if let [column] = schema
+            && column.name == name
+        {
             let mut values = rows.map(|row| Ok(row?.get(&column.id).cloned().flatten()));
             let ty = match &column.ty {
                 Type::Optional(ty) => ty,
@@ -116,18 +120,22 @@ impl ListHandle {
                 "The list is longer than one window. Read it in parts.".into(),
             ));
         }
-        let Some(Type::Record(schema)) = self.stream.schema() else {
+        let export = self.stream.export();
+        let Some((name, Type::Record(schema))) =
+            export.and_then(|e| Some((e.name.as_str(), e.rows.as_ref()?)))
+        else {
             return Err(malformed("Expected an exported list"));
         };
-        self.rows.items(schema)
+        self.rows.items(name, schema)
     }
 }
 
 impl Client {
     /// Reads every item of an exported list in its order. A record has its
     /// fields numbered in the order of their names, whichever form the list
-    /// has. A list whose items are arrays is not supported, since its rows
-    /// cannot be told from one array.
+    /// has. The rows of two kinds of lists cannot be told from another form, so
+    /// they are not supported: lists of arrays, and lists of items with a
+    /// single field that has the name of the list.
     pub async fn read_list(&self, address: &Address) -> ClientResult<Items> {
         self.open_list(address, true).await?.next().await
     }
@@ -251,7 +259,22 @@ mod tests {
         ] {
             let mut rows = Rows::default();
             rows.apply(delivery(false, edits)).unwrap();
-            assert_eq!(rows.items(schema).unwrap(), expected);
+            assert_eq!(rows.items("list", schema).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn an_item_with_a_single_field_stays_a_record() {
+        let tags = TypedValue::Array(vec![Some(text("one"))]);
+        for (ty, value) in [
+            (scalar("string"), text("one")),
+            (Type::Array(Box::new(scalar("string"))), tags),
+        ] {
+            let mut rows = Rows::default();
+            let edits = vec![place(1, 0), update(1, &[(40, value.clone())])];
+            rows.apply(delivery(false, edits)).unwrap();
+            let items = rows.items("list", &[field(40, "tags", ty)]).unwrap();
+            assert_eq!(items, [Some(TypedValue::Record([(0, value)].into()))]);
         }
     }
 
@@ -265,7 +288,7 @@ mod tests {
         let mut rows = Rows::default();
         let mut next = |delta, edits| {
             rows.apply(delivery(delta, edits)).unwrap();
-            rows.items(&schema).unwrap()
+            rows.items("list", &schema).unwrap()
         };
         let one = |title| Some(record(1., title));
         let (two, three) = (Some(record(2., "two")), Some(record(3., "three")));
@@ -306,7 +329,10 @@ mod tests {
         ] {
             let mut rows = Rows::default();
             rows.apply(delivery(false, edits)).unwrap();
-            assert!(matches!(rows.items(&schema), Err(ClientError::Protocol(_))));
+            assert!(matches!(
+                rows.items("list", &schema),
+                Err(ClientError::Protocol(_))
+            ));
         }
         let mut rows = Rows::default();
         assert!(rows.apply(delivery(false, vec![place(1, 1)])).is_err());

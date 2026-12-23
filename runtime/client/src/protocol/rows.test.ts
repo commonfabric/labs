@@ -63,17 +63,19 @@ describe("listItems()", () => {
   it("reads one row with an array", () => {
     const rows = [row({ 9: { kind: "array", items } })];
     const array: StructuralType = { kind: "array", element: item };
-    expect(listItems(list(array), rows)).toEqual(items);
+    expect(listItems("list", list(array), rows)).toEqual(items);
     const optional: StructuralType = { kind: "optional", element: array };
-    expect(listItems(list(optional), rows)).toEqual(items);
+    expect(listItems("list", list(optional), rows)).toEqual(items);
   });
 
   it("reads a row per item with the item in its only column", () => {
-    expect(listItems(list(item), items.map((value) => row({ 9: value }))))
+    expect(
+      listItems("list", list(item), items.map((value) => row({ 9: value }))),
+    )
       .toEqual(items);
-    expect(listItems(list(scalar("string")), [row({ 9: text("one") })]))
+    expect(listItems("list", list(scalar("string")), [row({ 9: text("one") })]))
       .toEqual([text("one")]);
-    expect(listItems(list(item), [])).toEqual([]);
+    expect(listItems("list", list(item), [])).toEqual([]);
   });
 
   it("numbers the columns of an item in the order of their names", () => {
@@ -88,15 +90,39 @@ describe("listItems()", () => {
       row({ 40: text("one"), 50: number(1) }),
       row({ 40: undefined, 50: number(2) }),
     ];
-    expect(listItems(columns, rows)).toEqual(items);
+    expect(listItems("list", columns, rows)).toEqual(items);
+  });
+
+  it("keeps an item with a single field a record", () => {
+    const tags: ResultValue = { kind: "array", items: [text("one")] };
+    const array: StructuralType = {
+      kind: "array",
+      element: scalar("string"),
+    };
+    for (
+      const [type, value] of [
+        [scalar("string"), text("one")],
+        [array, tags],
+      ] as const
+    ) {
+      const item: StructuralType = {
+        kind: "record",
+        fields: [field(40, "tags", type)],
+      };
+      expect(listItems("list", item, [row({ 40: value })])).toEqual([
+        { kind: "record", fields: new Map([[0, value]]) },
+      ]);
+    }
   });
 
   it("refuses an array that is missing or repeated", () => {
     const array: StructuralType = { kind: "array", element: scalar("number") };
     const one = row({ 9: { kind: "array", items: [] } });
     for (const rows of [[], [one, one], [row({ 9: undefined })]]) {
-      expect(() => listItems(list(array), rows)).toThrow("one row");
+      expect(() => listItems("list", list(array), rows)).toThrow("one row");
     }
-    expect(() => listItems(scalar("string"), [])).toThrow("exported list");
+    expect(() => listItems("list", scalar("string"), [])).toThrow(
+      "exported list",
+    );
   });
 });

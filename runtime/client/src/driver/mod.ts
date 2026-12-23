@@ -921,7 +921,7 @@ export class RowDriver {
       instance,
       description ?? await this.describe(instance),
     );
-    return listItems(view.rows, rows);
+    return listItems(view.name, view.rows, rows);
   }
 
   /** Reads complete windows in server order, advancing by the last row ID. */
