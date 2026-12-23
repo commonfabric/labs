@@ -853,13 +853,13 @@ async fn t_search_5_searches_match_the_rows_after_undo_and_recovery() {
     let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
     let recover = event(space, 30, SpaceVerbId::Recover, args, Some(proof));
     receipt(&invoke(&mut owner, recover).await);
-    assert_eq!(published(&db), [vec![], vec![]]);
+    assert_eq!(published(&db), <[Vec<usize>; 2]>::default());
     check_hits(&server, &mut owner, app, &desc, 1).await;
 
     // The directory builds both of its indexes again. The engine builds
     // the one that the open view reads.
     receipt(&invoke(&mut owner, call(31, "add")).await);
-    assert_eq!(published(&db), [vec![2], vec![2, 2]]);
+    assert_eq!(published(&db), [vec![2_usize], vec![2, 2]]);
     check_hits(&server, &mut owner, app, &desc, 2).await;
 }
 
