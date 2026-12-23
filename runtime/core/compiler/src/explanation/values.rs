@@ -295,6 +295,14 @@ impl Walk<'_> {
             }
             let inputs = arg.consume(path, file, self.budget)?;
             self.budget.charge(file, 8 * inputs.len())?;
+            // A position decides which elements remain and where they are.
+            if method && (changes_array(name) || name.as_ref() == "index") && !inputs.is_empty() {
+                let mut moved = Value {
+                    reads: inputs.clone(),
+                    ..Default::default()
+                };
+                self.store(path, file, span, &owner.roots, key.clone(), &mut moved)?;
+            }
             if selector {
                 destination.extend(inputs)
             } else {
