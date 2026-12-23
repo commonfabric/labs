@@ -29,17 +29,19 @@ the same pull request.
 
 ## Rules and time
 
-1. [ ] **Record a rule whose query fails.** When the query behind `once` or
-   `agent` runs out of fuel or exceeds a limit, the server marks the event as
-   delivered, and nothing records that the rule stopped. No rule of the
-   specification covers this case, so add one beside
-   [VIEW-69](../specs/compiled-row-runtime/07-queries-views-and-rules.md).
-   Record the failure and the name of the limit for the operator. Show it to the
-   person who installed the pattern only where
-   [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md) allows,
-   because whether a query reaches a limit can depend on rows that person may
-   not read. Anything more waits for the ruling in step 10. Then evaluate such a
-   rule from the rows a commit changed instead of reading the whole collection.
+1. [ ] **Record a rule whose query fails.** The operator's log names a rule of
+   `once` or `agent` whose query failed, with the cause
+   ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). A
+   commit that changes nothing the query reads usually does not evaluate it
+   again. The server still does so after a restart, once a row has expired,
+   while an event waits, and where a wish, a response or another instance can
+   decide the events. A person who may not read the log learns of the failure
+   only where [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md)
+   allows, because whether a query reaches a limit can depend on rows that
+   person may not read. Anything more waits for the ruling in step 10. A write
+   to a collection still evaluates the rules over it for every row. Evaluate
+   such a rule from the rows a commit changed instead of reading the whole
+   collection.
    _Done when_ a test drives a rule past its limit and reads the record as the
    operator, an unrelated write loads no rows for the rule, and a write to one
    row reads only that row.
@@ -310,17 +312,13 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   `s.tasks.map((t) => ({ v: t.text }))`, the evaluator gives the row the label
   of `text`, and the reference interpreter labels only the field `v`. The
   evaluator is the stricter one. The two have to agree (T-CORE-4).
-- **Totals on some pages.** The server drops the withheld rows of an
-  `AllowListingSkip` collection before it evaluates some pages: a page that waits
-  for a generated answer, a page that reads the exports of members, and a page of
-  an instance that does not run the current plan of its lineage. A total there
-  may be too small where LABEL-39 wants a refusal. This comes from reading
-  `directory/application/mod.rs` and still needs a test.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
 - **A lasting record of omitted rows.** The server prints how many rows a list
-  left out. LABEL-84 wants a record that is written with the read.
+  left out, except on a page that it loads without those rows, such as a page
+  that waits for a generated answer. LABEL-84 wants a record that is written with
+  the read.
 
 ## Not in this plan
 

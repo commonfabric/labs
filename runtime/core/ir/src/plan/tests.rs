@@ -991,9 +991,302 @@ fn a_plan_that_only_queries_an_instance_reads_its_exports() {
     assert!(!plan.reads_member_exports());
 }
 
+/// The first type a test appends to the generated plan.
+const ADDED: TypeId = TypeId(12);
+
+fn instance_type(interface: u32) -> TypeDef {
+    TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(interface),
+        },
+    }
+}
+
+#[test]
+fn an_instance_is_found_at_any_depth_of_a_type() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 9] = [
+        |ty| TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(3)), (FieldId(2), typed(ty.0))]),
+        },
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |value| TypeDef::Optional { value },
+        |value| TypeDef::Available { value },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(0)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        let array = TypeDef::Array { element: ADDED };
+        plan.types
+            .extend([instance_type(1), array, wrap(TypeId(13)), wrap(TypeId(3))]);
+        let holds = |ty, interface: Option<u32>| {
+            plan.holds_instance(TypeId(ty), interface.map(InterfaceId))
+        };
+        assert!(holds(14, None), "{i}");
+        assert!(holds(14, Some(1)), "{i}");
+        assert!(!holds(14, Some(0)), "{i}");
+        assert!(!holds(15, None), "{i}");
+    }
+
+    // A type can contain itself.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(!plan.holds_instance(ADDED, None));
+}
+
+/// A plan that reads one member of an instance only through a window.
+fn windowed() -> ExecutablePlan {
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(instance_type(0));
+    read_member(&mut plan, LibraryOpId::MEMBER_WINDOW, 0);
+    plan
+}
+
+fn read_member(plan: &mut ExecutablePlan, kind: u8, field: u32) {
+    plan.functions[1].body.instructions.push(Instruction {
+        result: Some(TypeId(6)),
+        operation: Operation::Library {
+            op: LibraryOpId::member(kind, ADDED, ExportFieldId(field)).unwrap(),
+            arguments: vec![ValueId(0)],
+            regex: None,
+        },
+    });
+}
+
+fn window_only(plan: &ExecutablePlan) -> bool {
+    plan.window_only(InterfaceId(0), ExportFieldId(0))
+}
+
+// The server sends a consumer no complete list for a member it reads only
+// through windows. Any other use of the member needs the list.
+#[test]
+fn a_member_read_another_way_needs_more_than_its_window() {
+    assert!(!window_only(&generated_plan(0).executable));
+    let contract = typed(11).ty;
+
+    type Change = fn(&mut ExecutablePlan);
+    let unrelated: [Change; 4] = [
+        |_| {},
+        |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 1),
+        |plan| {
+            plan.functions[0].body.instructions.push(Instruction {
+                result: Some(TypeId(6)),
+                operation: Operation::Library {
+                    op: LibraryOpId::UNAVAILABLE,
+                    arguments: vec![ValueId(0)],
+                    regex: None,
+                },
+            });
+        },
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.parameters[0].ty = TypeId(11);
+        },
+    ];
+    for (i, change) in unrelated.into_iter().enumerate() {
+        let mut plan = windowed();
+        change(&mut plan);
+        assert!(window_only(&plan), "{i}");
+    }
+
+    let complete: [Change; 5] = [
+        |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 0),
+        |plan| read_member(plan, LibraryOpId::MEMBER_UNAVAILABLE, 0),
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.nodes[0].operator = Operator::Input {
+                input: InputId(2),
+                arguments: PlanTable::new(),
+            };
+        },
+        |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.parameters[0].ty = TypeId(11);
+            query.parameters[0].source = ParameterSource::Input { input: InputId(2) };
+        },
+        |plan| {
+            let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+            handler.state = PlanTable::from([(ParameterId(1), InputId(2))]);
+        },
+    ];
+    for (i, change) in complete.into_iter().enumerate() {
+        let mut plan = windowed();
+        let input = InputDef {
+            ty: contract,
+            ..plan.inputs[&InputId(1)].clone()
+        };
+        plan.inputs.insert(InputId(2), input);
+        assert!(window_only(&plan), "{i}");
+        change(&mut plan);
+        assert!(!window_only(&plan), "{i}");
+    }
+}
+
+// A child that receives the instance can read any member of it.
+#[test]
+fn a_member_needs_more_than_its_window_when_a_child_receives_the_instance() {
+    type Change = fn(&mut ExecutablePlan);
+    let row: Change = |plan| {
+        plan.types[ROW.0 as usize] = TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(ADDED.0)), (FieldId(2), typed(5))]),
+        };
+    };
+    let bindings: [(Binding, Change); 6] = [
+        (Binding::Input { input: InputId(1) }, |plan| {
+            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ADDED;
+        }),
+        (
+            Binding::Compute {
+                function: FunctionId(0),
+            },
+            |plan| {
+                plan.types[8] = TypeDef::Signature {
+                    parameters: vec![ROW],
+                    result: ADDED,
+                };
+            },
+        ),
+        (
+            Binding::Query {
+                query: QUERY,
+                captured: PlanMap::new(),
+            },
+            row,
+        ),
+        (Binding::Collection { relation: RELATION }, |plan| {
+            let relation = plan.relations.get_mut(&RELATION).unwrap();
+            relation.fields.get_mut(&FIELD).unwrap().ty = typed(ADDED.0);
+        }),
+        (Binding::Column { field: FIELD }, row),
+        (
+            Binding::FieldRef {
+                row: FieldId(2),
+                field: FIELD,
+            },
+            row,
+        ),
+    ];
+    for (binding, change) in bindings {
+        let bound = PlanTable::from([(InputId(1), binding)]);
+        let mut per_row = windowed();
+        per_row
+            .sub_plans
+            .get_mut(&SubPlanUseId(0))
+            .unwrap()
+            .bindings = bound.clone();
+
+        let mut nested = windowed();
+        nested.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().bindings = PlanTable::new();
+        nested.templates.insert(
+            TemplateId(1),
+            PlanTemplate::from(TemplateDef {
+                view: VIEW,
+                root: TemplateNode::Fragment {
+                    children: vec![TemplateNode::Component {
+                        component: "cf-card".into(),
+                        properties: PlanTable::new(),
+                        events: PlanTable::new(),
+                        children: vec![TemplateNode::Application {
+                            sub_plan: SubPlanUseId(0),
+                            bindings: bound.clone(),
+                        }],
+                    }],
+                },
+                holes: PlanTable::new(),
+            }),
+        );
+        for mut plan in [per_row, nested] {
+            assert!(window_only(&plan), "{bound:?}");
+            change(&mut plan);
+            assert!(!window_only(&plan), "{bound:?}");
+        }
+    }
+
+    let mut plan = windowed();
+    plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().bindings = PlanTable::from([(
+        InputId(1),
+        Binding::Constant {
+            constant: ConstantId(0),
+        },
+    )]);
+    row(&mut plan);
+    assert!(window_only(&plan));
+}
+
+#[test]
+fn a_projection_names_the_function_whose_results_its_rows_share() {
+    let shared = |field| QueryArgument::Shared {
+        function: FunctionId(1),
+        field,
+    };
+    let arguments = vec![
+        QueryArgument::Constant { id: ConstantId(0) },
+        QueryArgument::Parameter { id: ParameterId(2) },
+        shared(0),
+        shared(1),
+    ];
+    let (fixed, values) = QueryArgument::split_shared(&arguments);
+    assert_eq!((fixed, values), arguments.split_at(2));
+    assert_eq!(QueryArgument::shared_function(values), Some(FunctionId(1)));
+    assert_eq!(
+        QueryArgument::shared_function(&arguments),
+        Some(FunctionId(1))
+    );
+    assert_eq!(QueryArgument::split_shared(fixed), (fixed, &[][..]));
+    assert_eq!(QueryArgument::shared_function(fixed), None);
+
+    let mut plan = generated_plan(0).executable;
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments,
+            function: FunctionId(0),
+            filter: false,
+            first: false,
+        },
+    });
+    let bytes = encode_executable(&plan).unwrap();
+    assert_eq!(decode_executable(&bytes).unwrap(), plan);
+
+    // What the shared function reads is a dependency of the query.
+    let functions = plan.queries[&QUERY].dependencies(&plan).functions;
+    assert!(functions.contains(&FunctionId(0)));
+    assert!(functions.contains(&FunctionId(1)));
+}
+
+#[test]
+fn a_function_reads_nothing_only_if_every_part_of_its_summary_is_empty() {
+    let function = FunctionId(0);
+    let mut plan = generated_plan(0).executable;
+    assert!(!plan.reads_nothing(function));
+    plan.functions[0].effects.reads = ReadSummary::default();
+    assert!(plan.reads_nothing(function));
+    plan.functions[0].effects.reads.through_parameters =
+        PlanTable::from([(ParameterId(0), PlanKeys::from([FIELD]))]);
+    assert!(!plan.reads_nothing(function));
+    assert!(!plan.reads_nothing(FunctionId(u32::MAX)));
+}
+
 #[test]
 fn member_operations_name_their_kind_contract_and_field() {
-    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_QUERY {
+    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_WINDOW {
         let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();
         assert_eq!(
             operation.member_parts(),
@@ -1001,9 +1294,9 @@ fn member_operations_name_their_kind_contract_and_field() {
         );
     }
     for (kind, interface, field) in [
-        (LibraryOpId::MEMBER_QUERY + 1, 0, 0),
-        (LibraryOpId::MEMBER_QUERY, 4096, 0),
-        (LibraryOpId::MEMBER_QUERY, 0, 4096),
+        (LibraryOpId::MEMBER_WINDOW + 1, 0, 0),
+        (LibraryOpId::MEMBER_WINDOW, 4096, 0),
+        (LibraryOpId::MEMBER_WINDOW, 0, 4096),
     ] {
         assert_eq!(
             LibraryOpId::member(kind, TypeId(interface), ExportFieldId(field)),
@@ -2595,4 +2888,118 @@ fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
         assert_eq!(relation.scope_name(), name, "{relation:?}");
         assert_eq!(relation.session_local(&policies), local, "{relation:?}");
     }
+}
+
+// A policy on data names its module's rules by this digest. Rules that differ
+// in any part must not share one.
+#[test]
+fn a_policy_digest_covers_every_part_of_its_rules() {
+    let export = |symbol: &str| WitnessStep::Export {
+        symbol: symbol.into(),
+    };
+    let through =
+        |chain: Vec<WitnessStep>, to_seal| ExchangeGuard::Transformation { chain, to_seal };
+    let reader = |variable: &str| ExchangeGuard::Reader {
+        variable: variable.into(),
+    };
+    let policy = |module, symbol: &str, rules: &[(&str, ExchangeGuard)]| ModulePolicy {
+        module: [module; 32],
+        symbol: symbol.into(),
+        rules: rules
+            .iter()
+            .map(|(name, guard)| ExchangeRule {
+                name: (*name).into(),
+                guard: guard.clone(),
+            })
+            .collect(),
+    };
+    let long = "release".repeat(10);
+    let chain = vec![export("summary"), export("redact")];
+    let sealed = vec![export("summary"), WitnessStep::CustodySeal];
+    let policies = [
+        policy(1, "Release", &[("read", reader("viewer"))]),
+        policy(2, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Publish", &[("read", reader("viewer"))]),
+        policy(1, &long, &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("show", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader("member"))]),
+        policy(1, "Release", &[("read", through(chain.clone(), false))]),
+        policy(1, "Release", &[("read", through(chain.clone(), true))]),
+        policy(
+            1,
+            "Release",
+            &[("read", through(chain[..1].to_vec(), false))],
+        ),
+        policy(1, "Release", &[("read", through(sealed.clone(), false))]),
+        policy(
+            1,
+            "Release",
+            &[
+                ("read", reader("viewer")),
+                ("share", through(chain.clone(), false)),
+            ],
+        ),
+        policy(
+            1,
+            "Release",
+            &[
+                ("share", through(chain.clone(), false)),
+                ("read", reader("viewer")),
+            ],
+        ),
+    ];
+    let digests: PlanKeys<_> = policies.iter().map(|p| p.digest().unwrap()).collect();
+    assert_eq!(digests.len(), policies.len());
+
+    let both = &policies[10];
+    let named: Vec<_> = both.transformations().cloned().collect();
+    assert_eq!(named, ["summary".into(), "redact".into()]);
+    assert!(both.mentions(&"redact".into()));
+    assert!(!both.mentions(&"viewer".into()));
+
+    let unordered = vec![WitnessStep::CustodySeal, export("summary")];
+    let early = vec![
+        export("summary"),
+        WitnessStep::CustodySeal,
+        export("redact"),
+    ];
+    let deep = vec![export("summary"); 5];
+    for refused in [
+        policy(0, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[]),
+        policy(1, "", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader(""))]),
+        policy(1, "Release", &[("read", through(vec![], false))]),
+        policy(1, "Release", &[("read", through(unordered, false))]),
+        policy(1, "Release", &[("read", through(early, false))]),
+        policy(1, "Release", &[("read", through(deep, false))]),
+    ] {
+        assert_eq!(refused.digest(), None, "{refused:?}");
+    }
+}
+
+#[test]
+fn only_a_module_policy_atom_refers_to_a_module() {
+    let atom = PolicyAtom {
+        kind: atom_kind::MODULE_POLICY,
+        parameters: vec![
+            AtomParameter::Digest { bytes: [1; 32] },
+            AtomParameter::Text {
+                value: "Release".into(),
+            },
+            AtomParameter::Digest { bytes: [2; 32] },
+        ],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let reference = (&[1; 32], &"Release".into(), &[2; 32]);
+    assert_eq!(atom.module_reference(), Some(reference));
+
+    let mut other = atom.clone();
+    other.kind = atom_kind::AUTHORED_BY;
+    assert_eq!(other.module_reference(), None);
+    let mut short = atom;
+    short.parameters.pop();
+    assert_eq!(short.module_reference(), None);
 }

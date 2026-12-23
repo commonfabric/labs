@@ -85,6 +85,7 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
             Some(lock().as_bytes()),
             Default::default(),
             configured,
+            true,
         )
         .unwrap()
     };
@@ -168,13 +169,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
     }
 }
 
@@ -215,7 +216,7 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
 }
 
 #[test]
@@ -277,6 +278,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -297,6 +299,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -390,7 +393,7 @@ fn an_offline_execution_loads_the_complete_projection() {
 }
 
 #[test]
-fn an_internal_event_has_no_peer_summary() {
+fn an_event_without_a_session_has_no_direct_projection() {
     assert!(direct(Some(()), None::<()>, false, false).is_none());
 }
 
@@ -479,7 +482,8 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
-            false
+            false,
+            true
         )
         .is_none()
     );
@@ -847,6 +851,44 @@ export const Feed = pattern((s: PatternState<State>) => ({
     assert_eq!(scalars.len(), 1);
     assert_eq!(load.scanned, scalars);
     assert_eq!(load.windows[&items].rows, Some(3));
+}
+
+#[test]
+fn a_window_loads_every_row_only_if_the_shared_value_reads_them() {
+    for (value, rows) in [
+        (
+            r#"["low", "medium", "high"].map(name => name.length)"#,
+            Some(3),
+        ),
+        ("s.items.map(item => item.rank)", None),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => {{
+  const sizes = {value};
+  return {{
+    [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+      .map(i => <p>{{sizes.filter(size => size > 2).length}}</p>)}}</main>
+  }};
+}});"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let shares = plan
+            .queries
+            .values()
+            .flat_map(|query| &query.nodes)
+            .any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            });
+        assert!(shares);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{value}");
+    }
 }
 
 /// The lock names a presence relation by its storage, and not by the scope
