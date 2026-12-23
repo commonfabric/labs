@@ -352,8 +352,14 @@ Test patterns: [`cases/7-position`](cases/7-position).
 
 Test patterns and steps: [`cases/21-required-wish`](cases/21-required-wish).
 
-**Files:** to be named by the owner. #10974 changes `compiler/src/lower/schema.rs`, `lower/function.rs` and `lower/view.rs`,
-which may be the same places. Start after item 1.
+**Files:** to be named by the owner. Start after item 1. #10974 changes
+`compiler/src/lower/function.rs` (`compact_state`) and not how a wish is stored.
+
+**Where to look first,** from reading and not from a run: the loop in `compiler/src/lower/schema.rs` that builds each
+`FieldDef` gives every scalar field a column and does not ask whether it is a wish. For an instance that is not a root,
+`State::new` in `server/src/exec_core/composition/mod.rs` has a case for wishes. The row of a root goes through `seed_rows` in
+`server/src/exec_core/seed.rs`, which has none, and `validate_values` in `store/src/schema/plan.rs` refuses it. Making the
+column optional in that loop is not enough, because the type of the input is read from the same place.
 
 **Fault.** `cf instantiate --root` answers `closing`, `restart` for a pattern with a required wish, and never finishes. The
 server closes the space on each try. `cf check` and `cf save` accept the pattern, and it works when it is not the root. The
@@ -373,6 +379,11 @@ wish stores nothing, and the example under LANG-115 has a required home wish.
 - [ ] `patterns/examples/summary-index-tester` works as the root of a space.
 - [ ] A binding for the wish still takes precedence over the wish.
 - [ ] A space in which this failed before can be used after the update.
+- [ ] A required wish works in a child pattern, and beside a `PerUser` field whose row is made for each person.
+- [ ] An instance made with the old plan, with the required column, takes the update. So does a change from an optional to a
+  required wish and back.
+- [ ] A root that is refused gets one error, and not `closing` on each try.
+- [ ] `PLAN_CHANGES` in `compiler/src/version.rs` has a line for the changed plan.
 
 ## Batch 2
 
