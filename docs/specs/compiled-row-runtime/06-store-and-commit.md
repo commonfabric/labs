@@ -432,7 +432,8 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, reproduces the rows and labels of the
+  with their recorded times and seeds, on a core with the data versions they
+  ran with (CORE-113), reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
   records is not in a record.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,

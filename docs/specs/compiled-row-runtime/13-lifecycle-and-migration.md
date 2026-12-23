@@ -6,6 +6,8 @@ holds data, undo, branches, and recovery, the one transition from the Cell
 runtime, what a rewritten pattern has to pass, and how the command line, the
 inspector, and the file-system mount reach the engine.
 Review it with knowledge of pattern updates and operations.
+[Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
+says who decides each kind of update, and why.
 
 ## Scope
 
@@ -122,8 +124,9 @@ source with the plan.
   recorded, as
   [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)
   says. Otherwise it is refused and changes nothing, whatever its
-  principal may write in the space. The core decides this when the event
-  runs, as it decides any write. The compile
+  principal may write in the space. A recompilation for a runtime update
+  brings no new source and is admitted by LIFE-90 instead. The core
+  decides this when the event runs, as it decides any write. The compile
   that came before it is bounded per principal (SERVER-53). A plan that a
   space installs because an instance is made from a pattern reference
   (DATA-72) is not a save, and what admits it is the write that makes the
@@ -153,13 +156,27 @@ source with the plan.
 - **LIFE-61.** A plan may be compiled again from the bundle a space holds
   for it, by a later version of the compiler, or for a later format or
   execution profile (PLAN-13). The result is installed as a plan upgrade
-  (LIFE-10), by an event that LIFE-59 admits. It is never installed
-  because a space was opened, a server started, or a compiler changed.
-  A lineage that has a follow is not recompiled in the following space:
-  its publisher releases the plan compiled again
-  ([FOLLOW-13](25-releases-and-following.md#following)).
-  The upgrade keeps the stored bundle, so the source records of the two
-  plans name one bundle and differ in the compiler's version.
+  (LIFE-10), by an event that LIFE-59 admits or by the server under
+  LIFE-90. The upgrade keeps the stored bundle, so the source records of
+  the two plans name one bundle and differ in the compiler's version.
+- **LIFE-90.** A runtime update needs no act of an owner or a publisher.
+  Where the core cannot run a plan that a space holds, or where the
+  operator asks, the server compiles the stored bundle again with its
+  stored lock. It installs the result where the plan verifier accepts it
+  and the comparisons of LIFE-10 and
+  [FOLLOW-31](25-releases-and-following.md#what-a-release-may-add) find no
+  difference in relations, fields, labels, verbs, views, sites, writers, or
+  reach. Two writers are equal here where their permanent identifiers are
+  equal. The input names the host, as a rewind's does (LIFE-87). It acts
+  for no principal, changes no row, and is evidence of no gesture. This
+  holds for a followed lineage too, and it changes nothing in the follow.
+  Where there is a difference, or the bundle does not compile, the server
+  installs nothing and reports it to the operator and to the space's
+  owners. The operator can run the same check over every distinct bundle of
+  a deployment before its servers change build. This requirement is
+  proposed and not built. What it may carry for protected fields and
+  endorsements is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -816,14 +833,22 @@ an outcome, a retry key, and a place in the batch log
   the test.
 - **T-LIFE-15. Recompilation.** A space holds a plan saved by one version
   of the compiler. A server whose compiler gives other bytes for the same
-  bundle opens the space: the space runs the plan it held, and no event
-  was admitted. The owner's upgrade then compiles the stored bundle again
+  bundle, and whose core runs the plan it held, opens the space: the space
+  runs that plan, and no event was admitted. The owner's upgrade then
+  compiles the stored bundle again
   and installs the result. State follows identifiers (LIFE-11), both
   source records name one bundle, and the succession reads the first plan,
   then the second, marked as having one bundle. A second recompilation
   and an upgrade from changed source extend the chain, the second marked
   as having two bundles. After a restart, and after a replay of the log,
   the chain is the same.
+- **T-LIFE-26. A runtime update.** A server whose core does not implement
+  the profile of a space's plan opens the space with no owner connected. It
+  compiles the stored bundle again, installs the result, and serves the
+  space, for a lineage with a follow and for one without. Every row, the
+  follow, and the lock are unchanged, and the recorded input names the host.
+  A compiler that gives the plan another sink, a looser label, or another
+  field installs nothing, and the operator and the owner are told (LIFE-90).
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

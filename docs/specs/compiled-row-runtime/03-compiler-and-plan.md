@@ -211,9 +211,8 @@ struct Plan {
 
 - **PLAN-13.** The header states a format version and the _execution
   profile_ the plan was compiled for, by its hash. The profile is what
-  [Core execution](04-core-execution.md) defines: the fuel cost table, the
-  limits of a run, the Unicode data version, the time-zone data version,
-  the source of mathematical functions, and the regular-expression dialect.
+  [Core execution](04-core-execution.md) defines (CORE-63). It holds no
+  Unicode, time zone, or other data version (CORE-113).
   The core refuses to install a plan whose format or profile it does not
   implement.
 - **PLAN-14.** Every edge between operators, every exported output, every
