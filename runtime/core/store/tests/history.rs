@@ -6,9 +6,10 @@
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use commonfabric_core_ir::plan::{
-    self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IntegrityExpr,
-    LineageId, PolicyAtom, PolicyDef, PolicyId, RelationDef, RelationId, RelationSource, RowKind,
-    Scope, StorageClass, Text, TypeDef, TypeId, atom_kind, executable_hash,
+    self, AtomParameter, ElementIdentity, Evaluation, ExecutablePlan, FieldDef, FieldId, FieldType,
+    Header, IntegrityExpr, LineageId, NodeId, Operator, PlanHash, PolicyAtom, PolicyDef, PolicyId,
+    QueryDef, QueryEdge, QueryId, QueryNode, RelationDef, RelationId, RelationSource, RowKind,
+    RowSetMode, Scope, StorageClass, Text, TypeDef, TypeId, ViewInput, atom_kind, executable_hash,
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
@@ -23,6 +24,7 @@ use commonfabric_core_store::{
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
     schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
@@ -1346,6 +1348,118 @@ fn submit_at(s: &mut Store, ingress: u64, at_ms: i64, overlay: EventOverlay) {
             },
         )
         .unwrap();
+}
+
+const ROOT_TEXT: u32 = 0;
+const DIRECTORY_TEXT: u32 = 1 << 31;
+const OTHER_TEXT: u32 = 1;
+const FOREIGN_TEXT: u32 = 2;
+const FOREIGN: LineageId = LineageId([4; 32]);
+
+/// Adds rows 1 and 2 to `R` at 1000 and 2000 ms and publishes four text
+/// indexes: two over `R`, one over an empty collection of the same plan,
+/// and one in another lineage.
+fn searched(path: &Path) -> Store {
+    let mut s = setup(path);
+    let mut plan = plan();
+    let other = RelationId(2);
+    let empty = plan.relations[&R.relation].clone();
+    plan.relations.insert(other, empty);
+    plan.queries = [R.relation, other]
+        .into_iter()
+        .enumerate()
+        .map(|(id, relation)| (QueryId(id as u32), scan(relation)))
+        .collect();
+    s.install_plan(&plan).unwrap();
+    IngressReservations::open(&mut s, NonZeroU64::MIN, 100, |_| Ok(())).unwrap();
+    for id in 1..=2 {
+        let rows = vec![row(id, id.into())];
+        submit_at(&mut s, id.into(), i64::from(id) * 1000, writes(rows, &[]));
+    }
+    let hash = executable_hash(&plan).unwrap();
+    for (id, lineage, query) in [
+        (ROOT_TEXT, R.lineage, 0),
+        (DIRECTORY_TEXT, R.lineage, 0),
+        (OTHER_TEXT, R.lineage, 1),
+        (FOREIGN_TEXT, FOREIGN, 0),
+    ] {
+        publish_text(&mut s, id, lineage, hash, QueryId(query));
+    }
+    s
+}
+
+fn scan(relation: RelationId) -> QueryDef {
+    QueryDef {
+        parameters: vec![],
+        nodes: vec![QueryNode {
+            row_type: TypeId(2),
+            operator: Operator::Scan { relation },
+        }],
+        output: QueryEdge {
+            node: NodeId(0),
+            row_type: TypeId(2),
+        },
+        viewer_dependent: false,
+        inputs: [ViewInput::Relation { relation }].into(),
+        identity: ElementIdentity::Input { from: NodeId(0) },
+        row_set_mode: RowSetMode::Strict,
+        evaluation: Evaluation::Incremental,
+        guards: vec![],
+    }
+}
+
+fn publish_text(s: &mut Store, id: u32, lineage: LineageId, plan: PlanHash, query: QueryId) {
+    let site = search::Index { id, fields: 1 };
+    let mut definition = lineage.0.to_vec();
+    definition.extend(plan.0);
+    definition.extend(query.0.to_le_bytes());
+    definition.extend(id.to_le_bytes());
+    s.write(|w| {
+        w.prepare_text_site(site, &definition)?;
+        w.publish_text_site(site, &definition)
+    })
+    .unwrap();
+}
+
+fn published_text(s: &Store, lineage: LineageId) -> Vec<u32> {
+    let published = s.read(|s| s.published_text_sites(&lineage.0)).unwrap();
+    let mut ids: Vec<_> = published.into_values().collect();
+    ids.sort();
+    ids
+}
+
+/// SEARCH-17. These operations write no text index entries.
+#[test]
+fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() {
+    let operations: [fn(&mut Store); 3] = [
+        |s| assert_eq!(undo(s, 2, input(3)).unwrap().restored.len(), 1),
+        |s| assert_eq!(recover(s, 1, input(3)).unwrap().removed, 1),
+        |s| assert_eq!(rewind_to_timestamp_ms(s, 1000, 9000).unwrap().removed, 1),
+    ];
+    for operation in operations {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        assert_eq!(
+            published_text(&s, R.lineage),
+            [ROOT_TEXT, OTHER_TEXT, DIRECTORY_TEXT]
+        );
+        operation(&mut s);
+        assert_eq!(ids(&s), [1]);
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
+#[test]
+fn an_index_of_an_unknown_plan_stays_published_until_a_row_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = searched(&dir.path().join("history"));
+    submit(&mut s, 3, writes(vec![], &[2]));
+    publish_text(&mut s, 3, R.lineage, PlanHash([6; 32]), QueryId(0));
+    assert!(undo(&mut s, 2, input(4)).unwrap().restored.is_empty());
+    assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT, 3]);
+    assert_eq!(undo(&mut s, 3, input(5)).unwrap().restored.len(), 1);
+    assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
 }
 
 /// Four batches, at 1000, 2000, 3000 and 4000 ms. Batch `i` adds row `i`
