@@ -232,10 +232,22 @@ impl ModulePolicy {
 }
 
 impl ModulePolicy {
+    /// Lists the exported transformations that the rules name.
+    pub fn transformations(&self) -> impl Iterator<Item = &Text> {
+        self.rules
+            .iter()
+            .filter_map(|rule| match &rule.guard {
+                ExchangeGuard::Transformation { chain, .. } => Some(chain),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|step| match step {
+                WitnessStep::Export { symbol } => Some(symbol),
+                _ => None,
+            })
+    }
+
     pub fn mentions(&self, name: &Text) -> bool {
-        self.rules.iter().any(|r| {
-            matches!(&r.guard,ExchangeGuard::Transformation{chain,..}
-            if chain.iter().any(|op|matches!(op,WitnessStep::Export{symbol} if symbol==name)))
-        })
+        self.transformations().any(|symbol| symbol == name)
     }
 }

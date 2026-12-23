@@ -17,7 +17,8 @@ pub struct Reads {
 pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     let query = plan.queries.get(&query)?;
     let mut all_logged = true;
-    let (_, functions) = query.walk_dependencies(plan, |q, _| all_logged &= logged(q));
+    let walked = query.walk_dependencies(plan, |q, _| all_logged &= logged(q));
+    let functions = walked.functions;
     if !all_logged {
         return None;
     }
@@ -91,7 +92,7 @@ fn reachable(
             let function = plan.functions.get(id.0 as usize)?;
             pending.extend(&function.calls);
             for query in &function.effects.reads.queries {
-                pending.extend(plan.queries.get(query)?.dependencies(plan).1);
+                pending.extend(plan.queries.get(query)?.dependencies(plan).functions);
             }
         }
     }
@@ -303,7 +304,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
         assert!(reads(&plan, query).is_some());
         let function = *plan.queries[&query]
             .dependencies(&plan)
-            .1
+            .functions
             .iter()
             .next()
             .unwrap();

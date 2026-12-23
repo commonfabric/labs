@@ -529,7 +529,7 @@ pub(crate) fn handler(
     for query in &effects.reads.queries {
         let query = plan.queries.get(query)?;
         mandatory.extend(sources(plan, &query.inputs)?);
-        functions.extend(query.dependencies(plan).1);
+        functions.extend(query.dependencies(plan).functions);
     }
     mandatory.extend(markers(plan, functions)?);
     // A relation used solely by the review can use the mounted view's
@@ -970,7 +970,7 @@ fn scanned(
         }
         let query = plan.queries.get(&rule.query)?;
         named.extend(sources(plan, &query.inputs)?);
-        named.extend(markers(plan, query.dependencies(plan).1)?);
+        named.extend(markers(plan, query.dependencies(plan).functions)?);
     }
     loop {
         let before = named.len();
@@ -984,7 +984,7 @@ fn scanned(
                 } => {
                     let query = plan.queries.get(query)?;
                     named.extend(sources(plan, &query.inputs)?);
-                    named.extend(markers(plan, query.dependencies(plan).1)?);
+                    named.extend(markers(plan, query.dependencies(plan).functions)?);
                 }
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
