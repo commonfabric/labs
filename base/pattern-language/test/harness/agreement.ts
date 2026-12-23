@@ -234,10 +234,10 @@ const typeErrors = new Set([
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
 ]);
-// TypeScript consumes the controls fixture's @ts-expect-error directives.
-// The native checker reports the invalid tone, and in the patterns fixture the
-// row without an issuer. The board survey and the mutating collection probe
-// also have specific native diagnostics.
+// TypeScript consumes the @ts-expect-error directives of the controls and
+// patterns fixtures. The native checker stops at the first error in each: the
+// invalid tone, and the row without an issuer. The board survey and the
+// mutating collection probe also have specific native diagnostics.
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
