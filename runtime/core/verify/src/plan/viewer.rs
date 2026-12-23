@@ -120,4 +120,19 @@ mod tests {
             assert!(viewer_property(tag, name), "{tag} {name}");
         }
     }
+
+    #[test]
+    fn every_listed_property_takes_what_the_viewer_may_read() {
+        assert!(drawn_properties().any(|entry| entry == ("cf-avatar", "name")));
+        for (tag, name) in drawn_properties() {
+            assert!(viewer_property(tag, name), "{tag} {name}");
+        }
+    }
+
+    #[test]
+    fn only_highlights_and_profiles_arrive_empty_when_private() {
+        for (name, emptied) in [("highlights", true), ("profiles", true), ("items", false)] {
+            assert_eq!(emptied_property(name.as_bytes()), emptied, "{name}");
+        }
+    }
 }
