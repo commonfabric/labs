@@ -401,6 +401,7 @@ tagged! {
         10 => IntNegate { [value: ValueId] },
         11 => DecimalNegate { [value: ValueId] },
         12 => Convert { from: NumericType, to: NumericType, value: ValueId, loss: ConversionLoss },
+        // `regex` names the constant operand: a regular expression, or a JSON shape.
         13 => Library { [op: LibraryOpId] arguments: Vec<ValueId>, regex: Option<ConstantId> },
         14 => RecordNew { fields: Vec<RecordEntry> },
         15 => RecordGet { [record: ValueId, field: u32] },
@@ -661,6 +662,11 @@ impl LibraryOpId {
     pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
     pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
+
+    /// Reads a string as JSON of the type that its constant operand describes.
+    pub const JSON_PARSE: Self = Self(0xffff_0108);
+    /// Writes a value of the type that its constant operand describes.
+    pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the
