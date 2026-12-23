@@ -138,6 +138,8 @@ pub(crate) struct Peer {
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
+    /// Whether the server holds this session itself ([`Self::detached`]).
+    pub(super) detached: bool,
     pub(super) columns: Arc<Mutex<super::application::SessionColumns>>,
     pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     resolved: Mutex<crate::resolve::SessionIds>,
@@ -230,6 +232,7 @@ impl Peer {
                 router_identity: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
+                detached: false,
                 reviews: Mutex::default(),
                 creation_reviews: Mutex::default(),
                 resolved: Mutex::default(),
@@ -255,6 +258,25 @@ impl Peer {
                 pending: None,
             },
         )
+    }
+
+    /// The server's own session for `principal`, with which a rule loads what
+    /// it reads as the instance's creator (VIEW-90). Nothing is sent to it.
+    pub(super) fn detached(principal: PrincipalId) -> HostResult<Arc<Self>> {
+        let (registry, verified, token) = crate::lifecycle::Sessions::detached(principal)?;
+        let authority = commonfabric_core_address::Authority::new("localhost", None)
+            .map_err(|_| "Invalid authority of a detached session")?;
+        let session = Session {
+            principal,
+            session_signing_key: principal.0,
+            acts_for: false,
+        };
+        let identity = (token, authority);
+        let limits = Limits::default();
+        let (mut peer, _) =
+            Self::channel(identity, false, limits, session, verified, registry, token);
+        Arc::get_mut(&mut peer).ok_or("Shared session")?.detached = true;
+        Ok(peer)
     }
 
     /// Keeps the other delivery path's grants when one subscription set changes.

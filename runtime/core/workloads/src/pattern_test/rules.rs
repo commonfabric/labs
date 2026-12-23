@@ -1,12 +1,12 @@
-//! Runs the rules that send an event as their writer, which `once` and
-//! `agent` compile to. The server and this runner share the code that
+//! Runs the rules that send an event once, which `once` and `agent` compile
+//! to. The server and this runner share the code that
 //! decides which events a rule sends and what a sent event records.
 use super::{
     execution::{Cause, owner, partition, refused},
     *,
 };
 use commonfabric_core_exec::{
-    firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
+    firing::{self, Allowance, CREATOR_LOST_ACCESS, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Event, Failure, Sent},
     outbox::OutboxResponse,
 };
@@ -293,10 +293,12 @@ impl Runner<'_> {
     /// Runs the rules after a commit of `actor`, or the user-scope rules that
     /// `view` reads when `actor` reads it.
     pub(super) fn fire(&mut self, actor: usize, index: usize, view: Option<ViewId>) -> Result<()> {
-        let rules = caused(&self.instances[index].plan.verified(), view);
-        if rules.is_empty()
-            || view.is_none() && !self.role(actor).is_some_and(space::Role::can_write)
-        {
+        let plan = self.instances[index].plan.verified();
+        let mut rules = caused(&plan, view);
+        if view.is_none() && !self.role(actor).is_some_and(space::Role::can_write) {
+            rules.retain(|rule| !firing::personal(&plan.rules[rule].principal));
+        }
+        if rules.is_empty() {
             return Ok(());
         }
         self.run_rules((actor, index, view), &rules, None)
@@ -365,16 +367,35 @@ impl Runner<'_> {
         }
     }
 
+    /// The session in which the events of a rule that `cause` started run
+    /// (VIEW-90). None where they would run as the instance's creator, who may
+    /// no longer write.
+    fn runner(&self, cause: usize, index: usize, rule: &RulePrincipal) -> Option<usize> {
+        if firing::personal(rule) {
+            return Some(cause);
+        }
+        let creator = &self.instances[index].creator;
+        let is_creator = |&session: &usize| {
+            let principal = self.actors[self.session_principals[session]].key.did();
+            Text::from(principal.as_str()) == *creator
+        };
+        let mut sessions = 0..self.session_principals.len();
+        let writes = |&session: &usize| self.role(session).is_some_and(space::Role::can_write);
+        sessions.find(is_creator).filter(writes)
+    }
+
     fn run_rule(
         &mut self,
-        (actor, index, view): (usize, usize, Option<ViewId>),
+        (cause, index, view): (usize, usize, Option<ViewId>),
         rule: RuleId,
         passes: &mut Passes,
         held: Option<&BTreeSet<Id>>,
     ) -> Result<()> {
-        let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let definition = &plan.rules[&rule];
+        let runner = self.runner(cause, index, &definition.principal);
+        let actor = runner.unwrap_or(cause);
+        let mut snap = self.snapshot(actor, index)?;
         let handler = definition.handler;
         let name = call(&plan, rule);
         let Sent { mut events, failed } = match issues::trigger(
@@ -437,8 +458,9 @@ impl Runner<'_> {
                 depth,
                 used: Default::default(),
             };
+            let personal = firing::personal(&definition.principal);
             if waiting.is_some_and(|held| {
-                self.session_principals[held.actor] != self.session_principals[actor]
+                personal && self.session_principals[held.actor] != self.session_principals[cause]
             }) || excluded
                 || self
                     .store
@@ -462,7 +484,7 @@ impl Runner<'_> {
                 let held = held.or_insert(Held {
                     rule,
                     depth,
-                    actor,
+                    actor: cause,
                     view,
                     due,
                 });
@@ -476,6 +498,14 @@ impl Runner<'_> {
                 return Err(format!(
                     "{name} sent more than {FIRINGS_PER_STEP} events in one step, so it may cause itself"
                 ));
+            }
+            if runner.is_none() {
+                passes.fired();
+                self.rules.note(format!(
+                    "the event of {name} was refused {CREATOR_LOST_ACCESS}"
+                ));
+                self.record_refusal(actor, index, &firing, Outcome::Stopped)?;
+                continue;
             }
             let result = if depth > HOP_LIMIT {
                 refused(ReasonClass::Budget)
@@ -501,7 +531,8 @@ impl Runner<'_> {
             };
             self.rules
                 .note(format!("the event of {name} was refused {}", reason.name()));
-            self.record_refusal(actor, index, &firing, reason)?;
+            let outcome = |label| Outcome::Failed(reason, label);
+            self.record_refusal(actor, index, &firing, outcome)?;
         }
         Ok(())
     }
@@ -512,7 +543,7 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         firing: &Firing,
-        reason: ReasonClass,
+        outcome: impl FnOnce(u32) -> Outcome,
     ) -> Result<()> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
@@ -537,7 +568,7 @@ impl Runner<'_> {
             principal.0,
             self.time,
             class,
-            (None, Outcome::Failed(reason, error)),
+            (None, outcome(error)),
         );
         let row = marker.row(self.store.indexes(relation).map_err(debug)?);
         let target = EventTarget {

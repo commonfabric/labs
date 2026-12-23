@@ -484,12 +484,13 @@ and a case that shows it:
   that wait, are its own. The rules run at the commit of the step that causes
   them, or at a read that causes them (EFFECT-61), until none has an event
   that it may send. The next step observes the effects of those events. Each
-  rule runs as the principal of the step, or, where a response at a wait
-  causes it, as the principal whose request is answered. It runs under the
+  rule runs as the principal that VIEW-90 gives it: the creator of the
+  instance, or the principal of the step, or, where a response at a wait
+  causes it, the principal whose request is answered. It runs under the
   allowance and the hop limit of [VIEW-69 and
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
   is held until a wait reaches the time at which it may be sent, and is then
-  sent as the principal who caused it. Each principal of the test may send to
+  sent as the same principal. Each principal of the test may send to
   the harness's sink. The runner grants a sink a public ceiling, so a test
   does not show that a deployment's sink refuses a request's label. A request
   of `agent` is pending until a wait, which gives it the next reply queued for

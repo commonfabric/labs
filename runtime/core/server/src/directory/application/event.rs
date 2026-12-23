@@ -2383,7 +2383,9 @@ impl Execution<'_> {
         }) {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
-        if let Input::Issue(Some(peer), ..) = input {
+        if let Input::Issue(Some(peer), ..) = input
+            && !peer.detached
+        {
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
         }
         let mut claim = None;

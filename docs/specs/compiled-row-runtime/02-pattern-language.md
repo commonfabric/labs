@@ -1289,8 +1289,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
-  nothing. The event runs as the principal whose act caused it, which is the
-  writer in the space scope and that user in the user scope
+  nothing. In the space scope the event runs as the creator of the instance,
+  whoever's change made it due, and it reads what the creator may read. An
+  author who wants the event to run as a person puts the call into the user
+  scope, where it runs as that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
@@ -1298,10 +1300,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   result carries that of what the verb returned. A row of a list that cannot
   be evaluated does not hold back the events of the other rows where each
   callback reads only its own row
-  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
-  event that reads a session-scope or a presence field is a compile error
-  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
-  calling it (LANG-41). The spelling is a placeholder.
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
+  session-scope or a presence field is a compile error (CLIENT-56). So is
+  `once` in a handler, which sends a verb an event by calling it (LANG-41).
+  The spelling is a placeholder.
 - **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A
@@ -2020,20 +2022,19 @@ implementation plan sets out.
   contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
   `once` with a verb that stamps the task, and `agent` with the task's text.
-  Adding three tasks sends three events and starts three
-  runs, with no view read. Changing a task's text sends nothing and starts
-  nothing. Changing a task's key sends one more. A task whose event is
-  `undefined` sends nothing until a write makes it a value. The value of each
-  call reads pending and then the result, and a refused event reads as an
-  error and is not sent again. Each of these fails to compile: `once` in a
-  handler, an event that reads a session-scope field, an event that reads a
-  presence field, a verb argument that is not a verb reference, and a key that
-  holds a collection. The plan of the pattern holds, for each call, a derived
-  value, a marker relation, and a rule that runs as its writer, and holds no
-  request to a non-repeatable sink in a derived value. A space-scope call
-  whose event reads a field of the user scope fails to compile, and the same
-  call with `PerUser` around its result type compiles to an issue in the user
-  scope.
+  Adding three tasks sends three events and starts three runs, with no view
+  read. Changing a task's text sends nothing and starts nothing. Changing a
+  task's key sends one more. A task whose event is `undefined` sends nothing
+  until a write makes it a value. The value of each call reads pending and
+  then the result, and a refused event reads as an error and is not sent
+  again. Each of these fails to compile: `once` in a handler, an event that
+  reads a session-scope field, an event that reads a presence field, a verb
+  argument that is not a verb reference, and a key that holds a collection.
+  The plan of the pattern holds, for each call, a derived value, a marker
+  relation, and a rule that has the issue's principal, and holds no request to
+  a non-repeatable sink in a derived value. A space-scope call whose event
+  reads a field of the user scope fails to compile, and the same call with
+  `PerUser` around its result type compiles to an issue in the user scope.
 - **T-LANG-31. Links, opening, and the title.** A pattern lists rooms, each as
   an `a` whose `href` is the room's row, shows a bookmark as an `a` whose
   `href` is the bookmark's string, exports a verb that returns `open` of a

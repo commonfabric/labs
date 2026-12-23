@@ -732,7 +732,7 @@ relies on are taken outside the code they measure:
   request is told to try again. A space whose recovery checks keep failing
   stays fenced, and one that SQLite reports as damaged is not tried again. A
   rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its writer when an
+  reopened, and a rule that waits for its budget keeps its principal when an
   unrelated space reopens.
 
 ## Interfaces to other modules
