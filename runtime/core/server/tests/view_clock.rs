@@ -47,10 +47,10 @@ use tokio_tungstenite::tungstenite::Message;
 const SPACE: u8 = 1;
 
 /// The seconds from the installation of a plan to the end of the period, for
-/// each attempt of a test. A test that waits for the next day would not end, so the
-/// plan reads a time bucket in place of the date. The bucket starts at time zero
-/// and ends within the test. A slow host can reach the end before the page is
-/// open. The next attempt has more time.
+/// each attempt of a test. A test that waits for the next day would not end, so
+/// the plan reads a time bucket in place of the date. The bucket starts at time
+/// zero and ends within the test. A slow host can reach the end before the page
+/// is open. The next attempt has more time.
 const ATTEMPTS: [u64; 3] = [5, 20, 80];
 
 /// The seconds to the end of a period that does not end while a test runs.

@@ -2,7 +2,7 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{search, vector};
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
@@ -187,8 +187,14 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(Vec<Datum>, u64)> {
         let arguments = self.frozen_args(frame, ids)?;
         self.branch_on()?;
-        let unspent = match (op, arguments.as_slice()) {
-            (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, [text]) => self.parses(text),
+        let unspent = match arguments.as_slice() {
+            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
+                self.parses(text)
+            }
+            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+                self.parses(text);
+                0
+            }
             _ => 0,
         };
         for argument in &arguments {

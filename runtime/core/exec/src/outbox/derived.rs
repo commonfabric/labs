@@ -164,8 +164,8 @@ impl Site {
         }
     }
 
-    /// Returns the milliseconds after which a request is issued again, or
-    /// nothing for a request without a freshness interval (EFFECT-27).
+    /// Returns the length of a freshness bucket in milliseconds, or nothing for
+    /// a request without a freshness interval (EFFECT-27).
     pub fn freshness_period_ms(&self) -> Option<u64> {
         let interval = self.freshness_interval_ms?;
         Some(interval.get().max(MIN_PERIOD_SECONDS * 1000))
@@ -565,7 +565,7 @@ impl DerivedRequests {
         &mut self,
         outbox: &mut Outbox,
         check: &OutboxCheck<'_>,
-        event: QueuedEvent,
+        mut event: QueuedEvent,
     ) -> Result<BatchReport> {
         if event.plan_hash != self.site.plan_hash || event.target != self.site.target().encode() {
             return Err(Error::Format("Invalid derived rule event"));
@@ -647,11 +647,13 @@ impl DerivedRequests {
             partitions.insert(class, (partition, Some(issuer)));
         }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         let report = check.submit(
             &mut seq,
             vec![event],
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 partition_principals,
                 ..Default::default()
             },
@@ -809,6 +811,8 @@ impl DerivedRequests {
         let time = event.admitted_at_ms;
         let relation = self.site.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         seq.submit(
             vec![event],
             &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
@@ -850,7 +854,7 @@ impl DerivedRequests {
                 Ok(overlay)
             },
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 ..Default::default()
             },
         )

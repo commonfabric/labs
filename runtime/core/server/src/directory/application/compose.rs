@@ -2125,6 +2125,9 @@ pub struct Child {
     plan: ExecutablePlan,
     instance: Instance,
     bindings: BTreeMap<InputId, Binding>,
+    /// The first rows of the instance's own lists, by permanent column ID.
+    /// Every value in them is public.
+    rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
 }
 
 impl Effects {
@@ -2145,6 +2148,13 @@ impl Effects {
             && self.patterns == other.patterns
             && self.flags == other.flags
             && destination(self) == destination(other)
+    }
+
+    /// The instance that this event creates, with its plan.
+    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
+        let child = self.child.as_ref()?;
+        let id = *child.instance.id.as_bytes();
+        Some((id, (&child.plan, child.instance.plan)))
     }
 
     pub(super) fn commit(
@@ -2223,17 +2233,23 @@ pub(super) fn child(
         lock: &source.lock,
         name,
     };
-    Child::linked(&d, &provider, parent, entry, world, labels, classes).map(|(child, _)| child)
+    let identity = live.core.store().space_identity()?;
+    Child::linked(
+        &d, &provider, parent, entry, world, &identity, labels, classes,
+    )
+    .map(|(child, _)| child)
 }
 
 impl Child {
     /// Checks a static creation and builds its durable bindings and initial state.
+    #[allow(clippy::too_many_arguments)]
     pub fn linked(
         caller: &Declaration,
         provider: &Declaration,
         parent: [u8; 32],
         entry: &Staged,
         world: &World,
+        identity: &commonfabric_core_ir::identity::SpaceIdentity,
         labels: &LabelDictionary,
         classes: &LabelStore,
     ) -> HostResult<(Self, crate::exec_core::composition::State)> {
@@ -2275,9 +2291,35 @@ impl Child {
             values,
             labels,
         )?;
-        let child = state.instantiate(caller, provider, entry, labels)?;
+        let child = state.instantiate(caller, provider, entry, identity, labels)?;
+        let (bindings, lists) =
+            crate::exec_core::composition::first_rows(&provider.plan, bindings, labels)?;
+        let mut rows = BTreeMap::new();
+        for (relation, items) in lists {
+            let columns = &provider.plan.relations[&relation].fields;
+            let mut encoded = Vec::with_capacity(items.len());
+            for item in items {
+                let mut row = BTreeMap::new();
+                for (field, v) in &item {
+                    if !matches!(*v.value, Value::Undefined) {
+                        let stored = client::encode_field(&provider.plan, columns[field].ty.ty, v)
+                            .map_err(|_| "Invalid first row")?;
+                        row.insert(field.0, stored);
+                    }
+                }
+                encoded.push(row);
+            }
+            rows.insert(relation, encoded);
+        }
         let mut inputs = BTreeMap::new();
-        for (&input, v) in bindings {
+        for (&input, v) in &bindings {
+            if matches!(*v.value, Value::Undefined) {
+                // An absent value has no stored form that could keep a label.
+                if v.label != labels.public() {
+                    return Err("Protected creation requires a labeled instance".into());
+                }
+                continue;
+            }
             let ty = provider.plan.inputs[&input].ty;
             let label = classes
                 .find_class(labels.resolve(&v.label)?)
@@ -2320,6 +2362,7 @@ impl Child {
                 },
                 plan: provider.plan.executable().clone(),
                 bindings: inputs,
+                rows,
             },
             child,
         ))
@@ -2368,14 +2411,36 @@ impl Child {
         Ok(())
     }
 
-    /// Registers the child’s input labels before the sequencer opens its transaction.
-    pub fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
-        let mut inputs = inputs::Inputs::default();
-        inputs.bindings = self.bindings.clone();
-        inputs
+    /// Registers the child’s tables and input labels before the sequencer
+    /// opens its transaction. If the commit is then refused, the tables stay
+    /// behind empty, and a later creation uses them. A label class that stays
+    /// behind has no row, and the next equal label takes its number.
+    /// Returns the first rows of its lists for the creating event to write,
+    /// so that the event's limits, history and indexes cover them.
+    pub fn prepare(
+        &self,
+        store: &mut Store,
+        actor: PrincipalId,
+    ) -> binding::Result<Vec<(RelationKey, binding::Row)>> {
+        let lineage = self.instance.lineage;
+        let stored = store.read(|s| Ok(s.relations()))?;
+        if self
+            .rows
+            .keys()
+            .any(|&relation| !stored.contains(&RelationKey { lineage, relation }))
+        {
+            store.write(|writer| writer.install_child(&self.plan))?;
+        }
+        let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
+        let state = inputs
             .prepare(store, self.instance, &self.plan, actor)
             .map_err(|_| binding::Error::Format("Child labels"))?;
-        Ok(())
+        Ok(state.rows)
+    }
+
+    /// Whether the creation writes rows that the whole space can read.
+    pub(super) fn has_rows(&self) -> bool {
+        self.rows.values().any(|rows| !rows.is_empty())
     }
 }
 
@@ -2465,6 +2530,7 @@ pub(super) fn capture(
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,
+        rows: Default::default(),
     })
 }
 
@@ -2593,9 +2659,9 @@ const LATE: &str = "The interval ended before the page was open";
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
-    // host can reach the end before the page is open. The next attempt has more
-    // time.
-    for seconds in [10, 40, 160] {
+    // host can reach the end before the page is open, or while the page reads
+    // the answer again. The next attempt has more time for both.
+    for (seconds, margin) in [(10, 1000), (40, 4000), (160, 16_000)] {
         let end = (now() / 1000 + seconds) * 1000;
         let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -2605,7 +2671,7 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 });
 "#
         .replace("END", &end.to_string());
-        match foreign_windows(&provider, Check::Freshness { end }).await {
+        match foreign_windows(&provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,
         }
@@ -2813,9 +2879,11 @@ enum Check {
     Wave,
     Windows,
     Clock,
-    /// A request whose freshness interval ends at `end`, in milliseconds.
+    /// A request whose freshness interval ends at `end`. The page reads the
+    /// answer again `margin` before that. Both are in milliseconds.
     Freshness {
         end: u64,
+        margin: u64,
     },
     Basis,
     Transitive,
@@ -3269,20 +3337,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
         }
-        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
-            use commonfabric_core_protocol::payload::{Edit, decode_projection};
-            let expected = commonfabric_core_store::schema::Value::text(&text.into());
-            decode_projection(rows, delta)
-                .unwrap()
-                .values()
-                .flatten()
-                .filter_map(|edit| match edit {
-                    Edit::Update { fields, .. } => Some(fields),
-                    _ => None,
-                })
-                .flat_map(|fields| fields.values().flatten())
-                .any(|field| field.value.as_ref() == Some(&expected))
-        }
 
         let (between, _) = install_bound(
             &mut client,
@@ -3518,6 +3572,21 @@ export const Book = pattern((s:PatternState<State>)=>({
     async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket::receive(socket).await
+    }
+
+    fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let expected = commonfabric_core_store::schema::Value::text(&text.into());
+        decode_projection(rows, delta)
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .any(|field| field.value.as_ref() == Some(&expected))
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
@@ -3786,7 +3855,7 @@ export default Page;
             }
         );
     };
-    if let Check::Freshness { end } = check {
+    if let Check::Freshness { end, margin } = check {
         let source = space(&note)?;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
@@ -3849,15 +3918,15 @@ export default Page;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         let expires = deadline(&shared.turn(consumer).await?);
         let held = shared.turn(source).await?;
-        if expires > end || now() + 1000 >= end {
+        if expires > end || now() + margin >= end {
             drop(held);
             stop.cancel();
             server.await??;
             return Err(LATE.into());
         }
         assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
-        // The last whole second in this bucket still uses the cached answer.
-        tokio::time::sleep(left(end - 1000)).await;
+        // Shortly before the end, the page still uses the cached answer.
+        tokio::time::sleep(left(end - margin)).await;
         let warm = exchange(&mut socket, window.clone()).await;
         let late = now() >= end;
         drop(held);
@@ -3871,16 +3940,24 @@ export default Page;
             "{warm:?}"
         );
 
-        // The source issues the request again with no message from a client
-        // (EFFECT-27). Its page and the page that reads its export show the name
-        // until the next answer arrives.
-        for page in [&mut reader, &mut socket] {
-            let wait = left(end) + std::time::Duration::from_secs(30);
-            let update = tokio::time::timeout(wait, socket::receive(page))
-                .await
-                .expect("an update with no message from a client");
-            assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
-            assert!(now() >= end);
+        // At the end, both pages change with no message from a client. The
+        // source issues the request again (EFFECT-27), and its page shows the
+        // new answer.
+        for (page, text) in [(&mut reader, Some("second")), (&mut socket, None)] {
+            loop {
+                let wait = left(end) + std::time::Duration::from_secs(30);
+                let update = tokio::time::timeout(wait, socket::receive(page))
+                    .await
+                    .expect("an update with no message from a client");
+                assert!(now() >= end);
+                let ServerMessage::Frame(frame) = update else {
+                    panic!("{update:?}")
+                };
+                let shows = |text| frame.deltas.iter().any(|d| has_text(&d.delta, true, text));
+                if text.is_none_or(shows) {
+                    break;
+                }
+            }
         }
         stop.cancel();
         server.await??;
