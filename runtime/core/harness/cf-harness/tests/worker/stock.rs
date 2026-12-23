@@ -1017,8 +1017,8 @@ export const Work=pattern((s:PatternState<State>)=>{
  const rememberTask=remember(s);
  return {
    edit:edit(s),remove:remove(s),send,rememberTask,recorded:s.recorded,seen:s.seen,
-   tasks:s.tasks.map(task=>once(send,{text:task.text},s.version)),
-   mine:once<PerUser<boolean>>(rememberTask,s.version>0?{text:"x"}:undefined,s.version)
+   tasks:s.tasks.map(task=>once(send,{text:task.text},{key:s.version})),
+   mine:once<PerUser<boolean>>(rememberTask,s.version>0?{text:"x"}:undefined,{key:s.version})
  };
 });"#,
     );

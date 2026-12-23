@@ -7,12 +7,12 @@ pub(super) fn options<'a>(
     e: &'a Expression<'a>,
 ) -> Result<Map<String, &'a Expression<'a>>> {
     let Expression::ObjectExpression(o) = e.get_inner_expression() else {
-        return Err(f.fail("use literal search options"));
+        return Err(f.fail("write the options as an object literal"));
     };
     let mut options = Map::new();
     for p in &o.properties {
         let ObjectPropertyKind::ObjectProperty(p) = p else {
-            return Err(f.fail("name the search option"));
+            return Err(f.fail("name each option"));
         };
         let key = p
             .key
@@ -23,7 +23,7 @@ pub(super) fn options<'a>(
             .insert(key.into_owned(), p.value.get_inner_expression())
             .is_some()
         {
-            return Err(f.fail("duplicate search option"));
+            return Err(f.fail("an option is given twice"));
         }
     }
     Ok(options)

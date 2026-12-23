@@ -6323,7 +6323,7 @@ export const Work = pattern((s: PatternState<State>) => {
     return {
         rememberTask,
         seen: s.seen,
-        mine: once<PerUser<boolean>>(rememberTask, s.version > 0 ? { text: "x" } : undefined, s.version),
+        mine: once<PerUser<boolean>>(rememberTask, s.version > 0 ? { text: "x" } : undefined, { key: s.version }),
     };
 });
 "#;
@@ -13722,7 +13722,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),send,
  tasks:s.tasks.map(task=>{
- const saved=once(send,{text:task.text},task.text);
+ const saved=once(send,{text:task.text},{key:task.text});
  return {pending:saved.pending};
  })};
 });"#;
@@ -14354,7 +14354,7 @@ interface State { incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;fetch({method:"POST",url:"/save",body:text,sink:"save"});});
 export const Work=pattern((s:PatternState<State>)=>{
  const send=save(s);
- const saved=once(send,{text:s.incoming},s.incoming);
+ const saved=once(send,{text:s.incoming},{key:s.incoming});
  return {send,stamp:s.stamp,pending:saved.pending};
 });"#;
         let request = CompileRequest {

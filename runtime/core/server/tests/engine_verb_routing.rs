@@ -1594,7 +1594,7 @@ async fn a_button_starts_an_event_that_a_pattern_sends_once() {
 });
 export const Topics = pattern((s: PatternState<Board>) => {
   const send = note(s);
-  const sent = once(send, s.title === "" ? undefined : { by: 100 }, s.title);
+  const sent = once(send, s.title === "" ? undefined : { by: 100 }, { key: s.title });
   return {
   send,
   pending: sent.pending,"#,

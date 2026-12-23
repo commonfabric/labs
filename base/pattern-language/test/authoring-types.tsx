@@ -768,7 +768,7 @@ export function issuedTasks(
 ) {
   return tasks.map((task) => {
     const event = { text: task.text };
-    const sent = once(save, event, task.version);
+    const sent = once(save, event, { key: task.version });
     const perUser = once<PerUser<boolean>>(save, task.text ? event : undefined);
     const run = agent<ConnectorRating>({
       prompt: ["Rate", task.text],
