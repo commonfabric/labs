@@ -29,6 +29,15 @@ fn reads_held_values(instructions: &[Instruction]) -> bool {
         Operation::If { yes, no, .. } => {
             no.body.exit == Exit::InvalidValue && reads_held_values(&yes.body.instructions)
         }
+        // The same for a value whose type allows `null`.
+        Operation::Switch {
+            arms,
+            default: None,
+            ..
+        } => arms.values().all(|arm| {
+            arm.body.exit == Exit::InvalidValue || reads_held_values(&arm.body.instructions)
+        }),
+        Operation::UnionGet { .. } => true,
         _ => false,
     })
 }

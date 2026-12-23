@@ -8488,7 +8488,7 @@ import {handler,pattern,type PatternState,type Default} from '@commonfabric/patt
 interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item; closed?:string|null }
 interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
-interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
+interface Event { name:string; maybe?:string; closed:string|null; row:Item; other?:Item; kinds:Other }
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
@@ -8550,6 +8550,11 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
+        (
+            "e.closed===null ? undefined : s.items.find((r)=>r.name===e.closed)",
+            None,
+        ),
+        ("s.items.find((r)=>r.name===e.closed)", Some(own_type)),
         ("s.items.find((r)=>r.closed===e.name)", Some(nullable)),
         ("s.items.find((r)=>r.closed===null)", Some(nullable)),
         (
