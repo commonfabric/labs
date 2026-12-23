@@ -920,7 +920,7 @@ type State = { tags?: string[] };
 const set = handler<{ tags?: string[] }, State>(({ tags }, s) => { s.tags = tags; });
 export const App = pattern((s: PatternState<State>) => ({
   set: set(s),
-  [UI]: <div role="group" aria-label="Tags">{s.tags ? <ul>{s.tags.map((tag) => <li>{tag};</li>)}</ul> : "none"}</div>,
+  [UI]: <div role="group" aria-label="Tags">{s.tags ? <ul>{s.tags.map((tag) => <li>{tag};</li>)}</ul> : <p>none</p>}</div>,
 }));"##;
     let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
 import {App} from "./main.tsx";
