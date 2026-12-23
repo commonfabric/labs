@@ -2201,6 +2201,83 @@ fn address(server: &Server, instance: Space) -> Value {
     ))
 }
 
+// A page with a text editor keeps its session projection. Its queries need the
+// same answers as on other pages, for the spread's own members and inherited ones.
+#[tokio::test]
+async fn a_page_with_a_text_editor_queries_through_a_spread() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    detail:(q:{prefix:string})=>q.prefix+s.title
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card={detail:(q:{prefix:string})=>string};
+export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
+    ...page,
+    local:(q:{prefix:string})=>q.prefix+" here"
+}));
+"#;
+    let consumer = r#"
+import {pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card={detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
+type State={card:InstanceRef<Card>,title:string,body:Default<Text,"">};
+export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
+    <cf-code-editor $value={s.body}/>
+    <p>{s.card.detail({prefix:s.title})+s.card.local({prefix:" and"})}</p>
+</div>}));
+"#;
+    let board = pattern(&mut owner, near, source, 1).await;
+    let leaf = instance(&mut owner, near, &board, 2, &[("title", text("A"))]).await;
+    let middle = pattern(&mut owner, near, wrapper, 3).await;
+    let page = [("page", Value::Ref(leaf.1))];
+    let page = instance(&mut owner, near, &middle, 4, &page).await;
+    let lock = pattern(&mut owner, near, consumer, 5).await;
+    let inputs = [("card", Value::Ref(page.1)), ("title", text("one "))];
+    let app = instance(&mut owner, near, &lock, 6, &inputs).await;
+    let mut reader = watch(&server, 1, app, &lock, "one A and here").await;
+    bind_title(&mut owner, near, app.1, &lock, 7, text("two ")).await;
+    assert_value(&direct_delta(&mut reader).await, text("two A and here"));
+    bind_title(&mut owner, near, leaf.1, &board, 8, text("B")).await;
+    assert_value(&direct_delta(&mut reader).await, text("two B and here"));
+    server.stop().await;
+}
+
+// XSPACE-48. Neither count can use an index, so binding reports a scan. Both
+// answer from the provider's current list.
+#[tokio::test]
+async fn queries_over_a_list_follow_items_added_in_another_space() {
+    let (_dir, server, mut owner, [near, other, _]) = three_spaces().await;
+    let source = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={items:Default<{day:string}[],[]>};
+const add=handler<{},State>((_,s)=>{s.items.push({day:"tue"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    add:add(s),
+    on:(q:{day:string})=>s.items.filter(i=>i.day===q.day).length,
+    except:(q:{day:string})=>s.items.filter(i=>i.day!==q.day).length
+}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Days={on:(q:{day:string})=>number;except:(q:{day:string})=>number};
+export const Page=pattern((s:PatternState<{days:InstanceRef<Days>}>)=>({
+    [UI]: <p>{`on ${s.days.on({day:"tue"})} except ${s.days.except({day:"mon"})}`}</p>
+}));
+"#;
+    let board = pattern(&mut owner, other, source, 1).await;
+    let days = instance(&mut owner, other, &board, 2, &[]).await;
+    let lock = pattern(&mut owner, near, consumer, 3).await;
+    let inputs = [("days", address(&server, days))];
+    let app = instance(&mut owner, near, &lock, 4, &inputs).await;
+    let mut reader = watch(&server, 2, app, &lock, "on 0 except 0").await;
+    invoke_unit(&mut owner, days, "add", 5).await;
+    assert_value(&direct_delta(&mut reader).await, text("on 1 except 1"));
+    server.stop().await;
+}
+
 const LINKED: &str = r#"
 import {pattern,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string,card?:InstanceRef<{title:string,far:string}>}>)=>({
