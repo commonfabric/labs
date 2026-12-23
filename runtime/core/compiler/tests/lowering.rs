@@ -5562,6 +5562,28 @@ export default pattern((s: PatternState<State>) => ({
     sources[0].sink = SinkClass::Url;
     assert!(verify_plan(&plan).is_err());
 
+    let guarded = source
+        .replace("other: BlobRef", "other?: BlobRef")
+        .replace("equal:s.file===s.other,", "")
+        .replace(
+            "<cf-file src={s.file}/>",
+            "{s.other !== undefined && <img src={s.other} alt=\"\"/>}",
+        );
+    let (_, mut plan) = accepted(&request(&guarded));
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| hole.sink == SinkClass::BlobSource)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    let optional = sources
+        .iter_mut()
+        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
+        .unwrap();
+    optional.sink = SinkClass::Attribute;
+    assert!(verify_plan(&plan).is_err());
+
     for replacement in [
         "s.file.hash",
         "s.file.bytes",

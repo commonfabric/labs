@@ -26,6 +26,38 @@ const image = new TextEncoder().encode(
 );
 const html = new TextEncoder().encode(script);
 
+/** Admits the small files here and refuses one byte more than a kilobyte. */
+const uploads = {
+  max_file_bytes: 1024,
+  max_pending_file_bytes: 4096,
+  upload_lifetime_ms: 60000,
+  file_retention_ms: 50,
+};
+
+/** Gives `page` the numbered viewer's identity before it opens the server. */
+async function signIn(
+  page: Page,
+  origin: string,
+  dir: string,
+  index: number,
+  identity: string,
+  space: string,
+) {
+  await page.addInitScript(({ origin, value }) => {
+    if (location.origin === origin) {
+      sessionStorage.setItem("row-fixture", value);
+    }
+  }, {
+    origin,
+    value: JSON.stringify({
+      seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
+        .toHex(),
+      identity,
+      space,
+    }),
+  });
+}
+
 describe("T-CLIENT-26", { ignore: unitOnly }, () => {
   it("treats an HTML file supplied to an image as inert bytes", async () => {
     const bundle = await run(Deno.execPath(), [
@@ -74,6 +106,49 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
     });
   });
 
+  it("shows a profile page after its owner saves a picture", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    await build(
+      fromFileUrl(new URL("patterns/system/profile/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      undefined,
+      undefined,
+      uploads,
+    );
+    const svg = join(dir, "picture.svg");
+    await Deno.writeFile(svg, image);
+    await chrome(async (owner) => {
+      const reader = await owner.context().newPage();
+      const origin = child.native;
+      for (const [index, page] of [owner, reader].entries()) {
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      const name = '[aria-label="Profile name"] input';
+      await owner.locator(name).fill("Ada");
+      await owner.getByRole("button", { name: "Save name" }).click();
+      await reader.locator("cf-avatar").waitFor();
+      await owner.locator("cf-file input").setInputFiles([svg]);
+      const shown = async (page: Page) => {
+        await page.locator("img[src^='blob:'][alt='Ada']").waitFor();
+        await page.getByText("Ada", { exact: true }).waitFor();
+      };
+      await shown(owner);
+      await shown(reader);
+      // A page opened later receives the picture with its first rows.
+      await owner.reload();
+      await shown(owner);
+    });
+  });
+
   it("sends one event per admitted selection and shows files to another member without navigating", async () => {
     await using resources = new AsyncDisposableStack();
     const dir = await Deno.makeTempDir();
@@ -89,12 +164,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       dir,
       undefined,
       undefined,
-      {
-        max_file_bytes: 1024,
-        max_pending_file_bytes: 4096,
-        upload_lifetime_ms: 60000,
-        file_retention_ms: 50,
-      },
+      uploads,
     );
     const svg = join(dir, "picture.svg");
     const clip = join(dir, "video.webm");
@@ -114,19 +184,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       const locations: string[] = [];
       const origin = child.native;
       const visit = async (page: Page, index: number) => {
-        await page.addInitScript(({ origin, value }) => {
-          if (location.origin === origin) {
-            sessionStorage.setItem("row-fixture", value);
-          }
-        }, {
-          origin,
-          value: JSON.stringify({
-            seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
-              .toHex(),
-            identity: signers.identity,
-            space: ids[0],
-          }),
-        });
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
         page.on("request", (request) => {
           locations.push(request.url());
           if (!request.url().startsWith(origin + "/api/")) return;

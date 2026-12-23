@@ -147,8 +147,12 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                let file = match self.ty(hole.ty)? {
+                    TypeDef::Optional { value } => self.ty(*value)?,
+                    ty => ty,
+                } == &TypeDef::Blob;
                 require(
-                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    (hole.sink == SinkClass::BlobSource) == file,
                     InvalidTemplate,
                 )?;
                 match hole.sink {
