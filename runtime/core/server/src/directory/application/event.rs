@@ -23,7 +23,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
-    runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -1350,7 +1350,7 @@ impl Live {
                         }
                         staged_issues = self.stage_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             instance,
                             &installed,
                             &mut overlay.0,
@@ -1360,7 +1360,7 @@ impl Live {
                         {
                             staged_issues |= self.stage_issues(
                                 &queued,
-                                Some(peer),
+                                (actor, Some(peer)),
                                 *target,
                                 plan,
                                 &mut overlay.0,
@@ -1368,7 +1368,7 @@ impl Live {
                         }
                         staged_issues |= self.stage_created_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             &overlay.2,
                             &mut overlay.0,
                         )?;
@@ -1379,7 +1379,7 @@ impl Live {
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
-                                &queued,
+                                (&queued, actor),
                                 instance,
                                 id,
                                 crate::connectors::NOTICE,
@@ -3020,6 +3020,15 @@ impl Execution<'_> {
         {
             return Err(ReasonClass::Policy);
         }
+        let refuse_foreign_files = |run: &Run,
+                                    plan: &ExecutablePlan,
+                                    display: &commonfabric_core_kernel::Clearance,
+                                    labels: &mut _| {
+            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
+        };
+        if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+            return declined(disposition);
+        }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -3166,6 +3175,12 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
+            // The receiver's own policies protect what it stores.
+            let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let plan = &forwarded.plan;
+            if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+                return declined(disposition);
+            }
             world = frame.world;
             (id, &*forwarded, required.max(role), recipient.policy)
         } else {
@@ -3856,6 +3871,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
+    /// The people whose events began the chains that wait for the answer.
+    causes: Vec<PrincipalId>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -3917,8 +3934,13 @@ impl Response {
                 admitted_at_ms: 0,
                 random_seed,
             };
+            let mut causes = outbox.store().request_causes(&source.random_seed)?;
+            if let Some(row) = &target.owning_row {
+                causes.extend(outbox.store().request_causes(row)?);
+            }
             replies.push(Self {
                 queued,
+                causes,
                 target,
                 result,
                 request,
@@ -4141,6 +4163,7 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let mut replies = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
@@ -4231,8 +4254,13 @@ impl Live {
         for mut reply in replies {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
-            let requester = PrincipalId(reply.queued.principal);
-            self.application.response_writer = Some(RuleWriter::new(requester, None));
+            // The answer starts what is due as a change of one person does: the
+            // first who may write of those who waited for it.
+            let writes =
+                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
+            let person = reply.causes.iter().find(writes).or(reply.causes.first());
+            let person = person.copied().unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(RuleWriter::new(person, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -4262,7 +4290,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4314,16 +4342,10 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            // An answer that changes nothing makes nothing due. Its requester can
-            // be the instance's creator, who must start no agent for the person
-            // whose change led to the request.
-            let changes = prepared.0.changes_rows();
-            if let Some(plan) = &installed
-                && changes
-            {
+            if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4331,9 +4353,14 @@ impl Live {
             }
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
-                && changes
             {
-                staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
+                staged |= self.stage_issues(
+                    &reply.queued,
+                    (person, None),
+                    *target,
+                    plan,
+                    &mut prepared.0,
+                )?;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -4346,7 +4373,7 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 self.stage_internal(
-                    &reply.queued,
+                    (&reply.queued, reply.request.principal),
                     queue,
                     reply.request.request_id,
                     crate::connectors::CANCEL_NOTICE,
@@ -4584,7 +4611,13 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
-    if let Some(child) = &effects.child {
+    // The sequencer checks the rows of the overlay. These values reach the
+    // store beside it.
+    if store.holds_foreign_file(effects.owned_values())? {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.

@@ -41,6 +41,9 @@ pub(super) struct Rules {
     held: Map<(usize, Id), Held>,
     /// When a cause whose rules have a request over the rate runs them again.
     asking: Map<Causing, i64>,
+    /// The sessions whose acts led to a request that has no answer, by the
+    /// identifier of the stored response or of the request.
+    causes: Map<Id, Vec<usize>>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
@@ -62,6 +65,14 @@ impl Rules {
     pub(super) fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
+        }
+    }
+
+    /// Records that a chain that `cause` began waits for the answer to `request`.
+    pub(super) fn wait(&mut self, request: Id, cause: usize) {
+        let causes = self.causes.entry(request).or_default();
+        if !causes.contains(&cause) {
+            causes.push(cause);
         }
     }
 
@@ -99,6 +110,8 @@ pub(super) fn row_order(world: &World) -> HashMap<RowId, u64> {
 pub(super) struct Firing {
     pub(super) rule: RuleId,
     event: Event,
+    /// The session whose act began the chain.
+    pub(super) cause: usize,
     depth: u32,
     pub(super) used: Used,
 }
@@ -319,8 +332,20 @@ impl Runner<'_> {
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
 
-    /// As `fire`, for the member that a response's request belongs to.
-    pub(super) fn fire_for(&mut self, principal: PrincipalId, index: usize) -> Result<()> {
+    /// As `fire`, for the first member who may write of those whose acts led to
+    /// the request that was answered. One that only views read belongs to nobody's
+    /// act and counts for its own principal.
+    pub(super) fn fire_for(&mut self, request: &Request, index: usize) -> Result<()> {
+        let keys = [Some(request.request_id), request.binding.owning_row];
+        let mut causes = vec![];
+        for key in keys.into_iter().flatten() {
+            causes.extend(self.rules.causes.remove(&key).unwrap_or_default());
+        }
+        let writes = |&&session: &&usize| self.role(session).is_some_and(space::Role::can_write);
+        if let Some(&actor) = causes.iter().find(writes).or(causes.first()) {
+            return self.fire(actor, index, None);
+        }
+        let principal = request.principal;
         let actor = self
             .session_principals
             .iter()
@@ -434,7 +459,7 @@ impl Runner<'_> {
             let (Some(host), Ok(_), Some(actor)) = (host, &sent, runner) else {
                 return Ok(sent);
             };
-            let consumer = Consumer::Rule(rule.0.into());
+            let consumer = (Consumer::Rule(rule.0.into()), Some(cause.0));
             let asked = self.send_requests(actor, index, consumer, snap, &host)?;
             let (over, never): (effects::Refused, _) =
                 asked.into_iter().partition(|(_, error)| *error == "Budget");
@@ -524,6 +549,7 @@ impl Runner<'_> {
             let firing = Firing {
                 rule,
                 event,
+                cause,
                 depth,
                 used: Default::default(),
             };

@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
 };
 
@@ -658,10 +658,7 @@ impl Live {
                     call_site: call.site.call_site,
                     digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
                     label_class: request.request_label,
-                    freshness_bucket: call
-                        .site
-                        .freshness_interval_ms
-                        .map_or(0, |n| time as u64 / n.get()),
+                    freshness_bucket: call.site.freshness_bucket(time as u64),
                 };
                 let row = key.row_id(&self.application.identity);
                 let relation = call.site.relation;
@@ -742,6 +739,9 @@ struct Sponsor {
     installer: Clearance,
     can_write: bool,
     budget: RuleBudget,
+    /// The end of the date or period that the request reads. A view that shows
+    /// the response does not declare that input.
+    clock: ProviderExpiry,
 }
 
 /// Names the responses that one viewer's projection reads, and collects the
@@ -753,6 +753,8 @@ pub(crate) struct Requests {
     classes: Classes,
     sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
+    /// The responses that the projection waits for, whoever asked first.
+    waiting: RefCell<BTreeSet<[u8; 32]>>,
     /// Whether a request over the rate reads as pending and not as an error.
     waits: Cell<bool>,
 }
@@ -785,6 +787,10 @@ impl Requests {
                         installer: crate::describe::clearance_at(installer, classes, policy.time),
                         can_write: can_write(installer),
                         budget: rule.budget.clone(),
+                        clock: ProviderExpiry::clock(
+                            &plan.queries.get(&rule.query)?.inputs,
+                            policy.time,
+                        ),
                     },
                 ))
             })
@@ -796,6 +802,7 @@ impl Requests {
             classes: Classes::new(classes),
             sent: Default::default(),
             missing: Default::default(),
+            waiting: Default::default(),
             waits: Cell::new(false),
         }
     }
@@ -812,8 +819,9 @@ impl Requests {
     pub(crate) fn expiry(&self, world: &World) -> ProviderExpiry {
         let mut expiry = ProviderExpiry::default();
         for sponsor in self.sponsors.values() {
-            if let Some(interval) = sponsor.site.freshness_interval_ms {
-                expiry.include(bucket_expiry(self.time as u64, interval.get()));
+            expiry.include(sponsor.clock);
+            if let Some(period) = sponsor.site.freshness_period_ms() {
+                expiry.include(bucket_expiry(self.time as u64, period));
             }
             let sent = sent(world, &sponsor.site, &sponsor.budget, self.time);
             let limit = sponsor.budget.effects as usize;
@@ -825,6 +833,10 @@ impl Requests {
             }
         }
         expiry
+    }
+
+    pub(super) fn take_waiting(&self) -> BTreeSet<[u8; 32]> {
+        self.waiting.take()
     }
 
     pub(crate) fn take_missing(&self) -> Vec<Missing> {
@@ -899,6 +911,7 @@ impl Host for Requests {
         if budget.effects == 0 {
             return admitted;
         }
+        self.waiting.borrow_mut().insert(*asked.response.as_bytes());
         self.missing.borrow_mut().insert(
             asked.response,
             Missing {
@@ -914,7 +927,11 @@ impl Host for Requests {
     }
 
     // The connector publishes a response, and a view reads a failure as is.
-    fn unsettled(&self, _asked: Asked) {}
+    fn unsettled(&self, asked: Asked, pending: bool) {
+        if pending {
+            self.waiting.borrow_mut().insert(*asked.response.as_bytes());
+        }
+    }
 }
 
 #[test]

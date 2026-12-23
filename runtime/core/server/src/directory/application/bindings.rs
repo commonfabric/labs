@@ -1104,7 +1104,7 @@ impl Subscription {
         delta: bool,
     ) -> Option<crate::exec_core::window::Rendered> {
         let plan = installed.plan.as_ref();
-        let mut windows = windows::Windows::new(installed);
+        let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
             apply_controls(
@@ -1420,10 +1420,14 @@ impl Subscription {
             .into_iter()
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
+        let mut expiry = projection.provider_expiry;
+        expiry.include(windows.expiry);
+        expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
         Some(crate::exec_core::window::Rendered {
             missing_requests: projection
                 .requests
                 .map_or_else(Vec::new, |host| host.take_missing()),
+            expiry,
             pins: subscription::visible_pins(projection.pins, &image),
             policy,
             classes,
@@ -1965,7 +1969,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             panic!("the response is stored")
         }
 
-        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked) {}
+        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked, _: bool) {}
     }
 
     #[test]

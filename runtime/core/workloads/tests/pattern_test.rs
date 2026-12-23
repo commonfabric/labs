@@ -2266,6 +2266,45 @@ export const rules = test("rules", t => {
     }
 }
 
+/// The answer that the event of the instance waits for makes the agent's run due.
+/// The run works for the person who added the row, and a sender starts none.
+#[test]
+fn an_answer_starts_an_agent_only_for_the_person_who_began() {
+    let source = r#"import {agent, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string; topic?: string }
+type State = { tasks: Default<Task[], []> };
+const add = handler<AdmitsSender<{ text: string }>, State>(({ text }, s) => { s.tasks.push({ text }); });
+const save = handler<{ task: Task; topic: string }, State>(({ task, topic }) => { task.topic = topic; });
+export default pattern((s: PatternState<State>) => {
+  const setTopic = save(s);
+  return { add: add(s), setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
+    asked: s.tasks.map(task => {
+      const topic = generateText({ prompt: task.text }).result;
+      return once(setTopic, topic ? { task, topic } : undefined, task.text).pending;
+    }),
+    runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const ben = t.ROLE("Ben");
+  const app = Rules({});
+  return [
+    mock("model", { ok: "fruit" }), mock("harness", { ok: '"sorted"' }),
+    ben.sends(app.add, { text: "fig" }),
+    wait(1),
+    ada.sees(app.topics, ["fruit"]),
+    ada.sees(app.runs, ["RUN"]),
+  ];
+});"#;
+    for (role, run) in [("writer", "sorted"), ("sender", "none")] {
+        let tests = tests.replace("ROLE", role).replace("RUN", run);
+        let report = list_test(source, &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{role}: {report}");
+    }
+}
+
 /// The pattern may do as its creator what the member who caused it could not.
 #[test]
 fn another_members_change_reaches_what_only_the_creator_may_do() {

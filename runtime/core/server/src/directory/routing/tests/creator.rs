@@ -7,7 +7,7 @@ use std::time::Duration;
 
 fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
     let policy = super::super::super::CreationPolicy {
-        default: Some(1),
+        default: Some(2),
         ..Default::default()
     };
     super::super::super::Directory::open(path, policy)

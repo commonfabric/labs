@@ -224,7 +224,7 @@ impl Host for Requests {
         Ok(())
     }
 
-    fn unsettled(&self, asked: Asked) {
+    fn unsettled(&self, asked: Asked, _: bool) {
         if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
             request.owners.push(asked.owner);
             request.unsettled = true;
@@ -381,12 +381,13 @@ impl Runner<'_> {
     }
 
     /// Sends the requests that one projection for `consumer` computed. Returns
-    /// the ones that the dispatcher refused.
+    /// the ones that the dispatcher refused. A rule waits for the answers on
+    /// behalf of the session in `cause`.
     pub(super) fn send_requests(
         &mut self,
         actor: usize,
         index: usize,
-        consumer: Consumer,
+        (consumer, cause): (Consumer, Option<usize>),
         snap: &Snapshot,
         projected: &Requests,
     ) -> Result<Refused> {
@@ -427,6 +428,11 @@ impl Runner<'_> {
             consumer,
             row: key.row_id(&snap.identity),
         };
+        if let Some(cause) = cause {
+            for (key, _) in &asked {
+                self.rules.wait(key.row_id(&snap.identity), cause);
+            }
+        }
         for (&id, (site, sink_id)) in &projected.sites {
             let sent = Vec::from_iter(asked.iter().filter(|(_, r)| r.rule == id));
             let requests = self.effects.requests.entry((index, id));
@@ -607,7 +613,7 @@ impl Runner<'_> {
                     .map_err(debug)?;
                     self.advance_dialog((index, RuleId(effect.0)))?;
                 }
-                self.fire_for(req.principal, index)?;
+                self.fire_for(&req, index)?;
             }
             self.rules.waits(waits);
             if !answered {

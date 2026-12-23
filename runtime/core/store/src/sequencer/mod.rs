@@ -197,15 +197,6 @@ impl EventOverlay {
             commit_decision,
         }
     }
-
-    /// Whether the event writes or removes a row.
-    pub fn changes_rows(&self) -> bool {
-        !(self.text.is_empty()
-            && self.upserts.is_empty()
-            && self.deletes.is_empty()
-            && self.owned.is_empty()
-            && self.remove_owned.is_empty())
-    }
 }
 
 /// Executes a handler against the accepted state of its predecessors.
@@ -953,7 +944,9 @@ impl<'a> Sequencer<'a> {
                     crate::events::record_limit(writer, prepared.positions.batch, through)?;
                 }
                 if let Some(settle) = settlement.take() {
-                    settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                    commit::write_without_postings(writer, || {
+                        settle(writer, &mut prepared.events[0].0, &prepared.positions)
+                    })?;
                     if writer.space_changes.borrow().is_some() {
                         let bound = crate::log::meta(writer.db(), "ingress_bound")?;
                         writer.record_space_change(|| {
@@ -1305,6 +1298,15 @@ fn decide(
         if !view.matches_guard(relation, &id, expected)? {
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
+    }
+    if view.base.snapshot().holds_foreign_file(
+        overlay
+            .upserts
+            .iter()
+            .map(|(relation, row)| (*relation, row)),
+        overlay.owned.iter().map(|write| &write.value.value),
+    )? {
+        return Ok(Some(RefusalReason::class(ReasonClass::Policy)));
     }
     Ok(checker
         .as_deref_mut()

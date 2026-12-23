@@ -39,7 +39,8 @@ private to the client crate.
 
 ## Decisions
 
-Decisions 1, 2, 8 and 10 are approved. The others are proposed.
+Decisions 1, 2, 8 and 10 are approved. The others are proposed, and the
+implementation follows them.
 
 1. **Follows share the session's one connection**, as they do in `cf session`
    today.
@@ -71,25 +72,22 @@ Decisions 1, 2, 8 and 10 are approved. The others are proposed.
 Each item replaces code that CFS keeps because the crate lacks a public
 function. None changes the wire protocol.
 
-- [ ] **Event send context.** Return an event's creation time and the generation
-      it was sent in. `miss_context` in the CFS client decodes journal files to
-      get these.
-- [ ] **Retiring an event.** Remove a journaled event that the server
-      provably never recorded. Apply the crate's own `uncertain_miss` rule, hold
-      the entry's lock, and refuse if a receipt has appeared. Accept a function
-      that runs under the lock before the deletion, so that the caller can store
-      the result first. `outcome_or_retire` in `row_client.py` implements this
-      rule and the locking a second time.
-- [ ] **Verified release history.** Read every page of a lineage's releases,
+- [x] **Retiring an event.** `Client::retire` decides whether the server provably
+      never recorded an event, with the crate's own `uncertain_miss` rule. It
+      then holds the entry's lock, so that the caller can store the result before
+      the entry is removed. `miss_context` in the CFS client and
+      `outcome_or_retire` in `row_client.py` implement this rule and the locking a
+      second time. It covers calls, redemptions and saves. The server cannot be
+      asked about a `create` or `set_root`, so those are replayed.
+- [x] **Verified release history.** Read every page of a lineage's releases,
       verify each statement, and return the current publisher and the newest
       release that a new installation can use.
-- [ ] **Read one row by reference.** Wrap the space instance's `row` view.
-- [ ] **Reconnect with fresh credentials.** Let the caller supply credentials
-      for each new connection, so that a renewed delegation file takes effect.
-- [ ] **A pending event as its own error.** `Journal::clear` reports it as a
+- [x] **Read one row by reference.** Wrap the space instance's `row` view.
+- [x] **A pending event as its own error.** `Journal::clear` reports it as a
       general journal error, so the CFS client matches the message text. The
       other failure kinds are already in `ClientError`.
 
+`Client::connect` already takes the credentials for each new connection, and
 `Journal::clear`, `Client::installed_lineage`, `Client::call_reviewed` and the
 labeled reads and outcomes already exist and need no change.
 
@@ -97,16 +95,16 @@ Move the CFS tests for these behaviors into the crate with the code.
 
 ## Stage 2: add the operations
 
-- [ ] Reads: `resolve`, `describe`, `lineage`, `source`, `read_row`,
+- [x] Reads: `resolve`, `describe`, `lineage`, `source`, `read_row`,
       `initial_release`, and `preview`.
-- [ ] Writes: `create`, `save`, `set_root`, and `redeem`. Each takes an explicit
+- [x] Writes: `create`, `save`, `set_root`, and `redeem`. Each takes an explicit
       event ID, as `call` does.
-- [ ] Event recovery: `replay`, `probe`, `pending`, `clear`, and `retire`.
-- [ ] Local files: `bundle`, using
+- [x] Event recovery: `replay`, `probe`, `pending`, `clear`, and `retire`.
+- [x] Local files: `bundle`, using
       [`bundle.rs`](../../runtime/core/cf/src/bundle.rs). CFS has a copy of it.
-- [ ] Options: `labeled` on reads, follows and outcomes, and `compact` to leave
+- [x] Options: `labeled` on reads, follows and outcomes, and `compact` to leave
       out the hex `projection`, `identifiers` and `labels`.
-- [ ] The `failed` field from decision 5.
+- [x] The `failed` field from decision 5.
 
 `instantiate` and `name` need no operation of their own. They are calls on the
 space instance, and `row_client.py` can form them.
@@ -124,20 +122,22 @@ same change. Extend the session test in
 
 With `--recover`:
 
-- [ ] The process starts without a connection and writes a `ready` line.
+- [x] The process starts without a connection and writes a `ready` line.
       `connect` asks for a new connection.
-- [ ] A lost connection is replaced once, at once. If that fails, the process
+- [x] A lost connection is replaced once, at once, if there is a follow to
+      reopen or a request to run again. Otherwise, or if that fails, the process
       waits for `connect` or the next request. It does not retry on a timer.
-- [ ] A request runs again only if it could not have reached the server. For a
-      write, this means that its event is not in the journal. A reviewed call and
-      `read_row` never run again: the first needs a new decision, and the second
-      depends on a reference that the old session received.
-- [ ] A failed write says whether its event was journaled, so that the caller
+- [x] A request runs again only if it could not have reached the server. For a
+      write, this means that its event is not in the journal. A reviewed call,
+      `read_row` and `replay` never run again: the first needs a new decision, the
+      second depends on a reference that the old connection received, and the
+      event of the third may have arrived.
+- [x] A failed write says whether its event was journaled, so that the caller
       knows whether to query the outcome.
-- [ ] A follow reports `interrupted`, then sends a new first window once the
-      connection is back. A refused session also interrupts it. It ends only when
-      the server ends the view.
-- [ ] Every connection reads the key and delegation files again.
+- [x] A follow reports `interrupted`, then sends a new first window once the
+      connection is back. A server that refuses the new connection also interrupts
+      it. It ends only when the server refuses or ends the view.
+- [x] Every connection reads the key and delegation files again.
 
 The client crate ends a subscription whose queue fills, so test a slow reader
 with several follows on the one connection. In recovery mode, such a follow is
@@ -156,15 +156,15 @@ The server cannot check that a person made the decision. The evidence states
 that the client showed the terms, so the program that holds the key is trusted
 to do it.
 
-- [ ] Without `--relay-review`, `call` declines review and `call_reviewed` is
+- [x] Without `--relay-review`, `call` declines review and `call_reviewed` is
       refused as `usage`.
-- [ ] With it, `call_reviewed` writes the terms from the client crate and a
+- [x] With it, `call_reviewed` writes the terms from the client crate and a
       one-use challenge. The host shows the terms outside any pattern's web view
       and returns the challenge with the decision.
-- [ ] A wrong challenge, a value other than `true`, an expired review or closed
+- [x] A wrong challenge, a value other than `true`, an expired review or closed
       standard input prevents submission.
-- [ ] One review is open at a time. Follows and other requests continue.
-- [ ] Plain `call` declines review even with the flag.
+- [x] One review is open at a time. Follows and other requests continue.
+- [x] Plain `call` declines review even with the flag.
 
 The `native` surface is proposed in the specification and waits for its open
 question Q22. Follow the

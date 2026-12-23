@@ -856,7 +856,7 @@ impl Runner<'_> {
             session: actor as u64,
             id: view.0.into(),
         };
-        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        let refused = self.send_requests(actor, index, (consumer, None), &snap, &host)?;
         if !refused.is_empty()
             && let Some(host) = self.requests(index, refused)?
         {
@@ -2026,14 +2026,17 @@ impl Runner<'_> {
                 }
                 None => Outcome::Pending,
             };
-            let request = requests.first().map(|r| {
-                commonfabric_core_exec::outbox::idempotency_key(
+            let mut request = None;
+            for r in &requests {
+                let id = commonfabric_core_exec::outbox::idempotency_key(
                     &snap.identity,
                     ingress,
                     r.site,
                     r.ordinal,
-                )
-            });
+                );
+                self.rules.wait(id, firing.cause);
+                request.get_or_insert(id);
+            }
             let relation = firing.relation(&plan);
             let marker = firing.record(
                 &plan,

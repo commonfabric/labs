@@ -151,13 +151,13 @@ impl Live {
     pub(super) fn stage_issues(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        person: Person<'_>,
         instance: [u8; 32],
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let plan = (&*installed.plan, installed.hash);
-        self.stage_issue_scan(source, peer, instance, plan, overlay)
+        self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
     /// Scans the state that a creation writes. The event of a `once` in the
@@ -166,20 +166,20 @@ impl Live {
     pub(super) fn stage_created_issues(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        person: Person<'_>,
         effects: &Effects,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let Some((instance, plan)) = effects.created() else {
             return Ok(false);
         };
-        self.stage_issue_scan(source, peer, instance, plan, overlay)
+        self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
     fn stage_issue_scan(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        (person, peer): Person<'_>,
         instance: [u8; 32],
         (plan, hash): (&ExecutablePlan, PlanHash),
         overlay: &mut EventOverlay,
@@ -192,15 +192,12 @@ impl Live {
         {
             return Ok(false);
         }
-        let handler = if RuleWriter::new(PrincipalId(source.principal), peer)
-            .session
-            .is_some()
-        {
+        let handler = if RuleWriter::new(person, peer).session.is_some() {
             RESTRICTED_SCAN
         } else {
             ISSUE_SCAN
         };
-        self.stage_internal(source, instance, hash.0, handler, overlay)?;
+        self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
         Ok(true)
     }
 
@@ -301,7 +298,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    admitted.then_some((actor, peer)),
+                    (actor, admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -422,7 +419,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                person,
+                (actor, person),
                 (target, &installed),
                 None,
                 (None, Some(cause.id)),
@@ -509,7 +506,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         self.evaluate_issues(
-            Some((actor, peer)),
+            (actor, Some((actor, peer))),
             (instance, installed),
             view,
             (None, None),
@@ -658,10 +655,11 @@ impl Live {
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
-    /// `person` caused the evaluation, and events in the user scope are theirs.
+    /// The event of the person who `began` the chain led to the evaluation. They
+    /// are also the `person` whose own events it sends, unless they may not write.
     fn evaluate_issues(
         mut self,
-        person: Option<Person<'_>>,
+        (began, person): (PrincipalId, Option<Person<'_>>),
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
@@ -833,7 +831,13 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
-                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                let missing = requests
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.take_missing());
+                if let Some(requests) = &requests {
+                    let waiting = requests.take_waiting();
+                    restore::record_causes(self.core.store(), &waiting, began)?;
+                }
                 // Nothing is asked for a creator who has lost access.
                 if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {
@@ -1094,6 +1098,10 @@ impl Live {
                         if !first {
                             prepared.2.refused_writer = peer.and_then(Peer::provenance);
                         }
+                        if !prepared.1.is_empty() {
+                            let event = BTreeSet::from([queued.random_seed]);
+                            restore::record_causes(&store, &event, began)?;
+                        }
                         let report = commit(
                             &mut store,
                             &mut self.application.sequencing,
@@ -1178,7 +1186,7 @@ pub(in crate::directory) struct Notice {
 impl Live {
     pub(super) fn stage_internal(
         &mut self,
-        source: &QueuedEvent,
+        (source, principal): (&QueuedEvent, PrincipalId),
         instance: [u8; 32],
         request: [u8; 32],
         handler: u32,
@@ -1190,20 +1198,18 @@ impl Live {
             owning_row: Some(request),
         };
         let time = source.admitted_at_ms;
-        if let Some(Admission::New(next)) = self.application.reserved()?.admit(
-            PrincipalId(source.principal),
-            target,
-            None,
-            time,
-            time,
-        )? {
+        if let Some(Admission::New(next)) = self
+            .application
+            .reserved()?
+            .admit(principal, target, None, time, time)?
+        {
             overlay
                 .rule_firings
                 .push(commonfabric_core_store::sequencer::RuleFiring {
                     source_ingress: source.ingress,
                     rule: handler,
                     ingress: next.ingress(),
-                    principal: source.principal,
+                    principal: principal.0,
                     target: target.encode(),
                 });
         }
