@@ -269,17 +269,18 @@ impl Datum {
         }
     }
 
-    /// The same occurrence, with the same label and selection, sharing the
-    /// data of another value.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_data(&self, other: Self) -> Self {
-        Self {
-            query_cursor: self.query_cursor.clone(),
-            label: self.label.clone(),
-            selected: self.selected || other.selected,
-            pending_selection: other.pending_selection || (self.selected && other.height != 0),
-            ..other
+    /// Returns a child of this value. Where this value was selected, the child
+    /// drops its authorship.
+    pub(crate) fn project(
+        &self,
+        child: &Self,
+        labels: &mut LabelDictionary,
+    ) -> Result<Self, KernelFault> {
+        let mut child = child.clone();
+        if self.selected {
+            child.strip_authorship(labels)?;
         }
+        Ok(child)
     }
 
     /// Record a projected occurrence without retaining provider sort fields.
@@ -298,7 +299,8 @@ impl Datum {
         self.query_cursor.as_deref()
     }
 
-    pub(super) fn replace_data(&mut self, other: &Self) {
+    /// Takes the data of another value and keeps the label and the selection.
+    pub(crate) fn replace_data(&mut self, other: &Self) {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
@@ -939,23 +941,4 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         media_type: "text/html".into(),
         ..file
     })));
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_selected_place_stays_selected_when_its_data_changes() {
-        let mut labels = LabelDictionary::new();
-        let public = labels.public();
-        let new = |value| Datum::new(value, public.clone());
-        let mut place = new(Value::Int(1));
-        place.strip_authorship(&mut labels).unwrap();
-        assert!(place.selected && !place.pending_selection);
-
-        let nested = new(Value::Record([(0, new(Value::Int(2)))].into()));
-        let changed = place.with_data(nested);
-        assert!(changed.selected && changed.pending_selection);
-    }
 }
