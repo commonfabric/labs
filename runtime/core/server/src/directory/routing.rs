@@ -135,6 +135,9 @@ pub(crate) struct Peer {
     pub(super) id: SpaceId,
     pub engine: bool,
     router_identity: std::sync::OnceLock<Option<String>>,
+    /// What proves this session's viewer to other servers. It is dropped with
+    /// the session, after which nothing here may use it.
+    evidence: std::sync::OnceLock<Arc<commonfabric_core_abi::peer::ForwardedSession>>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -228,6 +231,7 @@ impl Peer {
                 authority: identity.1,
                 engine,
                 router_identity: std::sync::OnceLock::new(),
+                evidence: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 reviews: Mutex::default(),
@@ -417,6 +421,19 @@ impl Peer {
 
     pub(crate) fn mark_routed(&self, router_identity: Option<String>) {
         let _ = self.router_identity.set(router_identity);
+    }
+
+    /// Keeps `evidence` for as long as this session, and lends it to `remote`
+    /// for this viewer's reads. Called before the session dispatches anything.
+    pub(crate) fn lend(
+        &self,
+        remote: &dyn super::remote::RemoteView,
+        evidence: commonfabric_core_abi::peer::ForwardedSession,
+    ) {
+        if let Ok(authority) = self.verified.read_authority() {
+            let evidence = self.evidence.get_or_init(|| Arc::new(evidence));
+            remote.admit(self.session.principal, authority, evidence);
+        }
     }
 
     /// Replaces this session's identifiers with those of the routed session
@@ -1969,6 +1986,7 @@ impl Shared {
                                 Field {
                                     value: Some(v?),
                                     wrapped: false,
+                                    reason: None,
                                     labels: vec![Default::default()],
                                     references: Default::default(),
                                 },
@@ -3510,6 +3528,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3519,7 +3539,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;
@@ -14205,6 +14226,66 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // sent needs a second read, which finds no further event.
         assert!((200..2 * 200).contains(&large[0]), "{loads:?}");
         assert!((2 * 200..3 * 200).contains(&large[2]), "{loads:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lookup_in_a_list_with_nullable_fields_loads_only_its_rows() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Issue {title:string; closed:string|null; rank?:number|null}
+interface State {issues:Default<Issue[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.issues.push({title:"copy",closed:"2026-01-02",rank:1});});
+const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null,rank:-0});});
+const byNull=handler<void,State>((_,s)=>{s.seen=`null ${s.issues.filter((i)=>i.closed===null).map((i)=>i.title).join(" ")}`;});
+const byRank=handler<void,State>((_,s)=>{s.seen=`rank ${s.issues.filter((i)=>i.rank===0).map((i)=>i.title).join(" ")}`;});
+const byTitle=handler<void,State>((_,s)=>{s.seen=`title ${s.issues.filter((i)=>i.title==="open").map((i)=>i.title).join(" ")}`;});
+const byStart=handler<void,State>((_,s)=>{s.seen=`start ${s.issues.filter((i)=>i.title.startsWith("o")).map((i)=>i.title).join(" ")}`;});
+export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s),byStart:byStart(s)}));"#;
+        let (mut loads, mut scans) = (vec![], vec![]);
+        for size in [20, 200] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, 1, &first, "fill")?;
+            space.copies(shared, &mut turn, space.relation("closed"), 0..size, true)?;
+            space.submit(shared, &mut turn, 2, &first, "add")?;
+            for (n, verb, seen) in [
+                (3, "byNull", "null open"),
+                (4, "byRank", "rank open"),
+                (5, "byTitle", "title open"),
+                (6, "byStart", "start open"),
+            ] {
+                let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))?;
+                if verb == "byStart" {
+                    scans.push(rows);
+                } else {
+                    loads.push(rows);
+                }
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                let rows = core
+                    .store()
+                    .read(|s| s.scan_relation(space.relation("seen")))?;
+                let expected = Value::text(&seen.into());
+                assert!(rows[0].fields.values().any(|v| *v == expected), "{rows:?}");
+            }
+        }
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(loads[..3], loads[3..]);
+            assert!(loads.iter().all(|&rows| rows < 20), "{loads:?}");
+        }
+        // No index serves a test of the first letters, so it reads each row.
+        assert!(scans[0] > 20 && scans[1] > 200, "{scans:?}");
         Ok(())
     }
 

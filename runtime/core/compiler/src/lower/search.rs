@@ -1,6 +1,9 @@
-//! Projects search keys, invokes the profile ranker and joins positions to
-//! their original rows. Query operators also need the position for identity.
+//! Lowers the functions of the authoring module that the operation library
+//! computes. For a search it projects the keys, invokes the profile ranker and
+//! joins positions to their original rows. Query operators also need the
+//! position for identity.
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
 pub(super) fn options<'a>(
     f: &Frame,
@@ -382,15 +385,20 @@ impl<'a> Lower<'a, '_> {
                 true,
             ));
             let reference = if let [arg] = args {
-                let value = self.expr(f, arg)?;
-                let value = self.present(f, value)?;
-                let value = if self.is_instance(value.ty) {
-                    self.instance(f, value)?.0
-                } else {
-                    value
-                };
-                trace.extend(value.trace);
-                Some(value.id)
+                match self.binding(f, arg) {
+                    Some(Binding::Row(_, id)) => Some(id),
+                    _ => {
+                        let value = self.expr(f, arg)?;
+                        let value = self.present(f, value)?;
+                        let value = if self.is_instance(value.ty) {
+                            self.instance(f, value)?.0
+                        } else {
+                            value
+                        };
+                        trace.extend(value.trace);
+                        Some(value.id)
+                    }
+                }
             } else {
                 None
             };
@@ -416,14 +424,22 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
         if name == "principalOf" {
-            let source = self.expr(f, args[0])?;
+            let source = match self.binding(f, args[0]) {
+                Some(Binding::Row(relation, id)) => Value {
+                    id,
+                    ty: self.plan.relations[&relation].row_type,
+                    trace: Trace::new(),
+                    allocations: Default::default(),
+                },
+                _ => self.expr(f, args[0])?,
+            };
             let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
                 return Err(f.fail("expected a literal principal kind"));
             };
-            let kind = if literal.value == "authored-by" {
-                atom_kind::AUTHORED_BY
-            } else {
-                atom_kind::REPRESENTS_PRINCIPAL
+            let kind = match literal.value.as_str() {
+                "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
+                _ => atom_kind::REPRESENTS_PRINCIPAL,
             };
             let mut trace = source.trace.clone();
             let mut values = vec![];
@@ -457,8 +473,7 @@ impl<'a> Lower<'a, '_> {
                 self.graph.checked(&f.file, member.object().span()),
                 Ok(Ty::Row(..) | Ty::Ref(_))
             )
-            && !matches!(self.binding(f, member.object()), Some(Binding::Local(row))
-                if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Row { .. }))
+            && !matches!(self.binding(f, member.object()), Some(Binding::Row(..)))
         {
             let link = self.expr(f, member.object())?;
             let relation = self.relation(link.ty)?;
@@ -632,6 +647,13 @@ impl<'a> Lower<'a, '_> {
                 value.trace,
             ));
         }
+        if name == "htmlToMarkdown" {
+            let html = self.expr(f, args[0])?;
+            return Ok(self.library(f, Op::HtmlToMarkdown, TypeDef::String, vec![html]));
+        }
+        if name == "decode" {
+            return self.decode(f, c, args[0]);
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {
@@ -672,7 +694,14 @@ impl<'a> Lower<'a, '_> {
                     ));
                 }
             };
-            self.derived_request(f, c.span, &sink, &text, interval, None)?;
+            self.derived_request(
+                f,
+                c.span,
+                &sink,
+                &text,
+                interval,
+                effects::Response::Embedding,
+            )?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {

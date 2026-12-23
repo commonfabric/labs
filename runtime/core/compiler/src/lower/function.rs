@@ -49,6 +49,8 @@ impl Value {
 pub(super) enum Binding {
     State,
     Field(String),
+    Row(RelationId, ValueId),
+    Column(RelationId, ValueId, String),
     Context,
     ContextField(String),
     Event,
@@ -71,16 +73,6 @@ impl Binding {
             _ => None,
         }
     }
-}
-
-/// What an expression reads from the frame around it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Captures {
-    Nothing,
-    /// The parameters of the frame. A query can take them as its own.
-    Inputs,
-    /// The result of an instruction in the frame.
-    Computed,
 }
 
 #[derive(Clone)]
@@ -169,23 +161,6 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
-        }
-    }
-
-    /// Reports whether code that uses `binding` needs a value that this
-    /// frame computes. Parameters have the first value IDs.
-    pub(super) fn captures(&self, binding: &Binding) -> Captures {
-        let parameters = self.block.parameters.len() as u32;
-        match binding {
-            Binding::Local(value) if value.id.0 >= parameters => Captures::Computed,
-            Binding::Mutable(..) => Captures::Computed,
-            Binding::Dialog(fields) => fields
-                .values()
-                .map(|field| self.captures(field))
-                .max()
-                .unwrap_or(Captures::Nothing)
-                .max(Captures::Inputs),
-            _ => Captures::Inputs,
         }
     }
 
@@ -542,6 +517,7 @@ impl Frame {
                             .cloned()
                             .ok_or_else(|| self.fail("unknown dialog output"))?,
                         Binding::State => Binding::Field(name),
+                        Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
                         Binding::Context => Binding::ContextField(name),
                         Binding::Event => Binding::EventField(name),
                         Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name]),
@@ -944,18 +920,25 @@ impl<'a> Lower<'a, '_> {
         let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
-        self.plan.handlers.insert(
-            id,
-            HandlerDef {
-                function,
-                argument_row_type,
-                state,
-                result,
-                exported_verb: None,
-                bound: false,
-                effects,
-            },
-        );
+        let handler = HandlerDef {
+            function,
+            argument_row_type,
+            state,
+            result,
+            exported_verb: None,
+            bound: false,
+            effects,
+        };
+        if self.server_only(function) && self.changes_session(&handler) {
+            return Err(self.plan_error(
+                file,
+                body.params.span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
 
@@ -967,6 +950,9 @@ impl<'a> Lower<'a, '_> {
                 Binding::State => Some(Binding::Field(m.property.name.to_string())),
                 Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
                 Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
+                Binding::Row(rel, row) => {
+                    Some(Binding::Column(rel, row, m.property.name.to_string()))
+                }
                 _ => None,
             },
             _ => None,
@@ -1311,6 +1297,23 @@ impl<'a> Lower<'a, '_> {
                     }
                     Ok(value)
                 }
+                Binding::Column(relation, row, name) => {
+                    let field = FieldId(
+                        *self.lock.fields[&relation.0]
+                            .active
+                            .get(&name)
+                            .ok_or_else(|| f.fail("unknown row column"))?,
+                    );
+                    let def = &self.plan.relations[&relation].fields[&field];
+                    let trace =
+                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
+                            .into();
+                    Ok(f.push(
+                        self.read_type(&def.ty.clone()),
+                        Operation::RowGet { row, field },
+                        trace,
+                    ))
+                }
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
                         .context
@@ -1400,20 +1403,31 @@ impl<'a> Lower<'a, '_> {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
                 let ty = self.scalar(&t)?;
-                if !matches!(
-                    self.plan.types[ty.0 as usize],
-                    TypeDef::Record { .. } | TypeDef::Array { .. }
-                ) {
-                    return Err(f.fail("expected a record or array"));
+                match self.plan.types[ty.0 as usize] {
+                    TypeDef::Record { .. } | TypeDef::Array { .. } => {}
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. },
+                    } => {
+                        return Err(f.fail(
+                            "this type names a stored row, which only a collection creates. Leave the type out to build a plain record",
+                        ));
+                    }
+                    _ => return Err(f.fail("expected a record or array")),
                 }
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && let Some(name) = self.header_name(f, call)
+                {
+                    return self.chain(f, member, Some(&name));
+                }
                 let member = c
                     .expression
                     .as_member_expression()
                     .ok_or_else(|| f.fail("unsupported optional call"))?;
-                self.chain(f, member)
+                self.chain(f, member, None)
             }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)
@@ -1671,15 +1685,10 @@ impl<'a> Lower<'a, '_> {
                     result.trace = v.trace;
                     return Ok(result);
                 }
-                Ok(match self.plan.types[v.ty.0 as usize] {
-                    // A field can have this name too.
-                    TypeDef::Row { .. }
-                    | TypeDef::Reference { .. }
-                    | TypeDef::Record { .. }
-                    | TypeDef::Union { .. } => self.member(f, v, "length", s)?,
-                    TypeDef::String => self.library(f, Op::StringLength, TypeDef::Number, vec![v]),
-                    _ => self.array_length(f, v),
-                })
+                if self.plan.types[v.ty.0 as usize] == TypeDef::String {
+                    return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
+                }
+                Ok(self.array_length(f, v))
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
@@ -2100,18 +2109,6 @@ impl<'a> Lower<'a, '_> {
             let no = branch_value(1, branches[1], Some(yes.1.ty))?;
             (yes, no)
         };
-        // The test can show that an optional value is present. The checker then
-        // gives both branches one type, but the stored type stays optional.
-        if a.ty != b.ty
-            && !matches!(
-                self.graph.checked(&f.file, span)?,
-                Ty::Optional(_) | Ty::Nullable(_)
-            )
-            && self.payload(a.ty) == self.payload(b.ty)
-        {
-            a = self.present(&mut yes, a)?;
-            b = self.present(&mut no, b)?;
-        }
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
             if !checked.printable() {
@@ -2267,6 +2264,7 @@ impl<'a> Lower<'a, '_> {
                     value.trace,
                 )
             }
+            TypeDef::Opaque => return Err(f.fail(UNKNOWN)),
             _ => return Err(f.fail("expected a printable scalar")),
         })
     }
@@ -2427,6 +2425,7 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }
@@ -2673,6 +2672,9 @@ impl<'a> Lower<'a, '_> {
         };
         for k in captures {
             if let Some(b) = f.env.get(&k) {
+                if matches!(b, Binding::Row(..) | Binding::Column(..)) {
+                    return Err(f.fail("pass the projected field as a scalar helper argument"));
+                }
                 let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
                         .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
@@ -2971,18 +2973,32 @@ impl<'a> Lower<'a, '_> {
                     {
                         Binding::Field(name)
                     } else if decl.type_annotation.is_some()
-                        && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
                         && let Some(id) = decl
                             .id
                             .get_binding_identifier()
                             .and_then(|i| i.symbol_id.get())
-                        && let Some(Ty::Record(fields)) =
-                            self.graph.facts.bindings.get(&(f.file.clone(), id))
-                        && fields.values().all(|field| field.attributes.is_empty())
+                        && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
+                        && match declared {
+                            Ty::Record(fields) => {
+                                matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                                    && fields.values().all(|field| field.attributes.is_empty())
+                            }
+                            // The checker keeps the declared type here.
+                            _ => {
+                                declared.admits_null()
+                                    && !matches!(
+                                        declared.present(),
+                                        Ty::Row(..) | Ty::Ref(_) | Ty::View
+                                    )
+                            }
+                        }
                     {
                         // The annotation supplies the enum and union tags that
                         // a literal alone cannot encode in the record slots.
-                        let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                        let declared = declared.clone();
+                        let file = f.file.clone();
+                        self.copies_rows(f, e, &file, &decl.id);
+                        let ty = self.scalar(&declared)?;
                         Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
                         let file = f.file.clone();
@@ -3517,25 +3533,30 @@ impl<'a> Lower<'a, '_> {
     fn row_field(
         &mut self,
         f: &Frame,
-        relation: RelationId,
+        columns: Columns,
         name: &str,
         span: Span,
     ) -> Result<(u32, TypeId, Option<ConstantId>)> {
-        let field = *self.lock.fields[&relation.0]
-            .active
-            .get(name)
+        let column = match columns {
+            Columns::Stored(relation) => {
+                self.lock.fields[&relation.0].active.get(name).map(|&id| {
+                    let column = &self.plan.relations[&relation].fields[&FieldId(id)];
+                    (id, column.ty.clone(), column.default)
+                })
+            }
+            Columns::First(ty) => self.first_rows[&ty].columns.get(name).cloned(),
+        };
+        let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
-        let column = &self.plan.relations[&relation].fields[&FieldId(field)];
-        let default = column.default;
-        Ok((field, self.read_type(&column.ty.clone()), default))
+        Ok((field, self.read_type(&ty), default))
     }
 
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
-    fn creation_fields(
+    pub(super) fn creation_fields(
         &mut self,
         f: &mut Frame,
-        relation: RelationId,
+        columns: Columns,
         arg: &'a Expression<'a>,
     ) -> Result<(Vec<RecordEntry>, Trace)> {
         let span = arg.span();
@@ -3563,7 +3584,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     continue;
                 }
-                let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
+                let (field, ty, default) = self.row_field(f, columns, &key, p.span)?;
                 let value = if default.is_some()
                     && matches!(
                         self.graph
@@ -3587,17 +3608,34 @@ impl<'a> Lower<'a, '_> {
             return Ok((fields, trace));
         }
 
-        let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
-            (None, f.events.keys().cloned().collect())
+        let record = if matches!(self.binding(f, arg), Some(Binding::Event)) {
+            None
         } else {
-            let value = self.expr(f, arg)?;
-            let names = self
-                .names
+            Some(self.expr(f, arg)?)
+        };
+        self.copied_fields(f, columns, record, permitted, span)
+    }
+
+    /// Reads the columns of a new row from a record that already exists, or
+    /// from the event when there is no `record`.
+    pub(super) fn copied_fields(
+        &mut self,
+        f: &mut Frame,
+        columns: Columns,
+        record: Option<Value>,
+        permitted: &Fields,
+        span: Span,
+    ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let mut fields = vec![];
+        let mut trace = Trace::new();
+        let names = if let Some(value) = &record {
+            trace.extend(value.trace.iter().cloned());
+            self.names
                 .get(&value.ty)
                 .cloned()
-                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
-            trace.extend(value.trace.iter().cloned());
-            (Some(value), names)
+                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?
+        } else {
+            f.events.keys().cloned().collect()
         };
         self.graph.budget.charge(&f.file, 64 * names.len())?;
         // Preserve the original producers of direct event copies for the
@@ -3617,7 +3655,7 @@ impl<'a> Lower<'a, '_> {
             let Some(source) = permitted.get(key) else {
                 continue;
             };
-            let (field, ty, default) = self.row_field(f, relation, key, span)?;
+            let (field, ty, default) = self.row_field(f, columns, key, span)?;
             let value = match (&record, &entries) {
                 (_, Some(entries)) => {
                     let Some(&id) = entries.get(&(index as u32)) else {
@@ -3671,7 +3709,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("append to a row collection"))?;
         let relation = slot.relation;
         let row_type = self.plan.relations[&relation].row_type;
-        let (mut fields, mut trace) = self.creation_fields(f, relation, arg)?;
+        let (mut fields, mut trace) = self.creation_fields(f, Columns::Stored(relation), arg)?;
         let rel = &self.plan.relations[&relation];
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {

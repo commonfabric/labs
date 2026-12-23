@@ -39,7 +39,7 @@ fn whisper(
         .find(|s| matches!(s.change, Change::CreateInstance { .. }))
         .unwrap();
     let instance = parent
-        .instantiate(source, body, creation, &space.labels)
+        .instantiate(source, body, creation, &space.identity, &space.labels)
         .unwrap();
     record_instance(body.name, instance.id);
     let delivery = sent
@@ -775,8 +775,8 @@ pub(super) fn mixed_labels(enabled: bool) {
                 for line in [false, true] {
                     let mut f = s.read(&d, &lunch, viewer);
                     let list = if line { 3 } else { 2 };
-                    let query =
-                        QueryId(d.lock.views.active[&format!("{}.[UI]/list/{list}", d.name)]);
+                    let view = ViewId(d.lock.views.active[&format!("{}.[UI]/list/{list}", d.name)]);
+                    let query = d.plan.views[&view].query;
                     let mut audit = vec![];
                     let result = f.listing(
                         &d,
@@ -811,7 +811,7 @@ pub(super) fn mixed_labels(enabled: bool) {
                     result.unwrap();
                     let mut counters = Default::default();
                     let rows = f
-                        .query(&d, &s.identity, &mut s.labels, query, &mut counters)
+                        .read_view(&d, &s.identity, &mut s.labels, view, &mut counters)
                         .unwrap()
                         .rows;
                     let omitted = if line {

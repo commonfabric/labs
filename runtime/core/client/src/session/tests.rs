@@ -1009,6 +1009,73 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
     Ok(())
 }
 
+/// Journals a call whose connection ends before the server answers it.
+async fn cut_off_call(journal: &Journal, id: Id) -> Result<()> {
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    client.manual_recovery();
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let space = client.principal().digest();
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        binary(&mut peer).await?;
+        drop(peer);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let call = async {
+        let result = client
+            .call(&target, json!({}), id, &mut |_| Ok(false))
+            .await;
+        assert!(result.is_err());
+        Ok(())
+    };
+    tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_proven_miss_can_be_retired() -> Result<()> {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled, SettledState};
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    cut_off_call(&journal, id).await?;
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    // The server has trimmed its history past the event, then has not.
+    for (seq, trimmed_before_ms, proven) in [(1, crate::now() as i64 + 60_000, false), (2, 0, true)]
+    {
+        let respond = async {
+            let query = OutcomeQuery::decode(&binary(&mut peer).await?).unwrap();
+            assert_eq!(query.client_event_id, id);
+            let reply = Settled {
+                seq,
+                request_id: query.request_id,
+                state: SettledState::NotRecorded { trimmed_before_ms },
+            };
+            send(&mut peer, 0, reply.encode().unwrap()).await
+        };
+        let (retirement, ()) = tokio::try_join!(client.retire(id), respond)?;
+        assert!(journal.holds(id)?);
+        match retirement {
+            crate::Retirement::Kept(outcome) => {
+                assert!(!proven);
+                assert_eq!(outcome.json["status"], "unknowable");
+                assert_eq!(journal.list(true)?.len(), 1);
+            }
+            crate::Retirement::Unrecorded(unrecorded) => {
+                assert!(proven);
+                unrecorded.remove()?;
+                assert!(!journal.holds(id)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn query_field_name(slot: u32, binding: Option<u32>) -> Result<Option<String>> {
     use commonfabric_core_protocol::{
         protocol::{Dictionaries, FirstMessage},

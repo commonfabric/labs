@@ -181,7 +181,8 @@ and the engine has no node kind for it.
    state `pending` and enqueues the outbox request, in one commit.
 3. **A response relation.** One row per key, holding a state (`pending`,
    `ok`, `error`, or `unknown`), the value or the error, and when it settled.
-   The expression's value is a left join of the request with this relation.
+   The expression's value is a left join of the request with this relation,
+   which [PLAN-121](03-compiler-and-plan.md) states as one instruction.
 
 The key of a response row is the instance, the call site, the digest, the
 label class of the request, and the freshness bucket where the call site
@@ -233,10 +234,25 @@ declares one.
 - **EFFECT-28.** A request applied per row, as in a `map` over a list, is
   one rule over the collection of request values. One firing enqueues the
   requests of every row that lacks a response, in one commit. No instance and
-  no commit is created per row.
+  no commit is created per row. Where the interval's budget admits only some
+  of the rows, the others are enqueued in the intervals that follow
+  (EFFECT-29).
+- **EFFECT-80.** A request value is computed when its consumer is evaluated,
+  and again when the request is sent, from the same rows and under the
+  permissions of that moment. Nothing depends on the two computations being
+  equal, because the key follows from the computed value. If a row changed
+  between them, the request that is sent is for the current value, which is
+  the one the consumer reads next. A request whose key already has a response
+  row is not sent.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
-  not issued, and its value reads as an error that says so.
+  not issued in that interval. A viewer reads an error that says so, and the
+  request is issued when the next interval starts if the viewer still reads
+  it. A rule reads the request as pending and is evaluated again when the
+  next interval starts, as VIEW-69 holds a firing over budget. A rule that
+  read the error could store it, and the error would then outlast the
+  interval. At a call site whose budget admits no request, a viewer and a
+  rule both read the error.
 - **EFFECT-53.** Who pays for a request that demand triggers is
   configuration and not a rule of the engine. The budget of EFFECT-29 names
   a payer, chosen per sink from the principal that installed the instance,
@@ -245,6 +261,32 @@ declares one.
   reads as an error that says so.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
+- **EFFECT-82.** A failed request keeps its response row, and its value reads
+  as the error. The request is not issued again until its value changes, its
+  freshness interval ends, or retention removes the row. The attempts made
+  before a request counts as failed are the sink's to decide (EFFECT-13).
+  The failure of one row's request does not hold back another row's.
+- **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
+  `ok`, which is true for a status from 200 to 299, the body as `text`, and
+  `headers`. A response of any status is a result. The results of `fetchText`
+  and `fetchJson` are the body alone, and for them a status outside 200 to 299
+  is an error. A body that is not UTF-8 text is an error for all three.
+  - The request lists the headers it reads in `responseHeaders`, at most 32
+    literal names. `headers.get(name)` takes one of these names, written the
+    same way, and gives `undefined` for a header that the response did not
+    have. The values of a repeated header are joined by a comma and a space.
+    The compiler refuses any other name.
+  - The sink's binding lists the headers that it may return. A request that
+    lists another one is refused before it is sent, and reads as an error. The
+    connector stores only the headers that the request lists. A response or a
+    refusal that is stored stays as it is, so another list needs a new sink ID.
+  - Cookies and the headers of HTTP authentication can be in neither list, nor
+    can any name that contains `cookie`, `authenticat` or `authoriz`. The
+    compiler refuses the request, and the server does not start with such a
+    binding.
+  - Each byte of a header is the character with the same number, as in the
+    `Headers` of the Fetch standard.
+  - The status and the headers have the label of the body.
 
 The rule's commit is a durable write that a read caused, and the sink learns
 that someone looked, and when. Both are the row "a request issued by a
@@ -325,7 +367,8 @@ leaves from a handler's commit.
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. A part of the prompt is the
   requester's direct command only where its value carries the requester's
-  authorship unchanged (LABEL-108); every other part is context, and a run
+  authorship unchanged (LABEL-108). Every other part is context, including
+  one that an agent wrote for the requester (LABEL-112), and a run
   with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no
@@ -690,7 +733,17 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   data that does not flow to a sink: the connector records the same requests
   at the same ticks.
 - **T-EFFECT-9. Per row.** A generation applied to each of 50 rows issues 50
-  requests from one rule firing and one commit, and creates no instance.
+  requests from one rule firing and one commit, and creates no instance. One
+  more row issues one more request. With 100 rows and a budget of 64 requests
+  per interval, one commit issues 64, and one commit in the next interval
+  issues 36 with no other event.
+- **T-EFFECT-23. Answers stored with no viewer.** A pattern sends the answer
+  for each row to a verb by `once`. A client adds 100 rows and closes. One
+  request is issued for each row, in the commits of T-EFFECT-9, and every
+  answer is stored in its row. One more row issues one more request. A failed
+  request is stored as its error and holds back no other row. A row edited
+  while its request is in flight issues a second request, and only the second
+  answer is stored. A row by another author issues only its own request.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery
@@ -709,7 +762,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   does not flow to the model's sink, the next request to the model is
   refused, and the dialog shows the refusal.
 - **T-EFFECT-14. Decoding.** A response that does not match the declared
-  type yields a response of kind `error` and no value of that type.
+  type yields a response of kind `error` and no value of that type. A header
+  that the request and the binding list arrives, with the values of a repeated
+  one joined. One that the request does not list and `Set-Cookie` do not. A
+  request for a header that the binding does not list is not sent.
 - **T-EFFECT-15. Once.** A generated image: the view is closed and reopened
   during generation, the event that started it is delivered again, and the
   server restarts. The connector records one generation, and the row holds a
