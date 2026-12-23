@@ -2949,10 +2949,13 @@ impl Execution<'_> {
         {
             return Err(ReasonClass::Policy);
         }
-        let refuse_foreign_files = |run: &Run, plan: &ExecutablePlan, labels: &mut _| {
-            run.refuse_foreign_files(&self.core?.space_id(), plan, &display, labels)
+        let refuse_foreign_files = |run: &Run,
+                                    plan: &ExecutablePlan,
+                                    display: &commonfabric_core_kernel::Clearance,
+                                    labels: &mut _| {
+            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
         };
-        if let Some(disposition) = refuse_foreign_files(&run, plan, &mut labels) {
+        if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
             return declined(disposition);
         }
         if let Some(ui) = &installed.ui {
@@ -3098,7 +3101,10 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
-            if let Some(disposition) = refuse_foreign_files(&run, &forwarded.plan, &mut labels) {
+            // The receiver's own policies protect what it stores.
+            let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let plan = &forwarded.plan;
+            if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);
             }
             world = frame.world;

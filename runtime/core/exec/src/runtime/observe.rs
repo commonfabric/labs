@@ -1,10 +1,11 @@
 //! Clearance-filtered observations of a trusted trace.
 
-use super::{Change, CollectionEdit, Datum, PolicyError, Reference, Run, RunFault, Value};
+use super::{Change, CollectionEdit, Datum, PolicyError, Reference, RowKey, Run, RunFault, Value};
 use crate::cfc;
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, FieldUse, RelationId, Scope};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
+use std::collections::BTreeMap;
 
 /// A readable observation or the uniform refusal shared by results and faults.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,14 +36,33 @@ impl VisibleRun {
 
 impl Run {
     /// Yields each value that the event would store with a file of a space
-    /// other than `space`. EFFECT-56 refuses such an event. A session's own
-    /// values are never stored, so they can hold the file.
+    /// other than `space`. EFFECT-56 refuses such an event. A value that the
+    /// event itself replaces or removes is not stored. Neither are a session's
+    /// own values, so they can hold the file.
     pub fn foreign_files<'a>(
         &'a self,
         space: &'a [u8; 32],
         plan: &'a ExecutablePlan,
     ) -> impl Iterator<Item = &'a Datum> {
-        let stored = |relation: RelationId, field: FieldId| {
+        let mut rows = BTreeMap::<&RowKey, BTreeMap<FieldId, &Datum>>::new();
+        let mut arguments = Vec::new();
+        for entry in &self.changes {
+            match &entry.change {
+                Change::Set(key, field, value) => {
+                    rows.entry(key).or_default().insert(*field, value);
+                }
+                Change::Create(key, row) => {
+                    let fields = row.fields.iter().map(|(&field, value)| (field, value));
+                    rows.insert(key, fields.collect());
+                }
+                Change::Remove(key) => {
+                    rows.remove(key);
+                }
+                Change::CreateInstance { target, .. } => arguments.push(target),
+                _ => {}
+            }
+        }
+        let stored = move |relation: RelationId, field: FieldId| {
             plan.relations[&relation].scope != Scope::PerSession
                 && plan
                     .interface
@@ -50,19 +70,14 @@ impl Run {
                     .get(&FieldUse { relation, field })
                     != Some(&Scope::PerSession)
         };
-        self.changes
-            .iter()
-            .flat_map(move |entry| match &entry.change {
-                Change::Set(key, field, value) if stored(key.relation, *field) => vec![value],
-                Change::Create(key, row) => row
-                    .fields
-                    .iter()
-                    .filter(|(field, _)| stored(key.relation, **field))
+        rows.into_iter()
+            .flat_map(move |(key, fields)| {
+                fields
+                    .into_iter()
+                    .filter(move |(field, _)| stored(key.relation, *field))
                     .map(|(_, value)| value)
-                    .collect(),
-                Change::CreateInstance { target, .. } => vec![target],
-                _ => vec![],
             })
+            .chain(arguments)
             .filter(|value| value.value.holds_foreign_file(space))
     }
 
