@@ -307,6 +307,9 @@ pub struct ConsumerContract<'a> {
     pub bound: &'a PlanSchema<'a>,
     pub verbs: BTreeSet<VerbId>,
     pub views: BTreeMap<ViewId, BTreeSet<ExportFieldId>>,
+    /// The columns whose offered type the consumer's own declaration accepts.
+    /// The provider can then add and remove fields the consumer does not name.
+    pub read: BTreeSet<(ViewId, ExportFieldId)>,
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
 }
 
@@ -1041,7 +1044,9 @@ impl ConsumerContract<'_> {
                     let (Some(x), Some(y)) = (a.fields.get(column), b.fields.get(column)) else {
                         return false;
                     };
-                    accepts_field(old, &x.ty, next, &y.ty)
+                    presence_and_evidence(old, &x.ty, next, &y.ty)
+                        && (self.read.contains(&(*id, *column))
+                            || old.accepts_export(x.ty.ty, next, y.ty.ty))
                         && same_column_label(
                             old,
                             old.views[id].query,
@@ -1101,8 +1106,17 @@ pub fn accepts_field(
     writer: &PlanSchema<'_>,
     actual: &FieldType,
 ) -> bool {
-    (wanted.optional || !actual.optional)
+    presence_and_evidence(reader, wanted, writer, actual)
         && reader.accepts_export(wanted.ty, writer, actual.ty)
+}
+
+fn presence_and_evidence(
+    reader: &PlanSchema<'_>,
+    wanted: &FieldType,
+    writer: &PlanSchema<'_>,
+    actual: &FieldType,
+) -> bool {
+    (wanted.optional || !actual.optional)
         && requires(
             policy(writer, actual.requires_integrity),
             policy(reader, wanted.requires_integrity),

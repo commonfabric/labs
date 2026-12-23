@@ -242,10 +242,10 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and
      starts the turn the request holds. A request delivered twice opens
-     one session. The worker is a surface the configuration names
-     (RUN-26): it binds as a direct command the part of the request that
-     carries the person's authorship, to that person, and every other part
-     is context.
+     one session. The worker captures no command, so it presents no
+     evidence with a part, and a request holds no direct command
+     (AGENT-50). A part whose label names another person or an outside
+     source is quoted material, and every other part is context.
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
@@ -526,11 +526,11 @@ Each test runs through
   Two harnesses that hold the same person's chain both try to claim it,
   one claim commits, and the result is one row the pattern reads. A
   request of a person neither harness holds a chain for is not claimed.
-  The run changes a row on the command the request's author wrote, and a
-  request whose command part does not carry the person's authorship runs
-  with no authority to change anything. With the claiming harness killed
-  during its run and restarted, the run resumes and one result is written.
-  Restarted after the second harness has taken the request, it makes no
+  A request runs with no authority to change anything, whether its
+  prompt names no author, the requester or another person. The last is
+  quoted material and the others are context. With the claiming harness
+  killed during its run and restarted, the run resumes and one result is
+  written. Restarted after the second harness has taken the request, it makes no
   further call. With the first harness left running and its renewals
   held back until its lease ends, it cancels its run as `superseded`, the
   kit's tool counts no call from it after that time, the second harness

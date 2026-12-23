@@ -29,6 +29,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
+use commonfabric_core_abi::peer;
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_protocol::session::{ClientKind, CoreSupport};
 use commonfabric_core_store::events::PrincipalId;
@@ -740,6 +741,25 @@ impl StreamOpenHeader {
             }
             Ok(None) => binding.verify_proof(self.principal, proof),
         }
+    }
+
+    /// This session's evidence as this server forwards it to another
+    /// (XSPACE-17), if it has any. The caller has checked the binding proof
+    /// against `authority`.
+    pub(crate) fn forwarded(&self, authority: &str) -> Option<peer::ForwardedSession> {
+        let binding = self.binding.as_ref()?;
+        Some(peer::ForwardedSession {
+            principal: self.principal.0,
+            binding: peer::Binding {
+                slot: binding.slot,
+                anchor: binding.anchor,
+                render_validity_ms: binding.render_validity_ms,
+                public_key: binding.public_key.to_vec(),
+            },
+            binding_proof: self.extensions.get(&EXTENSION_BINDING_PROOF)?.clone(),
+            delegation: self.extensions.get(&EXTENSION_DELEGATION).cloned(),
+            authority: authority.to_owned(),
+        })
     }
 
     /// The server that the client signed its `open` to, where the binding
