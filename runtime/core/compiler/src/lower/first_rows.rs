@@ -49,38 +49,59 @@ pub(super) fn collections(patterns: &Map<String, Pattern>) -> Map<String, Vec<sc
 }
 
 impl<'a> Lower<'a, '_> {
-    /// Says why the input `name` of `target` does not take the rows of the
-    /// stored list `source`. Returns `None` if both name one relation.
-    pub(super) fn separate_rows(&self, target: &str, name: &str, source: &str) -> Option<String> {
-        let relation = self.state[source].relation;
-        let stored = |row: &&schema::Row| self.lock.relations.active[&row.path] == relation.0;
-        let input = self.collections[target]
-            .iter()
-            .find(|row| row.input.as_deref() == Some(name))?;
-        if stored(&input) {
-            return None;
-        }
+    /// Says why the input `name` of `target`, which has the type `ty`, cannot
+    /// take the rows of the list `source`. Returns `None` if both name one
+    /// relation, and for an input that holds no list of rows.
+    pub(super) fn separate_rows(
+        &self,
+        target: &str,
+        name: &str,
+        ty: &Ty,
+        source: &str,
+    ) -> Option<String> {
+        let list = &self.state[source];
+        let stored = |row: &&schema::Row| self.lock.relations.active[&row.path] == list.relation.0;
         let interface = |row: &schema::Row| {
             let (file, symbol) = row.key.as_ref()?;
             match self.graph.sources[file.as_str()].decls.get(symbol)? {
-                AstKind::TSInterfaceDeclaration(i) => Some(i.id.name),
+                AstKind::TSInterfaceDeclaration(i) => Some((i.id.name, file.clone())),
                 _ => None,
             }
         };
-        let owner = self.collections.values().flatten().find(stored);
-        let reason = if input.collection.as_ref().is_some_and(|f| f.default) {
-            "it has a default".into()
-        } else {
-            match (interface(input), owner.and_then(interface)) {
-                (Some(own), Some(other)) => {
-                    format!("its rows are `{own}` and the rows of `{source}` are `{other}`")
-                }
-                _ => "the type of its rows is not an `interface`".into(),
+        let mut rows = self.collections[target].iter();
+        let reason = match rows.find(|row| row.input.as_deref() == Some(name)) {
+            Some(input) if stored(&input) => return None,
+            _ if list.field.is_some() => format!("`{source}` can be absent or `null`"),
+            // An input without a default has the row of the pattern that owns
+            // the list, with the owner's default.
+            Some(input)
+                if input.path == format!("{target}.{name}")
+                    && input.collection.as_ref().is_some_and(|f| f.default) =>
+            {
+                "it has a default".into()
             }
+            Some(input) => {
+                let owner = self.collections.values().flatten().find(stored);
+                match (interface(input), owner.and_then(interface)) {
+                    (Some((own, file)), Some((other, from))) => {
+                        let [own, other] = if own == other {
+                            [format!("`{own}` of {file}"), format!("`{other}` of {from}")]
+                        } else {
+                            [format!("`{own}`"), format!("`{other}`")]
+                        };
+                        format!("its rows are {own} and the rows of `{source}` are {other}")
+                    }
+                    _ => "the type of its rows is not an `interface`".into(),
+                }
+            }
+            None if matches!(ty, Ty::Optional(_) | Ty::Nullable(_)) => {
+                "it can be absent or `null`".into()
+            }
+            None => return None,
         };
         let pattern = target.rsplit('#').next().unwrap_or(target);
         Some(format!(
-            "the input `{name}` of `{pattern}` keeps rows of its own, because {reason}. To share the stored list `{source}`, declare both as lists of the same `interface`, and give the input no default"
+            "the input `{name}` of `{pattern}` cannot take the rows of `{source}`, because {reason}. To share the list, declare both as lists of the same `interface`, without `?` or `null`, and give the input no default"
         ))
     }
 
@@ -93,10 +114,11 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         target: &str,
         name: &str,
+        ty: &Ty,
         source: &str,
         span: Span,
     ) -> Result<Value> {
-        let problem = if let Some(problem) = self.separate_rows(target, name, source) {
+        let problem = if let Some(problem) = self.separate_rows(target, name, ty, source) {
             problem
         } else if let Some(value) = f.slots.get(source) {
             return Ok(value.clone());

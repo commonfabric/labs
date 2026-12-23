@@ -1403,7 +1403,8 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+                let span = p.value.span();
+                self.lent_collection(f, &app.target, &name, &field.ty, &source, span)?
             } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
                 value
             } else {

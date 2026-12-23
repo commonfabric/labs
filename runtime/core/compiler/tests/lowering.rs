@@ -13089,7 +13089,15 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             create("s.mine"),
             "PLAN-61",
-            "the input `reviews` of `Bakery` keeps rows of its own, because it has a default".into(),
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it has a default"
+                .into(),
+        ),
+        (
+            "Review[] | null",
+            create("s.mine"),
+            "PLAN-61",
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it can be absent or `null`"
+                .into(),
         ),
         (
             "Review[]",
@@ -13160,37 +13168,67 @@ import {{pattern, UI, type Default, type PatternState}} from '@commonfabric/patt
 interface Link {{ url: string }}
 interface Item {{ url: string }}
 type Alias = {{ url: string }};
-const List = pattern((s: PatternState<{{ links: {child} }}>) => ({{ [UI]: <p>{{s.links.length}}</p> }}));
-export const Page = pattern((s: PatternState<{{ saved: Default<{own}[], []> }}>) => ({{
-  [UI]: <div><List
-    links={{s.saved}}/></div>
+export const List = pattern((s: PatternState<{{ title: string; {child} }}>) => ({{ [UI]: <p>{{s.title}}</p> }}));
+export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
+  [UI]: <div>{{s.saved && <List title="Links"
+    links={{s.saved}}/>}}</div>
 }}));
 "#
         ))
     };
-    accepted(&page("Link[]", "Link"));
-    let types = "the type of its rows is not an `interface`";
-    for (child, own, reason) in [
-        ("{ url: string }[]", "{ url: string }", types),
-        ("Alias[]", "Alias", types),
-        (
-            "Item[]",
-            "Link",
-            "its rows are `Item` and the rows of `saved` are `Link`",
-        ),
-        ("Default<Link[], []>", "Link", "it has a default"),
-    ] {
-        let diagnostic = refused(&page(child, own), "PLAN-61");
+    let assert_refused = |page: &CompileRequest, reason: &str, line: usize| {
+        let diagnostic = refused(page, "PLAN-61");
         let message = format!(
-            "the input `links` of `List` keeps rows of its own, because {reason}. To share the stored list `saved`, declare both as lists of the same `interface`"
+            "the input `links` of `List` cannot take the rows of `saved`, because {reason}. To share the list, declare both as lists of the same `interface`"
         );
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
-        assert_eq!(
-            (diagnostic.line, diagnostic.column),
-            (9, 12),
-            "{diagnostic:?}"
-        );
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+    };
+    let links = "saved: Default<Link[], []>";
+    accepted(&page("links: Link[]", links));
+    accepted(&page("links?: Link[]", "saved?: Link[]"));
+    let types = "the type of its rows is not an `interface`";
+    let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
+    for (child, own, reason) in [
+        (
+            "links: { url: string }[]",
+            "saved: Default<{ url: string }[], []>",
+            types,
+        ),
+        ("links: Alias[]", "saved: Default<Alias[], []>", types),
+        ("links: Link[]", "saved: Default<Item[], []>", interfaces),
+        // The child takes the rows of `other`, which has a default.
+        (
+            "links: Link[]",
+            "other: Default<Link[], []>; saved: Default<Item[], []>",
+            interfaces,
+        ),
+        ("links: Default<Link[], []>", links, "it has a default"),
+        ("links?: Link[]", links, "it can be absent or `null`"),
+        ("links: Link[] | null", links, "it can be absent or `null`"),
+        (
+            "links: Link[]",
+            "saved?: Link[]",
+            "`saved` can be absent or `null`",
+        ),
+    ] {
+        assert_refused(&page(child, own), reason, 9);
     }
+
+    let list = r#"import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+interface Link { url: string }
+export default pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));"#;
+    let main = r#"import {pattern, UI, type Default, type PatternState} from '@commonfabric/pattern-language';
+import List from './list.tsx';
+interface Link { url: string }
+export default pattern((s: PatternState<{ saved: Default<Link[], []> }>) => ({ [UI]: <div><List links={s.saved}/></div> }));"#;
+    let mut files = request(main);
+    files.modules.insert("list.tsx".into(), list.into());
+    assert_refused(
+        &files,
+        "its rows are `Link` of list.tsx and the rows of `saved` are `Link` of main.tsx",
+        4,
+    );
 }
 
 #[test]

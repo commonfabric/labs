@@ -167,6 +167,11 @@ with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
+A view can also pass a collection to a child, as in
+`<Reviews reviews={s.reviews} />`. Both then declare a list of the same
+`interface`, and the child gives it no default. If the patterns are in two
+files, export the `interface` from one and import it in the other.
+
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value
