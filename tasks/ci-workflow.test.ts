@@ -850,24 +850,31 @@ test("the lanes run as many lanes, and with the arguments, the plan says", async
 });
 
 test("every job restoring the runtime's Rust builds keys the cache alike", async () => {
-  // The Rust cache action keys on some of its inputs, and on every variable
-  // the job holds under these prefixes, after setting `CARGO_INCREMENTAL` to 0
-  // itself. The lanes find what the `rust-cache` job saved only where those
-  // agree, so this holds every input but `save-if` to agreeing.
+  // The Rust cache action keys on some of its inputs, on the toolchains
+  // installed when it runs, and on every variable the job holds under these
+  // prefixes, after setting `CARGO_INCREMENTAL` to 0 itself. The lanes find
+  // what the `rust-cache` job saved only where those agree, so this holds
+  // every input but `save-if` to agreeing, and the steps before the restore to
+  // agreeing on whether they run Rust's tools.
   const ci = await parsedWorkflow("deno.yml");
   const restores = Object.entries(ci.jobs).flatMap(([id, job]) =>
-    (job.steps ?? [])
-      .filter((step) => step.uses?.startsWith("Swatinem/rust-cache@"))
-      .map((step) => {
-        const { "save-if": _saves, ...inputs } = step.with ?? {};
-        const env = Object.entries({
-          ...ci.env,
-          ...job.env,
-          ...step.env,
-          CARGO_INCREMENTAL: "0",
-        }).filter(([name]) => /^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)/.test(name));
-        return [id, { inputs, env: Object.fromEntries(env) }] as const;
-      })
+    (job.steps ?? []).flatMap((step, index, steps) => {
+      if (!step.uses?.startsWith("Swatinem/rust-cache@")) return [];
+      const { "save-if": _saves, ...inputs } = step.with ?? {};
+      const env = Object.entries({
+        ...ci.env,
+        ...job.env,
+        ...step.env,
+        CARGO_INCREMENTAL: "0",
+      }).filter(([name]) => /^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)/.test(name));
+      const toolsBefore = steps.slice(0, index)
+        .some((earlier) => /\b(rustup|cargo)\b/.test(earlier.run ?? ""));
+      return [[id, {
+        inputs,
+        env: Object.fromEntries(env),
+        toolsBefore,
+      }]] as const;
+    })
   );
   expect(restores.map(([id]) => id).sort()).toEqual(
     [...LANE_JOBS, "rust-cache"].sort(),

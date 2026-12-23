@@ -587,16 +587,18 @@ jobs:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🔧 Install the workspace toolchain
-        working-directory: runtime/core
-        run: rustup show
-
+      # The cache's key names the toolchains installed when it is restored,
+      # and a lane restores it before installing the workspace's.
       - name: ♻️ Restore the runtime's Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
           shared-key: lanes
           cache-bin: "false"
+
+      - name: 🔧 Install the workspace toolchain
+        working-directory: runtime/core
+        run: rustup show
 
       - name: 🏗️ Build every package's tests as the lanes do
         timeout-minutes: *work-timeout
