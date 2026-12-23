@@ -707,25 +707,29 @@ impl Frame {
                 commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
             && let Some((row, field)) = self.world.inputs.get(&input)
         {
-            let source = self
-                .world
-                .rows
-                .get(row)
-                .and_then(|r| r.fields.get(field))
-                .ok_or("Missing direct export")?;
-            if source.value != datum.value {
-                return Err("Changed direct export".into());
+            let row = self.world.rows.get(row).ok_or("Missing direct export")?;
+            // The evaluator wraps the value of an optional input, and gives
+            // `undefined` for one that its row does not hold.
+            let copy = match &*datum.value {
+                Value::Some(inner) => &inner.value,
+                _ => &datum.value,
+            };
+            match row.fields.get(field) {
+                Some(source) if source.value == datum.value || source.value == *copy => {
+                    let observed = labels.join_ids(&datum.label, &source.label)?;
+                    let shape = labels.resolve(&observed)?;
+                    let certified = commonfabric_core_kernel::FactoredLabel::new(
+                        Label {
+                            confidentiality: shape.confidentiality().to_vec(),
+                            integrity: labels.resolve(&source.label)?.integrity().to_vec(),
+                        },
+                        shape.exchange_units().to_vec(),
+                    )?;
+                    datum.label = labels.intern(certified)?;
+                }
+                None if *datum.value == Value::Undefined => {}
+                _ => return Err("Changed direct export".into()),
             }
-            let observed = labels.join_ids(&datum.label, &source.label)?;
-            let shape = labels.resolve(&observed)?;
-            let certified = commonfabric_core_kernel::FactoredLabel::new(
-                Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: labels.resolve(&source.label)?.integrity().to_vec(),
-                },
-                shape.exchange_units().to_vec(),
-            )?;
-            datum.label = labels.intern(certified)?;
         }
         self.projection(view, datum, labels)
     }

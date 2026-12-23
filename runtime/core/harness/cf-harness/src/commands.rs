@@ -458,11 +458,12 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             crate::worker::serve(&service, &configuration)?;
         }
         // The runs of the last process are resumed while connections are
-        // served. A request that names one of their sessions waits for it.
+        // served. A request that acts on one of their sessions waits for that
+        // attempt, and is refused where the session cannot be restored.
         service.spawn({
             let service = service.clone();
             async move {
-                if let Err(problem) = service.resume(None).await {
+                if let Err(problem) = service.resume().await {
                     eprintln!("cf-harness: {problem}");
                 }
             }
