@@ -382,6 +382,44 @@ export const items = test("items", t => {
 }
 
 #[test]
+fn hidden_text_is_shown_but_names_no_control_and_a_drawing_gives_its_name() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { shut: Default<boolean, false>; chosen: Default<string, ""> };
+const choose = handler<{ name: string }, State>((e, s) => {
+  s.chosen = e.name;
+  s.shut = true;
+});
+export default pattern((s: PatternState<State>) => {
+  const pick = choose(s);
+  return { chosen: s.chosen, [UI]: <main>
+    <p role="note"><span aria-hidden="true">*</span>3 loads</p>
+    <button onClick={() => pick({ name: "add" })}><b aria-hidden>+</b>Add</button>
+    <button onClick={() => pick({ name: "delete" })}>
+      <svg role="img" aria-label="Delete"><circle r="4"/></svg>
+    </button>
+    <div aria-hidden={s.shut}><button onClick={() => pick({ name: "in" })}>Inside</button></div>
+  </main> };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const names = test("names", t => {
+  const ada = t.owner("Ada");
+  const list = List({});
+  return [
+    ada.sees(control("note", "3 loads").textContent, "*3 loads"),
+    ada.sees(button("Inside").count, 1),
+    ada.presses(button("Add")),
+    ada.sees(list.chosen, "add"),
+    ada.presses(button("Delete")),
+    ada.sees(list.chosen, "delete"),
+    ada.sees(button("Inside").count, 0),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn arrays_keep_their_membership_label_on_the_selected_branch_even_when_empty() {
     let main = r#"import {type Confidential, type Default, myRole, pattern, type PatternState,
   type Principal, type UserRole, UI} from "@commonfabric/pattern-language";

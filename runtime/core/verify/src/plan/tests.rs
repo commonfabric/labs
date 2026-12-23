@@ -6051,6 +6051,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("a", "href", "https://example.org", false),
         ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
+        ("p", "aria-describedby", "hint", true),
+        ("p", "aria-owns", "x", false),
+        ("p", "ARIA-FlowTo", "x", false),
+        ("p", "aria-activedescendant", "x", false),
+        ("div", "aria-modal", "true", false),
     ] {
         let mut plan = query_fixture();
         let id = ConstantId(plan.constants.len() as u32);

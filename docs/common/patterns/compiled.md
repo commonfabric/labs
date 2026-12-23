@@ -428,10 +428,9 @@ uses `board-card` for both `type` and `accept`.
 
 ## Describe a view to a screen reader
 
-A native element takes `lang`, `dir` and the ARIA attributes that the JSX types
-declare, with a literal or a computed value. State the language of text that is
-not in the language of the page around it, so that a screen reader pronounces it
-correctly:
+A native element takes `lang`, `dir` and the ARIA attributes, with a literal or
+a computed value. State the language of text that is not in the language of the
+page around it, so that a screen reader pronounces it correctly:
 
 ```tsx
 <section lang="pl" aria-label="Pralnia">
@@ -440,15 +439,24 @@ correctly:
 </section>;
 ```
 
-A component such as `cf-text` takes only `role`, `aria-label` and `aria-pressed`.
-Put `lang` on a native element around it.
+Of these, a component such as `cf-text` takes only `role`, `aria-label` and
+`aria-pressed`. Put `lang` on a native element around it.
 
 The compiler refuses `aria-hidden` on an element that can take focus, such as a
 button. Do not put such an element inside a hidden one either: a person could
 reach it with the keyboard and hear nothing. `cf test` finds no control there.
-`aria-owns`, `aria-flowto` and `aria-activedescendant` are not accepted. In
-`cf test`, a control's name comes from `aria-label` or its text and not from
-`aria-labelledby`.
+
+An attribute that refers to another element, such as `aria-describedby`, takes
+the `id` of that element. An `id` is shared by the whole page, so two instances
+of a pattern that write the same `id` refer to the first one. Prefer
+`aria-label` in a pattern that is shown more than once.
+
+`aria-activedescendant`, `aria-flowto`, `aria-modal` and `aria-owns` are refused,
+because they change how a screen reader presents elements outside the view.
+`aria-dropeffect` and `aria-grabbed` are deprecated and refused too.
+
+In `cf test`, a control's name comes from its `aria-label`, or else from the
+text and the `aria-label` attributes inside it. `aria-labelledby` is not read.
 
 ## Static vector graphics
 

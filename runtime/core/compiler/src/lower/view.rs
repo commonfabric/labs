@@ -1462,7 +1462,7 @@ impl<'a> Lower<'a, '_> {
         let mut principal = None;
         let component = tag.starts_with("cf-");
         // The verifier accepts only constants in static vector graphics.
-        let vector = matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g");
+        let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1540,7 +1540,16 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
-                    } else if (component || vector && key == "aria-hidden")
+                    } else if vector
+                        && matches!(key, "aria-label" | "aria-hidden" | "role")
+                        && let Expression::StringLiteral(s) = e.get_inner_expression()
+                    {
+                        let ty = self.ty(TypeDef::String);
+                        let value = crate::frontend::literal(s);
+                        Attribute::Constant {
+                            value: self.constant(ty, Literal::String { value }),
+                        }
+                    } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
                     {
                         // A literal is part of the template, so the conditions

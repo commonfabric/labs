@@ -1277,7 +1277,8 @@ impl Schema<'_> {
         Ok(())
     }
 
-    /// Accepts static geometry only. No other template node inherits this namespace.
+    /// Accepts static geometry and paint, with a fixed name for assistive
+    /// technology. No other template node inherits this namespace.
     fn static_svg(&self, node: &TemplateNode) -> Check {
         let children = match node {
             TemplateNode::Text { value }
@@ -2852,9 +2853,16 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {
+    // These ARIA attributes change how a screen reader presents elements
+    // outside the one that carries them, which can belong to the shell or to
+    // another view on the page.
     const BLOCKED: &[&[u8]] = &[
         b"__proto__",
         b"archive",
+        b"aria-activedescendant",
+        b"aria-flowto",
+        b"aria-modal",
+        b"aria-owns",
         b"attributionsrc",
         b"codebase",
         b"constructor",

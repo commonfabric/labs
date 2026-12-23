@@ -97,8 +97,14 @@ const URL_ATTRIBUTES = new Set([
   "usemap",
   "xlink:href",
 ]);
+// The ARIA attributes here change how a screen reader presents elements
+// outside the one that carries them.
 const BLOCKED_ATTRIBUTES = new Set([
   "archive",
+  "aria-activedescendant",
+  "aria-flowto",
+  "aria-modal",
+  "aria-owns",
   "attributionsrc",
   "codebase",
   "http-equiv",

@@ -1985,6 +1985,12 @@ fn native_elements_take_language_and_accessibility_attributes() {
         r#"<svg aria-hidden/>"#,
         r#"<svg aria-hidden={true}><path aria-hidden={false} d="M0 0"/></svg>"#,
         r#"<svg role="img" aria-label="Full moon"><circle r="4"/></svg>"#,
+        r#"<svg role={"img"} aria-label={"Full moon"}/>"#,
+        r#"<svg aria-hidden={"true"}/>"#,
+        r#"<button aria-hidden={false}>Add</button>"#,
+        r#"<cf-cfc-render-boundary maxConfidentiality={[]}>
+            <div role="heading" aria-level={2}>Part</div>
+        </cf-cfc-render-boundary>"#,
     ] {
         accepted(&view(content));
     }
@@ -1995,6 +2001,10 @@ fn native_elements_take_language_and_accessibility_attributes() {
         (r#"<p aria-live="loud"/>"#, "is not assignable"),
         (r#"<p aria-level="two"/>"#, "is not assignable"),
         (r#"<p aria-owns="other"/>"#, "invalid attribute aria-owns"),
+        (
+            r#"<div role="dialog" aria-modal="true"/>"#,
+            "invalid attribute aria-modal",
+        ),
         (r#"<p aria-lable="Name"/>"#, "invalid attribute aria-lable"),
         (r#"<cf-text lang="pl"/>"#, "invalid attribute lang"),
         (r#"<svg lang="pl"/>"#, "invalid attribute lang"),
@@ -2003,8 +2013,24 @@ fn native_elements_take_language_and_accessibility_attributes() {
             "`aria-hidden` cannot hide `button`, which can take focus",
         ),
         (
+            r#"<button aria-hidden={s.open}>Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
             r#"<svg aria-expanded="true"/>"#,
             "invalid attribute aria-expanded",
+        ),
+        (
+            "<svg aria-hidden={s.open}/>",
+            "write `aria-hidden` on `svg` as a literal",
+        ),
+        (
+            "<svg><path aria-label={s.tongue}/></svg>",
+            "write `aria-label` on `path` as a literal",
+        ),
+        (
+            r#"<svg role="button"/>"#,
+            "`svg` takes the role `img`, `none` or `presentation`",
         ),
     ] {
         let diagnostic = refused(&view(content), "Type error");
@@ -2012,13 +2038,6 @@ fn native_elements_take_language_and_accessibility_attributes() {
             diagnostic.message.contains(message),
             "{content}: {diagnostic:?}"
         );
-    }
-    for content in [
-        "<svg aria-hidden={s.open}/>",
-        r#"<svg role="button"/>"#,
-        "<svg aria-label={s.tongue}/>",
-    ] {
-        refused(&view(content), "PLAN-7");
     }
 }
 
