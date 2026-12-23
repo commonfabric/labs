@@ -115,16 +115,22 @@ export default pattern((state: PatternState<State>) => ({
 ```
 
 A loop that does not end uses up the budget of its event. The event is refused
-and changes nothing.
+and changes nothing. In a function that a view calls, such a loop refuses the
+query of that view with `Limit`.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. Declare variables with `const` or
 `let`, not `var`.
 
+End a function that returns a value with `return`, also after a loop that only
+`return` leaves. Inside a `switch`, set a variable and return it afterwards.
+
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
-that value too. A write there to a field with more readers is refused.
+that value too. A write there to a field with more readers is refused. A write
+before the jump is refused as well, because all writes of an event are checked
+together after its last statement.
 
 ## Read another instance's query
 

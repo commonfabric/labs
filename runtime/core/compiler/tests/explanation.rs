@@ -586,8 +586,95 @@ fn bounded_loops_route_continue_and_break_and_discard_incomplete_paths() {
     let r =
         report("for(const n of [1,2]){if(s.gate){break;}const x=s.secret;continue;} s.visible=1;");
     assert_eq!(r.writes[0].outcome, Outcome::Mixed);
-    let r = explain_flows(&request("while(s.gate){s.visible=1;}")).unwrap();
-    assert_eq!(r[0].body.as_ref().unwrap_err().reason, "iteration limit");
+}
+
+#[test]
+fn a_loop_of_unknown_length_may_run_no_pass() {
+    for (body, outcome) in [
+        ("while(s.gate){if(s.secret>0){break;}}", Outcome::Mixed),
+        ("while(s.gate){if(s.secret>0){continue;}}", Outcome::Mixed),
+        (
+            "for(let i=0;i<s.variable;i++){const x=s.secret;}",
+            Outcome::Runtime,
+        ),
+        (
+            "for(const n of s.items){if(s.secret>n){break;}}",
+            Outcome::Runtime,
+        ),
+        // The first pass or the first test always runs.
+        ("do{if(s.secret>0){break;}}while(s.gate);", Outcome::Refused),
+        ("do{}while(s.secret>0);", Outcome::Refused),
+        ("while(s.secret>0){}", Outcome::Refused),
+        ("for(;;){if(s.secret>0){break;}}", Outcome::Refused),
+        ("while(true){if(s.secret>0){break;}}", Outcome::Refused),
+        (
+            "for(const n of [1,2]){if(s.secret>n){break;}}",
+            Outcome::Refused,
+        ),
+        // The number of passes is known, but too large to follow each one.
+        (
+            "for(let i=0;i<99;i++){if(s.secret>i){break;}}",
+            Outcome::Refused,
+        ),
+        (
+            "for(const n of [1,2,3,4,5,6,7,8,9,10]){if(s.secret>n){break;}}",
+            Outcome::Refused,
+        ),
+    ] {
+        let mut req = request(&format!("{body} s.visible=1;"));
+        let source = req.modules.get_mut("main.tsx").unwrap();
+        *source = source.replace("type State={", "type State={items:number[];");
+        let r = explain_flows(&req).unwrap().remove(0).body.unwrap();
+        assert_eq!(r.writes[0].outcome, outcome, "{body}");
+        // A site is an error only if every path to it is refused.
+        let refused = matches!(compile_in_process(&req), CompileResponse::Rejected(_));
+        assert_eq!(refused, outcome == Outcome::Refused, "{body}");
+    }
+}
+
+/// One pass stands for all the later ones, so it can prove a refusal but not
+/// that a write is allowed.
+#[test]
+fn a_later_pass_can_have_the_reads_of_every_pass_before_it() {
+    for body in [
+        "let n=0; while(s.gate){s.visible=n; n=s.secret;}",
+        "let n=0; let i=0; while(s.gate){i++; if(i===12){n=s.secret;} s.visible=n;}",
+        "let n=0; for(let i=0;i<99;i++){if(i===50){n=s.secret;} s.visible=n;}",
+        "let first=true; while(s.gate){if(first){first=false;}else{s.visible=1;} const x=s.secret;}",
+    ] {
+        let r = report(body);
+        let writes = &r.writes;
+        assert!(
+            writes
+                .iter()
+                .flat_map(|w| &w.paths)
+                .any(|path| path.decision != Decision::Allowed),
+            "{body} {writes:?}"
+        );
+        if let CompileResponse::Analyzed { executable, .. } = compile_in_process(&request(body)) {
+            let flows = executable.unwrap().flows;
+            let write = flows.iter().find(|f| f.sink == "write to visible");
+            assert_eq!(
+                write.unwrap().decision,
+                Decision::DecidedAtRunTime,
+                "{body}"
+            );
+        }
+    }
+}
+
+/// The diagnostic names a read once, whatever the number of its passes.
+#[test]
+fn a_read_in_a_loop_appears_once_in_a_diagnostic() {
+    let req = request("for(const n of [1,2,3]){const x=s.secret;} s.visible=1;");
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("expected a refusal")
+    };
+    assert_eq!(
+        errors[0].message.matches("secret at").count(),
+        1,
+        "{errors:?}"
+    );
 }
 
 #[test]

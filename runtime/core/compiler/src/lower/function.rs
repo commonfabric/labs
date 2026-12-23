@@ -119,6 +119,9 @@ pub(super) struct Frame {
     pub ready: Set<InputId>,
 }
 
+pub(super) const UNREACHABLE: &str =
+    "unreachable statement after `return`, `throw`, `break` or `continue`";
+
 /// The blocks that `break` and `continue` leave, each named by the length of
 /// its path. A block without the target refuses the statement.
 #[derive(Clone, Copy, Default)]
@@ -2800,7 +2803,7 @@ impl<'a> Lower<'a, '_> {
         for (index, st) in body.body.statements.iter().enumerate() {
             if let Statement::ReturnStatement(r) = st {
                 if index + 1 != body.body.statements.len() {
-                    return Err(f.fail("unreachable statement"));
+                    return Err(f.fail(UNREACHABLE));
                 }
                 if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
@@ -2906,11 +2909,7 @@ impl<'a> Lower<'a, '_> {
             Statement::BlockStatement(b) => {
                 for st in &b.body {
                     if f.ended() {
-                        return Err(self.plan_error(
-                            &f.file,
-                            st.span(),
-                            "unreachable statement after `return`, `throw`, `break` or `continue`",
-                        ));
+                        return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
                     }
                     self.statement(f, st)?
                 }

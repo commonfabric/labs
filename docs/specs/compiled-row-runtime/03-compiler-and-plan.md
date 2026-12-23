@@ -659,7 +659,11 @@ error: this write to a field anyone in the space may read reveals whether
   branch label at the site (LABEL-29, LABEL-30): the join over every
   condition, lookup, loop bound, `break`, `continue`, early return, and
   `throw` on a path to it. A path to a site in a loop can go through earlier
-  passes of the loop, so the label includes what those passes read.
+  passes of the loop, so the label includes what those passes read. Those
+  reads are in the record of the site, but they do not refuse a write when it
+  is compiled, because the first pass reaches the site without them. This is
+  sound because admission checks every write of an event against the branch
+  label at its end, which includes the reads of all passes.
 - **PLAN-77.** Each term of a derivation keeps its _influences_: the source
   location of the read that contributed the term, which of the three
   derivations it entered, and the chain of calls between the read and the
@@ -704,7 +708,11 @@ error: this write to a field anyone in the space may read reveals whether
   on others gets a notice naming a refused path. The analysis cannot tell
   whether that path can run. When a later observation makes the kernel
   refuse an earlier staged write at completion, a notice at that write
-  identifies the observation.
+  identifies the observation. A loop has a path without a pass, unless its
+  first pass always runs or its test is known. Where the number of passes is
+  not known, one path stands for each number of further passes. The kernel
+  can refuse a site on that path, but the path never shows that a site is
+  allowed.
 - **PLAN-81.** No annotation in source turns a flow diagnostic off. A flow
   is permitted only by a policy declaration to which the CFC specification
   gives that meaning, and such a declaration reaches the kernel like any

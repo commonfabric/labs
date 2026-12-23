@@ -37,6 +37,35 @@ fn code_that_a_jump_skips_is_refused() {
 }
 
 #[test]
+fn a_case_of_a_switch_ends_with_a_jump() {
+    let switch = |case: &str| {
+        let types = "type Step = { kind: 'a'; by: number } | { kind: 'b' };";
+        let body = format!(
+            "const steps: Step[] = [{{ kind: 'b' }}]; for (const step of steps) {{ switch (step.kind) {{\n{case}\ncase 'b': break; }} }}"
+        );
+        handler_with(types, &body)
+    };
+    for jump in ["break;", "continue;", "return;", "throw new Error('no');"] {
+        accepted(&switch(&format!("case 'a': s.visible = step.by; {jump}")));
+        let d = refused(
+            &switch(&format!("case 'a': {jump}\ns.visible = 1;")),
+            "PLAN-61",
+        );
+        assert_eq!(d.line, 7, "{jump} {d:?}");
+        assert_eq!(
+            d.message,
+            "unreachable statement after `return`, `throw`, `break` or `continue`"
+        );
+    }
+    let d = refused(&switch("case 'a': s.visible = step.by;"), "PLAN-61");
+    assert_eq!(d.line, 6, "{d:?}");
+    assert_eq!(
+        d.message,
+        "end each case with `break`, `continue`, `return` or `throw`"
+    );
+}
+
+#[test]
 fn an_unsupported_loop_form_names_its_line_and_a_replacement() {
     for (body, message) in [
         (

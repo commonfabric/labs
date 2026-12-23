@@ -1460,7 +1460,7 @@ impl<'a> Lower<'a, '_> {
                 return Err(self.plan_error(
                     &f.file,
                     case.span,
-                    "end each case with break, return or throw",
+                    "end each case with `break`, `continue`, `return` or `throw`",
                 ));
             }
             if let Some(ty) = result {
@@ -1499,11 +1499,7 @@ impl<'a> Lower<'a, '_> {
         let mut terminated = false;
         for st in statements {
             if terminated {
-                return Err(self.plan_error(
-                    &f.file,
-                    st.span(),
-                    "unreachable statement after case exit",
-                ));
+                return Err(self.plan_error(&f.file, st.span(), function::UNREACHABLE));
             }
             terminated = match st {
                 Statement::BlockStatement(b) => self.case_body(f, &b.body)?,

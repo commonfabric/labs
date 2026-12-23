@@ -132,6 +132,8 @@ impl Walk<'_> {
                 " Destination readers are {}.",
                 flow::readers(ceiling.fixed.iter())
             ));
+            // The passes of a loop visit one read several times.
+            let mut sources: Vec<(String, String, [bool; 4])> = vec![];
             for (i, roles) in reads {
                 let read = &self.report.reads[i];
                 let Input::State(name) = &read.input else {
@@ -143,34 +145,49 @@ impl Walk<'_> {
                 };
                 self.budget
                     .charge(self.entry, 128 + name.len() + 8 * label.work)?;
-                let mut kinds = vec![];
-                for (kind, contributes) in ["value", "destination", "branch"].into_iter().zip(roles)
-                {
-                    if contributes {
-                        kinds.push(kind);
-                    }
-                }
-                if late.is_some() && path.observed.binary_search(&i).is_err() {
-                    kinds.push("later branch observation");
-                } else if kinds.is_empty() {
-                    kinds.push("prior branch observation");
-                }
                 let loc = location(request, &read.origin.at, self.budget)?;
-                message.push_str(&format!(
-                    " The {} {} {name} at {}",
-                    kinds.join(" and "),
-                    if kinds.len() == 1 { "reads" } else { "read" },
-                    flow::location(&loc)
-                ));
+                let mut place = format!("{name} at {}", flow::location(&loc));
                 for (j, &call) in read.origin.calls.iter().enumerate() {
                     let at = &self.report.calls[call].at;
                     let loc = location(request, at, self.budget)?;
-                    message.push_str(if j == 0 { " via " } else { " → " });
-                    message.push_str(&flow::location(&loc));
+                    place.push_str(if j == 0 { " via " } else { " → " });
+                    place.push_str(&flow::location(&loc));
+                }
+                let later = late.is_some() && path.observed.binary_search(&i).is_err();
+                self.budget
+                    .charge(self.entry, place.len() * sources.len())?;
+                let known = match sources.iter().position(|(known, ..)| *known == place) {
+                    Some(index) => index,
+                    None => {
+                        let readers = flow::readers(std::iter::once(fixed));
+                        sources.push((place, readers, [false; 4]));
+                        sources.len() - 1
+                    }
+                };
+                let [value, destination, branch] = roles;
+                for (known, role) in
+                    sources[known]
+                        .2
+                        .iter_mut()
+                        .zip([value, destination, branch, later])
+                {
+                    *known |= role;
+                }
+            }
+            for (place, readers, roles) in sources {
+                let names = ["value", "destination", "branch", "later branch observation"];
+                let mut kinds: Vec<_> = names
+                    .into_iter()
+                    .zip(roles)
+                    .filter_map(|(name, role)| role.then_some(name))
+                    .collect();
+                if kinds.is_empty() {
+                    kinds.push("prior branch observation");
                 }
                 message.push_str(&format!(
-                    " (readers {}).",
-                    flow::readers(std::iter::once(fixed))
+                    " The {} {} {place} (readers {readers}).",
+                    kinds.join(" and "),
+                    if kinds.len() == 1 { "reads" } else { "read" },
                 ));
             }
             message.push_str(" Write to a destination with the same readers as the source.");
@@ -195,7 +212,8 @@ pub(crate) struct CheckedWrite<'a> {
 
 impl Report {
     /// Each helper invocation has its own lowered body. Repeated visits
-    /// with the same source coordinates cannot identify a unique witness.
+    /// with the same source coordinates cannot identify a unique witness,
+    /// nor can a visit that stands for several passes of a loop.
     pub(crate) fn assignment(
         &self,
         file: &str,
@@ -213,13 +231,11 @@ impl Report {
                     .map(|&i| &self.calls[i].at)
                     .eq(site.calls.iter().map(Rc::as_ref))
         });
-        let Some((id, _)) = sites.next() else {
+        let Some((id, write)) = sites.next() else {
             return Ok(None);
         };
-        Ok(sites
-            .next()
-            .is_none()
-            .then_some(CheckedWrite { report: self, id }))
+        let unique = sites.next().is_none() && !write.repeated;
+        Ok(unique.then_some(CheckedWrite { report: self, id }))
     }
 }
 
