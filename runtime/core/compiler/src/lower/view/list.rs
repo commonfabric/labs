@@ -2555,6 +2555,7 @@ impl<'a> Lower<'a, '_> {
             name: format!("list {}", view.0),
             value: pipe.trace,
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling: vec![],
             dynamic: true,
         });

@@ -2532,6 +2532,7 @@ impl<'a> Lower<'a, '_> {
                 name: format!("output {name}"),
                 value,
                 branch: f.branch.clone(),
+                earlier: f.earlier.clone(),
                 ceiling,
                 dynamic,
             });

@@ -40,24 +40,16 @@ pub(crate) const TRACE_ENTRY_WORK: usize = crate::places::ENTRY_WORK;
 
 pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
-/// Drops a read made on some paths from a trace that also holds the same read
-/// made on every path.
-pub(crate) fn drop_covered(mut trace: Trace) -> Trace {
-    let certain = |read: &Influence| {
-        read.dynamic.then(|| Influence {
-            dynamic: false,
-            ..read.clone()
-        })
+/// Joins the branch at a site with that of the earlier passes of its loops. A
+/// read made on every path covers the same read made on some of them.
+pub(crate) fn control(branch: &Trace, earlier: &Trace) -> Trace {
+    let certain = |read: &Influence| Influence {
+        dynamic: false,
+        ..read.clone()
     };
-    let covered = trace
-        .iter()
-        .filter(|read| certain(read).is_some_and(|read| trace.contains(&read)))
-        .cloned()
-        .collect::<Vec<_>>();
-    for read in &covered {
-        trace.remove(read);
-    }
-    trace
+    let covered = |read: &&Rc<Influence>| read.dynamic && branch.contains(&certain(read));
+    let earlier = earlier.iter().filter(|read| !covered(read));
+    branch.iter().chain(earlier).cloned().collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,6 +87,11 @@ pub(crate) struct Sink {
     pub value: Trace,
     pub destination: Trace,
     pub branch: Trace,
+    /// The branch at the end of the earlier passes of the loops around a write.
+    /// The first pass writes without these reads, so they cannot refuse the
+    /// write here. The final branch of the handler has them, and admission
+    /// checks each write against that one.
+    pub earlier: Trace,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
 }
@@ -125,7 +122,7 @@ impl<'a> Batch<'a> {
         let mut live_admission = writes
             .next()
             .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
-        for read in drop_covered(branch.clone()).iter().chain(
+        for read in branch.iter().chain(
             sinks
                 .iter()
                 .flat_map(|s| s.value.iter().chain(&s.destination).chain(&s.branch)),
@@ -306,7 +303,12 @@ pub(crate) fn check(
         let local = if linked {
             // A dynamic argument must never mask a forbidden local flow.
             let local = verdict(definitions, sink.clone(), guest, source, None, budget)?;
-            for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
+            for trace in [
+                &mut sink.value,
+                &mut sink.branch,
+                &mut sink.earlier,
+                &mut sink.destination,
+            ] {
                 expand(trace, bindings, budget)?;
             }
             source.map(|_| local)
@@ -529,7 +531,10 @@ fn verdict(
             .into_iter()
             .map(Rc::unwrap_or_clone)
             .collect(),
-        branch: sink.branch.into_iter().map(Rc::unwrap_or_clone).collect(),
+        branch: control(&sink.branch, &sink.earlier)
+            .into_iter()
+            .map(Rc::unwrap_or_clone)
+            .collect(),
         decision,
     })
 }

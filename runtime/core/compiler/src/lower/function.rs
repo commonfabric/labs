@@ -91,6 +91,8 @@ pub(super) struct Frame {
     pub path: Vec<u32>,
     pub calls: Vec<(String, Rc<crate::explanation::SourceRange>)>,
     pub branch: Trace,
+    /// What the earlier passes of the loops around this block added to `branch`.
+    pub(super) earlier: Trace,
     pub pure: bool,
     pub returns: Option<TypeId>,
     pub(super) return_trace: Trace,
@@ -172,6 +174,7 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
+            earlier: Trace::new(),
         }
     }
 
@@ -1188,8 +1191,9 @@ impl<'a> Lower<'a, '_> {
             site,
             at: self.graph.error(&f.file, span, "D18", "unknown policy"),
             name: format!("write to {name}"),
-            value: flow::drop_covered(value),
-            branch: flow::drop_covered(f.branch.clone()),
+            value,
+            branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling,
             dynamic: policies.authorized_writers.is_some(),
         }
@@ -1213,7 +1217,7 @@ impl<'a> Lower<'a, '_> {
             ),
             (
                 LabelTarget::SinkBranch { site: site.clone() },
-                self.read_label(&sink.branch),
+                self.read_label(&flow::control(&sink.branch, &sink.earlier)),
             ),
             (
                 LabelTarget::SinkDestination { site: site.clone() },
@@ -1973,7 +1977,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * (f.branch.len() + f.earlier.len())
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
@@ -1997,6 +2001,7 @@ impl<'a> Lower<'a, '_> {
             path: f.path.clone(),
             calls: f.calls.clone(),
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             pure: f.pure,
             returns: f.returns,
             return_trace: Trace::new(),
@@ -2593,6 +2598,7 @@ impl<'a> Lower<'a, '_> {
         let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
         let mut inner = self.frame(&key.0, f.pure);
         inner.branch = f.branch.clone();
+        inner.earlier = f.earlier.clone();
         inner.calls = f.calls.clone();
         self.graph
             .budget
@@ -2716,7 +2722,7 @@ impl<'a> Lower<'a, '_> {
             &f.file,
             64 * (arguments.len() + inner.env.len() + 1)
                 + inner.binding_work()
-                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
+                + flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.earlier.len()),
         )?;
         if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
@@ -2873,7 +2879,7 @@ impl<'a> Lower<'a, '_> {
                 f.return_allocations.merge(&v.allocations);
                 if f.pure {
                     f.return_trace
-                        .extend(f.branch.iter().chain(&v.trace).cloned());
+                        .extend(f.branch.iter().chain(&f.earlier).chain(&v.trace).cloned());
                 }
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };

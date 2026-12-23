@@ -296,8 +296,7 @@ impl<'a> Lower<'a, '_> {
     /// facts it started with. A later pass can read a different receiver,
     /// scalar or nested value before the next assignment. `carried` is the
     /// accumulator of a reducer. A pass of a `statement` runs only because the
-    /// passes before it did not leave the loop, so it starts with the branch of
-    /// all of them.
+    /// passes before it did not leave the loop, so it depends on what they read.
     fn settle(
         &mut self,
         f: &Frame,
@@ -353,12 +352,13 @@ impl<'a> Lower<'a, '_> {
             };
             let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
             if statement {
-                let entries = inner.branch.len();
+                let entries = inner.earlier.len();
                 self.graph
                     .budget
                     .charge(&f.file, flow::TRACE_ENTRY_WORK * body.branch.len())?;
-                inner.branch.extend(body.branch.iter().cloned());
-                changed |= inner.branch.len() != entries;
+                let new = body.branch.difference(&inner.branch).cloned();
+                inner.earlier.extend(new);
+                changed |= inner.earlier.len() != entries;
             }
             if let (Some(acc), Some(next)) = (&mut *carried, &update) {
                 self.graph.budget.charge(&f.file, next.fact_work())?;
@@ -689,6 +689,7 @@ impl<'a> Lower<'a, '_> {
         let mut elements = function::Allocations::default();
         if let Some(ComparatorArray { caller, array, .. }) = &mut source {
             f.branch.clone_from(&caller.branch);
+            f.earlier.clone_from(&caller.earlier);
             elements = caller.project(&array.allocations, Element);
             // Comparators accept only scalar literal captures. Preserve the
             // mapper diagnostic for a reference to its protected source.
