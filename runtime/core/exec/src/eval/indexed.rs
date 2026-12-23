@@ -1124,15 +1124,16 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        let reader = self.as_view();
         // A directory world contains just the instance's rows. Even when no
         // index qualified, global access would broaden that selection.
         #[cfg(not(target_arch = "wasm32"))]
         if self.instance_scoped {
-            return self.query(id, args, labels, budget, counters);
+            return reader.query(id, args, labels, budget, counters);
         }
         if args.is_empty()
             && let Some(source) = access
-            && let Some(output) = self.indexed_query(id, source, labels, budget, counters)?
+            && let Some(output) = reader.indexed_query(id, source, labels, budget, counters)?
         {
             return Ok(output);
         }
@@ -1146,11 +1147,11 @@ impl Evaluator<'_> {
                     page_bound: None,
                     target: None,
                 }),
-                ..*self
+                ..reader
             }
             .query(id, args, labels, budget, counters);
         }
-        self.query(id, args, labels, budget, counters)
+        reader.query(id, args, labels, budget, counters)
     }
 }
 

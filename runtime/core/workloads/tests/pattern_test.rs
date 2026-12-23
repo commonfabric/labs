@@ -117,6 +117,40 @@ export const styles = test("reads only an output",t=>{{
 }
 
 #[test]
+fn a_refused_style_is_named_beside_a_condition_that_failed() {
+    let source = r#"import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {on:boolean; shown:string; text:string};
+const first = (text:string):string => { if (text==="") throw new Error("empty"); return text.slice(0,1); };
+export const Page = pattern((s:PatternState<State>)=>({
+    on:s.on,
+    [UI]: <div>
+        {first(s.text)==="a" ? <i>a</i> : <i>b</i>}
+        {s.on ? <p style={s.shown}>c</p> : <p>d</p>}
+        {first(s.text)==="a" ? <b>e</b> : <b>f</b>}
+    </div>
+}));"#;
+    let report = |shown: &str| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("reads only an output",t=>{{
+    const ada=t.owner("Ada");
+    const page=Page({{on:true,shown:"{shown}",text:""}});
+    return [ada.sees(page.on,true)];
+}});"#
+            ),
+        )
+    };
+    let accepted = report("color: red");
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let refused = report("float: right");
+    let failure = refused.tests[0].failure.as_ref().unwrap();
+    assert!(failure.detail.contains("`float: right`"), "{refused}");
+}
+
+#[test]
 fn styles_are_checked_for_each_session_and_other_refusals_are_not() {
     let source = r#"import {pattern, UI, type Confidential, type Default, type PatternState,
   type Principal, type UserRole} from "@commonfabric/pattern-language";
@@ -837,6 +871,485 @@ export const roles = test("roles", t => {
         assert!(failure.step.starts_with("lin.sees"), "{report}");
         assert_eq!(failure.detail, "projection refused: Refused", "{report}");
     }
+}
+
+const FAILURES: &str = r#"import {type Default, handler, isUnavailable, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = {
+  orders: Default<Order[], []>;
+  tags: Default<string[], []>;
+  strict: Default<boolean, false>;
+  picked: Default<string, "none">;
+};
+const price = (order: Order): number => {
+  if (order.loaves < 0) throw new Error("negative");
+  return order.loaves * 3;
+};
+const first = (tag: string): string => {
+  if (tag === "") throw new Error("empty");
+  return tag.slice(0, 1);
+};
+const longest = (tags: string[]): string => {
+  let best = "";
+  for (const tag of tags) if (first(tag) !== "" && tag.length > best.length) best = tag;
+  return best;
+};
+const check = (strict: boolean, tags: string[]): void => {
+  if (strict && tags.length > 1) throw new Error("too many");
+};
+const add = handler<Order, State>((order, s) => { s.orders.push(order); });
+const tag = handler<{ text: string }, State>(({ text }, s) => { s.tags = [...s.tags, text]; });
+const limit = handler<{ strict: boolean }, State>(({ strict }, s) => { s.strict = strict; });
+const pick = handler<{ first: string }, State>(({ first }, s) => { s.picked = first; });
+export default pattern((s: PatternState<State>) => {
+  check(s.strict, s.tags);
+  const latest = first(s.tags.at(-1) ?? "none");
+  const choose = pick(s);
+  return { add: add(s), tag: tag(s), limit: limit(s), latest, count: s.tags.length, [UI]: <main>
+    <p role="status" aria-label="Count">{s.tags.length}</p>
+    <p role="status" aria-label="Latest">{latest}</p>
+    <p role="status" aria-label="Text">{`latest: ${latest}`}</p>
+    <p role="status" aria-label="Guarded">{isUnavailable(latest) ? "unreadable" : latest}</p>
+    <p role="status" aria-label="Choice">{latest === "n" ? "none" : "some"}</p>
+    <p role="status" aria-label="Unread">{s.tags.length > 9 && latest === "n" ? "many" : "few"}</p>
+    {latest !== "n" && <p role="status" aria-label="Region">shown</p>}
+    <p role="status" aria-label="Firsts">{s.tags.map(tag => first(tag)).join(",")}</p>
+    <p role="status" aria-label="Each">{s.tags.map(tag => { const one = first(tag); return isUnavailable(one) ? "?" : one; }).join(",")}</p>
+    <p role="status" aria-label="Longest">{longest(s.tags)}</p>
+    <p role="status" aria-label="Total">{s.orders.reduce((sum, order) => sum + price(order), 0)}</p>
+    <p role="status" aria-label="Dear">{s.orders.filter(order => price(order) > 5).length}</p>
+    <ul>{s.orders.map(order => <li>
+      <b role="status" aria-label={`Name ${order.name}`}>{order.name}</b>
+      <i role="status" aria-label={`Price ${order.name}`}>{price(order)}</i>
+    </li>)}</ul>
+    <p role="status" aria-label="Picked">{s.picked}</p>
+    <ul>{s.tags.map(tag => <button aria-label={`Pick ${tag}`} onClick={() => choose({ first: first(tag) })}>Pick</button>)}</ul>
+  </main> };
+});"#;
+
+/// Runs one test over the pattern above, whose values fail for an empty tag
+/// or a negative number of loaves.
+fn failures(steps: &str) -> commonfabric_core_workloads::pattern_test::Report {
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const run = test("run", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [STEPS];
+});"#;
+    list_test(FAILURES, &tests.replace("STEPS", steps))
+}
+
+#[test]
+fn a_failed_value_shows_nothing_and_leaves_the_rest_of_its_view() {
+    let report = failures(
+        r#"ada.sees(control("status", "Latest").textContent, "n"), ada.lacks(control("status", "Region")),
+    ada.sends(app.tag, { text: "fig" }),
+    ada.sees(control("status", "Latest").textContent, "f"),
+    ada.sees(control("status", "Text").textContent, "latest: f"),
+    ada.sees(control("status", "Guarded").textContent, "f"),
+    ada.sees(control("status", "Choice").textContent, "some"),
+    ada.sees(control("status", "Region").textContent, "shown"),
+    ada.sees(control("status", "Firsts").textContent, "f"),
+    ada.sees(control("status", "Longest").textContent, "fig"),
+    ada.sends(app.tag, { text: "" }),
+    ada.sees(control("status", "Count").textContent, "2"), ada.sees(app.count, 2),
+    ada.sees(control("status", "Latest").textContent, ""),
+    ada.sees(control("status", "Text").textContent, ""),
+    ada.sees(control("status", "Guarded").textContent, "unreadable"),
+    ada.sees(control("status", "Choice").textContent, ""),
+    ada.sees(control("status", "Unread").textContent, "few"), ada.lacks(control("status", "Region")),
+    ada.sees(control("status", "Firsts").textContent, ""),
+    ada.sees(control("status", "Each").textContent, "f,?"),
+    ada.sees(control("status", "Longest").textContent, ""),
+    ada.sends(app.tag, { text: "pear" }),
+    ada.sees(control("status", "Latest").textContent, "p"),
+    ada.sees(control("status", "Region").textContent, "shown")"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_value_of_one_row_leaves_the_other_rows() {
+    let report = failures(
+        r#"ada.sends(app.add, { name: "Ada", loaves: 2 }),
+    ada.sees(control("status", "Total").textContent, "6"),
+    ada.sees(control("status", "Dear").textContent, "1"),
+    ada.sends(app.add, { name: "Bo", loaves: -1 }),
+    ada.sends(app.add, { name: "Cy", loaves: 1 }),
+    ada.sees(control("status", "Price Ada").textContent, "6"),
+    ada.sees(control("status", "Price Cy").textContent, "3"),
+    ada.sees(control("status", "Name Bo").textContent, "Bo"),
+    ada.sees(control("status", "Price Bo").textContent, ""),
+    ada.sees(control("status", "Total").textContent, ""),
+    ada.sees(control("status", "Dear").textContent, "")"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A failure makes unavailable what the failed computation could have changed,
+/// and nothing that it only read.
+#[test]
+fn a_failed_value_takes_along_only_what_it_could_have_changed() {
+    let report = list_test(
+        r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { tags: Default<string[], []>; orders: Default<Order[], []>; title: Default<string, "x"> };
+const first = (tag: string): string => {
+  if (tag === "") throw new Error("empty");
+  return tag.slice(0, 1);
+};
+const price = (order: Order): number => {
+  if (order.loaves < 0) throw new Error("negative");
+  return order.loaves * 3;
+};
+const fill = (box: { list: string[] }, title: string): number => {
+  const list = box.list;
+  list.push("draft");
+  first(title);
+  list.push(title);
+  return list.length;
+};
+const filled = (tags: string[], title: string): string => {
+  const list = [...tags];
+  const count = fill({ list }, title);
+  return `${count} ${list.length}`;
+};
+const total = (orders: Order[]): number => {
+  let sum = 0;
+  for (const order of orders) sum += price(order);
+  return sum;
+};
+const initials = (tags: string[]): string => {
+  const out: string[] = [];
+  for (const tag of tags) out.push(first(tag));
+  return out.join("");
+};
+const kind = (tags: string[]): string => {
+  for (const tag of tags) {
+    if (first(tag) === "z") return "last";
+  }
+  return "other";
+};
+const mode = (tags: string[]): string => {
+  let mode = "plain";
+  if (tags.length > 0) mode = first(tags.at(0) ?? "");
+  return mode;
+};
+const add = handler<Order, State>((order, s) => { s.orders.push(order); });
+const tag = handler<{ text: string }, State>(({ text }, s) => { s.tags = [...s.tags, text]; });
+const name = handler<{ title: string }, State>(({ title }, s) => { s.title = title; });
+export default pattern((s: PatternState<State>) => {
+  const open = s.orders.filter((o) => o.name !== "");
+  const kept = s.tags.filter((t) => t !== "-");
+  return { add: add(s), tag: tag(s), name: name(s), count: s.tags.length, firsts: s.tags.map((t) => first(t)), [UI]: <main>
+    <p role="status" aria-label="Filled">{filled(s.tags, s.title)}</p>
+    <p role="status" aria-label="Total">{total(open)}</p>
+    <p role="status" aria-label="Open">{open.length}</p>
+    <p role="status" aria-label="Initials">{initials(kept)}</p>
+    <p role="status" aria-label="Kept">{kept.length}</p>
+    <p role="status" aria-label="Kind">{kind(s.tags)}</p>
+    <p role="status" aria-label="Mode">{mode(s.tags)}</p>
+    <p role="status" aria-label="Count">{s.tags.length}</p>
+    <ul>{s.orders.map((o) => ({ name: o.name, cost: price(o) })).filter((r) => r.name !== "x").map((r) => <li>
+      <b role="status" aria-label={`Name ${r.name}`}>{r.name}</b>
+      <i role="status" aria-label={`Cost ${r.name}`}>{r.cost}</i>
+    </li>)}</ul>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const good = test("good", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "zed" }), a.sends(p.add, { name: "Rye", loaves: 2 }),
+  a.sees(control("status", "Filled").textContent, "3 3"),
+  a.sees(control("status", "Total").textContent, "6"), a.sees(control("status", "Open").textContent, "1"),
+  a.sees(control("status", "Initials").textContent, "z"),
+  a.sees(control("status", "Kept").textContent, "1"),
+  a.sees(control("status", "Kind").textContent, "last"),
+  a.sees(control("status", "Mode").textContent, "z"),
+  a.sees(p.firsts, ["z"]), a.sees(control("status", "Cost Rye").textContent, "6") ]; });
+export const partial = test("partial", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "zed" }), a.sends(p.name, { title: "" }),
+  a.sees(control("status", "Count").textContent, "1"),
+  a.sees(control("status", "Filled").textContent, "") ]; });
+export const read = test("read", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(control("status", "Total").textContent, ""),
+  a.sees(control("status", "Open").textContent, "2") ]; });
+export const lists = test("lists", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "fig" }), a.sends(p.tag, { text: "" }),
+  a.sees(p.count, 2),
+  a.sees(control("status", "Initials").textContent, ""),
+  a.sees(control("status", "Kept").textContent, "2"),
+  a.sees(control("status", "Kind").textContent, ""),
+  a.sees(control("status", "Mode").textContent, "f") ]; });
+export const mode = test("mode", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sees(control("status", "Mode").textContent, "plain"),
+  a.sends(p.tag, { text: "" }),
+  a.sees(control("status", "Mode").textContent, ""),
+  a.sees(control("status", "Count").textContent, "1") ]; });
+export const stages = test("stages", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(control("status", "Cost Rye").textContent, "6"),
+  a.sees(control("status", "Name Oat").textContent, "Oat"),
+  a.sees(control("status", "Cost Oat").textContent, "") ]; });"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A check for one row gives no value, so no field of that row has one.
+#[test]
+fn a_failed_check_of_one_row_leaves_the_other_rows() {
+    let report = list_test(
+        r#"import { type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const check = (loaves: number): void => {
+  if (loaves < 0) throw new Error("negative");
+};
+export default pattern((s: PatternState<{ orders: Default<Order[], []> }>) => {
+  const shown = s.orders.map((o) => { check(o.loaves); return { name: o.name, twice: o.loaves * 2 }; });
+  return {
+    shown,
+    [UI]: <main>
+      <p role="status" aria-label="Count">{s.orders.length}</p>
+      <ul>{s.orders.map((o) => { check(o.loaves); return <li>
+        <b role="status" aria-label="Name">{o.name}</b>
+        <b role="status" aria-label={`Twice ${o.name}`}>{o.loaves * 2}</b>
+      </li>; })}</ul>
+      <ol>{shown.map((o) => <li><b role="status" aria-label={`Shown ${o.name}`}>{isUnavailable(o.twice) ? "?" : `${o.twice}`}</b></li>)}</ol>
+      <div role="group" aria-label="All">{s.orders.map((o) => { check(o.loaves); return <i>{o.name} {o.loaves * 2}, </i>; })}</div>
+      <div role="group" aria-label="Guards">{shown.map((o) => <i>{isUnavailable(o.twice) ? "?" : `${o.twice}`}</i>)}</div>
+    </main>,
+  };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const local = test("a row", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ orders: [{ name: "Rye", loaves: 2 }, { name: "Oat", loaves: -1 }, { name: "Bun", loaves: 3 }] });
+  return [
+    a.sees(control("status", "Count").textContent, "3"),
+    a.sees(control("status", "Twice Rye").textContent, "4"), a.sees(control("status", "Twice Bun").textContent, "6"),
+    a.sees(control("status", "Shown Rye").textContent, "4"), a.sees(control("status", "Shown Bun").textContent, "6"),
+    a.sees(control("group", "All").textContent, "Rye 4,  , Bun 6, "), a.sees(control("group", "Guards").textContent, "4?6"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_value_in_a_conditional_leaves_the_values_beside_it() {
+    let report = list_test(
+        r#"import { type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { limit: number; name: string; orders: Default<Order[], []> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+export default pattern((s: PatternState<State>) => {
+  const both = { price: priced(s.limit), name: s.name };
+  return { [UI]: <main>
+    <div role="group" aria-label="One">{s.name !== "" ? <p>{`${s.name}!`}:{isUnavailable(priced(s.limit)) ? "?" : "ok"}:{priced(s.limit)}</p> : null}</div>
+    <div role="group" aria-label="Two">{s.name !== "" ? <p>{s.name.length}{s.name.length > 0 ? <b>{`${s.name}!`}{priced(s.limit)}</b> : null}</p> : null}</div>
+    <div role="group" aria-label="Guard">{s.name !== "" ? <p>{isUnavailable(priced(s.limit)) ? "?" : priced(s.limit)}</p> : null}</div>
+    <div role="group" aria-label="Rows">{s.orders.map((o) => <p>{o.name}{o.name !== "" ? <b>{o.name}{priced(o.loaves)}</b> : null}</p>)}</div>
+    <div role="group" aria-label="Object">{both.name}:{both.price}:{isUnavailable(both) ? "?" : "ok"}</div>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ limit: 2, name: "N", orders: [{ name: "a", loaves: 1 }, { name: "b", loaves: -1 }] });
+  return [
+    a.sees(control("group", "One").textContent, "N!:ok:4"), a.sees(control("group", "Two").textContent, "1N!4"),
+    a.sees(control("group", "Rows").textContent, "aa2bb"), a.sees(control("group", "Object").textContent, "N:4:ok"),
+    a.sees(control("group", "Guard").textContent, "4"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ limit: -2, name: "N", orders: [{ name: "a", loaves: 1 }, { name: "b", loaves: -1 }] });
+  return [
+    a.sees(control("group", "One").textContent, "N!:?:"), a.sees(control("group", "Two").textContent, "1N!"),
+    a.sees(control("group", "Rows").textContent, "aa2bb"), a.sees(control("group", "Object").textContent, "N::?"),
+    a.sees(control("group", "Guard").textContent, "?"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_function_that_guards_its_argument_runs_with_a_failed_one() {
+    let report = list_test(
+        r#"import { type Available, type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { size: number; sizes: Default<{ size: number }[], []> };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+const shown = (n: Available<number>): string => isUnavailable(n) ? "?" : `${n}`;
+const framed = (n: Available<number>, open: boolean): string => open ? `[${shown(n)}]` : "";
+const second = (n: number, text: string): string => n > 100 ? "large" : text;
+const constant = (_n: number): string => "same";
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <p role="status" aria-label="Direct">{shown(checked(s.size))}</p>
+    <p role="status" aria-label="Nested">{framed(checked(s.size), true)}</p>
+    <p role="status" aria-label="Unguarded">{second(checked(s.size), "text")}</p>
+    <p role="status" aria-label="Unused">{constant(checked(s.size))}</p>
+    <div role="group" aria-label="Rows">{s.sizes.map((row) => <i>{shown(checked(row.size))}</i>)}</div>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: 3, sizes: [{ size: 1 }, { size: -1 }, { size: 2 }] });
+  return [
+    a.sees(control("status", "Direct").textContent, "3"), a.sees(control("status", "Nested").textContent, "[3]"),
+    a.sees(control("status", "Unguarded").textContent, "text"), a.sees(control("status", "Unused").textContent, "same"),
+    a.sees(control("group", "Rows").textContent, "1?2"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: -3 });
+  return [
+    a.sees(control("status", "Direct").textContent, "?"), a.sees(control("status", "Nested").textContent, "[?]"),
+    a.sees(control("status", "Unguarded").textContent, ""), a.sees(control("status", "Unused").textContent, ""),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_row_whose_check_could_not_decide_shows_nothing() {
+    let report = list_test(
+        r#"import { type Default, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+const add = (to: string[], word: string): void => { to.push(word); };
+export default pattern((s: PatternState<{ orders: Default<Order[], []> }>) => ({
+  [UI]: <main>
+    <div role="group" aria-label="Orders">{s.orders.map((o) => {
+      const words = ["small"];
+      if (checked(o.loaves) > 5) { add(words, "large"); } else if (checked(o.loaves) === 0) { throw new Error("none"); }
+      return <i>{o.name} {words.length}, </i>;
+    })}</div>
+    <div role="group" aria-label="Sizes">{s.orders.map((o) => {
+      const words = ["small"];
+      if (checked(o.loaves) > 5) { add(words, "large"); }
+      return <i>{o.name} {words.length}, </i>;
+    })}</div>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const local = test("rows", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ orders: [{ name: "Rye", loaves: 9 }, { name: "Oat", loaves: -1 }, { name: "Nut", loaves: 0 }, { name: "Bun", loaves: 1 }] });
+  return [
+    a.sees(control("group", "Sizes").textContent, "Rye 2, Oat , Nut 1, Bun 1, "),
+    a.sees(control("group", "Orders").textContent, "Rye 2,  ,  , Bun 1, "),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_style_address_or_picture_shows_nothing() {
+    let report = list_test(
+        r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { size: number };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+export default pattern((s: PatternState<State>) => {
+  return { [UI]: <main>
+    <p role="status" aria-label="Styled" style={{ width: `${checked(s.size)}px` }}>text</p>
+    <p role="status" aria-label="Whole" style={`width: ${checked(s.size)}px`}>text</p>
+    <a href={`https://example.org/${checked(s.size)}`}>link</a>
+    <img alt="Loaf" src={`https://example.org/${checked(s.size)}.png`} />
+    <cf-avatar name="Ada" src={`https://example.org/${checked(s.size)}.png`} />
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: 3 });
+  return [
+    a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
+    a.sees(control("link", "link").textContent, "link"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: -3 });
+  return [
+    a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_text_that_is_not_json_leaves_the_rest_of_the_view() {
+    let report = list_test(
+        r#"import { type Default, handler, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Page = { title: string; count: number };
+type State = { text: Default<string, "{\"title\":\"Rye\",\"count\":2}"> };
+const read = (text: string): Page => {
+  const page: Page = JSON.parse(text);
+  return page;
+};
+const set = handler<{ text: string }, State>(({ text }, s) => { s.text = text; });
+export default pattern((s: PatternState<State>) => {
+  const page = read(s.text);
+  return { set: set(s), [UI]: <main>
+    <p role="status" aria-label="Length">{s.text.length}</p>
+    <p role="status" aria-label="Title">{page.title}</p>
+    <p role="status" aria-label="State">{isUnavailable(page) ? "bad" : "good"}</p>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const json = test("json", (t) => {
+  const a = t.owner("Ada");
+  const p = App({});
+  return [
+    a.sees(control("status", "Title").textContent, "Rye"), a.sees(control("status", "State").textContent, "good"),
+    a.sends(p.set, { text: "{\"title\":\"Rye\"}" }),
+    a.sees(control("status", "Length").textContent, "15"), a.sees(control("status", "Title").textContent, ""),
+    a.sees(control("status", "State").textContent, "bad"),
+    a.sends(p.set, { text: "nonsense" }), a.sees(control("status", "State").textContent, "bad"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_check_refuses_the_view() {
+    let report = failures(
+        r#"ada.sends(app.limit, { strict: true }), ada.sends(app.tag, { text: "fig" }),
+    ada.sees(control("status", "Count").textContent, "1"),
+    ada.sends(app.tag, { text: "pear" }), ada.sees(control("status", "Count").textContent, "2")"#,
+    );
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert!(failure.step.contains(r#""2""#), "{report}");
+    assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+}
+
+#[test]
+fn a_press_that_sends_a_failed_value_is_refused() {
+    let report = failures(
+        r#"ada.sends(app.tag, { text: "fig" }), ada.sends(app.tag, { text: "" }),
+    ada.presses(button("Pick fig")), ada.sees(control("status", "Picked").textContent, "f"),
+    ada.presses(button("Pick"))"#,
+    );
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, r#"ada.presses(button("Pick"))"#, "{report}");
+    assert!(failure.detail.starts_with("refused invalid"), "{report}");
 }
 
 #[test]

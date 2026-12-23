@@ -5,11 +5,21 @@ import type { Described, InterfaceField, StructuralType } from "./describe.ts";
 import type { FirstMessage, FrameMessage } from "./messages.ts";
 import { readValue, type ResultValue } from "./outcome.ts";
 
+const unavailableReasons = [
+  "pending",
+  "syncing",
+  "refused",
+  "error",
+  "obsolete",
+] as const;
+
 /** Labels are the canonical kernel evidence bytes in value traversal order. */
 export interface Column {
   readonly field: InterfaceField;
   readonly wrapped: boolean;
   readonly value?: ResultValue;
+  /** Why the column has no value. Its one label is the label of the reason. */
+  readonly unavailable?: typeof unavailableReasons[number];
   readonly labels: readonly Bytes[];
 }
 
@@ -174,11 +184,24 @@ function readWindows(r: FrameReader) {
         const id = r.u32();
         if (fields.has(id)) throw new TypeError("Duplicate column");
         if (!r.bool()) return fields.set(id, undefined);
-        const wrapped = r.bool();
-        const value = r.bool() ? readValue(r) : undefined;
+        const state = r.u8();
+        if (state > 2) throw new TypeError("Invalid column state");
+        const unavailable = state === 2
+          ? unavailableReasons[r.u8()]
+          : undefined;
+        if (state === 2 && !unavailable) throw new TypeError("Invalid reason");
+        const value = state !== 2 && r.bool() ? readValue(r) : undefined;
         const labels = r.list(label);
+        if (unavailable && labels.length !== 1) {
+          throw new TypeError("Expected the label of a reason");
+        }
         r.list(() => r.bytes(36));
-        return fields.set(id, { wrapped, ...(value ? { value } : {}), labels });
+        return fields.set(id, {
+          wrapped: state === 1,
+          ...(value ? { value } : {}),
+          ...(unavailable ? { unavailable } : {}),
+          labels,
+        });
       });
       return { kind: "update", id, support, ...existence, fields };
     });

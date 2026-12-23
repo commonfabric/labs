@@ -19,6 +19,7 @@ import {
   FrameWriter,
   type StructuralType,
 } from "./mod.ts";
+import { projectionEdits } from "./rows.ts";
 
 function roundTrip(hex: string) {
   const bytes = Uint8Array.fromHex(hex);
@@ -281,6 +282,48 @@ describe("row deliveries from the signed socket", () => {
     expect(decodeRows(flat, subId, description)).toEqual(
       decodeRows(frame, 1, description),
     );
+  });
+
+  it("reads the reason of a column that has no value", () => {
+    const column = (state: readonly number[], labels: number) => {
+      const w = new FrameWriter("payload");
+      // One confirmed projection of one window, with one updated row.
+      w.u32(1);
+      w.u8(3);
+      for (const word of [1, 0, 0, 1]) w.u32(word);
+      w.u8(2);
+      w.bytes(new Uint8Array(32));
+      w.bool(false);
+      w.u32(1);
+      w.u32(4);
+      w.bool(true);
+      w.bytes(Uint8Array.from(state));
+      w.u32(labels);
+      for (let i = 0; i < labels; i++) {
+        w.u32(i);
+        w.blob(Uint8Array.of(i));
+      }
+      w.u32(0);
+      const [edit] = projectionEdits(w.finish(), true)[0].edits;
+      return edit.kind === "update" ? edit.fields.get(4) : undefined;
+    };
+    const reasons = ["pending", "syncing", "refused", "error", "obsolete"];
+    for (const [index, unavailable] of reasons.entries()) {
+      expect(column([2, index], 1)).toEqual({
+        wrapped: false,
+        unavailable,
+        labels: [Uint8Array.of(0)],
+      });
+    }
+    expect(column([1, 0], 1)).toEqual({
+      wrapped: true,
+      labels: [Uint8Array.of(0)],
+    });
+    expect(() => column([2, 5], 1)).toThrow("Invalid reason");
+    expect(() => column([3, 0], 1)).toThrow("Invalid column state");
+    for (const labels of [0, 2]) {
+      expect(() => column([2, 3], labels)).toThrow("label of a reason");
+    }
   });
 
   for (const kind of ["first", "frame"] as const) {

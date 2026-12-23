@@ -4,7 +4,7 @@ use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{search, vector};
 
-use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
 // The compiled member loop pairs each handle with its exported fields.
@@ -172,10 +172,28 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            fields.push((entry.field, self.arg(frame, entry.value)?));
+            // A failed property leaves the others available (VIEW-79).
+            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
+    }
+
+    fn inspected_args(
+        &mut self,
+        frame: &Frame<'_>,
+        op: LibraryOpId,
+        ids: &[ValueId],
+    ) -> Step<Vec<Datum>> {
+        let arguments = self.frozen_args(frame, ids)?;
+        self.branch_on()?;
+        if let (LibraryOpId::JSON_PARSE, [text]) = (op, arguments.as_slice()) {
+            self.parses(text);
+        }
+        for argument in &arguments {
+            self.inspect(argument, false)?;
+        }
+        Ok(arguments)
     }
 
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
@@ -250,7 +268,12 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.arg(frame, id)?;
+        let value = self.datum(frame.slot(id)?)?;
+        let value = if matches!(op, ReasonIs { .. }) {
+            value
+        } else {
+            self.available(value)?
+        };
         if matches!(
             op,
             IntNegate { .. }
@@ -520,19 +543,26 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
-                let arguments = self.frozen_args(frame, arguments)?;
-                self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
-                    self.parses(text);
+                if *op == LibraryOpId::UNAVAILABLE
+                    && let [value] = arguments.as_slice()
+                    && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
+                {
+                    self.branch_on()?;
+                    self.charge(1)?;
+                    return self.immutable_result(Value::Bool(true));
                 }
-                for argument in &arguments {
-                    self.inspect(argument, false)?;
-                }
+                let arguments = match self.inspected_args(frame, *op, arguments) {
+                    Err(Failure(kind))
+                        if *op == LibraryOpId::UNAVAILABLE
+                            && matches!(*kind, FailureKind::Unavailable) =>
+                    {
+                        self.branch_on()?;
+                        return self.immutable_result(Value::Bool(true));
+                    }
+                    arguments => arguments?,
+                };
                 if *op == LibraryOpId::UNAVAILABLE {
-                    return self.immutable_result(Value::Bool(matches!(
-                        *arguments[0].value,
-                        Value::Reason(_)
-                    )));
+                    return self.immutable_result(Value::Bool(false));
                 }
                 if let Some((kind, receiver, field)) = op.member_parts() {
                     let TypeDef::Reference {
@@ -610,6 +640,7 @@ impl Machine<'_, '_, '_> {
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
+                            self.whole(&value)?;
                             return self.select(&arguments[0], &value);
                         }
                     }
@@ -647,6 +678,7 @@ impl Machine<'_, '_, '_> {
                         return Err(Failure::read_refused());
                     };
                     self.use_read_label(&value.label)?;
+                    self.whole(&value)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
                             .plan
@@ -1285,7 +1317,7 @@ impl Machine<'_, '_, '_> {
         input: ParameterId,
         calls: usize,
     ) -> Step<Slot> {
-        let argument = self.arg(root, ValueId(input.0))?;
+        let argument = self.datum(root.slot(ValueId(input.0))?)?;
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler
