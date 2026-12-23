@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
     ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
-    QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts,
-    decode_hashed_executable,
+    Prediction, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
+    WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -465,6 +465,135 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     };
     assert_eq!(export(*strict), Ok(()));
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
+}
+
+/// How the browser predicts each event of the plan's templates.
+fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
+    fn visit(node: &TemplateNode, out: &mut Vec<Prediction>) {
+        match node {
+            TemplateNode::Element {
+                events, children, ..
+            } => {
+                out.extend(events.values().map(|event| event.prediction.clone()));
+                children.iter().for_each(|child| visit(child, out));
+            }
+            TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| visit(child, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for template in plan.templates.values() {
+        visit(&template.root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn only_the_server_runs_a_handler_that_converts_html() {
+    let source = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { html: Default<string, "">; text: Default<string, ""> };
+const short = (html: string): string => { let out = ""; out += htmlToMarkdown(html); return out; };
+const add = handler<void, State>((_, s) => { s.html = s.html + "a"; });
+const load = handler<void, State>((_, s) => { s.text = LOADED; });
+export default pattern((s: PatternState<State>) => ({
+    text: SHOWN,
+    load: load(s),
+    [UI]: <div><button onClick={add(s)}>Add</button><button onClick={load(s)}>Load</button></div>,
+}));"#;
+    let filled = |loaded: &str, shown: &str| {
+        request(&source.replace("LOADED", loaded).replace("SHOWN", shown))
+    };
+    let confirmed = |loaded: &str| {
+        let (_, plan) = accepted(&filled(loaded, "s.text"));
+        let found = predictions(&plan);
+        assert_eq!(found.len(), 2);
+        found
+            .iter()
+            .filter(|one| **one == Prediction::ConfirmedOnly)
+            .count()
+    };
+    for (loaded, count) in [
+        ("s.html", 0),
+        ("htmlToMarkdown(s.html)", 1),
+        ("short(s.html)", 1),
+        ("[s.html].map((html) => short(html)).join('')", 1),
+        ("[s.html].map(short).join('')", 1),
+        (
+            "[s.html].toSorted((a, b) => short(a) < short(b) ? -1 : 1).join('')",
+            1,
+        ),
+    ] {
+        assert_eq!(confirmed(loaded), count, "{loaded}");
+    }
+    // The server discards the changes of session state that such a handler makes.
+    let session = |body: &str| {
+        let source = source
+            .replace("type Default}", "type Default,type PerSession}")
+            .replace(
+                "html: Default<string, \"\">;",
+                "html: Default<string, \"\">; draft: PerSession<Default<string, \"\">>; \
+                 drafts: PerSession<Default<{ text: string }[], []>>;",
+            )
+            .replace("s.text = LOADED;", body)
+            .replace("SHOWN", "s.text");
+        request(&source)
+    };
+    let discarded = "the server does not keep changes to `PerSession` state";
+    accepted(&session("s.text = htmlToMarkdown(s.html);"));
+    accepted(&session("s.text = s.html; s.draft = \"\";"));
+    for body in [
+        "s.draft = htmlToMarkdown(s.html);",
+        "s.text = htmlToMarkdown(s.html); s.draft = \"\";",
+        "s.drafts.push({ text: short(s.html) });",
+        "s.text = short(s.html); const draft = s.drafts.at(0); if (draft !== undefined) s.drafts.remove(draft);",
+    ] {
+        refused_with(&session(body), discarded, body);
+    }
+    // A child pattern writes the field that its parent gives it.
+    let child = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+type Inner = { html: string; draft: PerSession<Default<string, "">> };
+const load = handler<void, Inner>((_, s) => { s.draft = htmlToMarkdown(s.html); });
+const Child = pattern((s: PatternState<Inner>) => ({ [UI]: <button onClick={load(s)}>{s.draft}</button> }));
+type State = { html: Default<string, "">; draft: PerSession<Default<string, "">> };
+export default pattern((s: PatternState<State>) => ({
+    [UI]: <div><Child html={s.html} draft={s.draft} /></div>,
+}));"#;
+    refused_with(&request(child), discarded, "child");
+    // The browser computes the data that an inline function sends.
+    for sent in ["htmlToMarkdown(s.html)", "short(s.html)"] {
+        for tag in ["button", "cf-button"] {
+            let source = format!(
+                r#"
+import {{handler,htmlToMarkdown,pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ html: Default<string, "">; text: Default<string, ""> }};
+const short = (html: string): string => htmlToMarkdown(html);
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ s.text = text; }});
+export default pattern((s: PatternState<State>) => {{
+    const send = load(s);
+    return {{ [UI]: <{tag} onClick={{() => send({{ text: {sent} }})}}>Load</{tag}> }};
+}});"#
+            );
+            accepted(&request(&source.replace(sent, "s.html")));
+            let message = "The browser computes what this event sends";
+            refused_with(&request(&source), message, sent);
+        }
+    }
+    let helper = "cannot call a function that uses htmlToMarkdown";
+    for (shown, message) in [
+        (
+            "htmlToMarkdown(s.html)",
+            "htmlToMarkdown runs only on the server. Call it in a handler, and store what the \
+             view shows.",
+        ),
+        ("short(s.html)", helper),
+        ("[s.html].map(short).join('')", helper),
+    ] {
+        refused_with(&filled("s.html", shown), message, shown);
+    }
 }
 
 #[test]
