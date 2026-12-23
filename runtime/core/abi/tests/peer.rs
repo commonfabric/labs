@@ -1,0 +1,365 @@
+//! Exercises the `cf-peer/1` encodings without a server.
+
+use commonfabric_core_abi::peer::*;
+use commonfabric_core_exec::client::views::Field;
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, RelationId},
+};
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_store::schema::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn readers(people: &[&str]) -> Label {
+    Label {
+        confidentiality: vec![people.iter().map(|p| Atom::User((*p).into())).collect()],
+        integrity: vec![],
+    }
+}
+
+fn open(visited_path: Vec<[u8; 32]>) -> Request {
+    Request::Open(Open {
+        space: [9; 32],
+        expected_epoch: 7,
+        viewer_evidence: ViewerEvidence::ForwardedSession(Box::new(ForwardedSession {
+            principal: [1; 32],
+            binding: Binding {
+                slot: 3,
+                anchor: [4; 32],
+                render_validity_ms: 60_000,
+                public_key: vec![5; 1952],
+            },
+            binding_proof: vec![6; 64],
+            delegation: Some(vec![0, 0, 0]),
+            authority: "fabric.test".into(),
+        })),
+        visited_path,
+    })
+}
+
+fn signed() -> Request {
+    Request::Open(Open {
+        space: [9; 32],
+        expected_epoch: 7,
+        viewer_evidence: ViewerEvidence::SignedReadProof(Box::new(SignedReadProof {
+            consumer_server: [1; 32],
+            source_authority: "source.test".into(),
+            source_space: [9; 32],
+            not_before_ms: 10,
+            expires_ms: 20,
+            nonce: [2; 16],
+            public_key: vec![3; 1952],
+            chain: vec![vec![4; 10], vec![]],
+            signature: vec![5; 3309],
+        })),
+        visited_path: vec![],
+    })
+}
+
+fn image() -> Image {
+    Image {
+        watch_id: 5,
+        cut: Cut {
+            epoch: 7,
+            generation: 1,
+            position: 42,
+        },
+        provider_plan_hash: PlanHash([8; 32]),
+        role: ReadRole::Reader,
+        audience_label: readers(&["alice", "bob"]),
+        existence_label: Label::default(),
+        fields: BTreeMap::from([(
+            "title".into(),
+            Field {
+                wrapped: false,
+                value: Some(Value::text(&"Kettle".into())),
+                labels: vec![readers(&["alice"])],
+                references: [([2; 32], RelationId(4)), ([1; 32], RelationId(3))]
+                    .into_iter()
+                    .collect(),
+            },
+        )]),
+        pending: BTreeMap::from([
+            ("avatar".into(), Pending::Waiting),
+            ("inherited".into(), Pending::Separate),
+            ("missing".into(), Pending::Unavailable),
+        ]),
+        sources: BTreeMap::from([(
+            [6; 32],
+            SourceCut {
+                generation: 2,
+                position: 11,
+            },
+        )]),
+        height: 1,
+    }
+}
+
+fn requests() -> Vec<Request> {
+    vec![
+        open(vec![]),
+        open((10..26).map(|n| [n; 32]).collect()),
+        signed(),
+        Request::Watch(Watch {
+            watch_id: u64::MAX,
+            instance: [1; 32],
+            export_names: BTreeSet::from(["title".into(), "[UI]".into()]),
+            last_cut: None,
+            arguments: None,
+        }),
+        Request::Watch(Watch {
+            watch_id: 0,
+            instance: [1; 32],
+            export_names: BTreeSet::from(["recent".into()]),
+            last_cut: Some(Cut {
+                epoch: 1,
+                generation: 2,
+                position: 3,
+            }),
+            arguments: Some(QueryArguments::new(vec![1, 2, 3])),
+        }),
+        Request::Renew { seq: 9 },
+        Request::Unwatch { watch_id: 9 },
+        Request::Plan {
+            plan_hash: PlanHash([3; 32]),
+        },
+    ]
+}
+
+fn replies() -> Vec<Reply> {
+    let bytes = b"plan".to_vec();
+    let mut replies = vec![
+        Reply::Image(Box::new(image())),
+        Reply::PlanData {
+            plan_hash: PlanHash(content_hash(&bytes)),
+            bytes,
+        },
+        Reply::Renewed {
+            seq: 9,
+            cut: image().cut,
+        },
+        Reply::Refused { watch_id: None },
+        Reply::Refused { watch_id: Some(5) },
+    ];
+    replies.extend(
+        [
+            EndReason::Moving,
+            EndReason::Parking,
+            EndReason::Closing,
+            EndReason::EvidenceExpired,
+            EndReason::OverBudget,
+            EndReason::EpochMismatch {
+                current_epoch: None,
+            },
+            EndReason::EpochMismatch {
+                current_epoch: Some(8),
+            },
+        ]
+        .map(|reason| Reply::Ended { reason }),
+    );
+    replies
+}
+
+fn round_trip<M: Message + Clone + PartialEq + std::fmt::Debug>(messages: Vec<M>) {
+    let mut encodings = BTreeSet::new();
+    for message in messages {
+        let bytes = Framed::from(message.clone()).encode().unwrap();
+        let read = Framed::<M>::decode(&bytes).unwrap();
+        assert_eq!(read.message, message);
+        assert!(read.extensions.is_empty());
+        assert_eq!(read.encode().unwrap(), bytes);
+        for end in 0..bytes.len() {
+            assert!(Framed::<M>::decode(&bytes[..end]).is_err(), "{end}");
+        }
+        assert!(encodings.insert(bytes), "{message:?}");
+    }
+}
+
+/// Builds one envelope from a kind and its tagged fields.
+fn envelope(kind: u8, fields: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut body = (fields.len() as u32).to_le_bytes().to_vec();
+    for (tag, bytes) in fields {
+        body.push(*tag);
+        body.extend((bytes.len() as u32).to_le_bytes());
+        body.extend(bytes);
+    }
+    let mut out = b"CRAB\x01".to_vec();
+    out.push(kind);
+    out.extend((body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn kind(bytes: &[u8]) -> u8 {
+    bytes[5]
+}
+
+#[test]
+fn t_xspace_18_every_message_has_one_encoding_that_reads_back() {
+    round_trip(requests());
+    round_trip(replies());
+}
+
+#[test]
+fn t_xspace_18_a_message_reads_in_its_own_direction_only() {
+    for request in requests() {
+        let bytes = Framed::from(request).encode().unwrap();
+        assert!(Framed::<Reply>::decode(&bytes).is_err());
+    }
+    for reply in replies() {
+        let bytes = Framed::from(reply).encode().unwrap();
+        assert!(Framed::<Request>::decode(&bytes).is_err());
+    }
+}
+
+#[test]
+fn t_xspace_18_unknown_fields_survive_or_fail() {
+    let renew = Framed::from(Request::Renew { seq: 9 }).encode().unwrap();
+    let seq = || (1, 9u64.to_le_bytes().to_vec());
+    assert_eq!(envelope(kind(&renew), &[seq()]), renew);
+
+    let advisory = envelope(
+        kind(&renew),
+        &[seq(), (FIRST_ADVISORY_TAG, vec![1, 2]), (255, vec![])],
+    );
+    let read = Framed::<Request>::decode(&advisory).unwrap();
+    assert_eq!(read.message, Request::Renew { seq: 9 });
+    assert_eq!(
+        read.extensions,
+        BTreeMap::from([(FIRST_ADVISORY_TAG, vec![1, 2]), (255, vec![])])
+    );
+    assert_eq!(read.encode().unwrap(), advisory);
+
+    for fields in [
+        // A tag the reader has to understand.
+        vec![seq(), (2, vec![])],
+        vec![seq(), (FIRST_ADVISORY_TAG - 1, vec![])],
+        // A repeated tag, a descending tag and a missing field.
+        vec![seq(), seq()],
+        vec![(FIRST_ADVISORY_TAG, vec![]), seq()],
+        vec![],
+        vec![(1, vec![0; 9])],
+    ] {
+        assert!(
+            Framed::<Request>::decode(&envelope(kind(&renew), &fields)).is_err(),
+            "{fields:?}"
+        );
+    }
+    assert!(Framed::<Request>::decode(&envelope(111, &[seq()])).is_err());
+
+    let known = Framed {
+        message: Request::Renew { seq: 9 },
+        extensions: BTreeMap::from([(2, vec![])]),
+    };
+    assert!(known.encode().is_err());
+}
+
+#[test]
+fn t_xspace_59_an_open_bounds_its_path_and_refuses_a_cycle() {
+    let path = |n: u8| (10..10 + n).map(|n| [n; 32]).collect::<Vec<_>>();
+    assert!(Framed::from(open(path(16))).encode().is_ok());
+    let repeated = vec![[1; 32], [2; 32], [1; 32]];
+    for bad in [path(17), vec![[1; 32], [9; 32]], repeated] {
+        assert!(Framed::from(open(bad)).encode().is_err());
+    }
+
+    // The reader applies the same rules to a sender that does not.
+    let good = Framed::from(open(path(2))).encode().unwrap();
+    let list = |path: &[[u8; 32]]| {
+        let mut bytes = (path.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(path.concat());
+        bytes
+    };
+    let replace = |with: &[[u8; 32]]| {
+        let (old, new) = (list(&path(2)), list(with));
+        let at = good
+            .windows(old.len())
+            .position(|window| window == old)
+            .unwrap();
+        let mut bytes = good[..at - 4].to_vec();
+        bytes.extend((new.len() as u32).to_le_bytes());
+        bytes.extend(new);
+        bytes.extend(&good[at + old.len()..]);
+        let body = (bytes.len() - 10) as u32;
+        bytes[6..10].copy_from_slice(&body.to_le_bytes());
+        bytes
+    };
+    assert_eq!(replace(&path(2)), good);
+    assert!(Framed::<Request>::decode(&replace(&path(16))).is_ok());
+    for bad in [path(17), vec![[1; 32], [9; 32]], vec![[1; 32], [1; 32]]] {
+        assert!(Framed::<Request>::decode(&replace(&bad)).is_err());
+    }
+}
+
+#[test]
+fn t_xspace_18_an_image_stays_within_its_budget() {
+    let sized = |len: usize| {
+        let mut image = image();
+        image.fields.get_mut("title").unwrap().value = Some(Value::Bytes(vec![7; len]));
+        Framed::from(Reply::Image(Box::new(image)))
+    };
+    let overhead = sized(0).encode().unwrap().len();
+    let largest = sized(MAX_IMAGE_BYTES - overhead).encode().unwrap();
+    assert_eq!(largest.len(), MAX_IMAGE_BYTES);
+    assert!(Framed::<Reply>::decode(&largest).is_ok());
+    assert!(sized(MAX_IMAGE_BYTES - overhead + 1).encode().is_err());
+
+    // One more advisory byte takes a valid image past the limit.
+    let mut fields = largest[10..].to_vec();
+    let count = u32::from_le_bytes(fields[..4].try_into().unwrap()) + 1;
+    fields[..4].copy_from_slice(&count.to_le_bytes());
+    fields.push(FIRST_ADVISORY_TAG);
+    fields.extend(0u32.to_le_bytes());
+    let mut oversized = largest[..6].to_vec();
+    oversized.extend((fields.len() as u32).to_le_bytes());
+    oversized.extend(fields);
+    assert!(Framed::<Reply>::decode(&oversized).is_err());
+}
+
+#[test]
+fn t_xspace_18_an_image_is_consistent() {
+    let mut both = image();
+    both.pending.insert("title".into(), Pending::Waiting);
+    let mut high = image();
+    high.height = 17;
+    for bad in [both, high] {
+        assert!(Framed::from(Reply::Image(Box::new(bad))).encode().is_err());
+    }
+}
+
+#[test]
+fn t_xspace_18_a_plan_and_arguments_match_their_digests() {
+    let forged = Reply::PlanData {
+        plan_hash: PlanHash([1; 32]),
+        bytes: b"plan".to_vec(),
+    };
+    assert!(Framed::from(forged).encode().is_err());
+    let hash = content_hash(b"plan").to_vec();
+    let good = envelope(113, &[(1, hash.clone()), (2, b"plan".to_vec())]);
+    assert!(Framed::<Reply>::decode(&good).is_ok());
+    let changed = envelope(113, &[(1, hash), (2, b"plam".to_vec())]);
+    assert!(Framed::<Reply>::decode(&changed).is_err());
+
+    let Request::Watch(mut watch) = requests().remove(4) else {
+        unreachable!()
+    };
+    watch.arguments.as_mut().unwrap().hash[0] ^= 1;
+    assert!(Framed::from(Request::Watch(watch)).encode().is_err());
+}
+
+#[test]
+fn t_xspace_18_a_watch_names_at_least_one_export() {
+    let Request::Watch(mut watch) = requests().remove(3) else {
+        unreachable!()
+    };
+    watch.export_names.clear();
+    assert!(
+        Framed::from(Request::Watch(watch.clone()))
+            .encode()
+            .is_err()
+    );
+    watch
+        .export_names
+        .insert("n".repeat(MAX_EXPORT_NAME_BYTES + 1));
+    assert!(Framed::from(Request::Watch(watch)).encode().is_err());
+}
