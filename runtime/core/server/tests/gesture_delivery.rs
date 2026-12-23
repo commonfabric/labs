@@ -1787,7 +1787,7 @@ const sample = handler<void, State>((_, s) => {
   s.samples.push({text: "Sample"});
 });
 export default pattern((s: PatternState<State>) => ({[UI]: <div>
-  <cf-input value={s.draft} oncf-submit={edit(s)} />
+  <cf-input oncf-submit={edit(s)} />
   <button onClick={() => add(s)({text: s.draft})}>Send</button>
   <button onClick={sample(s)}>Sample</button>
   <ul>{listWithSkip(s.reviews).map((r) => <li>{r.text} {r.text.length}</li>)}</ul>
