@@ -422,14 +422,16 @@ A template holds:
   `aria-flowto`, `aria-modal` and `aria-owns`, which change how a screen
   reader presents elements outside the view. Every HTML element also takes
   `lang` and `dir`. The others are listed for one element at a time, and an
-  unlisted attribute is refused by the plan verifier and again by the
-  renderer when it writes. The list is one file, and a test compares both
-  checks with it. So an attribute that opens or covers an element, moves
-  focus, fetches, names another element, or picks a window has no effect
-  until it is added on purpose. Examples are `popover`, `popovertarget`,
-  `command`, `commandfor`, `referrerpolicy`, and `target` on an `area`. A
-  component takes its remaining values as properties, and the renderer lists
-  those for each component.
+  unlisted attribute is refused twice: a space does not take a new plan that
+  sets one, and the renderer does not write one. A space verifies its stored
+  plans each time it opens, so a plan it already holds still loads, without
+  the effect of such an attribute. The list is one file, and a test compares
+  both checks with it. So an attribute that opens or covers an element,
+  moves focus, fetches, names another element, or picks a window has no
+  effect until it is added on purpose. Examples are `popover`,
+  `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
+  on an `area`. A component takes its remaining values as properties, and
+  the renderer lists those for each component.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -870,9 +872,9 @@ the server and in the browser.
   download, and it never navigates to them or places them in a frame.
   No other value names what such an element loads: a source is requested
   as soon as the view is drawn, so an address there could carry row data
-  to its host with no act of the person. The verifier and the renderer
-  refuse a `src` that holds text. A picture elsewhere is shown as an
-  outside link, or stored first.
+  to its host with no act of the person. A space takes no new plan whose
+  `src` holds text, and the renderer never writes one. A picture elsewhere
+  is shown as an outside link, or stored first.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1890,7 +1892,7 @@ run in a native application in place of a browser.
   it sent hold no location with a token or a hash. A stored HTML file
   and a stored picture that holds a script, shown as an image and
   offered as a download, run no script in the shell's origin. A picture
-  in an optional field is shown in the same way. A plan that gives any
+  in an optional field is shown in the same way. A new plan that gives any
   element a text `src` is refused.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
@@ -2121,9 +2123,10 @@ run in a native application in place of a browser.
   while the view is transparent, cut off, too narrow, in a scroll window too
   small to read, or covered, and a guest frame is out of use meanwhile. A
   person can still use a view they have scrolled partly out of sight.
-- **T-CLIENT-38. Listed attributes.** The verifier refuses a plan that sets
-  an unlisted attribute from a constant or a hole, and the renderer refuses
-  the same write. Both checks hold the same list.
+- **T-CLIENT-38. Listed attributes.** The verifier refuses a new plan that
+  sets an unlisted attribute from a constant or a hole, and accepts a stored
+  one. The renderer refuses the same write in both. Both checks hold the
+  same list.
 
 ## Interfaces to other modules
 

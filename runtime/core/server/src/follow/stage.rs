@@ -169,6 +169,8 @@ struct Material {
     lock: Vec<u8>,
     imports: Vec<(Hash, Vec<u8>)>,
     bundle: Option<SourceBundle>,
+    /// Whether the plan and its imports meet the rules for new plans.
+    admitted: bool,
 }
 
 impl Material {
@@ -200,6 +202,7 @@ impl Material {
                 imports.push((*hash, bytes));
             }
         }
+        let admitted = checked.iter().all(|p| p.verified().admit_new().is_ok());
         let plan = checked.pop()?;
         let lock = source.read(release.lock)?;
         let bundle = if let Some(id) = release.bundle.filter(|_| keep) {
@@ -235,6 +238,7 @@ impl Material {
             lock,
             imports,
             bundle,
+            admitted,
         })
     }
 }
@@ -424,6 +428,9 @@ impl Prepared<'_> {
         let plan = self.material.plan.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
+        }
+        if !self.material.admitted {
+            return Err("The release sets an attribute that a new plan may not set".into());
         }
         let prior_reach = before
             .as_ref()

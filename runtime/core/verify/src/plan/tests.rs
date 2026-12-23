@@ -5140,7 +5140,7 @@ fn sinks_match_every_template_use_site() {
                 events: PlanTable::new(),
             }
         };
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
     plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
     assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
@@ -6083,6 +6083,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
     }
 }
 
+/// Whether a space takes this plan as a new one.
+fn admits_new(plan: &ExecutablePlan) -> bool {
+    verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
+}
+
 /// Replaces the root template with one node whose attributes are string constants.
 fn plan_with_constants(
     names: &[&str],
@@ -6157,8 +6162,88 @@ fn t_client_37_elements_take_only_the_attributes_listed_for_them() {
             events: PlanTable::new(),
             attributes,
         });
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name}");
+        assert_eq!(admits_new(&plan), valid, "{tag} {name}");
     }
+}
+
+/// A space verifies its stored plans whenever it opens, so a plan from an
+/// earlier compiler must verify even where a new one is refused.
+#[test]
+fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
+    for (tag, name) in [
+        ("button", "popover"),
+        ("div", "contenteditable"),
+        ("img", "loading"),
+        ("ol", "start"),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidTemplate), "{tag} {name}");
+    }
+
+    let hole = HoleId(0);
+    let source = [(Text::from("src"), Attribute::Hole { hole })];
+    for component in [false, true] {
+        for (file, sink, stored, new) in [
+            (false, SinkClass::Url, true, false),
+            (true, SinkClass::Url, true, false),
+            (true, SinkClass::BlobSource, !component, !component),
+            (false, SinkClass::BlobSource, false, false),
+        ] {
+            let mut plan = plan_with_constants(&[], |_| {
+                let attributes = PlanTable::from_iter(source.clone());
+                if component {
+                    TemplateNode::Component {
+                        component: "cf-avatar".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        properties: attributes,
+                    }
+                } else {
+                    TemplateNode::Element {
+                        tag: "img".into(),
+                        children: vec![],
+                        events: PlanTable::new(),
+                        attributes,
+                    }
+                }
+            });
+            let (field, ty) = if file {
+                optional_file(&mut plan)
+            } else {
+                (FIELD, INT)
+            };
+            let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+            holes.insert(hole, Hole { field, ty, sink });
+            let case = format!("component {component}, file {file}");
+            assert_eq!(verify_plan(&plan).is_ok(), stored, "{case}");
+            assert_eq!(admits_new(&plan), new, "{case}");
+        }
+    }
+}
+
+/// Adds an optional file to the fixture's row, as the Profile page stores its picture.
+fn optional_file(plan: &mut ExecutablePlan) -> (FieldId, TypeId) {
+    let id = FieldId(1);
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(id, field(ty));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let mut definition = relation.fields[&FIELD].clone();
+    definition.ty = field(ty);
+    definition.default = None;
+    relation.fields.insert(id, definition);
+    (id, ty)
 }
 
 #[test]
@@ -6195,7 +6280,7 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
                 sink,
             },
         );
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+        assert_eq!(admits_new(&plan), valid, "{name}");
     }
 }
 

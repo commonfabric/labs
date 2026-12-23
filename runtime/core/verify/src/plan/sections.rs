@@ -151,8 +151,14 @@ impl Schema<'_> {
                     TypeDef::Optional { value } => self.ty(*value)?,
                     ty => ty,
                 } == &TypeDef::Blob;
+                // An optional file can also go to a guest frame. A stored plan
+                // can hold one as an address, which the renderer never loads.
                 require(
-                    (hole.sink == SinkClass::BlobSource) == file,
+                    if hole.sink == SinkClass::BlobSource {
+                        file
+                    } else {
+                        self.ty(hole.ty)? != &TypeDef::Blob
+                    },
                     InvalidTemplate,
                 )?;
                 match hole.sink {
@@ -1745,6 +1751,7 @@ impl Schema<'_> {
                         Attribute::Constant { value } => {
                             let value = self.attribute_constant(*value)?;
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
+                            self.list_attribute(listed_attribute(tag, name, None, native));
                         }
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
@@ -1796,6 +1803,12 @@ impl Schema<'_> {
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
                             )?;
+                            self.list_attribute(listed_attribute(
+                                tag,
+                                name,
+                                Some(&hole.sink),
+                                native,
+                            ));
                             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
                             {
                                 let mut ty = hole.ty;
@@ -2823,9 +2836,7 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     let Some(sink) = destination(name) else {
         return false;
     };
-    // A component receives a constant as a property.
-    let component_property = !native && sink == SinkClass::Attribute;
-    if !component_property && !attribute_sink(tag, name, &sink, native) {
+    if !attribute_sink(tag, name, &sink, native) {
         return false;
     }
     if !native
@@ -2860,53 +2871,27 @@ pub fn safe_property(name: &Text) -> bool {
     matches!(destination(name), Some(SinkClass::Attribute))
 }
 
-/// Attributes a template can set on an HTML element, one element to a line.
-/// The line `*` holds for every HTML element.
-/// The browser renderer checks each write against an equal list.
-///
-/// An attribute is absent unless a view needs it. Many of the others act
-/// outside the element: they open or cover it, move focus, fetch, or name
-/// another element or window.
-const ELEMENT_ATTRIBUTES: &str = include_str!("element-attributes.txt");
-
-fn element_attribute(tag: &Text, name: &Text) -> bool {
-    let name = name.index_key().to_ascii_lowercase();
-    common_attribute(&name)
-        || ELEMENT_ATTRIBUTES.lines().any(|line| {
-            let mut words = line.split_ascii_whitespace();
-            words
-                .next()
-                .is_some_and(|w| w == "*" || w.as_bytes() == tag.index_key())
-                && words.any(|w| w.as_bytes() == name)
-        })
-}
-
-/// Lists the attributes every element and component accepts.
-fn common_attribute(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"class" | b"id" | b"role" | b"slot" | b"style" | b"title"
-    ) || name.starts_with(b"aria-")
-        || name.starts_with(b"data-")
-}
-
 fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bool {
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/53
-    // A `src` is loaded without a gesture, so it takes a stored file and never
-    // an address.
-    if *sink == SinkClass::BlobSource {
-        return name.index_key() == b"src"
-            && matches!(tag.index_key(), b"img" | b"audio" | b"video" | b"cf-file");
-    }
     let Some(expected) = destination(name) else {
         return false;
     };
-    let property = matches!(sink, SinkClass::ComponentProperty { .. });
-    if native && !property && !element_attribute(tag, name) {
+    if tag.index_key() == b"form" && name.index_key().eq_ignore_ascii_case(b"action") {
         return false;
     }
-    if tag.index_key() == b"a" && name.index_key().eq_ignore_ascii_case(b"href") {
-        return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
+    if tag.index_key().eq_ignore_ascii_case(b"a") {
+        if name.index_key().eq_ignore_ascii_case(b"href") {
+            return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
+        }
+        if ["target", "download", "ping", "rel"]
+            .iter()
+            .any(|k| name.index_key().eq_ignore_ascii_case(k.as_bytes()))
+        {
+            return false;
+        }
+    }
+    if *sink == SinkClass::BlobSource {
+        return name.index_key() == b"src"
+            && matches!(tag.index_key(), b"img" | b"audio" | b"video" | b"cf-file");
     }
     if let SinkClass::ComponentProperty { property } = sink {
         if !safe_property(property) {
@@ -2936,15 +2921,53 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
         }
         return property == name;
     }
-    // Every other component value reaches a declared property.
-    if !native
-        && !common_attribute(&name.index_key().to_ascii_lowercase())
-        && (tag.index_key(), name.index_key()) != (b"cf-markdown", b"content")
-    {
-        return false;
-    }
     *sink == expected
         || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
+}
+
+/// Attributes a new template can set on an HTML element, one element to a line.
+/// The line `*` holds for every HTML element.
+/// The browser renderer checks each write against an equal list.
+///
+/// An attribute is absent unless a view needs it. Many of the others act
+/// outside the element: they open or cover it, move focus, fetch, or name
+/// another element or window.
+const ELEMENT_ATTRIBUTES: &str = include_str!("element-attributes.txt");
+
+/// Lists the attributes every element and component accepts.
+fn common_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"class" | b"id" | b"role" | b"slot" | b"style" | b"title"
+    ) || name.starts_with(b"aria-")
+        || name.starts_with(b"data-")
+}
+
+/// Whether a new plan may set this attribute, which `constant_sink` or
+/// `attribute_sink` has accepted. A constant has no `sink`.
+fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: bool) -> bool {
+    let key = name.index_key().to_ascii_lowercase();
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/53
+    // A `src` is loaded without a gesture, so it takes a stored file and never
+    // an address.
+    if key == b"src" {
+        return sink == Some(&SinkClass::BlobSource);
+    }
+    if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
+        return true;
+    }
+    if native {
+        return ELEMENT_ATTRIBUTES.lines().any(|line| {
+            let mut words = line.split_ascii_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w == "*" || w.as_bytes() == tag.index_key())
+                && words.any(|w| w.as_bytes() == key)
+        });
+    }
+    // A component receives a constant as a property.
+    (sink.is_none() && destination(name) == Some(SinkClass::Attribute))
+        || (tag.index_key(), name.index_key()) == (b"cf-markdown", b"content")
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {
@@ -2970,7 +2993,6 @@ fn destination(name: &Text) -> Option<SinkClass> {
         b"outertext",
         b"ping",
         b"prototype",
-        b"src",
         b"srcdoc",
         b"srcset",
         b"textcontent",
@@ -2987,6 +3009,7 @@ fn destination(name: &Text) -> Option<SinkClass> {
         b"manifest",
         b"poster",
         b"profile",
+        b"src",
         b"usemap",
         b"xlink:href",
     ];

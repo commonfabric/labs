@@ -461,6 +461,87 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
     );
 }
 
+/// A plan whose one view draws an element with one constant attribute.
+fn drawn(attribute: &str) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    let string = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::String);
+    let value = ConstantId(p.constants.len() as u32);
+    p.constants.push(Constant::Value {
+        ty: string,
+        value: Literal::String { value: "x".into() },
+    });
+    let (query, view, template) = (QueryId(1), ViewId(1), TemplateId(1));
+    let inputs: PlanKeys<_> = [ViewInput::Relation { relation: R }].into();
+    p.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![QueryNode {
+                row_type: ROW,
+                operator: Operator::Scan { relation: R },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            viewer_dependent: false,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![],
+        },
+    );
+    p.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: ROW,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: Some(template),
+            label: LabelExpr::Dynamic,
+        },
+    );
+    p.templates.insert(
+        template,
+        TemplateDef {
+            view,
+            holes: Default::default(),
+            root: TemplateNode::Element {
+                tag: "div".into(),
+                attributes: [(attribute.into(), Attribute::Constant { value })].into(),
+                children: vec![],
+                events: Default::default(),
+            },
+        },
+    );
+    p
+}
+
+#[test]
+fn t_client_38_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold() {
+    let fixture = Fixture::new("unlisted-attribute");
+    let mut space = fixture.create();
+    let refused = drawn("popover");
+    commonfabric_core_verify::verify_plan(&refused).unwrap();
+    let result = save(
+        &mut space,
+        session(OWNER),
+        request(&[1; 16], SaveCondition::None),
+        &refused,
+        "popover",
+    );
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    install(&mut space, 2, &drawn("title"), "title");
+}
+
 #[test]
 fn starting_rows_inherit_the_instance_floor_and_retry_identity() {
     use commonfabric_core_kernel::{Atom, Label};

@@ -345,8 +345,11 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         ("video", "poster"),
         ("cf-avatar", "src"),
     ] {
+        let (plan, _) = display_plan(tag, name, SinkClass::Url);
         assert_eq!(
-            verify_plan(&display_plan(tag, name, SinkClass::Url).0).unwrap_err(),
+            verify_plan(&plan)
+                .and_then(|plan| plan.admit_new())
+                .unwrap_err(),
             commonfabric_core_verify::PlanRejection::InvalidTemplate,
             "{tag} {name}"
         );
