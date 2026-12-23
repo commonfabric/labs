@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::runtime::{Change as RowChange, Staged};
+use crate::runtime::{Change as RowChange, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
 
@@ -373,9 +373,33 @@ pub struct BrowserCore {
     // A submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
+    /// The bound that refused the last delivery or paint, where the viewer
+    /// may learn it.
+    limit: Option<(&'static str, u64)>,
 }
 
 impl BrowserCore {
+    /// Takes the name and value of the bound that refused the last call.
+    ///
+    /// Every page can hold the same number of plans. Any other bound depends
+    /// on every row the paint was given, so it has a name only for a viewer
+    /// who may see all of them (READ-20).
+    pub fn take_limit(&mut self) -> Option<(&'static str, u64)> {
+        self.limit.take()
+    }
+
+    fn install_plans(
+        &mut self,
+        plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+        incoming: Vec<PlanBytes>,
+    ) -> Result<(), Refusal> {
+        let result = install_plans(plans, incoming);
+        if result == Err(Refusal::Limit) {
+            self.limit = Some(("plans", MAX_PLANS as u64));
+        }
+        result
+    }
+
     /// Interns one authenticated session-local label class supplied by the host.
     pub fn install_label(
         &mut self,
@@ -572,7 +596,7 @@ impl BrowserCore {
             return Err(Refusal::InvalidInput);
         }
         let mut plans = self.plans.clone();
-        install_plans(&mut plans, first.plans)?;
+        self.install_plans(&mut plans, first.plans)?;
         let request = first.subscription;
         if let Ok(id) = request.instance.as_slice().try_into() {
             first.policy.instance = id;
@@ -678,7 +702,7 @@ impl BrowserCore {
     fn advance_frame(&mut self, frame: Frame, mut changes: views::Frames) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
         let mut plans = self.plans.clone();
-        install_plans(&mut plans, frame.plans)?;
+        self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
         for mut delta in frame.deltas {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
@@ -2045,6 +2069,7 @@ impl BrowserCore {
                 session.partition(),
             );
             let start = self.counters.fuel_used;
+            self.counters.limit = None;
             let mut scene = compose(
                 preview.as_ref().unwrap_or(&world),
                 &mut self.labels,
@@ -2102,6 +2127,14 @@ impl BrowserCore {
                 };
                 self.labels = labels;
                 self.counters = counters;
+                if result == Err(Refusal::Limit)
+                    && let Some((limit, value)) = self.counters.limit
+                    && evaluator.world.visible(&sub.display, &mut self.labels)
+                {
+                    // A child gets only the fuel that the page has left.
+                    let value = if limit == Limit::Fuel { BUDGET } else { value };
+                    self.limit = Some((limit.name(), value));
+                }
                 result?;
                 batch.roots.append(roots);
                 continue;

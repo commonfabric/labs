@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -337,6 +337,19 @@ impl Row {
                 + value.children().map(bytes).sum::<usize>()
         }
         256 + self.fields.values().map(bytes).sum::<usize>()
+    }
+}
+
+impl World {
+    /// Returns whether a display may show the existence and every field of each row.
+    pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
+        self.rows.values().all(|row| {
+            row.fields
+                .values()
+                .map(|field| &field.label)
+                .chain([&row.existence])
+                .all(|label| labels.can_access_id(display, label) == Ok(true))
+        })
     }
 }
 

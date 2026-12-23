@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
     eval::{EvalCounters, Evaluator, QueryBindings},
+    runtime::Limit,
     subs::{Subscription, compose},
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -255,10 +256,7 @@ impl Frame<'_> {
         }
         let start = self.counters.fuel_used;
         let scene = compose(evaluator, request, self.labels, self.counters, self.fuel)?;
-        self.fuel = self
-            .fuel
-            .checked_sub(self.counters.fuel_used - start)
-            .ok_or(Refusal::Limit)?;
+        self.charge(self.counters.fuel_used - start)?;
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
@@ -288,6 +286,16 @@ impl Frame<'_> {
             self.visit(source, root, depth)?;
         }
         Ok(root.map(Rc::new))
+    }
+
+    /// Spends fuel that the page has left, or records that it has too little.
+    fn charge(&mut self, fuel: u64) -> Result<(), Refusal> {
+        let Some(left) = self.fuel.checked_sub(fuel) else {
+            self.counters.limit.get_or_insert((Limit::Fuel, self.fuel));
+            return Err(Refusal::Limit);
+        };
+        self.fuel = left;
+        Ok(())
     }
 
     fn remember_region(&mut self, change: &Change) {
@@ -321,7 +329,7 @@ impl Frame<'_> {
         let Source {
             evaluator, request, ..
         } = source;
-        self.fuel = self.fuel.checked_sub(1).ok_or(Refusal::Limit)?;
+        self.charge(1)?;
         let old = self
             .previous
             .get(&address)
