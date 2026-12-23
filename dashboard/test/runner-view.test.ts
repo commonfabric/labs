@@ -1551,15 +1551,15 @@ describe("runner-view", () => {
       expect(elements.controller.hidden).toBe(true);
     });
 
-    it("shows its name behind a green dot while all is well, and the last pass and its notes when pointed at", () => {
+    it("shows its name behind a green dot while all is well, and the time of the last pass when pointed at", () => {
       const elements = mount();
 
-      showController(elements, connected(controllerReport({ at: AT, requestsLeft: CONTROLLER_REQUESTS_LOW, notes: ["one", "two"] })));
+      showController(elements, connected(controllerReport({ at: AT, requestsLeft: CONTROLLER_REQUESTS_LOW, notes: [] })));
 
       expect(line(elements)).toEqual([
         "cf-spot controller",
         "",
-        `${new Date(AT).toLocaleTimeString()}: Success\none\ntwo`,
+        `${new Date(AT).toLocaleTimeString()}: Success`,
       ]);
     });
 
@@ -1575,6 +1575,8 @@ describe("runner-view", () => {
       ]);
       showController(elements, { connected: false, latest: null, pass: null });
       expect(elements.controller.title).toBe("Not connected.");
+      showController(elements, { connected: false, latest: controllerReport({ notes: ["one"] }), pass: null });
+      expect(line(elements)).toEqual(["cf-spot controller: not connected", "bad", "Not connected."]);
     });
 
     it("shows a red dot, and everything that is wrong, for a pass that failed or runners the controller did not register", () => {
@@ -1589,7 +1591,7 @@ describe("runner-view", () => {
       ]);
       showController(elements, connected(controllerReport({ rogue: 1, notes: ["one"] })));
       expect(line(elements)).toEqual([
-        "cf-spot controller: 1 rogue runner detected",
+        "cf-spot controller: 1 rogue runner detected, one",
         "bad",
         "1 runner not registered by the controller can take the fleet's jobs.\n" +
         "one",
@@ -1628,6 +1630,24 @@ describe("runner-view", () => {
         "cf-spot controller: 2 GitHub requests left",
         "warn",
         "2 requests are left of the GitHub allowance for this hour.",
+      ]);
+    });
+
+    it("shows an orange dot, named by its first note up to its first colon that a space follows, for a pass that succeeded with notes, and each note when pointed at", () => {
+      const elements = mount();
+      const queue = "queue count incomplete: commonfabric/common-cluster: Error: 404 Not Found";
+
+      showController(elements, connected(controllerReport({ at: AT, notes: [queue, "no deletions: unreachable zones us-west1-a"] })));
+      expect(line(elements)).toEqual([
+        "cf-spot controller: queue count incomplete",
+        "warn",
+        `${queue}\nno deletions: unreachable zones us-west1-a`,
+      ]);
+      showController(elements, connected(controllerReport({ observing: true, notes: ["a note without a colon"] })));
+      expect(line(elements)).toEqual([
+        "cf-spot controller: observe-only mode, a note without a colon",
+        "warn",
+        "Controller is in observe-only mode.\na note without a colon",
       ]);
     });
   });
