@@ -135,6 +135,9 @@ pub(crate) struct Peer {
     pub(super) id: SpaceId,
     pub engine: bool,
     router_identity: std::sync::OnceLock<Option<String>>,
+    /// What proves this session's viewer to other servers. It is dropped with
+    /// the session, after which nothing here may use it.
+    evidence: std::sync::OnceLock<Arc<commonfabric_core_abi::peer::ForwardedSession>>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -230,6 +233,7 @@ impl Peer {
                 authority: identity.1,
                 engine,
                 router_identity: std::sync::OnceLock::new(),
+                evidence: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 detached: false,
@@ -439,6 +443,19 @@ impl Peer {
 
     pub(crate) fn mark_routed(&self, router_identity: Option<String>) {
         let _ = self.router_identity.set(router_identity);
+    }
+
+    /// Keeps `evidence` for as long as this session, and lends it to `remote`
+    /// for this viewer's reads. Called before the session dispatches anything.
+    pub(crate) fn lend(
+        &self,
+        remote: &dyn super::remote::RemoteView,
+        evidence: commonfabric_core_abi::peer::ForwardedSession,
+    ) {
+        if let Ok(authority) = self.verified.read_authority() {
+            let evidence = self.evidence.get_or_init(|| Arc::new(evidence));
+            remote.admit(self.session.principal, authority, evidence);
+        }
     }
 
     /// Replaces this session's identifiers with those of the routed session
