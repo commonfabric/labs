@@ -79,6 +79,9 @@ const charts: Chart[] = [
   ),
 ];
 
+/** The name of each chart. */
+export const chartNames = charts.map(({ name }) => name);
+
 const timingSchema = z.object({
   min_ms: z.number().positive(),
   mean_ms: z.number().positive(),
@@ -87,8 +90,10 @@ const timingSchema = z.object({
   max_ms: z.number().positive(),
 });
 
-/** Returns the charted timings in `output` as entries of a bench report. */
-export function topicsEngineBenches(output: string): Bench[] {
+/** Returns each chart's name with its record in the measurement's output. */
+export function chartedFigures(
+  output: string,
+): { name: string; record: Record<string, unknown> }[] {
   const figures = output.trim().split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>)
     .filter((record) => record.kind === "figure");
@@ -101,8 +106,15 @@ export function topicsEngineBenches(output: string): Bench[] {
         `Expected one figure for "${name}", found ${found.length}`,
       );
     }
+    return { name, record: found[0] };
+  });
+}
+
+/** Returns the charted timings in `output` as entries of a bench report. */
+export function topicsEngineBenches(output: string): Bench[] {
+  return chartedFigures(output).map(({ name, record }) => {
     const { min_ms, mean_ms, p75_ms, p99_ms, max_ms } = timingSchema.parse(
-      found[0],
+      record,
     );
     const max = max_ms * 1e6;
     return {

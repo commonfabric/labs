@@ -560,7 +560,7 @@ tagged! {
     /// that the type table omits. Another shape is named by its constant,
     /// which precedes this one.
     JsonShape {
-        // Every value of a scalar or enum type.
+        // Every value of a scalar or enum type, or of the type of `null`.
         0 => Scalar,
         // Only the listed values of a scalar type.
         1 => Literals { values: Vec<Literal> },
@@ -574,6 +574,8 @@ tagged! {
         6 => Union { cases: Vec<ConstantId> },
         // Records that a required string field tells apart.
         7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+        // Case 0 of the type is `null`, and case 1 has this shape.
+        8 => Nullable { value: ConstantId },
     }
 }
 
@@ -650,6 +652,7 @@ tagged! {
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
         // Tag 18 is reserved.
+        19 => Null,
     } validate validate_record_fields
 }
 
@@ -830,6 +833,8 @@ pub struct InterfaceDef {
     pub text_exports: PlanMap<ViewId, InputId>,
     /// Instance arguments that bind a verb to the captured occurrence.
     pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// The export that supplies each member input of a mounted child.
+    pub member_inputs: PlanMap<InputId, MemberInput>,
     /// Integrity checks on referenced event data, before dispatch.
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
@@ -1020,6 +1025,10 @@ impl Wire for InterfaceDef {
             self.record_names.write(writer)?;
             self.sequences.write(writer)?;
         }
+        if !self.member_inputs.is_empty() {
+            writer.tag(0xf1)?;
+            self.member_inputs.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1161,6 +1170,13 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf1) {
+            reader.tag()?;
+            interface.member_inputs = Wire::read(reader)?;
+            if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -1169,6 +1185,13 @@ record! {
     MemberSetter {
         field: ExportFieldId,
         verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberInput {
+        instance: InputId,
+        export: ExportFieldId,
     }
 }
 
