@@ -3351,21 +3351,36 @@ fn follows_catch_up_after_the_host_stops_reading() {
     let newest = |line: &Value| {
         line["reply"]["edits"].as_array().is_some_and(|edits| {
             edits.iter().any(|edit| {
-                edit["fields"]
-                    .as_object()
-                    .is_some_and(|fields| fields.values().any(|value| *value == WRITES))
+                edit["fields"].as_object().is_some_and(|fields| {
+                    fields.values().any(|value| *value == json!(WRITES as f64))
+                })
             })
         })
     };
+    // Read on another thread, so that a follow that stops fails the test.
+    let Session {
+        mut process,
+        stdin,
+        lines,
+    } = follower;
+    let (sender, deliveries) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = sender.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
     let mut behind = std::collections::BTreeSet::from([1, 2, 3]);
     while !behind.is_empty() {
-        let line = follower.receive();
+        let line = deliveries
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{behind:?} never reached the newest state"));
         assert!(line.get("failed").is_none(), "{line}");
         if newest(&line) {
             behind.remove(&line["id"].as_u64().unwrap());
         }
     }
-    follower.close();
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
 }
 
 #[test]
