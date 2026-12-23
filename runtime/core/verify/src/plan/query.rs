@@ -280,7 +280,9 @@ impl Schema<'_> {
             ViewInput::View { view } => {
                 self.view(*view)?;
             }
-            ViewInput::TimeBucket { seconds } => require(*seconds > 0, InvalidParameter)?,
+            ViewInput::TimeBucket { seconds } => {
+                require(*seconds >= MIN_PERIOD_SECONDS, InvalidParameter)?
+            }
             ViewInput::PolicyPosition
             | ViewInput::GrantPosition
             | ViewInput::Viewer

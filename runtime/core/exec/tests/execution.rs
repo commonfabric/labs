@@ -3537,13 +3537,13 @@ fn a_page_is_due_when_a_row_expires_or_a_period_ends_that_its_view_reads() {
         core.next_deadline(now_ms)
     };
     let date = ViewInput::CurrentDate;
-    let bucket = ViewInput::TimeBucket { seconds: 7 };
+    let bucket = ViewInput::TimeBucket { seconds: 90 };
     let both = [date.clone(), bucket.clone()];
     // The row is current through second 2.
     assert_eq!(due(&both, 1000.), Some(3));
-    assert_eq!(due(&both, 3000.), Some(7));
+    assert_eq!(due(&both, 3000.), Some(90));
     // A new period starts at the second that ends the one before.
-    assert_eq!(due(&[bucket], 7000.), Some(14));
+    assert_eq!(due(&[bucket], 90_000.), Some(180));
     assert_eq!(due(&both, 86_399_000.), Some(86_400));
     assert_eq!(due(&[date], 86_400_000.), Some(2 * 86_400));
     assert_eq!(due(&[], 3000.), None);

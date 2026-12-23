@@ -1895,6 +1895,41 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
 }
 
 #[test]
+fn a_time_bucket_has_at_least_one_minute() {
+    let read = |plan: &mut ExecutablePlan, seconds| {
+        let bucket = ViewInput::TimeBucket { seconds };
+        plan.views
+            .get_mut(&VIEW)
+            .unwrap()
+            .inputs
+            .insert(bucket.clone());
+        plan.queries.get_mut(&QUERY).unwrap().inputs.insert(bucket);
+    };
+    let bind = |plan: &mut ExecutablePlan, seconds| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: TIME,
+                source: ParameterSource::TimeBucket { seconds },
+            });
+    };
+    let mut plan = query_fixture();
+    read(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidParameter, |plan| bind(plan, 59));
+    bind(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    for seconds in [0, 59] {
+        mutation(&query_fixture(), InvalidParameter, |plan| {
+            read(plan, seconds)
+        });
+    }
+}
+
+#[test]
 fn an_index_takes_keys_that_have_no_order_and_a_window_does_not() {
     let mut plan = query_fixture();
     let types = [TypeDef::Principal, TypeDef::Array { element: INT }];

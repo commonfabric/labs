@@ -2585,18 +2585,32 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
+/// Reports that a test has to start again, because the freshness interval of
+/// its request ended too early.
+#[cfg(test)]
+const LATE: &str = "The interval ended before the page was open";
+
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
-    foreign_windows(
-        r#"
+    // The interval starts at time zero and ends a few seconds from now. A slow
+    // host can reach the end before the page is open. The next attempt has more
+    // time.
+    for seconds in [5, 20, 80] {
+        let end = (now() / 1000 + seconds) * 1000;
+        let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
-    const answer=generateText({prompt:s.name,freshness_interval_ms:2000});
+    const answer=generateText({prompt:s.name,freshness_interval_ms:END});
     return {title:answer.result??answer.error??s.name};
 });
-"#,
-        Check::Freshness,
-    ).await
+"#
+        .replace("END", &end.to_string());
+        match foreign_windows(&provider, Check::Freshness { end }).await {
+            Err(error) if error.to_string() == LATE => {}
+            result => return result,
+        }
+    }
+    Err(LATE.into())
 }
 
 #[cfg(test)]
@@ -2791,12 +2805,18 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 enum Check {
     Intersecting,
     WindowDemand,
-    Private { viewer: u8, admitted: bool },
+    Private {
+        viewer: u8,
+        admitted: bool,
+    },
     Sender,
     Wave,
     Windows,
     Clock,
-    Freshness,
+    /// A request whose freshness interval ends at `end`, in milliseconds.
+    Freshness {
+        end: u64,
+    },
     Basis,
     Transitive,
     Diamond,
@@ -3329,7 +3349,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Freshness) {
+    if matches!(check, Check::Freshness { .. }) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3766,51 +3786,19 @@ export default Page;
             }
         );
     };
-    if matches!(check, Check::Freshness) {
+    if let Check::Freshness { end } = check {
         let source = space(&note)?;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
             let cache = live.application.foreign.borrow();
             let provider = cache.values().next().unwrap();
-            let end = provider.expiry.0.expect("configured demand deadline");
-            assert_eq!(end, (provider.policy.time / 2 * 2 + 1) as i64);
-            (end + 1) as u64 * 1000
+            let last = provider.expiry.0.expect("configured demand deadline");
+            (last + 1) as u64 * 1000
         };
-        // Start in the first second of the bucket so the warm window
-        // can use the cached projection with the source writer held.
-        let phase = now() % 2000;
-        if phase >= 1000 {
-            tokio::time::sleep(std::time::Duration::from_millis(2000 - phase)).await;
-        }
-        let reply = exchange(&mut socket, subscribe("headings", false, 1)).await;
-        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
-        let expires = deadline(&shared.turn(consumer).await?);
-        let held = shared.turn(source).await?;
-        // The last whole second in this bucket still uses the cached answer.
-        tokio::time::sleep(std::time::Duration::from_millis(
-            (expires - 1000).saturating_sub(now()),
-        ))
-        .await;
-        let warm = exchange(&mut socket, window.clone()).await;
-        assert!(
-            matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
-            "{warm:?}"
-        );
-        drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(
-            expires.saturating_sub(now()),
-        ))
-        .await;
-        let reply = exchange(&mut socket, window.clone()).await;
-        assert!(
-            matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
-            "{reply:?}"
-        );
-        assert!(deadline(&shared.turn(consumer).await?) > expires);
+        let left = |until: u64| std::time::Duration::from_millis(until.saturating_sub(now()));
 
-        // An open page issues the request again with no message from its client
-        // (EFFECT-27), and shows the name until the next answer arrives.
+        // A page of the source shows the answer to its request.
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3838,32 +3826,56 @@ export default Page;
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
         })?;
-        let mut reader = loop {
-            let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
-                .await
-                .0;
-            exchange(&mut reader, request.clone()).await;
-            shared.turn(source).await?.slot.update(|live| {
-                live.drive_connectors(
-                    &shared.policy,
-                    &mut None,
-                    std::task::Waker::noop(),
-                    &mut None,
-                    &mut None,
-                )
-            })?;
-            let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
-                .await
-                .0;
-            let shown = titles(exchange(&mut reader, request.clone()).await);
-            // The interval can end before the answer is read.
-            if shown != ["Note"] {
-                assert!(["done", "second"].contains(&&*shown[0]), "{shown:?}");
-                break reader;
-            }
-        };
+        let mut asking = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        exchange(&mut asking, request.clone()).await;
+        shared.turn(source).await?.slot.update(|live| {
+            live.drive_connectors(
+                &shared.policy,
+                &mut None,
+                std::task::Waker::noop(),
+                &mut None,
+                &mut None,
+            )
+        })?;
+        drop(asking);
+        let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        let shown = titles(exchange(&mut reader, request).await);
+
+        let reply = exchange(&mut socket, subscribe("headings", false, 1)).await;
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        let expires = deadline(&shared.turn(consumer).await?);
+        let held = shared.turn(source).await?;
+        if expires > end || now() + 1000 >= end {
+            drop(held);
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
+        assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
+        // The last whole second in this bucket still uses the cached answer.
+        tokio::time::sleep(left(end - 1000)).await;
+        let warm = exchange(&mut socket, window.clone()).await;
+        assert!(
+            matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
+            "{warm:?}"
+        );
+        drop(held);
+
+        // The open page issues the request again with no message from its client
+        // (EFFECT-27), and shows the name until the next answer arrives.
         let update = socket::receive(&mut reader).await;
         assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
+        assert!(now() >= end);
+        let reply = exchange(&mut socket, window.clone()).await;
+        assert!(
+            matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
+            "{reply:?}"
+        );
+        assert!(deadline(&shared.turn(consumer).await?) > end);
         stop.cancel();
         server.await??;
         return Ok(());

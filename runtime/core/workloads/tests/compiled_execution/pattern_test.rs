@@ -551,7 +551,7 @@ type State={prompt:string};
 const edit=handler<{value:string},State>(({value},s)=>{s.prompt=value;});
 export default pattern((s:PatternState<State>)=>{
  const unused=generateText({prompt:"nobody asked"});
- const a=generateText({prompt:s.prompt,freshness_interval_ms:1000});
+ const a=generateText({prompt:s.prompt,freshness_interval_ms:60000});
  return {answer:a.result ?? "",edit:edit(s)};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
@@ -562,7 +562,7 @@ export const check=test("digest",t=>{
  return [mock("model",{ok:"A"}),mock("model",{ok:"B"}),mock("model",{ok:"C"}),
  a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
  a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
- a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(1000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+ a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(60000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
 });"#,
         1,
         None,

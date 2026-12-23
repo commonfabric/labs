@@ -219,6 +219,29 @@ impl<'a> Lower<'a, '_> {
         Ok((vec![value.id, interval.id], parameters, inputs))
     }
 
+    /// Returns the freshness interval of a request in milliseconds, or 0 for a
+    /// request without one.
+    pub(super) fn freshness_interval(&self, f: &Frame, opts: &Options<'_>) -> Result<i64> {
+        let least = MIN_PERIOD_SECONDS * 1000;
+        match opts.get("freshness_interval_ms") {
+            None => Ok(0),
+            Some(Expression::NumericLiteral(n))
+                if n.value.fract() == 0.0
+                    && (least as f64..=9_007_199_254_740_991.0).contains(&n.value) =>
+            {
+                Ok(n.value as i64)
+            }
+            Some(value) => Err(self.graph.error(
+                &f.file,
+                value.span(),
+                "EFFECT-27",
+                format!(
+                    "Use a whole number of milliseconds as the freshness interval, at least {least} (one minute)"
+                ),
+            )),
+        }
+    }
+
     fn option_text(&mut self, f: &mut Frame, o: &Options<'a>, key: &str) -> Result<Value> {
         if let Some(e) = o.get(key) {
             let ty = self.ty(TypeDef::String);
@@ -372,10 +395,7 @@ impl<'a> Lower<'a, '_> {
             let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
             self.value_record(f, ty, &values)
         };
-        let interval = limit(f, &opts, "freshness_interval_ms", 0)?;
-        if interval == 0 && opts.contains_key("freshness_interval_ms") {
-            return Err(f.fail("use a positive freshness interval"));
-        }
+        let interval = self.freshness_interval(f, &opts)?;
         let max = limit(f, &opts, "maxRequests", 64)?;
         let input = InputId(self.lock.exports.active[&format!("response:{path}")]);
         // Keep the condition in the independent request projection. An
@@ -409,14 +429,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             (&*f, payload)
         };
-        self.derived_request(
-            frame,
-            c.span,
-            &sink,
-            &payload,
-            interval.into(),
-            Some((input, max)),
-        )?;
+        self.derived_request(frame, c.span, &sink, &payload, interval, Some((input, max)))?;
         out.trace = payload.trace;
         out.trace
             .insert(self.influence(f, &sink, c.span, None, true));

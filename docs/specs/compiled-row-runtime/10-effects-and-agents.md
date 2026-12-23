@@ -225,11 +225,13 @@ declares one.
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
   pauses.
-- **EFFECT-27.** A call site can declare a freshness interval. The key then
-  includes the time divided by the interval, and that bucket is an input of
-  the view. When the bucket changes while the value has a consumer, the rule
-  fires again. With no declared interval a response is reused until it is
-  removed by retention.
+- **EFFECT-27.** A call site can declare a freshness interval of at least one
+  minute. The key then includes the time divided by the interval, and that
+  bucket is an input of the view. When the bucket changes while the value has
+  a consumer, the rule fires again. An installed plan can state a shorter
+  interval. It keeps its keys, and time alone fires its rule at most once per
+  minute. With no declared interval a response is reused until it is removed
+  by retention.
 - **EFFECT-28.** A request applied per row, as in a `map` over a list, is
   one rule over the collection of request values. One firing enqueues the
   requests of every row that lacks a response, in one commit. No instance and

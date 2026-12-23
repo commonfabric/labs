@@ -53,7 +53,7 @@ fn plan() -> &'static [u8] {
             r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
             interface Input { query: PerSpace<string> }
             export const Search=pattern<Input,{ waiting:boolean }>(s=>{
-                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:1000});
+                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:60000});
                 return {waiting:answer.pending};
             });"#,
         )
@@ -135,7 +135,7 @@ impl Fixture {
             "encoder",
         )
         .unwrap();
-        assert_eq!(site.freshness_interval_ms.unwrap().get(), 1000);
+        assert_eq!(site.freshness_interval_ms.unwrap().get(), 60_000);
         let dir = Temp::new();
         let mut store = Store::open(dir.0.join("space")).unwrap();
         store.install_plan(&p).unwrap();
@@ -188,7 +188,7 @@ impl Fixture {
             allow_demand: true,
             payer: Some(PayerConfig::Viewer),
             grant: GRANT,
-            expires_at_ms: 100_000,
+            expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
             charge_per_request: 1,
@@ -450,20 +450,20 @@ fn bucket_boundary_rotates_a_live_consumer_only() {
     f.ask(1, 0, b"first", 0);
     let id = f.fire(0).outbox[0].idempotency_key;
     f.settle(id, OutboxResponse::Ok(vec![42]), 1);
-    assert!(f.fire(999).outbox.is_empty());
+    assert!(f.fire(59_999).outbox.is_empty());
     assert!(matches!(
-        f.read(1, 0, 999),
+        f.read(1, 0, 59_999),
         Some(DerivedState::Ready { .. })
     ));
-    assert_eq!(f.read(1, 0, 1000), None);
-    assert_eq!(f.fire(1000).outbox.len(), 1);
+    assert_eq!(f.read(1, 0, 60_000), None);
+    assert_eq!(f.fire(60_000).outbox.len(), 1);
     assert_eq!(f.rows().len(), 2);
     assert!(matches!(
-        f.read(1, 0, 1000),
+        f.read(1, 0, 60_000),
         Some(DerivedState::Pending { .. })
     ));
     f.rule.release(demand(1));
-    assert!(f.fire(2000).outbox.is_empty());
+    assert!(f.fire(120_000).outbox.is_empty());
     assert!(f.outbox.ready().unwrap().is_empty());
 }
 

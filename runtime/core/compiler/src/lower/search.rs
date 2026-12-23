@@ -667,23 +667,7 @@ impl<'a> Lower<'a, '_> {
             let sink = std::str::from_utf8(crate::frontend::literal(s).index_key())
                 .map_err(|_| f.fail("invalid embedding sink"))?
                 .to_owned();
-            let interval = match opts.get("freshness_interval_ms") {
-                None => 0,
-                Some(Expression::NumericLiteral(n))
-                    if n.value.fract() == 0.0
-                        && (1.0..=9_007_199_254_740_991.0).contains(&n.value) =>
-                {
-                    n.value as i64
-                }
-                _ => {
-                    return Err(self.graph.error(
-                        &f.file,
-                        c.span,
-                        "EFFECT-27",
-                        "Use a positive integer freshness interval in milliseconds",
-                    ));
-                }
-            };
+            let interval = self.freshness_interval(f, &opts)?;
             self.derived_request(f, c.span, &sink, &text, interval, None)?;
             return Ok(f.push(
                 ty,

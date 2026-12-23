@@ -500,6 +500,10 @@ tagged! {
     } operands([0u32; 2])
 }
 
+/// The shortest time bucket that a view may read, and the shortest freshness
+/// interval of a request, in seconds (LANG-47, EFFECT-27).
+pub const MIN_PERIOD_SECONDS: u64 = 60;
+
 impl ViewInput {
     /// The length in seconds of the date or time bucket that this input reads.
     pub fn period(&self) -> Option<u64> {

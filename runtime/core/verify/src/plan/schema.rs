@@ -1366,7 +1366,7 @@ impl<'a> Schema<'a> {
                 ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
                 ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
                 ParameterSource::TimeBucket { seconds } => {
-                    seconds > 0 && matches!(ty, TypeDef::Time)
+                    seconds >= MIN_PERIOD_SECONDS && matches!(ty, TypeDef::Time)
                 }
                 ParameterSource::Owner => matches!(
                     ty,

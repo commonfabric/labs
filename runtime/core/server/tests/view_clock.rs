@@ -46,12 +46,15 @@ use tokio_tungstenite::tungstenite::Message;
 
 const SPACE: u8 = 1;
 
-/// The length of the period in seconds. A test that waits for the next day
-/// would not end, so the plan reads a short time bucket in place of the date.
-const PERIOD: u64 = 2;
+/// The seconds from the start of a server to the end of the period, for each
+/// attempt of a test. A test that waits for the next day would not end, so the
+/// plan reads a time bucket in place of the date. The bucket starts at time zero
+/// and ends within the test. A slow host can reach the end before the page is
+/// open. The next attempt has more time.
+const ATTEMPTS: [u64; 3] = [5, 20, 80];
 
-/// A period in seconds that does not end while a test runs.
-const LONG_PERIOD: u64 = 1_000_000_000;
+/// The seconds to the end of a period that does not end while a test runs.
+const LONG: u64 = 1_000_000_000;
 
 /// The `day` export and the page read the current period. The server evaluates
 /// the page, because its links need a check. The state holds only lists, because
@@ -69,12 +72,15 @@ export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
 }));
 "#;
 
-/// A page that reads no period itself, with a child pattern that shows one.
+/// A page that reads no period itself, with two child patterns that show one.
 const PARENT: &str = r#"
 import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 import {Day} from "./day.tsx";
+import {Night} from "./night.tsx";
 type State={page:Default<string,"https://example.com/">};
-export const Clock=pattern((s:PatternState<State>)=>({[UI]:<section><Day page={s.page}/></section>}));
+export const Clock=pattern((s:PatternState<State>)=>({
+    [UI]:<section><Day page={s.page}/><Night page={s.page}/></section>
+}));
 "#;
 const DAY: &str = r#"
 import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
@@ -82,7 +88,7 @@ export const Day=pattern((s:PatternState<{page:string}>,{utcDay})=>({[UI]:<a hre
 "#;
 
 /// Puts a bucket of `period` seconds in place of the date.
-fn shorten(plan: &mut ExecutablePlan, period: u64) {
+fn replace_date(plan: &mut ExecutablePlan, period: u64) {
     for ty in plan.types.iter_mut() {
         if matches!(ty, TypeDef::Date) {
             *ty = TypeDef::Time;
@@ -111,9 +117,19 @@ fn shorten(plan: &mut ExecutablePlan, period: u64) {
     }
 }
 
-/// Installs the pattern in `modules` for two users, with `period` in place of
-/// the date.
-fn install(root: &Path, modules: &[(&str, &str)], period: u64) -> (PlanLock, PlanHash) {
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_secs()
+}
+
+/// Installs the pattern in `modules` for two users. Each entry of `seconds` is
+/// the time to the end of a period. Returns these ends. The plan of the page
+/// reads the first period, and the child patterns read one each.
+fn install(
+    root: &Path,
+    modules: &[(&str, &str)],
+    seconds: &[u64],
+) -> (PlanLock, PlanHash, Vec<u64>) {
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: modules
@@ -139,12 +155,14 @@ fn install(root: &Path, modules: &[(&str, &str)], period: u64) -> (PlanLock, Pla
         fs::write(path, encode_executable(plan).unwrap()).unwrap();
         hash
     };
+    let start = now();
+    let ends: Vec<_> = seconds.iter().map(|seconds| start + seconds).collect();
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
-    shorten(&mut plan, period);
+    replace_date(&mut plan, ends[0]);
     let mut children = vec![];
-    for link in &compiled.links {
+    for (link, &end) in compiled.links.iter().zip(ends.iter().cycle()) {
         let mut child = decode_executable(&link.plan_bytes).unwrap();
-        shorten(&mut child, period);
+        replace_date(&mut child, end);
         let hash = write(&child);
         for site in plan.sub_plans.values_mut() {
             if matches!(site.target, SubPlanTarget::Plan { hash } if hash.0 == link.plan_hash) {
@@ -165,21 +183,16 @@ fn install(root: &Path, modules: &[(&str, &str)], period: u64) -> (PlanLock, Pla
             ..Default::default()
         },
     );
-    (compiled.updated_lock, hash)
+    (compiled.updated_lock, hash, ends)
 }
 
-/// The start, in seconds, of the period of the last minute that a message
-/// shows. The values of a child pattern are in the `identifiers`.
-fn shown(projection: &[u8], identifiers: &[u8]) -> Option<u64> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let last = now.as_secs() / PERIOD * PERIOD;
-    let mut periods = (last - 60..=last).step_by(PERIOD as usize);
-    periods.find(|&start| {
-        let encoded = (start as f64).to_bits().to_le_bytes();
-        [projection, identifiers]
-            .iter()
-            .any(|bytes| bytes.windows(encoded.len()).any(|part| part == encoded))
-    })
+/// Whether a message shows the period that starts at `start`. The values of a
+/// child pattern are in the `identifiers`.
+fn shows(start: u64, projection: &[u8], identifiers: &[u8]) -> bool {
+    let encoded = (start as f64).to_bits().to_le_bytes();
+    [projection, identifiers]
+        .iter()
+        .any(|bytes| bytes.windows(encoded.len()).any(|part| part == encoded))
 }
 
 async fn send(socket: &mut Socket, message: Vec<u8>) {
@@ -211,17 +224,21 @@ async fn receive(socket: &mut Socket) -> ServerMessage {
         .expect("a message with no write")
 }
 
-/// Waits for the update that a new period causes, and returns its start.
-async fn next_period(socket: &mut Socket) -> u64 {
-    let ServerMessage::Frame(frame) = receive(socket).await else {
-        panic!("Expected an update")
-    };
-    // A view that does not read the clock has nothing to send.
-    let [delta] = &frame.deltas[..] else {
-        panic!("{:?}", frame.deltas)
-    };
-    assert_eq!(delta.sub_id, 1);
-    shown(&delta.delta, &frame.dictionaries.identifiers).expect("a period")
+/// Waits for the update that shows the period that starts at `start`.
+async fn next_period(socket: &mut Socket, start: u64) {
+    loop {
+        let ServerMessage::Frame(frame) = receive(socket).await else {
+            panic!("Expected an update")
+        };
+        // A view that does not read the clock has nothing to send.
+        let [delta] = &frame.deltas[..] else {
+            panic!("{:?}", frame.deltas)
+        };
+        assert_eq!(delta.sub_id, 1);
+        if shows(start, &delta.delta, &frame.dictionaries.identifiers) {
+            break;
+        }
+    }
 }
 
 async fn open(addr: SocketAddr, hash: PlanHash, user: u8, kind: ClientKind) -> Socket {
@@ -238,92 +255,116 @@ fn browser() -> ClientKind {
     })
 }
 
-/// Checks that the first of `views` shows two new periods with no write.
-async fn follows_the_clock(kind: ClientKind, modules: &[(&str, &str)], views: &[&str]) {
-    let dir = tempfile::tempdir().unwrap();
-    let (lock, hash) = install(dir.path(), modules, PERIOD);
-    let (addr, stop, task) = installed::serve(dir.path()).await;
-    let mut socket = open(addr, hash, 1, kind).await;
-    let mut held = None;
-    for (sub_id, name) in (1..).zip(views) {
-        subscribe(&mut socket, sub_id, lock.views.active[*name], None).await;
-        // A period can end before the reply to a later subscription.
-        loop {
-            match receive(&mut socket).await {
-                ServerMessage::First(first) if sub_id == 1 => {
-                    held = shown(&first.rows, &first.dictionaries.identifiers);
-                    break;
-                }
-                ServerMessage::First(_) => break,
-                ServerMessage::Frame(frame) => {
-                    held = shown(&frame.deltas[0].delta, &frame.dictionaries.identifiers)
-                }
-                other => panic!("{other:?}"),
-            }
+/// Runs `test` until it is in time. It gets the seconds to the end of its period
+/// and returns nothing if the period ended too early.
+async fn in_time<T, F: Future<Output = Option<T>>>(test: impl Fn(u64) -> F) -> T {
+    for seconds in ATTEMPTS {
+        if let Some(result) = test(seconds).await {
+            return result;
         }
     }
-    let mut held = held.expect("a period");
-    for _ in 0..2 {
-        let next = next_period(&mut socket).await;
-        assert!(next > held, "{held} {next}");
-        held = next;
-    }
-    socket.close(None).await.unwrap();
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    panic!("The period ended before the page was open")
+}
+
+/// Checks that the first of `views` shows each of the next `periods` with no
+/// write.
+async fn follows_the_clock(
+    kind: ClientKind,
+    modules: &[(&str, &str)],
+    views: &[&str],
+    periods: u64,
+) {
+    in_time(|seconds| {
+        let kind = kind.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let seconds: Vec<_> = (0..periods).map(|n| seconds + 2 * n).collect();
+            let (lock, hash, ends) = install(dir.path(), modules, &seconds);
+            let (addr, stop, task) = installed::serve(dir.path()).await;
+            let mut socket = open(addr, hash, 1, kind).await;
+            for (sub_id, name) in (1..).zip(views) {
+                subscribe(&mut socket, sub_id, lock.views.active[*name], None).await;
+                let ServerMessage::First(first) = receive(&mut socket).await else {
+                    return None;
+                };
+                let shown = |&end| shows(end, &first.rows, &first.dictionaries.identifiers);
+                if ends.iter().any(shown) {
+                    return None;
+                }
+            }
+            for end in ends {
+                next_period(&mut socket, end).await;
+            }
+            socket.close(None).await.unwrap();
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+            Some(())
+        }
+    })
+    .await
 }
 
 #[tokio::test]
 async fn an_open_page_follows_the_clock_with_no_write() {
-    follows_the_clock(browser(), &[("main.tsx", SOURCE)], &["entry#Clock.[UI]"]).await;
+    let modules = [("main.tsx", SOURCE)];
+    follows_the_clock(browser(), &modules, &["entry#Clock.[UI]"], 1).await;
 }
 
 #[tokio::test]
 async fn a_subscribed_export_follows_the_clock_with_no_write() {
     let views = ["entry#Clock.day", "entry#Clock.size"];
-    follows_the_clock(ClientKind::Row, &[("main.tsx", SOURCE)], &views).await;
+    follows_the_clock(ClientKind::Row, &[("main.tsx", SOURCE)], &views, 1).await;
 }
 
 /// The browser evaluates the page and selects the branch. Only the server has
 /// the rows of the list, and it leaves them out while the branch is hidden.
 #[tokio::test]
-async fn a_list_that_only_some_periods_show_arrives_with_no_write() {
+async fn a_list_that_only_the_next_period_shows_arrives_with_no_write() {
     let source = r#"
 import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 type State={items:Default<{title:string}[],[]>};
 const add=handler<void,State>((_,s)=>{s.items.push({title:"Water the ferns"});});
 export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
     add:add(s),
-    [UI]:<div>{utcDay % 4 === 0 ? <ul>{s.items.map((item)=><li>{item.title}</li>)}</ul> : <p>Rest</p>}</div>
+    [UI]:<div>{utcDay > 0 ? <ul>{s.items.map((item)=><li>{item.title}</li>)}</ul> : <p>Rest</p>}</div>
 }));
 "#;
-    let dir = tempfile::tempdir().unwrap();
-    let (lock, hash) = install(dir.path(), &[("main.tsx", source)], PERIOD);
-    let (addr, stop, task) = installed::serve(dir.path()).await;
-    let mut socket = open(addr, hash, 1, browser()).await;
-    page(&mut socket, &lock).await;
-    invoke(&mut socket, &lock, hash, "entry#add", 1).await;
-    let title = "Water the ferns".encode_utf16();
-    let title: Vec<_> = title.flat_map(u16::to_le_bytes).collect();
-    let mut shown = vec![];
-    while shown.len() < 3 {
+    in_time(|seconds| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, hash, ends) = install(dir.path(), &[("main.tsx", source)], &[seconds]);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let mut socket = open(addr, hash, 1, browser()).await;
+        page(&mut socket, &lock).await;
+        invoke(&mut socket, &lock, hash, "entry#add", 1).await;
+        if now() >= ends[0] {
+            return None;
+        }
         let ServerMessage::Frame(frame) = receive(&mut socket).await else {
             panic!("Expected an update")
         };
+        let title = "Water the ferns".encode_utf16();
+        let title: Vec<_> = title.flat_map(u16::to_le_bytes).collect();
         let mut bytes = frame.deltas.iter().map(|delta| &delta.delta);
-        shown.push(bytes.any(|bytes| bytes.windows(title.len()).any(|part| part == title)));
-    }
-    // Every other period shows the list.
-    assert!(shown[0] != shown[1] && shown[1] != shown[2], "{shown:?}");
-    socket.close(None).await.unwrap();
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+        assert!(bytes.any(|bytes| bytes.windows(title.len()).any(|part| part == title)));
+        assert!(now() >= ends[0]);
+        socket.close(None).await.unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        Some(())
+    })
+    .await
 }
 
 #[tokio::test]
-async fn an_open_page_follows_the_clock_of_a_child_pattern() {
-    let modules = [("main.tsx", PARENT), ("day.tsx", DAY)];
-    follows_the_clock(browser(), &modules, &["entry#Clock.[UI]"]).await;
+async fn an_open_page_follows_the_clock_of_each_child_pattern() {
+    let night = DAY.replace("Day=", "Night=");
+    let modules = [
+        ("main.tsx", PARENT),
+        ("day.tsx", DAY),
+        ("night.tsx", &night),
+    ];
+    // The end of the first period sets the timer for the end of the second.
+    follows_the_clock(browser(), &modules, &["entry#Clock.[UI]"], 2).await;
 }
 
 /// Opens the page and returns its first release.
@@ -366,11 +407,12 @@ async fn invoke(socket: &mut Socket, lock: &PlanLock, hash: PlanHash, handler: &
 }
 
 /// Closes a page, lets another user write, and opens the page again at the
-/// positions that it held. Returns the reply and, where the period ended in the
-/// meantime, the start of the new one.
-async fn reconnect(period: u64) -> (ServerMessage, Option<u64>) {
+/// positions that it held. The write comes after the end of the period, unless
+/// the period is long. Returns the reply and the end of the period, or nothing
+/// if the period ended while the page was open.
+async fn reconnect(seconds: u64) -> Option<(ServerMessage, u64)> {
     let dir = tempfile::tempdir().unwrap();
-    let (lock, hash) = install(dir.path(), &[("main.tsx", SOURCE)], period);
+    let (lock, hash, ends) = install(dir.path(), &[("main.tsx", SOURCE)], &[seconds]);
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let mut writer = open(addr, hash, 2, browser()).await;
     page(&mut writer, &lock).await;
@@ -378,13 +420,11 @@ async fn reconnect(period: u64) -> (ServerMessage, Option<u64>) {
     let mut reader = open(addr, hash, 1, browser()).await;
     let held = page(&mut reader, &lock).await;
     drop(reader);
-
-    let mut current = None;
-    if period == PERIOD {
-        let held = shown(&held.rows, &[]).expect("a period");
-        while current.is_none_or(|current| current <= held) {
-            current = Some(next_period(&mut writer).await);
-        }
+    if shows(ends[0], &held.rows, &[]) {
+        return None;
+    }
+    if seconds != LONG {
+        next_period(&mut writer, ends[0]).await;
     }
     // The first write leaves the positions of the closed page as they are. The
     // second moves the space past them.
@@ -396,20 +436,20 @@ async fn reconnect(period: u64) -> (ServerMessage, Option<u64>) {
     drop((reader, writer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    (reply, current)
+    Some((reply, ends[0]))
 }
 
 #[tokio::test]
 async fn a_page_that_reconnects_after_the_end_of_a_period_shows_the_new_one() {
-    let (reply, current) = reconnect(PERIOD).await;
+    let (reply, end) = in_time(reconnect).await;
     let ServerMessage::First(page) = reply else {
         panic!("Expected the whole page: {reply:?}")
     };
-    assert!(shown(&page.rows, &[]) >= current);
+    assert!(shows(end, &page.rows, &[]));
 }
 
 #[tokio::test]
 async fn a_page_that_reconnects_within_a_period_receives_the_changes() {
-    let (reply, _) = reconnect(LONG_PERIOD).await;
+    let (reply, _) = reconnect(LONG).await.unwrap();
     assert!(matches!(reply, ServerMessage::Frame(_)), "{reply:?}");
 }
