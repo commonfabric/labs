@@ -20,6 +20,7 @@ import {
 import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
 import { LABS_DIALS } from "./ci-repository.ts";
 import { ORDER_JOB_NAME } from "./test-records-config.ts";
+import { DEFAULT_TOPICS_DEPLOYMENT } from "./topics/board.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
   const jobsStart = workflow.indexOf("jobs:\n");
@@ -701,6 +702,7 @@ interface Job {
 interface Workflow {
   name: string;
   on: Record<string, unknown>;
+  permissions?: Record<string, string>;
   env?: Record<string, string | number>;
   concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
@@ -1902,6 +1904,36 @@ test("Watershed receives successful main publications", async () => {
       "path == '.github/workflows/compiled-row-publish.yml'",
     ]
   ) assertStringIncludes(condition, "github.event.workflow_run." + guard);
+});
+
+test("only a job on main in the team-board environment can post a benchmark Topic", async () => {
+  const { on, permissions, jobs } = await parsedWorkflow("benchmark-topic.yml");
+  assertEquals(Object.keys(on).sort(), ["workflow_dispatch", "workflow_run"]);
+  assertEquals(on.workflow_run, {
+    workflows: [(await parsedWorkflow("topics-timing.yml")).name],
+    types: ["completed"],
+    branches: ["main"],
+  });
+  assertEquals(permissions, { contents: "read" });
+  const { read, post } = jobs;
+  for (
+    const guard of [
+      "github.ref == 'refs/heads/main'",
+      "github.event.workflow_run.head_branch == 'main'",
+      "head_repository.full_name == github.repository",
+    ]
+  ) assertStringIncludes(read.if!, guard);
+  assertEquals(read.environment, undefined);
+  assertEquals(read.permissions, { contents: "read", actions: "read" });
+  assertEquals(post.needs, "read");
+  assertEquals(post.environment, "team-board");
+  assertEquals(JSON.stringify(read).includes("secrets."), false);
+  const step = namedStep(post, "💬 Post the Topic");
+  assertEquals(step.env?.CF_DEPLOYMENT, DEFAULT_TOPICS_DEPLOYMENT);
+  const signed = post.steps!.filter((s) =>
+    JSON.stringify(s).includes("secrets.")
+  );
+  assertEquals(signed, [step]);
 });
 
 test("the Topics engine is timed on the machine that the charted report describes", async () => {

@@ -145,6 +145,31 @@ After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
 board changes, because the task refuses to compare different boards.
 
+## Topics about slowdowns
+
+The Benchmark Topic workflow (`.github/workflows/benchmark-topic.yml`) files a
+Topic on the team board when a comparison on `main` finds an action slower than
+the accepted version. The comparison fails and uploads an artifact named
+`benchmark-finding`, which holds one file, `finding.json`. `findingSchema` in
+`tasks/benchmark-topic.ts` defines its format. To report another comparison, add
+the name of its workflow to the `workflow_run` trigger.
+
+Each action has one Topic for each accepted version. While the action stays
+slow, later runs add a comment only when it has become slower again by more than
+its limit. Keep the Topic's title and its table of timings when you edit it,
+because the workflow finds the Topic by its whole title and reads the last timing
+from the table. The text is also in the summary of the workflow's run.
+
+The posting job runs in the GitHub environment `team-board`, which only `main`
+can use. It needs the secret `BOARD_SIGNING_SEED`, the 64 hex digits of a signing
+key that belongs to CI, and the variable `TAILSCALE_CLIENT_ID`, the client ID of
+a login to the private network. `tofu/tailnet` in `commonfabric/infra` defines
+that login. If the key is lost, a new one works, because everyone can write to
+the board.
+
+To try the posting job, start the workflow by hand with the address of a test
+board. It files a made-up finding there and refuses the team board.
+
 ## Constraints on bench files
 
 **Stdout must stay pure JSON.** The workflow redirects all of stdout to

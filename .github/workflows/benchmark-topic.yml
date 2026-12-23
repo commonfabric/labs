@@ -1,0 +1,161 @@
+# Files a Topic on the team board when a nightly benchmark comparison finds an
+# action slower than the accepted version. A comparison that fails uploads the
+# artifact `benchmark-finding`, whose format is `findingSchema` in
+# tasks/benchmark-topic.ts. A failed run without that artifact found no slowdown.
+#
+# The first job holds no credential. It checks the finding and writes the text
+# of the Topic to the run's summary, so that the text is there even when posting
+# fails. The second job runs in the environment `team-board`, which only main
+# can use. The environment holds the key that signs the posts and the client ID
+# of a login to the private network, which accepts this workflow file on main
+# alone (tofu/tailnet in commonfabric/infra). Neither job runs anything that the
+# comparison produced: they read its result as data.
+#
+# This repository's logs are public and the board is not, so no step prints what
+# it reads from the board.
+name: Benchmark Topic
+
+on:
+  workflow_run:
+    workflows: ["Topics page timing"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      board:
+        description: Address (cf://) of a test board, which gets a made-up finding
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One run at a time for each benchmark, because two runs could each miss the
+# Topic that the other is filing.
+concurrency:
+  group: benchmark-topic-${{ github.event.workflow_run.name || 'trial' }}
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: Read the finding
+    if: >-
+      github.ref == 'refs/heads/main' && (
+      github.event_name == 'workflow_dispatch' || (
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event != 'pull_request' ))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      finding: ${{ steps.finding.outputs.finding }}
+    steps:
+      - name: 📥 Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: false
+
+      - name: 📥 Download the finding
+        id: download
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=benchmark-finding" --jq .total_count)
+          if [[ "$count" == 0 ]]; then
+            echo "::notice::Run $RUN_ID failed without finding a slowdown"
+            exit 0
+          fi
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n benchmark-finding -D "$RUNNER_TEMP/finding"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: 📊 Write the Topic's text to the summary
+        id: finding
+        if: github.event_name == 'workflow_dispatch' || steps.download.outputs.found == 'true'
+        env:
+          SOURCE: ${{ github.event_name == 'workflow_dispatch' && 'sample' || format('{0}/finding/finding.json', runner.temp) }}
+        run: |
+          set -euo pipefail
+          deno run --frozen --allow-read --allow-env tasks/benchmark-topic.ts text "$SOURCE" > "$RUNNER_TEMP/topic.md"
+          cat "$RUNNER_TEMP/topic.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$SOURCE" == sample ]]; then
+            echo "finding=sample" >> "$GITHUB_OUTPUT"
+          else
+            echo "finding=$(jq -c . "$SOURCE")" >> "$GITHUB_OUTPUT"
+          fi
+
+  post:
+    name: Post the Topic
+    needs: read
+    if: needs.read.outputs.finding != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: team-board
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write
+    steps:
+      - name: 📥 Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: false
+
+      # Watershed installs the newest successful build of main. bin/cf runs a
+      # program at this path that is newer than the checkout's sources.
+      - name: 🔧 Install the published cf
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: compiled-row-publish.yml
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$PUBLISH/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id')
+          [[ "$run" =~ ^[0-9]+$ ]] || { echo "::error::No published cf"; exit 1; }
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n cf -D "$RUNNER_TEMP/publication"
+          gh attestation verify "$RUNNER_TEMP/publication/cf" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$PUBLISH" \
+            --source-ref refs/heads/main --deny-self-hosted-runners
+          mkdir -p runtime/core/target/debug
+          install -m 755 "$RUNNER_TEMP/publication/cf" runtime/core/target/debug/cf
+
+      - name: 🔑 Join the private network
+        uses: tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd # v4.2.0
+        with:
+          oauth-client-id: ${{ vars.TAILSCALE_CLIENT_ID }}
+          audience: api.tailscale.com/${{ vars.TAILSCALE_CLIENT_ID }}
+          tags: tag:labs-benchmarks
+          use-cache: "false"
+
+      - name: 💬 Post the Topic
+        env:
+          CF_SEED: ${{ secrets.BOARD_SIGNING_SEED }}
+          # DEFAULT_TOPICS_DEPLOYMENT in tasks/topics/board.ts.
+          CF_DEPLOYMENT: did:peer:3zQmYMJzM1B5uaqe4yVm6pPebWpzMoopFjd82yphzgadYQLC
+          TOPICS_BOARD: ${{ inputs.board }}
+          FINDING: ${{ needs.read.outputs.finding }}
+        run: |
+          set -euo pipefail
+          source=sample
+          if [[ "$FINDING" != sample ]]; then
+            source="$RUNNER_TEMP/finding.json"
+            printf '%s' "$FINDING" > "$source"
+          fi
+          deno run --frozen --allow-read --allow-write --allow-env --allow-run=./bin/cf \
+            tasks/benchmark-topic.ts post "$source"
