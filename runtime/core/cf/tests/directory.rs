@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -2973,6 +2973,512 @@ fn session_follows_parameterized_search_through_a_write() {
     assert_eq!(committed["id"], 5);
     assert_eq!(committed["reply"]["status"], "committed", "{committed}");
     assert!(!process.0.wait().unwrap().success());
+}
+
+/// A `cf session` process, with its input as a value so that a test can close it.
+struct Session {
+    process: Process,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl Session {
+    fn start(s: &Server, origin: &str, flags: &[&str]) -> Self {
+        let mut process = Process(
+            s.command(1, &[&["session"], flags].concat())
+                .env("CF_SERVER", origin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            stdin: process.0.stdin.take(),
+            lines: BufReader::new(process.0.stdout.take().unwrap()).lines(),
+            process,
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn receive(&mut self) -> Value {
+        serde_json::from_str(&self.lines.next().unwrap().unwrap()).unwrap()
+    }
+
+    /// Sends one request and returns its reply, with no other work in flight.
+    fn ask(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert!(line.get("failed").is_none(), "{line}");
+        line["reply"].clone()
+    }
+
+    fn fail(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert_eq!(line["failed"], true, "{line}");
+        line["reply"].clone()
+    }
+
+    fn close(mut self) {
+        self.stdin.take();
+        assert!(self.process.0.wait().unwrap().success());
+    }
+}
+
+/// Forwards connections to a server, and refuses or cuts them on request.
+struct Relay {
+    origin: String,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Drops what clients send, so that a request is never delivered.
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Receives a message for each piece that was dropped.
+    discarded: std::sync::mpsc::Receiver<()>,
+    streams: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Relay {
+    /// A server that admits this relay's address as a development origin.
+    fn start() -> (Server, Self) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = Server::deployed(9, json!({}));
+        let path = dir.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["dev_origins"] = json!([format!("http://{}", listener.local_addr().unwrap())]);
+        fs::write(path, config.to_string()).unwrap();
+        let s = Server::launch(dir, 9);
+        let (report, discarded) = std::sync::mpsc::channel();
+        let relay = Self {
+            discarded,
+            origin: format!("ws://{}", listener.local_addr().unwrap()),
+            open: Default::default(),
+            discarding: Default::default(),
+            streams: Default::default(),
+        };
+        let target = s.origin.trim_start_matches("ws://").to_owned();
+        let (open, streams) = (relay.open.clone(), relay.streams.clone());
+        let discarding = relay.discarding.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let mut kept = streams.lock().unwrap();
+                if !open.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let server = std::net::TcpStream::connect(&target).unwrap();
+                for (from, to, sent) in [(&client, &server, true), (&server, &client, false)] {
+                    let (discarding, report) = (discarding.clone(), report.clone());
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let mut bytes = [0; 8192];
+                        while let Ok(n @ 1..) = from.read(&mut bytes) {
+                            let dropped =
+                                sent && discarding.load(std::sync::atomic::Ordering::SeqCst);
+                            if dropped {
+                                let _ = report.send(());
+                            } else if to.write_all(&bytes[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+                kept.extend([client, server]);
+            }
+        });
+        (s, relay)
+    }
+
+    fn admit(&self, open: bool) {
+        self.open.store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn discard(&self, discarding: bool) {
+        self.discarding
+            .store(discarding, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn cut(&self) {
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The same address, reached through this relay.
+    fn through(&self, s: &Server, address: &str) -> String {
+        address.replace(
+            s.origin.trim_start_matches("ws://"),
+            self.origin.trim_start_matches("ws://"),
+        )
+    }
+}
+
+#[test]
+fn a_session_installs_inspects_and_recovers_events_without_another_command() {
+    let s = Server::start();
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let event = |n: u8| hex::encode([n; 32]);
+
+    let bundle = session.ask(json!({"id":1,"op":"bundle","entry":s.dir.path().join("main.tsx")}));
+    assert_eq!(bundle["status"], "bundled", "{bundle}");
+    let created = session.ask(json!({"id":2,"op":"create","event":event(2)}));
+    assert_eq!(created["status"], "committed", "{created}");
+    let space = &created["address"];
+    let mut save = json!({
+        "id":3,"op":"save","space":space,"entry":bundle["entry"],"modules":bundle["modules"],
+        "check":true
+    });
+    let checked = session.ask(save.clone());
+    assert_eq!(checked["status"], "checked", "{checked}");
+    save["id"] = json!(4);
+    save["check"] = json!(false);
+    save["event"] = json!(event(4));
+    let saved = session.ask(save.clone());
+    assert_eq!(saved["status"], "committed", "{saved}");
+    let lineage = &saved["lineage"];
+
+    // An event ID in use is refused before anything is sent.
+    save["id"] = json!(5);
+    let used = session.fail(save);
+    assert_eq!(
+        (&used["journal"], &used["journaled"], &used["event"]),
+        (&json!("used"), &json!(true), &json!(event(4)))
+    );
+
+    let installed = session.ask(json!({"id":6,"op":"lineage","space":space,"lineage":lineage}));
+    assert_eq!(
+        installed,
+        json!({"status":"installed","plan_hash":saved["plan_hash"],"revision":1})
+    );
+    let absent = session.ask(json!({"id":7,"op":"lineage","space":space,"lineage":event(9)}));
+    assert_eq!(absent["status"], "not-installed");
+    let source =
+        session.ask(json!({"id":8,"op":"source","space":space,"plan_hash":saved["plan_hash"]}));
+    assert_eq!(source["modules"], bundle["modules"]);
+
+    // Only an instance of the lineage that a space was created with can be its root.
+    let rooted = session.ask(json!({"id":9,"op":"create","root":lineage,"event":event(9)}));
+    let home = rooted["address"].as_str().unwrap();
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&["save", home, "main.tsx", "--first", "--lock", "lock"]);
+    let instance = s.ok(&["instantiate", home, lineage.as_str().unwrap()])["instance"].clone();
+    let designated = session.ask(json!({
+        "id":10,"op":"set_root","space":home,"instance":instance,"event":event(8)
+    }));
+    assert_eq!(designated["status"], "committed", "{designated}");
+    let described = session.ask(json!({"id":11,"op":"describe","address":instance}));
+    assert_eq!(described["status"], "described");
+    let root = session.ask(json!({"id":12,"op":"resolve","address":format!("{home}/~root")}));
+    assert_eq!(root["address"], instance);
+
+    let count = format!("{}/count", instance.as_str().unwrap());
+    let plain = session.ask(json!({"id":13,"op":"read","address":count}));
+    let labeled =
+        session.ask(json!({"id":14,"op":"read","address":count,"labeled":true,"compact":true}));
+    assert!(plain["projection"].is_string() && labeled.get("projection").is_none());
+    let update = |reply: &Value| {
+        reply["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["op"] == "update")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(update(&plain)["fields"], update(&labeled)["fields"]);
+    assert!(update(&labeled)["field_labels"].is_object());
+    assert!(update(&plain).get("field_labels").is_none());
+    let both =
+        session.fail(json!({"id":15,"op":"read","address":count,"labeled":true,"named":true}));
+    assert_eq!(both["status"], "usage");
+
+    let replayed = session.ask(json!({"id":16,"op":"replay","event":event(4)}));
+    assert_eq!(replayed["revision"], 1, "{replayed}");
+    let kept = session.ask(json!({"id":17,"op":"retire","event":event(4)}));
+    assert_eq!(kept["status"], "committed", "{kept}");
+    assert_eq!(
+        session.ask(json!({"id":18,"op":"pending"})),
+        json!({"status":"journal","entries":[]})
+    );
+    let cleared = session.ask(json!({"id":19,"op":"clear","event":event(4)}));
+    assert_eq!(cleared["status"], "cleared");
+    let unknown = session.fail(json!({"id":20,"op":"probe","event":event(4)}));
+    assert_eq!(unknown["journal"], "unknown", "{unknown}");
+    session.close();
+}
+
+#[test]
+fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge() {
+    let (s, relay) = Relay::start();
+    relay.admit(true);
+    let created = s.ok(&["create"]);
+    let space = relay.through(&s, created["address"].as_str().unwrap());
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    // The reply shows that the session is connected.
+    let reply = session.ask(json!({"id":1,"op":"lineage","space":space,"lineage":"06".repeat(32)}));
+    assert_eq!(reply["status"], "not-installed");
+    relay.discard(true);
+    let event = hex::encode([2; 32]);
+    session.send(json!({
+        "id":2,"op":"save","space":space,"entry":"main.tsx","event":event,
+        "modules":{"main.tsx":MAIN.replace("./api", "@commonfabric/pattern-language")}
+    }));
+    let entry = s.dir.path().join(format!("journal/{event}.entry"));
+    while !entry.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    relay.cut();
+    let lost = session.receive();
+    assert_eq!(lost["failed"], true, "{lost}");
+    assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    session.close();
+
+    relay.discard(false);
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    let pending = session.fail(json!({"id":1,"op":"clear","event":event}));
+    assert_eq!(pending["journal"], "pending", "{pending}");
+    for (id, confirmed, status) in [(2, false, "not-recorded"), (20, true, "retired")] {
+        session.send(json!({"id":id,"op":"retire","event":event}));
+        let asked = session.receive();
+        assert_eq!(asked["question"]["kind"], "retire", "{asked}");
+        assert_eq!(asked["question"]["terms"]["event"], event.as_str());
+        assert!(entry.exists());
+        // Another request cannot send the event while its fate is undecided.
+        let replay = session.fail(json!({"id":id + 10,"op":"replay","event":event}));
+        assert_eq!(replay["journal"], "used", "{replay}");
+        let challenge = &asked["question"]["challenge"];
+        let answer = json!({"id":id,"op":"answer","challenge":challenge,"confirmed":confirmed});
+        session.send(answer);
+        assert_eq!(session.receive()["reply"]["status"], status);
+        assert_eq!(entry.exists(), !confirmed);
+    }
+    session.close();
+}
+
+#[test]
+fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
+    let (s, relay) = Relay::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append_item(&s, &app, "one");
+    let count = format!("{}/count", relay.through(&s, &app));
+    let space = relay.through(&s, &space);
+    let mut session = Session::start(&s, &relay.origin, &["--recover"]);
+    assert_eq!(
+        session.receive(),
+        json!({"id":0,"reply":{"status":"ready"}})
+    );
+
+    // Nothing can be sent yet, so a write is known not to have arrived.
+    let read = session.fail(json!({"id":1,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    let root = json!({
+        "id":2,"op":"set_root","space":space,"instance":app.rsplit(':').next(),
+        "event":"51".repeat(32)
+    });
+    let write = session.fail(root.clone());
+    assert_eq!(write["journaled"], false, "{write}");
+
+    relay.admit(true);
+    let connected = session.ask(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
+
+    // A follow that loses its connection before its first window is reopened
+    // without a request from the host.
+    relay.discard(true);
+    session.send(json!({"id":4,"op":"follow","address":count}));
+    relay
+        .discarded
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    relay.discard(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    let first = &line["reply"];
+    assert_eq!(first["status"], "first", "{first}");
+
+    // The connection comes back at once.
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    assert_eq!(line["reply"]["error"]["status"], "unreachable", "{line}");
+    let again = session.receive();
+    assert_eq!(again["reply"]["edits"], first["edits"], "{again}");
+
+    // The connection stays away until the host asks for something.
+    relay.admit(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let read = session.fail(json!({"id":5,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    relay.admit(true);
+    session.send(json!({"id":6,"op":"read","address":count}));
+    let mut lines = [session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(6)));
+    for line in &lines {
+        assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
+    }
+    session.close();
+}
+
+/// While the host reads nothing, output fills the pipe and the session stops.
+/// Every follow must still reach the newest state once the host reads again.
+#[test]
+fn follows_catch_up_after_the_host_stops_reading() {
+    const WRITES: u64 = 150;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut follower = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(follower.receive()["reply"]["status"], "ready");
+    for id in 1..=3 {
+        follower.send(json!({"id":id,"op":"follow","address":count,"labeled":true}));
+        assert_eq!(follower.receive()["reply"]["status"], "first");
+    }
+    let mut writer = Session::start(&s, &s.origin, &[]);
+    for id in 1..=WRITES {
+        let reply = writer.ask(json!({
+            "id":id,"op":"call","address":format!("{app}/add"),"args":{"title":"row"},
+            "event":format!("{id:064x}")
+        }));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    writer.close();
+    let newest = |line: &Value| {
+        line["reply"]["edits"].as_array().is_some_and(|edits| {
+            edits.iter().any(|edit| {
+                edit["fields"].as_object().is_some_and(|fields| {
+                    fields.values().any(|value| *value == json!(WRITES as f64))
+                })
+            })
+        })
+    };
+    // Read on another thread, so that a follow that stops fails the test.
+    let Session {
+        mut process,
+        stdin,
+        lines,
+    } = follower;
+    let (sender, deliveries) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = sender.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+    let mut behind = std::collections::BTreeSet::from([1, 2, 3]);
+    while !behind.is_empty() {
+        let line = deliveries
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{behind:?} never reached the newest state"));
+        assert!(line.get("failed").is_none(), "{line}");
+        if newest(&line) {
+            behind.remove(&line["id"].as_u64().unwrap());
+        }
+    }
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
+}
+
+#[test]
+fn recovery_requires_a_pinned_deployment() {
+    let s = Server::start();
+    let output = s
+        .command(1, &["session", "--recover"])
+        .env_remove("CF_DEPLOYMENT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let grant = format!("{}/grant", created["space_instance"].as_str().unwrap());
+    let subject = did(2)
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let args = json!({"subject":hex::encode(subject.digest()),"role":1});
+    let call = |id: u64, op: &str| {
+        json!({
+            "id":id,"op":op,"address":grant,"args":args,"surface":"native",
+            "event":hex::encode([id as u8; 32])
+        })
+    };
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let refused = session.fail(call(1, "call_reviewed"));
+    assert_eq!(refused["status"], "usage", "{refused}");
+    session.close();
+
+    let mut session = Session::start(&s, &s.origin, &["--relay-review"]);
+    let plain = session.fail(call(2, "call"));
+    assert_eq!(plain["class"], "evidence", "{plain}");
+    assert_eq!(plain["journaled"], false, "{plain}");
+    let mut decide = |id: u64, answer: &dyn Fn(&Value) -> Value| {
+        session.send(call(id, "call_reviewed"));
+        let asked = session.receive();
+        assert_eq!(asked["id"], id, "{asked}");
+        assert_eq!(asked["question"]["kind"], "review", "{asked}");
+        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        session.send(answer(&asked["question"]["challenge"]));
+        session.receive()["reply"]["status"].clone()
+    };
+    let wrong = "00".repeat(16);
+    for (id, answer) in [
+        (
+            3,
+            json!({"id":3,"op":"answer","challenge":wrong,"confirmed":true}),
+        ),
+        (4, json!({"id":4,"op":"answer","confirmed":true})),
+    ] {
+        assert_ne!(decide(id, &|_| answer.clone()), "committed");
+    }
+    assert_ne!(
+        decide(5, &|challenge| json!({
+            "id":5,"op":"answer","challenge":challenge,"confirmed":"true"
+        })),
+        "committed"
+    );
+    let status = decide(
+        6,
+        &|challenge| json!({"id":6,"op":"answer","challenge":challenge,"confirmed":true}),
+    );
+    assert_eq!(status, "committed");
+
+    // Closed input declines a question that is still open.
+    session.send(call(7, "call_reviewed"));
+    let asked = session.receive();
+    assert_eq!(asked["question"]["kind"], "review");
+    session.stdin.take();
+    let declined = session.receive();
+    assert_eq!(declined["id"], 7);
+    assert_ne!(declined["reply"]["status"], "committed", "{declined}");
+    session.close();
 }
 
 /// A literal search, an authored offset, and a second instance exercise

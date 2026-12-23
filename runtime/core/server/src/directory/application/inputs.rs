@@ -1014,20 +1014,11 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if let Some(shape) = reader.array_result(field, &provider) {
+            if let Some(shape) = reader.field_result(field, &provider) {
                 crate::exec_core::diagnostics::query_cost(&provider, shape.view);
                 continue;
             }
-            if reader.array_type(field).is_some()
-                || !provider.interface.outputs.iter().any(|(view, out)| {
-                    !provider.interface.sequences.contains(view)
-                        && out.name.accepts(&field.name)
-                        && out.fields.values().any(|column| {
-                            column.name.accepts(&field.name)
-                                && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                        })
-                })
-            {
+            if !reader.copies_field(field, &provider) {
                 return Err(invalid());
             }
         }
@@ -1072,7 +1063,7 @@ fn validate_target(
         return Err(invalid());
     }
     for field in expected.outputs.values() {
-        if let Some(shape) = reader.array_result(field, &provider) {
+        if let Some(shape) = reader.field_result(field, &provider) {
             crate::exec_core::diagnostics::query_cost(&provider, shape.view);
         }
     }

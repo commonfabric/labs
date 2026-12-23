@@ -107,7 +107,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan = (&*installed.plan, installed.hash);
+        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
         self.stage_issue_scan(source, peer, instance, plan, overlay)
     }
 
