@@ -148,7 +148,8 @@ async function main() {
   };
   const iterations = Number(flags.iterations ?? 5);
   if (
-    !options || !(limits.ms > 0) || !(limits.bytes > 0) ||
+    !options ||
+    !Object.values(limits).every((limit) => limit > 0 && limit < Infinity) ||
     !Number.isSafeInteger(iterations) || iterations < 1
   ) throw new Error(usage);
   await guard(topicsBenchmark(limits, iterations), options);

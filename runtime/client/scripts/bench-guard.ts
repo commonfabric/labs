@@ -279,7 +279,12 @@ export async function runVersions(
   }));
   for (const program of programs) {
     for (const { before, after } of rounds) {
-      const [first, second] = await Promise.all([program(old), program(root)]);
+      // A failure is thrown once neither version uses its checkout any more.
+      const both = await Promise.allSettled([program(old), program(root)]);
+      const [first, second] = both.map((result) => {
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      });
       before.push(first);
       after.push(second);
     }

@@ -217,7 +217,7 @@ async function main() {
   if (flags.help) return console.log(usage);
   const options = readOptions(flags, baseline.commit);
   const limit = Number(flags.limit ?? baseline.limitPercent);
-  if (!options || !(limit > 0)) throw new Error(usage);
+  if (!options || !(limit > 0 && limit < Infinity)) throw new Error(usage);
   await guard(serverBenchmark(limit), options);
 }
 

@@ -153,8 +153,9 @@ search for the cause and `--finding` work alike. These parts differ:
   out, because copies of one program differ too much in them.
 - Each version's programs are built once. Both versions run each program at the
   same moment, four times, so that a change of the machine's speed reaches both.
-  The check compares the middle of the four ratios. In four runs on the CI
-  machine's type it differed by at most 3.8% between copies of one program.
+  The check compares the middle of the four ratios. Between copies of one program
+  on the CI machine's type, it differed by at most 1.7%, and by at most 3.8% when
+  one copy started 10 seconds late.
 - It needs a machine with many cores. On four cores the two versions slow each
   other, and an operation can seem more than 10% slower because the other version
   was doing something else at that moment.

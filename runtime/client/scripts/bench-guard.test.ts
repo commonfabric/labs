@@ -225,6 +225,26 @@ describe("bench-guard", () => {
       expect(after.map(({ values }) => Object.keys(values)))
         .toEqual(Array(2).fill(["glaze new", "fry new"]));
     });
+
+    it("waits for both versions before it throws the error of one", async () => {
+      const finish = Promise.withResolvers<Run>();
+      const program = (root: string) =>
+        root === "old" ? Promise.reject(new Error("Burnt")) : finish.promise;
+      let error: Error | undefined;
+      const running = runVersions(
+        { order: { rounds: 1 }, programs: [program] },
+        "old",
+        "new",
+      ).catch((reason) => {
+        error = reason;
+      });
+      // A timer runs after every settled promise has been handled.
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(error).toBeUndefined();
+      finish.resolve({ values: {} });
+      await running;
+      expect(error?.message).toBe("Burnt");
+    });
   });
 
   describe("finding()", () => {

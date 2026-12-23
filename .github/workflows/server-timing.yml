@@ -72,8 +72,8 @@ jobs:
             echo "none=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # The Benchmark Topic workflow reads this step's name. A skipped step tells
-      # it that no slowdown was found.
+      # With --report-only no slowdown is written, and this step is skipped.
+      # Without it, a skipped step means that no slowdown was found.
       - name: 📤 Upload the slowdowns for the Topic
         if: always() && steps.slowdowns.outputs.none != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
