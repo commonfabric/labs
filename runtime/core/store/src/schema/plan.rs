@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS events (ingress INTEGER PRIMARY KEY, principal BLOB N
 CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, retry_key)
     WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_pending ON events (ingress) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS completed_batch ON events (batch) WHERE outcome IS NOT NULL;
 CREATE TABLE IF NOT EXISTS retry_limits (batch INTEGER PRIMARY KEY, through_ms INTEGER,
     retired_ms INTEGER);

@@ -7,6 +7,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, exit},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Wake, Waker},
+    time::Duration,
 };
 
 use commonfabric_core_exec::outbox::{
@@ -19,7 +25,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_server::{
     auth::did,
-    connectors::{Connector, Delivery, Frame, OutboxDispatcher, Progress, Reply},
+    connectors::{Connector, Delivery, Frame, OutboxDispatcher, Progress, Registry, Reply},
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -61,6 +67,8 @@ struct Record {
 enum Mode {
     Immediate,
     Deferred,
+    /// Deferred, with a response that has arrived.
+    Arrived,
     Error(Failure),
     Throw,
     Malformed,
@@ -131,6 +139,11 @@ impl Connector for TestSink {
             Mode::Deferred => {
                 let (tx, rx) = mpsc::channel(4);
                 self.sender = Some(tx);
+                Reply::Deferred(rx)
+            }
+            Mode::Arrived => {
+                let (tx, rx) = mpsc::channel(1);
+                tx.try_send(Frame::End(Ok(b"ok".to_vec()))).unwrap();
                 Reply::Deferred(rx)
             }
         }
@@ -775,6 +788,49 @@ fn a_sink_that_never_replies_times_out_once() {
         State::Completed,
         OutboxResponse::Error(Failure::Timeout),
     );
+}
+
+#[test]
+fn a_response_that_arrived_counts_after_its_deadline() {
+    let (_dir, mut d, id, mut sink) = fixture();
+    sink.mode = Mode::Arrived;
+    d.dispatch(&mut sink, 1010).unwrap();
+    d.dispatch(&mut sink, DEADLINE).unwrap();
+    assert_settled(&d, id, State::Completed, OutboxResponse::Ok(b"ok".to_vec()));
+}
+
+/// EFFECT-83. Each is several durable writes, and other events of the space
+/// wait until they are done.
+#[tokio::test]
+async fn a_turn_without_time_sends_one_request_and_records_one_response() {
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(true));
+    let request = |ordinal| OutboxRequest {
+        ordinal,
+        ..request()
+    };
+    submit(&mut d, spec(true), 1, (0..3).map(request).collect());
+    let mut sink = TestSink::new(dir.path(), true);
+    sink.mode = Mode::Arrived;
+    let mut registry = Registry::default();
+    registry.register(spec(true), sink, vec![]).unwrap();
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    for done in 1..=3 {
+        woken.0.store(false, Ordering::Relaxed);
+        d.drive(&registry, 1010, &waker, Duration::ZERO).unwrap();
+        let sent = TestSink::new(dir.path(), true).record().received.len();
+        assert_eq!((sent, d.outbox().ready().unwrap().len()), (done, 3 - done));
+        assert!(done == 3 || woken.0.load(Ordering::Relaxed));
+    }
 }
 
 #[test]

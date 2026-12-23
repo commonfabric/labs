@@ -3784,10 +3784,9 @@ struct Response {
 
 impl Response {
     /// The first responses that are not stored yet, and whether there are more.
-    ///
-    // Only the durable internal event can reach a private receiver. Resolve
-    // the plan through its causing batch, independent of any live socket.
     fn pending(dispatcher: &OutboxDispatcher) -> HostResult<(Vec<Self>, bool)> {
+        // Only the durable internal event can reach a private receiver. Resolve
+        // the plan through its causing batch, independent of any live socket.
         // The next turn reads the rest again, so one turn reads only a few.
         const LIMIT: usize = 16;
         let outbox = dispatcher.outbox();
@@ -4040,7 +4039,6 @@ impl Live {
         worker_deadline: &mut Option<i64>,
     ) -> HostResult<Self> {
         use commonfabric_core_store::events::reserved_bound;
-        let start = std::time::Instant::now();
         self = self.activate_missing(settings)?;
         let registry = self.application.effects.clone();
         let mut spare = None;
@@ -4052,7 +4050,7 @@ impl Live {
         } else {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
-        *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        *deadline = dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         let publications = dispatcher.take_publications();
         let (mut replies, mut more) = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
@@ -4091,7 +4089,7 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
-        self.apply_responses(settings, &registry, publications, replies, start)
+        self.apply_responses(settings, &registry, publications, replies)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.
@@ -4135,15 +4133,15 @@ impl Live {
         registry: &Registry,
         publications: std::collections::BTreeSet<[u8; 32]>,
         replies: Vec<Response>,
-        start: std::time::Instant,
     ) -> HostResult<Self> {
         self = self.sync_external(settings)?;
         for instance in publications {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
+        let start = std::time::Instant::now();
         for (index, reply) in replies.into_iter().enumerate() {
-            if index > 0 && settings.response_turn_over(start) {
+            if index > 0 && start.elapsed() >= settings.response_share() {
                 self.application.pending = true;
                 break;
             }

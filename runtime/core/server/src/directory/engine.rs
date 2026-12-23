@@ -2855,6 +2855,22 @@ mod recovery {
 
     #[tokio::test]
     async fn a_waiting_event_gets_the_space_after_one_response() -> HostResult<()> {
+        assert_eq!(responses_left(3, true).await?, [2, 1, 0]);
+        Ok(())
+    }
+
+    /// One turn reads at most 16 responses.
+    #[tokio::test]
+    async fn many_responses_are_stored_without_another_event() -> HostResult<()> {
+        let left = responses_left(17, false).await?;
+        assert!(left.len() > 1);
+        assert_eq!(left.last(), Some(&0));
+        Ok(())
+    }
+
+    /// Delivers `count` responses. Returns how many are left each time that a
+    /// waiting event gets the space, until the delivery ends.
+    async fn responses_left(count: usize, single_response: bool) -> HostResult<Vec<usize>> {
         use super::super::routing::tests::{connect, create_space};
         use commonfabric_core_store::events::pending_internal;
 
@@ -2866,7 +2882,7 @@ mod recovery {
             dir.path(),
             CreationPolicy {
                 default: Some(1),
-                single_response: true,
+                single_response,
                 ..Default::default()
             },
         )?;
@@ -2883,7 +2899,7 @@ mod recovery {
                 plan: PlanHash([0; 32]),
                 owner: None,
             };
-            for _ in 0..3 {
+            for _ in 0..count {
                 store = suspend_connector(store, principal, root, None)?.0;
             }
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
@@ -2897,8 +2913,10 @@ mod recovery {
         let mut left = vec![];
         let mut waiting = Box::pin(shared.turn(id));
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        while left.last() != Some(&0) {
+        let mut delivering = true;
+        while delivering {
             let turn = waiting.await.unwrap();
+            delivering = turn.slot.delivering.is_some();
             let live = turn.slot.live.as_ref().unwrap();
             left.push(live.core.store().read(pending_internal)?.len());
             waiting = Box::pin(shared.turn(id));
@@ -2907,8 +2925,7 @@ mod recovery {
             tokio::task::yield_now().await;
         }
         left.dedup();
-        assert_eq!(left, [2, 1, 0]);
-        Ok(())
+        Ok(left)
     }
 
     #[tokio::test]

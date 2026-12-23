@@ -14,7 +14,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Mutex,
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_exec::outbox::{
@@ -29,6 +29,9 @@ use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{HostResult, auth::did, queue::journal};
+
+/// How long a turn of a space sends requests and records responses (EFFECT-83).
+pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
 
 /// The complete connector input. Credentials belong to connector configuration.
 pub struct Delivery<'a> {
@@ -302,22 +305,31 @@ impl OutboxDispatcher {
         &mut self,
         connector: &mut dyn Connector,
         now: i64,
-        mut observe: impl FnMut(RequestId, Step),
+        observe: impl FnMut(RequestId, Step),
     ) -> HostResult<()> {
+        self.send_ready(connector, now, observe, None)
+    }
+
+    /// Advances the ready requests for this connector, at least one, until the
+    /// time `until`. The rest stay ready.
+    fn send_ready(
+        &mut self,
+        connector: &mut dyn Connector,
+        now: i64,
+        mut observe: impl FnMut(RequestId, Step),
+        until: Option<Instant>,
+    ) -> HostResult<()> {
+        let mut advanced = false;
         for id in self.outbox.ready()? {
+            if advanced && until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
             if let Some(active) = self.active.get(&id) {
                 if active.request.sink_id == connector.sink_id()
                     && now >= active.request.expires_at_ms
                 {
-                    let active = self.active.remove(&id).unwrap();
-                    active.cancellation.cancel();
-                    self.finish(
-                        &active.request,
-                        Err(Failure::Timeout),
-                        connector,
-                        now,
-                        &mut observe,
-                    )?;
+                    self.poll_frame(id, connector, now, None)?;
+                    advanced = true;
                 }
                 continue;
             }
@@ -327,6 +339,7 @@ impl OutboxDispatcher {
             if request.sink_id != connector.sink_id() {
                 continue;
             }
+            advanced = true;
             let check = OutboxCheck {
                 sinks: &self.sinks,
                 subject: did,
@@ -412,19 +425,21 @@ impl OutboxDispatcher {
         if active.request.sink_id != connector.sink_id() {
             return Err("Wrong connector".into());
         }
-        let result = if now >= active.request.expires_at_ms {
+        let frame = if let Some(waker) = waker {
+            match active.frames.poll_recv(&mut Context::from_waker(waker)) {
+                Poll::Ready(Some(frame)) => Ok(frame),
+                Poll::Ready(None) => Err(TryRecvError::Disconnected),
+                Poll::Pending => Err(TryRecvError::Empty),
+            }
+        } else {
+            active.frames.try_recv()
+        };
+        // A response that arrived while the space was busy still counts.
+        let expired = now >= active.request.expires_at_ms;
+        let result = if expired && !matches!(frame, Ok(Frame::End(_))) {
             active.cancellation.cancel();
             Err(Failure::Timeout)
         } else {
-            let frame = if let Some(waker) = waker {
-                match active.frames.poll_recv(&mut Context::from_waker(waker)) {
-                    Poll::Ready(Some(frame)) => Ok(frame),
-                    Poll::Ready(None) => Err(TryRecvError::Disconnected),
-                    Poll::Pending => Err(TryRecvError::Empty),
-                }
-            } else {
-                active.frames.try_recv()
-            };
             // The chunks before a complete end frame are not part of the response.
             let received = match frame {
                 Ok(Frame::End(_)) if active.complete_end_frame => 0,
@@ -462,39 +477,52 @@ impl OutboxDispatcher {
     }
 
     /// Starts recovered and newly committed attempts on the current Tokio runtime.
-    pub(crate) fn start_ready(&mut self, registry: &Registry, now: i64) -> HostResult<()> {
+    pub(crate) fn start_ready(
+        &mut self,
+        registry: &Registry,
+        now: i64,
+        until: Option<Instant>,
+    ) -> HostResult<()> {
         tokio::runtime::Handle::try_current()?;
         for connector in registry.connectors.values() {
             let mut connector = connector.lock().map_err(|_| "Connector fault")?;
-            self.dispatch(connector.as_mut(), now)?;
+            self.send_ready(connector.as_mut(), now, |_, _| {}, until)?;
         }
         Ok(())
     }
 
     /// Advances connector work on the writer. Channels wake the lane when
     /// data arrives. The caller also arms the earliest outstanding deadline.
+    /// Each request that is sent and each response that ends is several durable
+    /// writes. Both stop once `limit` is over, after at least one, and wake the
+    /// lane for the rest (EFFECT-83).
     pub fn drive(
         &mut self,
         registry: &Registry,
         now: i64,
         wake: &Waker,
+        limit: Duration,
     ) -> HostResult<Option<i64>> {
-        self.start_ready(registry, now)?;
-        for (&sink, connector) in &registry.connectors {
+        let until = Instant::now() + limit;
+        self.start_ready(registry, now, Some(until))?;
+        let requests = self.active.values().map(|active| &active.request);
+        let mut waiting: Vec<_> = requests
+            .map(|request| (request.expires_at_ms, request.request_id, request.sink_id))
+            .collect();
+        waiting.sort_unstable();
+        for (_, id, sink) in waiting {
+            let Some(connector) = registry.connectors.get(&sink) else {
+                continue;
+            };
             let connector = connector.lock().map_err(|_| "Connector fault")?;
-            let pending = self
-                .active
-                .iter()
-                .filter(|(_, active)| active.request.sink_id == sink)
-                .map(|(&id, _)| id)
-                .collect::<Vec<_>>();
-            for id in pending {
-                if matches!(
-                    self.poll_frame(id, connector.as_ref(), now, Some(wake))?,
-                    Progress::Chunk(..)
-                ) {
+            match self.poll_frame(id, connector.as_ref(), now, Some(wake))? {
+                Progress::Pending => {}
+                Progress::Chunk(..) => wake.wake_by_ref(),
+                Progress::End if Instant::now() >= until => {
                     wake.wake_by_ref();
+                    break;
                 }
+                Progress::End => {}
             }
         }
         for id in self.outbox.ready()? {

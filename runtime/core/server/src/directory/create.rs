@@ -152,15 +152,14 @@ impl CreationPolicy {
         }
     }
 
-    /// Whether a turn that began to store responses at `start` ends before
-    /// the next one, so that a waiting event of the space can run (EFFECT-83).
-    pub(super) fn response_turn_over(&self, start: std::time::Instant) -> bool {
-        const TURN: std::time::Duration = std::time::Duration::from_millis(50);
+    /// How long a turn records arrived responses, and then how long it stores
+    /// them, before a waiting event of the space can run (EFFECT-83).
+    pub(super) fn response_share(&self) -> std::time::Duration {
         #[cfg(test)]
         if self.single_response {
-            return true;
+            return std::time::Duration::ZERO;
         }
-        start.elapsed() >= TURN
+        crate::connectors::RESPONSE_SHARE
     }
 
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
