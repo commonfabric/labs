@@ -174,8 +174,10 @@ search for the cause and `--finding` work alike. These parts differ:
 - Each version's programs are built once. Both versions run each program at the
   same moment, four times, so that a change of the machine's speed reaches both.
   The check compares the middle of the four ratios. Between copies of one program
-  on the CI machine's type, it differed by at most 2.2%, and by at most 3.8% when
-  one copy started 10 seconds late.
+  on the CI machine's type, most timings differed by less than 3%. Computing the
+  activity list of 10,000 topics differed by 7.6%, because each run of it took
+  either about 21.5 or about 23.3 ms. When one copy started 10 seconds late, the
+  largest difference was 3.8%.
 - It needs a machine with many cores. On four cores the two versions slow each
   other, and an operation can seem more than 10% slower because the other version
   was doing something else at that moment.
