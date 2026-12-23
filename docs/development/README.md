@@ -32,8 +32,9 @@ in [`../README.md`](../README.md).
   Contextual Flow Control: where the specification lives, how to classify a
   change, when the specification moves first, and what a pending ruling permits
 - [Updating patterns and updating the runtime](../common/concepts/updating-patterns-and-the-runtime.md)
-  — read it before a change to the core, the compiler, or their data that
-  installed patterns depend on
+  — read it before a change to the core, the compiler, or their data (a Rust
+  toolchain or Unicode upgrade included) that affects installed patterns: why
+  nobody has to approve it, and what the change has to do
 - [`automated-gates.md`](automated-gates.md) — what `deno task check`
   type-checks, how the trees it leaves out are recorded, and the gates that fail
   CI on their own. Read it before you push

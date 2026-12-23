@@ -7,6 +7,8 @@ events, and clients subscribe to projections and render templates from row
 deltas. The [CFC conformance statement](conformance-statement.md) records
 implemented decisions, profile gaps and open rulings. The CFC specification
 in `commonfabric/specs` governs those decisions.
+[Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
+states how a change to the runtime reaches patterns that are already installed.
 
 ## What is replaced and what is kept
 
