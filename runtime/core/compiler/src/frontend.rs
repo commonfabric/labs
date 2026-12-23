@@ -1024,6 +1024,13 @@ pub(crate) fn analyze_with(
             {
                 return Err(diagnostics);
             }
+            // A plan repeats the flow notices of its bound handlers.
+            if let Some(plan) = &executable {
+                diagnostics.extend(plan.links.iter().flat_map(|link| link.diagnostics.clone()));
+                diagnostics.extend(plan.diagnostics.iter().cloned());
+                diagnostics.sort();
+                diagnostics.dedup();
+            }
         }
     }
     Ok(crate::Output {

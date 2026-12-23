@@ -157,10 +157,15 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     else {
         panic!("the child can write when the public guard is false");
     };
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].severity, Severity::Notice);
+    // The write can be refused, and the browser cannot predict the event.
+    let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    rules.sort();
+    assert_eq!(rules, ["CLIENT-50", "D18"]);
     assert!(plan.diagnostics.is_empty());
-    assert!(plan.links[0].diagnostics.contains(&diagnostics[0]));
+    for notice in &diagnostics {
+        assert_eq!(notice.severity, Severity::Notice);
+        assert!(plan.links[0].diagnostics.contains(notice));
+    }
     assert_eq!(plan.links[0].flows[0].decision, Decision::DecidedAtRunTime);
 
     let private = source.replace("export const App=pattern((s:PatternState<State>",
