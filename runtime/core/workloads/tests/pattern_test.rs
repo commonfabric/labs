@@ -392,3 +392,57 @@ export const items = test("items", t => {
     let report = run_test_plan(&test_plan, 42, None);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn null_decides_outputs_views_filters_and_row_helpers() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Item { name: string }
+type State = { items: Item[]; text: Default<string, ""> };
+type Order = { closed: string | null };
+type Note = { text: string; reply: string | null };
+const note = (t: string): string | null => t === "" ? null : t;
+const word = (t: string | null): string => t === null ? "none" : t;
+const mark = (m: "open" | "done" | null): string => m === null ? "-" : m;
+const reply = (n: Note | null): string => n === null ? "no note" : n.reply === null ? "null" : n.reply;
+const first = (xs: readonly Item[]): Item | null => {
+    for (const x of xs) { if (x.name === "a") return x; }
+    return null;
+};
+const write = handler<{ text: string }, State>(({ text }, s) => { s.text = text; s.items.push({ name: text }); });
+export const App = pattern((s: PatternState<State>) => {
+    const text = note(s.text);
+    const send = write(s);
+    const order: Order = JSON.parse(s.text === "" ? '{"closed":null}' : '{"closed":"now"}');
+    return {
+        write: send,
+        direct: note(s.text) === null ? "none" : "some",
+        literal: word(null),
+        word: word(s.text === "" ? null : s.text),
+        mark: mark(s.text === "" ? null : "open"),
+        reply: reply(s.text === "" ? null : { text: "b", reply: null }),
+        closed: order.closed !== null,
+        row: first(s.items) === null ? "none" : "some",
+        named: s.items.filter((i) => (i.name === "b" ? null : i.name) !== null).length,
+        [UI]: <div>
+            <button disabled={note(s.text) === null} onClick={() => send({ text: "c" })}>{text === null ? "empty" : text}</button>
+        </div>,
+    };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const nulls = test("null decides outputs and views", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ items: [] });
+    return [
+        ada.sees(app, { direct: "none", literal: "none", word: "none", mark: "-", reply: "no note", closed: false, row: "none", named: 0 }),
+        ada.sends(app.write, { text: "b" }),
+        ada.sees(app, { direct: "some", literal: "none", word: "b", mark: "open", reply: "null", closed: true, row: "none", named: 0 }),
+        ada.presses(button("b", app)),
+        ada.sees(app, { word: "c", named: 1 }),
+        ada.sends(app.write, { text: "a" }),
+        ada.sees(app, { row: "some", named: 2 }),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}

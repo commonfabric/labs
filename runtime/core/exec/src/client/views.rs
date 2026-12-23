@@ -1602,7 +1602,7 @@ pub(crate) fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<Val
     for (i, instruction) in body.instructions.iter().enumerate() {
         let here = ValueId((body.parameters.len() + i) as u32);
         let unused = match &instruction.operation {
-            Constant { .. } | OptionalNone => true,
+            Constant { .. } | OptionalNone | Null => true,
             Not { value }
             | OptionalSome { value }
             | OptionalIsSome { value }

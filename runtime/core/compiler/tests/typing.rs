@@ -529,18 +529,34 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
 
 #[test]
 fn a_value_that_can_be_null_says_how_to_check_it() {
-    let read = |body| format!("function read(x: string | null): string {{ return {body} }}");
-    for body in ["x", "x ?? 'none'", "null"] {
+    let read = |body| {
+        format!(
+            "type Note = {{ text?: string }};
+             function text(x: string | null): string {{ return {body} }}
+             function note(x: string | null): Note {{ return {{ text: 'a' }} }}"
+        )
+    };
+    let check_first = "The value can be `null`, and this type does not allow it. Check the value \
+                       with `=== null` first. `??` replaces an absent value and keeps `null`.";
+    for (body, refusal) in [
+        ("x", check_first),
+        ("x ?? 'none'", check_first),
+        ("null", "This type does not allow `null`."),
+    ] {
         let CompileResponse::Rejected(ds) = check(&read(body)) else {
             panic!("accepted {body}")
         };
-        assert_eq!(
-            ds[0].message,
-            "The value can be null, which String does not allow. Check it with `=== null` first. \
-             `??` replaces an absent value and keeps a null.",
-            "{body}"
-        );
+        assert_eq!(ds[0].message, refusal, "{body}");
     }
+    let absent = read("x || 'none'").replace("{ text: 'a' }", "{ text: null }");
+    let CompileResponse::Rejected(ds) = check(&absent) else {
+        panic!("accepted {absent}")
+    };
+    assert_eq!(
+        ds[0].message,
+        "This type allows an absent value and not `null`. Write `undefined`, or leave the field \
+         out."
+    );
     for body in ["x === null ? 'none' : x", "x || 'none'"] {
         let response = check(&read(body));
         assert!(

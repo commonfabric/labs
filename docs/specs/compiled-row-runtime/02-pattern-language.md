@@ -344,8 +344,8 @@ State is declared by TypeScript types, and by nothing else.
   `null` and does not evaluate the fallback, even for decoded data. The
   type of `x ?? "a"` for `x?: string | null` is therefore
   `string | null`, where TypeScript gives `string`. The compiler reports
-  the difference where a `string` is required. `x?.length` reads nothing
-  from an absent `x` or from `null`, and gives absence in both cases.
+  the difference where a `string` is required. `note?.text` reads nothing
+  from an absent `note` or from `null`, and gives absence in both cases.
 - **LANG-97.** A decoder preserves a present JSON null where the declared
   type permits `null` and a missing key where the field is optional.
   It rejects either case where the declaration forbids it. An opaque

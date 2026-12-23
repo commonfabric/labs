@@ -1263,7 +1263,10 @@ impl<'a> Checker<'a, '_> {
                 T::Null | T::Nullable(_) => {
                     return Err(c.error(
                         s,
-                        &format!("null in stored state at {name}; use | undefined"),
+                        &format!(
+                            "`null` in {name} is not supported yet. A stored field, an event \
+                             and an output use `| undefined`"
+                        ),
                     ));
                 }
                 T::Array(x, _) => {

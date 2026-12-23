@@ -550,7 +550,18 @@ impl<'a> Schema<'a> {
                     ),
                     InvalidConstant,
                 )?;
-                child(*value, types[&1])
+                child(*value, types[&1])?;
+                // A `null` in the text has one reading.
+                require(
+                    !matches!(
+                        self.constant(*value)?,
+                        Constant::Json {
+                            shape: JsonShape::Nullable { .. },
+                            ..
+                        }
+                    ),
+                    InvalidConstant,
+                )
             }
             (TypeDef::Bool | TypeDef::Number | TypeDef::String, JsonShape::Literals { values }) => {
                 require(!values.is_empty(), InvalidConstant)?;

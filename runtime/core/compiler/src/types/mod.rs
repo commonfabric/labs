@@ -854,11 +854,19 @@ impl<'a> Checker<'a, '_> {
                     )
                 };
             } else if a.admits_null() && !b.admits_null() {
-                message = format!(
-                    "The value can be null, which {} does not allow. Check it with `=== null` \
-                     first. `??` replaces an absent value and keeps a null.",
-                    b.plan()
-                );
+                message = match (a, b) {
+                    (T::Null, T::Optional(_)) => {
+                        "This type allows an absent value and not `null`. Write `undefined`, or \
+                         leave the field out."
+                    }
+                    (T::Null, _) => "This type does not allow `null`.",
+                    _ => {
+                        "The value can be `null`, and this type does not allow it. Check the \
+                         value with `=== null` first. `??` replaces an absent value and keeps \
+                         `null`."
+                    }
+                }
+                .into();
             }
             Err(self.error(s, &message))
         }

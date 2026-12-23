@@ -2474,6 +2474,11 @@ impl<'a> Lower<'a, '_> {
         };
         let key = self.graph.target(&f.file, id).ok_or_else(fail)?;
         let body = self.graph.helper(&key).ok_or_else(fail)?;
+        let signature = self.graph.operation(&f.file, c)?.clone();
+        let parameter = |index: usize| match &signature {
+            Ty::Function(parameters, ..) => parameters.get(index),
+            _ => None,
+        };
         let mut inner = self.helper_frame(f, &key, c.span)?;
         let mut values = vec![];
         for arg in &c.arguments {
@@ -2492,17 +2497,31 @@ impl<'a> Lower<'a, '_> {
                 {
                     values.push(Binding::Field(n))
                 }
-                Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
+                Some(Binding::Field(n))
+                    if matches!(parameter(values.len()), Some(Ty::Writable(_))) =>
+                {
                     values.push(Binding::Field(n))
                 }
                 _ => {
-                    let v = self.expr(f, arg)?;
+                    let nullable = parameter(values.len()).filter(|ty| {
+                        ty.admits_null()
+                            && self
+                                .graph
+                                .checked(&f.file, arg.get_inner_expression().span())
+                                .is_ok_and(Ty::admits_null)
+                    });
+                    let v = match nullable {
+                        Some(ty) => {
+                            let ty = self.scalar(ty)?;
+                            self.expected(f, arg, ty)?
+                        }
+                        None => self.expr(f, arg)?,
+                    };
                     values.push(self.helper_argument(f, v)?)
                 }
             }
         }
-        let ret = self.graph.operation(&f.file, c)?.clone();
-        self.invoke_helper(f, inner, key, body, values, &ret)
+        self.invoke_helper(f, inner, key, body, values, &signature)
     }
 
     // Resolve row references in the caller so the helper receives their origin.

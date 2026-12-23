@@ -2850,7 +2850,7 @@ fn a_scalar_conditional_with_null_is_not_an_empty_view() {
         ),
     ] {
         let shown = refused(&request(&source), "Type error").message;
-        assert!(shown.contains("Write what to show for null"), "{shown}");
+        assert!(shown.contains("Write what to show for `null`"), "{shown}");
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
