@@ -3018,6 +3018,51 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
     server.stop().await;
 }
 
+// T-CALL-1. The button of a page calls the instance that the page was created
+// with, and that instance keeps the rows that its verb creates.
+#[tokio::test]
+async fn a_button_calls_the_instance_that_its_page_was_created_with() {
+    let shelf = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={notes:Default<{text:string}[],[]>};
+const note=handler<void,State>((_,s)=>{s.notes.push({text:"Noted"});});
+export const Page=pattern((s:PatternState<State>)=>({note:note(s),count:s.notes.length}));
+"#;
+    let bell = r#"
+import {handler,pattern,type InstanceRef,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type State={shelf:InstanceRef<{note:Verb<void>}>};
+const ring=handler<void,State>((_,s)=>{s.shelf.note();});
+export const Page=pattern((s:PatternState<State>)=>({[UI]:<button onClick={ring(s)}>Ring</button>}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let shelf = pattern(&mut owner, space, shelf, 1).await;
+    let called = instance(&mut owner, space, &shelf, 2, &[]).await;
+    let bell = pattern(&mut owner, space, bell, 3).await;
+    let given = [("shelf", Value::Ref(called.1))];
+    let page = instance(&mut owner, space, &bell, 4, &given).await;
+    let request = Describe {
+        space: page.0,
+        instance: page.1,
+        request_id: 1,
+    };
+    let reply = exchange(&mut owner, request.encode().unwrap()).await;
+    let plan = Described::decode(&reply).unwrap().plan_hash;
+
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = bell.views.active["entry#Page.[UI]"];
+    let (mut browser, _) =
+        socket::subscription(browser, page.0.to_vec(), page.1.to_vec(), false, view).await;
+    let mut ring = event(page, 8, SpaceVerbId::Leave, vec![0; 4], None);
+    ring.plan = Some(plan.0);
+    ring.handler = bell.handlers.active["entry#ring"];
+    let rung = invoke(&mut browser, ring).await;
+    assert_eq!(result(&rung), &Value::Unit);
+    let count = shelf.views.active["entry#Page.count"];
+    let count = rows(&mut owner, called, count, None).await;
+    assert_value(&count, Value::number(1.));
+    server.stop().await;
+}
+
 // VIEW-79 to VIEW-81 inside a mounted child.
 #[tokio::test]
 async fn a_mounted_child_can_replace_an_unavailable_member() {

@@ -268,6 +268,15 @@ pub(crate) fn configured(
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
+/// Whether an instance is the configured application of its lineage.
+pub(crate) fn is_configured(
+    store: &Store,
+    lineage: LineageId,
+    instance: [u8; 32],
+) -> HostResult<bool> {
+    Ok(configured(store, lineage)?.is_some_and(|root| root.id.as_bytes() == &instance))
+}
+
 // A directory root keeps its owner and seed across releases. The column
 // bindings and relation IDs come from the lock of the installed generation.
 fn installation(
