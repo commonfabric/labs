@@ -30,9 +30,9 @@ To test dialog handling, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
 
-A field whose type includes `null` can hold `null` in a row, an input, an
-output and an event payload. A field whose type includes `undefined` can be
-absent. The two are
+A field whose type includes `null` can hold `null` in a row, an input, an output
+and an event payload. A field whose type includes `undefined` can be absent. The
+two are
 [different values](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence).
 A presence field cannot hold `null`. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
