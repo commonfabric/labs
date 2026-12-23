@@ -625,6 +625,8 @@ impl<'p> Machine<'p, '_, '_> {
                     && is_root
                     && frame.next == frame.block.instructions.len()
                 {
+                    // The copies replace the values this function allocated.
+                    self.allocated = 0;
                     let mut values = BTreeMap::new();
                     for entry in fields {
                         let value = self.arg(frame, entry.value)?;

@@ -2105,7 +2105,7 @@ mod tests {
         let public = labels.public();
         let text = |value: &str| Datum::new(Value::Text(value.into()), public.clone());
         let output = |draft: &str| {
-            let list = Datum::new(Value::Array(vec![text(draft)].into()), public.clone());
+            let list = Datum::new(Value::Array(vec![text(draft)]), public.clone());
             let fields = [(0, text(draft)), (1, list), (2, text("row"))];
             Datum::new(Value::Record(fields.into_iter().collect()), public.clone())
         };

@@ -302,10 +302,13 @@ struct Machine<'p, 'e, 'k> {
     handed: Option<Handed>,
 }
 
+/// A value for another function's frame, and the rows of a scan.
+type HandedValue = (Datum, Option<ScanRows>);
+
 /// Receives the fields of the record that ends a function. A record would
 /// refuse a long list and drop the evidence of a value from before an exit.
 #[derive(Default, Clone)]
-pub(crate) struct Handed(pub Rc<RefCell<Vec<(Datum, Option<ScanRows>)>>>);
+pub(crate) struct Handed(pub Rc<RefCell<Vec<HandedValue>>>);
 
 #[derive(Default, Clone)]
 pub(crate) struct QueryInputs {
@@ -813,7 +816,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Keeps a value's label and a scan's rows for another function's frame.
-    fn hand_over(&mut self, slot: &Slot) -> Step<(Datum, Option<ScanRows>)> {
+    fn hand_over(&mut self, slot: &Slot) -> Step<HandedValue> {
         if let Some(cell) = &slot.mutable
             && let local = cell.borrow()
             && let Some(rows) = &local.rows
@@ -1085,6 +1088,8 @@ impl<'p> Machine<'p, '_, '_> {
                     && top.next == top.block.instructions.len()
                 {
                     self.charge(fields.len() as u64)?;
+                    // The copies replace the values this function allocated.
+                    self.allocated = 0;
                     *handed.0.borrow_mut() =
                         try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
                     return Ok(Datum::new(Value::Undefined, self.operation_label()?));
