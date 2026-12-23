@@ -166,6 +166,22 @@ impl InstructionCheck<'_, '_, '_> {
                     s.member_record(*element)?;
                     return Ok(0);
                 }
+                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(LibraryArity(*op));
+                    };
+                    let ty = s.json_constant(*shape)?;
+                    if *op == LibraryOpId::JSON_PARSE {
+                        self.operand(*value, &TypeDef::String)?;
+                        self.exact_result(Some(ty))?;
+                    } else {
+                        // An absent value has no text.
+                        require(!matches!(s.ty(ty)?, TypeDef::Optional { .. }), OperandType)?;
+                        self.typed(*value, ty)?;
+                        self.result(&TypeDef::String)?;
+                    }
+                    return Ok(0);
+                }
                 if *op == LibraryOpId::UNAVAILABLE {
                     let [arg] = arguments.as_slice() else {
                         return Err(OperandType);
@@ -183,6 +199,30 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let contract = s.interface(interface)?;
+                    if kind == LibraryOpId::MEMBER_QUERY {
+                        require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                        let contract = s
+                            .plan
+                            .interface
+                            .requires
+                            .get(&interface)
+                            .ok_or(InvalidBinding)?;
+                        let query = contract
+                            .queries
+                            .get(&ExportQueryId(field.0))
+                            .ok_or(InvalidBinding)?;
+                        let ([arg], [parameter]) = (rest, query.parameters.as_slice()) else {
+                            return Err(OperandType);
+                        };
+                        require(
+                            matches!(parameter.source, ParameterSource::Caller)
+                                && !matches!(s.ty(query.row_type)?, TypeDef::Row { .. }),
+                            InvalidBinding,
+                        )?;
+                        self.typed(*arg, parameter.ty)?;
+                        self.exact_result(Some(query.row_type))?;
+                        return Ok(0);
+                    }
                     if matches!(
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE

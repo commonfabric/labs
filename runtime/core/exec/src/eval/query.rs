@@ -152,8 +152,10 @@ pub(super) fn evaluate(
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     #[cfg(not(target_arch = "wasm32"))]
-    let original = (evaluator.mounted.is_some() || evaluator.slice_view == Some(query))
-        .then(|| (counts.clone(), branch.clone()));
+    let original = (evaluator.mounted.is_some()
+        || evaluator.slice_view == Some(query)
+        || evaluator.provider_indexes.is_some())
+    .then(|| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
     counts.refused_wish = None;
@@ -190,6 +192,7 @@ pub(super) fn evaluate(
         return evaluate(
             &Evaluator {
                 mounted: None,
+                provider_indexes: None,
                 slice_view: None,
                 ..*evaluator
             },
@@ -521,6 +524,73 @@ impl Read<'_, '_> {
             &Value::Reference(Reference::Row(RowKey::start(relation))),
             n.saturating_mul(copies),
         )
+    }
+
+    /// Only the proved leading equality can narrow this scan. Reexecute
+    /// the predicate on the candidates before the authored sort and window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn member_candidates(&mut self, id: QueryId, params: &Params<'_>) -> Option<(Vec<Id>, u64)> {
+        let e = self.evaluator;
+        let lookup = e.provider_indexes?;
+        let world = e.world;
+        if lookup.query != id
+            || !std::ptr::eq(lookup.plan, e.plan())
+            || !std::ptr::eq(lookup.world, world)
+            || !std::ptr::eq(lookup.session, e.session)
+            || self.queries.len() != 1
+            || self.counts.observations.is_some()
+            || e.derivations.is_some()
+            || !self.unavailable.is_empty()
+            || !world.reasons.is_empty()
+            || !world.positions.is_empty()
+            || !world.deferred.is_empty()
+            || !world.references.is_empty()
+            || world.rows.len() > MAX_VALUE_BYTES / 512
+            || 64 * world.rows.len() as u64 > self.fuel.remaining()
+        {
+            return None;
+        }
+        let (relation, key) = commonfabric_core_verify::member_lookup(e.plan(), id)?;
+        let membership = cfc::membership(world, relation, self.labels).ok()?;
+        let field = world.field_labels.get(&(relation, key.field))?;
+        if !self
+            .labels
+            .can_access_id(e.session.clearance(), field)
+            .ok()?
+            || e.plan().relations[&relation].fields[&key.field]
+                .ty
+                .requires_integrity
+                .is_some()
+            || e.plan().interface.field_scopes.contains_key(&FieldUse {
+                relation,
+                field: key.field,
+            })
+            || !self
+                .labels
+                .can_access_id(e.session.clearance(), &membership)
+                .ok()?
+        {
+            return None;
+        }
+        let QueryArgument::Parameter { id } = key.argument else {
+            return None;
+        };
+        let mut value = &params.get(&id)?.1;
+        if let Some(field) = key.member {
+            let Value::Record(fields) = &*value.value else {
+                return None;
+            };
+            value = fields.get(&field)?;
+        }
+        let (rows, width) = lookup.indexes.try_borrow_mut().ok()?.candidates(
+            e,
+            (relation, key.field),
+            value,
+            self.counts,
+            self.fuel.remaining(),
+            self.labels,
+        )?;
+        Some((rows.into_iter().map(|row| row.id).collect(), width))
     }
 
     /// A verified slice with a final item projection can read its prefix
@@ -875,7 +945,14 @@ impl Read<'_, '_> {
             && demand[0].uses == 1
             && (!linked || demand.get(1).is_some_and(|node| node.uses != 0))
             && let Operator::Scan { relation } = query.nodes[0].operator
-            && let Some(prefix) = self.window_prefix(id, &params)
+            && let Some((prefix, member)) = self
+                .window_prefix(id, &params)
+                .map(|rows| (rows, None))
+                .or_else(|| {
+                    demand.get(1).filter(|node| node.uses != 0)?;
+                    self.member_candidates(id, &params)
+                        .map(|(rows, width)| (rows, Some(width)))
+                })
             && prefix.iter().all(|&id| {
                 self.evaluator
                     .world
@@ -883,7 +960,12 @@ impl Read<'_, '_> {
                     .contains_key(&RowKey { relation, id })
             })
         {
-            if linked {
+            if let Some(width) = member {
+                // A string equality runs both order comparisons, each
+                // inspecting and comparing both operands. Reserve the full scan in
+                // case the available budget requires the ordinary evaluator.
+                self.cover_scan(relation, 1, 64 + 4 * width, 2)?;
+            } else if linked {
                 // Each omitted miss costs two scan charges, two arguments,
                 // two call units, at most six instructions and two exits,
                 // one branch entry and 16 comparison units. Hits run in full.
@@ -898,7 +980,11 @@ impl Read<'_, '_> {
             self.existence(relation)?;
             let mut rows = Vec::with_capacity(prefix.len());
             for id in prefix {
-                self.counts.index_rows += 1;
+                if member.is_some() {
+                    self.counts.rows_scanned += 1;
+                } else {
+                    self.counts.index_rows += 1;
+                }
                 self.charge(1)?;
                 let key = RowKey { relation, id };
                 let row = self.scan_row(&key, &self.evaluator.world.rows[&key], true)?;

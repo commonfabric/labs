@@ -197,7 +197,7 @@ struct Plan {
 | Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
 | Inputs | For each input: its type, its kind (value, reference, or query), for a reference the fields the plan reads and the fields it writes through it, and for a wish its source and the export's name (PLAN-99) | Binding, the write check |
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
-| Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
+| Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
@@ -527,7 +527,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
