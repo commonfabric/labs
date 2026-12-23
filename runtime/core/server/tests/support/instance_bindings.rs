@@ -3300,3 +3300,41 @@ export const Page=pattern<{items:Item[]},Out>(s=>({items:s.items.filter(r=>r.tit
     }
     server.stop().await;
 }
+
+// A sender may call a verb that admits senders. The addresses of the other
+// exports must not tell a sender that they exist.
+#[tokio::test]
+async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let inbox = Inbox::install(&mut owner, space).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Sender);
+    commit(&mut owner, space, 30, grant).await;
+    let mut sender = server.connect(3).await;
+    let instance = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&inbox.app.0),
+        hex::encode(inbox.app.1)
+    );
+    for (name, admitted) in [
+        ("deliver", true),
+        ("record", false),
+        ("summary", false),
+        ("missing", false),
+    ] {
+        let export = format!("{instance}/{name}");
+        let resolved = lookup_address(&mut sender, export.clone()).await;
+        assert_eq!(
+            matches!(resolved, Resolved::Found { .. }),
+            admitted,
+            "{name}: {resolved:?}"
+        );
+        let resolved = lookup_address(&mut owner, export).await;
+        assert_eq!(
+            matches!(resolved, Resolved::Found { .. }),
+            name != "missing",
+            "{name}: {resolved:?}"
+        );
+    }
+    server.stop().await;
+}
