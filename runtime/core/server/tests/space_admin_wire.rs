@@ -1652,7 +1652,7 @@ fn search_map_with_external_reads_requires_full_evaluation() {
         .fields
         .insert(FieldUse {
             relation: site.relation,
-            field: site.fields[0],
+            field: site.columns()[0],
         });
     assert!(Site::windowed(&executable, query).is_none());
 }

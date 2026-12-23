@@ -472,6 +472,13 @@ export default pattern((state: PatternState<Input>) => {
   each score equals the score over the filtered collection, and the work is
   that of SEARCH-20 and SEARCH-26 over those parts. A filter and a map
   compose in either order, with SEARCH-38.
+  The predicate reads every row of the collection, so a strict search is
+  refused where the viewer may not read a value that decided about a row
+  outside the filter (SEARCH-13, LABEL-39). The store keeps the label classes
+  of those values with the values they were compared with, and a search reads
+  the classes that stand under its own. Where a function of a row fails, the
+  store keeps that it failed, and a search whose earlier comparisons hold for
+  such a row runs on the recomputing evaluator, which gives the failure.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter

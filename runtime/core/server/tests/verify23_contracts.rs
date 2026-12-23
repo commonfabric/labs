@@ -477,6 +477,11 @@ async fn describe(s: &mut Socket, (space, instance): Space) -> Described {
 }
 
 async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
+    list_of(s, n, LIST).await
+}
+
+/// Makes a space whose root is an instance of `source`.
+async fn list_of(s: &mut Socket, n: u8, source: &str) -> (Space, Space, Described, Vec<u8>) {
     let lineage = commonfabric_core_ir::plan::LineageId([42; 32]);
     let mut g = genesis(n, 1, 7);
     g.genesis.root = Some(lineage);
@@ -487,7 +492,7 @@ async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
         .to_json()
         .unwrap()
         .into_bytes();
-    let (lock, hash) = save(s, space.0, lock, 1).await;
+    let (lock, hash) = save_source(s, space.0, lock, 1, source.into()).await;
     let args = arguments(
         &[
             (1, Value::Bytes(lineage.0.to_vec())),
@@ -840,6 +845,118 @@ async fn t_search_5_searches_match_the_rows_after_an_undo() {
         check_indexes(&db, &[1, 1], &[1, 1]);
         check_hits(&server, &mut owner, app, &desc, 1).await;
     }
+}
+
+const NOTES: &str = r#"
+import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Note {title:string;body:string;room:string;done:boolean}
+interface State {needle:Default<string,"alpha">; room:Default<string,"attic">; notes:Default<Note[],[]>}
+const add=handler<{},State>((_,s)=>{
+    for(const note of [
+        {title:"alpha one",body:"first",room:"attic",done:false},
+        {title:"alpha two",body:"second",room:"cellar",done:false},
+        {title:"alpha three",body:"third",room:"attic",done:true}
+    ])s.notes.push(note);
+});
+const move=handler<{},State>((_,s)=>{
+    const note=s.notes.find(n=>n.title==="alpha one");
+    if(note!==undefined)note.room="cellar";
+});
+const finish=handler<{},State>((_,s)=>{
+    const note=s.notes.find(n=>n.title==="alpha two");
+    if(note!==undefined)note.done=true;
+});
+const enter=handler<{},State>((_,s)=>{ s.room="cellar"; });
+export const List=pattern((s:PatternState<State>)=>({
+    add:add(s), move:move(s), finish:finish(s), enter:enter(s),
+    hits:searchText(s.notes.filter(n=>!n.done&&n.room===s.room).map(n=>({text:`${n.title} ${n.body}`})),s.needle,{
+        fields:r=>[r.text]
+    }).map(hit=>hit.row.text),
+    [UI]:<div>{searchText(s.notes.filter(n=>n.room===s.room),s.needle,{
+        fields:r=>[r.title]
+    }).slice(0,10).map(hit=><p>{hit.row.title}</p>)}</div>
+}));
+"#;
+
+/// Reads the exported search through the directory and the displayed one
+/// through the browser engine. Each lists the notes it shows.
+async fn notes_found(
+    server: &Deployment,
+    s: &mut Socket,
+    app: Space,
+    desc: &Described,
+) -> [Vec<&'static str>; 2] {
+    let ServerMessage::First(first) = read(s, app, export(desc, "hits")).await else {
+        panic!("no first message")
+    };
+    let (_, shown) = search_view(server, app, desc).await;
+    [first.rows, shown.rows].map(|rows| {
+        let mut titles = vec!["one", "two", "three"];
+        titles.retain(|title| {
+            let title = format!("alpha {title}");
+            let text: Vec<u8> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            rows.windows(text.len()).any(|bytes| bytes == text)
+        });
+        titles
+    })
+}
+
+/// SEARCH-38, SEARCH-39. The parts of a filter follow every way a row changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn t_search_15_a_filtered_search_follows_its_rows_and_its_parameter() {
+    const NONE: [&str; 0] = [];
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, lock) = list_of(&mut owner, 10, NOTES).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    let undo = |n, target| event(space, n, SpaceVerbId::Undo, one(&[target; 32]), None);
+    assert_eq!(
+        notes_found(&server, &mut owner, app, &desc).await,
+        [NONE, NONE]
+    );
+
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec!["one"], vec!["one", "three"]]);
+    // Both layouts hold each note, also one that no search finds.
+    check_indexes(&db, &[3, 3], &[3, 3]);
+
+    receipt(&invoke(&mut owner, call(app, &desc, 21, "move")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec![], vec!["three"]]);
+    receipt(&invoke(&mut owner, undo(22, 21)).await);
+    check_indexes(&db, &[3, 3], &[3, 3]);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec!["one"], vec!["one", "three"]]);
+
+    receipt(&invoke(&mut owner, call(app, &desc, 23, "enter")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [["two"], ["two"]]);
+    server.shutdown();
+
+    // The writer has only the durable site catalog until a browser connects.
+    let server = Deployment::launch(dir.path(), true);
+    let mut owner = server.connect(1).await;
+    let desc = describe(&mut owner, app).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 24, "finish")).await);
+    check_indexes(&db, &[3, 3], &[3, 3]);
+    server.crash();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec![], vec!["two"]]);
+
+    // Another filter divides the same rows in another way.
+    let source = NOTES.replace("!n.done&&n.room===s.room", "n.done&&n.room===s.room");
+    let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
+    let upgraded = describe(&mut owner, app).await;
+    assert_eq!(upgraded.plan_hash.0, hash);
+    let found = notes_found(&server, &mut owner, app, &upgraded).await;
+    assert_eq!(found, [["two"], ["two"]]);
+    // The engine builds only the index that the open view reads.
+    check_indexes(&db, &[3], &[3, 3]);
 }
 
 /// SEARCH-17. Recovery restores a changed title and removes later rows.

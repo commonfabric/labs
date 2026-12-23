@@ -496,11 +496,10 @@ fn published_sites(
         .collect();
     let mut sites = Vec::new();
     for hash in hashes {
-        let bytes = snapshot
-            .plan_bytes(hash)?
-            .ok_or(Error::Format("Missing application plan"))?;
-        let plan =
-            decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+        let (_, plan) = stored_plan(snapshot, hash)?;
+        let checked = runs_functions(&plan)
+            .then(|| checked_plan(snapshot, hash).map(Arc::new))
+            .transpose()?;
         let mut layouts = [Sites::new(), Sites::new()];
         for (&id, query) in &plan.queries {
             let definitions = [
@@ -511,6 +510,7 @@ fn published_sites(
                 if let Some(&ordinal) = published.get(&definition)
                     && let Some(site) = Site::new(&plan, query, ordinal)
                 {
+                    let site = site.with_plan(checked.as_ref());
                     layout.entry(lineage).or_default().insert(id, site);
                 }
             }
@@ -518,6 +518,32 @@ fn published_sites(
         sites.extend(layouts);
     }
     Ok(sites)
+}
+
+fn stored_plan(
+    snapshot: &binding::Snapshot,
+    hash: PlanHash,
+) -> binding::Result<(Vec<u8>, ExecutablePlan)> {
+    let bytes = snapshot
+        .plan_bytes(hash)?
+        .ok_or(Error::Format("Missing application plan"))?;
+    let plan = decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+    Ok((bytes, plan))
+}
+
+/// Verifies a stored plan with the plans that it mounts, which are stored
+/// beside it.
+fn checked_plan(snapshot: &binding::Snapshot, hash: PlanHash) -> binding::Result<InstalledPlan> {
+    let (bytes, plan) = stored_plan(snapshot, hash)?;
+    let mut imports = Vec::new();
+    for sub in plan.sub_plans.values() {
+        if let SubPlanTarget::Plan { hash } = sub.target {
+            imports.push(checked_plan(snapshot, hash)?);
+        }
+    }
+    let imports: Vec<_> = imports.iter().collect();
+    InstalledPlan::install_with_imports(&bytes, hash, &imports)
+        .map_err(|_| Error::Format("Invalid application plan"))
 }
 
 /// Maintains the published sites of every lineage whose rows a batch
