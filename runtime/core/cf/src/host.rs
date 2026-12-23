@@ -341,23 +341,30 @@ fn agent_provider(
 
 /// Gives the key in `agent.key` a delegation for the longest lifetime that
 /// the server accepts, and writes the provider entry that uses it. The
-/// delegation that `agent.link` held until then is revoked.
-async fn agent(client: &mut Client, local: &Path, key: &Path, ready: &Ready) -> Result<PathBuf> {
+/// delegation that `agent.link` held until then is revoked. One that this
+/// home cannot revoke is returned with the entry's path if it is still valid.
+async fn agent(
+    client: &mut Client,
+    local: &Path,
+    key: &Path,
+    ready: &Ready,
+) -> Result<(PathBuf, Option<Link>)> {
     let agent = local.join("agent.key");
     if !agent.try_exists()? {
         keys::generate(&agent)?;
     }
     let home = client.home_address()?.to_string();
     let link = local.join("agent.link");
-    // A file from another home or deployment holds nothing to revoke here.
-    let replaced = fs::read(&link)
-        .ok()
-        .and_then(|bytes| Link::decode(&bytes).ok())
-        .filter(|old| {
-            old.issuer == *client.principal()
-                && old.server.as_ref() == Some(client.deployment())
-                && old.holds_at(now())
-        });
+    let held = held(&link)?.filter(|old| old.holds_at(now()));
+    let (replaced, foreign) = match held {
+        Some(old)
+            if old.issuer == *client.principal()
+                && old.server.as_ref() == Some(client.deployment()) =>
+        {
+            (Some(old), None)
+        }
+        other => (None, other),
+    };
     let temp = tempfile::tempdir_in(local)?;
     let out = temp.path().join("agent.link");
     let issue = Delegation::Issue {
@@ -383,7 +390,23 @@ async fn agent(client: &mut Client, local: &Path, key: &Path, ready: &Ready) -> 
     let provider = local.join("agent-provider.json");
     let entry = agent_provider(&home, &ready.identity, &agent, &link, local);
     replace_private(&provider, &serde_json::to_vec_pretty(&entry)?)?;
-    Ok(provider)
+    Ok((provider, foreign))
+}
+
+/// The delegation in the file `link`, or `None` if there is no such file.
+fn held(link: &Path) -> Result<Option<Link>> {
+    let bytes = match fs::read(link) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    let held = Link::decode(&bytes).map_err(|_| {
+        usage(&format!(
+            "{} holds no delegation that can be read, so the command cannot revoke it. Revoke \
+             the agent's access with `cf delegation revoke`, then remove the file.",
+            link.display()
+        ))
+    })?;
+    Ok(Some(held))
 }
 
 async fn change_delegation(client: &mut Client, action: &Delegation, key: &Path) -> Result<()> {
@@ -450,8 +473,16 @@ async fn setup(
     let home = client.home_address()?.to_string();
     install::home(&mut client, Some(entry), None, args.home_entry.is_none()).await?;
     if args.agent {
-        let provider = agent(&mut client, local, key, ready).await?;
+        let (provider, foreign) = agent(&mut client, local, key, ready).await?;
         println!("Agent provider {}", provider.display());
+        if let Some(old) = foreign {
+            println!(
+                "The agent's earlier delegation {} is not revoked. It stays valid on {} until \
+                 it expires or you revoke it there.",
+                hex::encode(old.id),
+                old.server.as_ref().map_or("every server", |s| s.as_str())
+            );
+        }
     }
     println!("Open http://{}/", ready.address);
     println!("Sign in with {}", key.display());
@@ -546,13 +577,15 @@ mod tests {
             .unwrap();
         client.create(true, None, random().unwrap()).await.unwrap();
 
-        let held = || Link::decode(&fs::read(local.join("agent.link")).unwrap()).unwrap();
+        let path = local.join("agent.link");
+        let held = || held(&path).unwrap().unwrap();
         agent(&mut client, local, &key, &ready).await.unwrap();
         let first = held();
         // The link is signed after its end is chosen, so it can be shorter.
         let lifetime = first.expires.unwrap() - first.not_before;
         assert!((LIMIT / 2..=LIMIT).contains(&lifetime), "{lifetime}");
-        agent(&mut client, local, &key, &ready).await.unwrap();
+        let (_, foreign) = agent(&mut client, local, &key, &ready).await.unwrap();
+        assert!(foreign.is_none());
         let second = held();
         let mut links = listed(&mut client, &key).await;
         links.sort_by_key(|(_, revoked)| *revoked);
@@ -569,10 +602,33 @@ mod tests {
             id: second.delegate.to_string(),
         };
         change_delegation(&mut client, &revoke, &key).await.unwrap();
-        let error = agent(&mut client, local, &key, &ready).await.unwrap_err();
-        let path = local.join("agent.key").display().to_string();
-        assert!(error.to_string().contains(&path), "{error}");
+        let error = agent(&mut client, local, &key, &ready).await.err().unwrap();
+        let agent_key = local.join("agent.key").display().to_string();
+        assert!(error.to_string().contains(&agent_key), "{error}");
         assert_eq!(held().id, second.id);
+
+        // A link for another deployment stays valid there, and is reported.
+        fs::remove_file(local.join("agent.key")).unwrap();
+        let elsewhere = Link::issue(
+            &keys::signer(Some(&key)).unwrap(),
+            second.delegate.clone(),
+            Some(second.delegate.clone()),
+            second.kind,
+            second.scope.clone(),
+            first.not_before,
+            first.expires,
+        )
+        .unwrap();
+        fs::write(&path, elsewhere.encode().unwrap()).unwrap();
+        let (_, foreign) = agent(&mut client, local, &key, &ready).await.unwrap();
+        assert!(foreign == Some(elsewhere));
+        fs::write(&path, b"no link").unwrap();
+        let error = agent(&mut client, local, &key, &ready).await.err().unwrap();
+        assert!(
+            error.to_string().contains(path.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"no link");
         drop(client);
         ready.stop.send(()).unwrap();
         server.await.unwrap().unwrap();

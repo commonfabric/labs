@@ -31,9 +31,12 @@ JSON object into the `providers` list of a
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
-A renewal revokes the link it replaces. If the server refuses the agent's
-key, for example because you revoked it, the command names the key file and
-stops. Remove that file to give the agent a new key.
+A renewal revokes the link it replaces. If that link is for another
+deployment, for example after a run with another `--dir`, it stays valid
+there, and the command prints its ID and server so that you can revoke it.
+If the server refuses the agent's key, for example because you revoked it,
+the command names the key file and stops. Remove that file to give the agent
+a new key. The command also stops if it cannot read `agent.link`.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
