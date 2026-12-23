@@ -17,7 +17,8 @@ impl Store {
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source'))=14
+                'issue_sources','consume_issue_source','due_events',
+                'due_event_rules','due_event_times','consume_due_event'))=18
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -58,6 +59,7 @@ impl Store {
         }
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
+            db.batch(super::due::DUE_EVENTS)?;
             if !db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",

@@ -7,6 +7,8 @@ mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
 pub(crate) mod files;
+mod due;
+pub use due::DueEvent;
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
