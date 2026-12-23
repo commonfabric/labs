@@ -860,7 +860,8 @@ the server and in the browser.
   representation the response carries: rows, support rows, filled holes,
   diagnostics, and error text. A component property that stays in the
   viewer's page is a display sink, whose audience is the viewer (CFC
-  section 8.10.6). Every other property takes public data only.
+  section 8.10.6). Every other property takes public data only, except the
+  private text that an editor binds for its own viewer.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

@@ -41,7 +41,8 @@ const DRAWN: &[(&str, &[&str])] = &[
     ]),
 ];
 
-/// The component and property names of [`DRAWN`].
+/// The component and property names of values that only change what the
+/// viewer's own page shows. The component `*` stands for every component.
 pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> {
     let entries = DRAWN.iter();
     entries.flat_map(|&(tag, names)| names.iter().map(move |&name| (tag, name)))

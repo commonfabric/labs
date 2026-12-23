@@ -33,8 +33,8 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
-/// The file, start, length and name of a read, which stay the same when a
-/// child pattern inherits it.
+/// The file, start, length and name of a read. A read has the same place in
+/// every value that holds it.
 pub(crate) type ReadPlace = (String, u32, u32, String);
 
 impl Influence {
@@ -274,17 +274,29 @@ pub(crate) fn expand(
     Ok(())
 }
 
-/// A property of an element that takes public data only.
+/// The reads that a value certainly has, with those of the inputs it holds.
+/// A read in `partial` might belong to another part of the same record or list.
+pub(crate) fn whole(
+    mut value: Trace,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<Trace, Error> {
+    value.retain(|read| partial.is_empty() || !partial.contains(&read.place()));
+    expand(&mut value, bindings, budget)?;
+    Ok(value)
+}
+
+/// A property of a component that takes public data only.
 pub(crate) struct PublicProperty {
     pub name: String,
     pub at: Error,
     pub value: Trace,
 }
 
-/// Refuses a value that can carry a read whose declared readers are never
-/// everyone. The server would refuse the whole page that shows it. The server
-/// alone decides on labels known only at run time, and on `partial` reads,
-/// which might belong to another field of the same record.
+/// Refuses a value with a read whose declared readers are never everyone. The
+/// server would refuse the whole page that shows it. The server alone decides
+/// on labels known only at run time, and on `partial` reads.
 pub(crate) fn check_public(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     properties: Vec<PublicProperty>,
@@ -295,16 +307,15 @@ pub(crate) fn check_public(
     for PublicProperty {
         name,
         mut at,
-        mut value,
+        value,
     } in properties
     {
-        expand(&mut value, bindings, budget)?;
         budget.charge(&at.file, value.len())?;
+        let value = whole(value, partial, bindings, budget)?;
         let private = value.iter().find(|read| {
             read.policy
                 .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
                 .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
-                && !partial.contains(&read.place())
         });
         if let Some(read) = private {
             at.message = format!(

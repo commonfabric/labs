@@ -2407,6 +2407,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.graph.budget.charge(&f.file, pipe.trace.len())?;
             let outer = self.item.replace(ListItem {
+                function: f.id,
                 row: row.id,
                 reads: Trace::new(),
                 membership: pipe.trace.clone(),

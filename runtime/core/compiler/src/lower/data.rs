@@ -359,22 +359,29 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    /// Joins the traces of a new record's fields. A field read from the record
-    /// has the joined trace, but at run time it has only its own label.
-    fn record_trace(&mut self, f: &Frame, fields: Vec<Trace>) -> Result<Trace> {
-        let mut joined = Trace::new();
-        for trace in &fields {
-            self.graph.budget.charge(&f.file, trace.len())?;
-            joined.extend(trace.iter().cloned());
+    /// Notes the reads that belong to some of the parts of a new record or list,
+    /// but not to all. A part that is read again has the trace of the whole, but
+    /// at run time it has only its own label.
+    pub(super) fn separate<'t>(
+        &mut self,
+        file: &str,
+        parts: impl IntoIterator<Item = &'t Trace>,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut uses = Map::<_, usize>::new();
+        for part in parts {
+            self.graph.budget.charge(file, part.len())?;
+            count += 1;
+            for read in part {
+                *uses.entry(read).or_default() += 1;
+            }
         }
-        for read in &joined {
-            if (read.policy.is_some() || read.input.is_some())
-                && !fields.iter().all(|trace| trace.contains(read))
-            {
+        for (read, uses) in uses {
+            if uses < count && (read.policy.is_some() || read.input.is_some()) {
                 self.partial_reads.insert(read.place());
             }
         }
-        Ok(joined)
+        Ok(())
     }
 
     /// The reads whose labels a value has in the current list item, if any.
@@ -391,13 +398,19 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Records the reads that reach a child's input.
-    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Trace) -> Result<()> {
-        let carried = self.carried(&f.file, value)?;
-        self.passed.entry(input).or_default().extend(carried);
+    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
+        // The label of a row or an instance is known only at run time.
+        if !matches!(
+            self.plan.types[value.ty.0 as usize],
+            TypeDef::Reference { .. }
+        ) {
+            let carried = self.carried(&f.file, &value.trace)?;
+            self.passed.entry(input).or_default().extend(carried);
+        }
         self.arguments
             .entry(input)
             .or_default()
-            .extend(value.iter().chain(&f.branch).cloned());
+            .extend(value.trace.iter().chain(&f.branch).cloned());
         Ok(())
     }
 
@@ -655,7 +668,10 @@ impl<'a> Lower<'a, '_> {
                 Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
-                let item = self.item.as_ref().is_some_and(|item| item.row == v.id);
+                let item = self
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.function == f.id && item.row == v.id);
                 let (relation, row) =
                     if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
                         let (&relation, _) = self
@@ -957,7 +973,8 @@ impl<'a> Lower<'a, '_> {
                     traces.push(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
-                let mut trace = self.record_trace(f, traces)?;
+                self.separate(&f.file, &traces)?;
+                let mut trace = traces.into_iter().flatten().collect::<Trace>();
                 for (_, child) in &children {
                     f.include_writes(&mut trace, child);
                 }
@@ -987,6 +1004,7 @@ impl<'a> Lower<'a, '_> {
             for value in &mut values {
                 f.refresh(value);
             }
+            self.separate(&f.file, values.iter().map(|value| &value.trace))?;
             return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
@@ -994,6 +1012,7 @@ impl<'a> Lower<'a, '_> {
         {
             let mut elements = vec![];
             let mut trace = Trace::new();
+            let mut traces = vec![];
             let mut arrays = vec![];
             let mut children = Allocations::empty();
             for (i, el) in a.elements.iter().enumerate() {
@@ -1056,7 +1075,8 @@ impl<'a> Lower<'a, '_> {
                     } else {
                         v
                     };
-                    trace.extend(v.trace);
+                    trace.extend(v.trace.iter().cloned());
+                    traces.push(v.trace);
                     arrays.push(v.id);
                     continue;
                 }
@@ -1068,8 +1088,11 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 elements.push(v.id);
                 children.merge(&v.allocations);
-                trace.extend(v.trace);
+                trace.extend(v.trace.iter().cloned());
+                traces.push(v.trace);
             }
+            // The length of the list reads none of its elements.
+            self.separate(&f.file, traces.iter().chain([&Trace::new()]))?;
             f.include_writes(&mut trace, &children);
             let result = if !arrays.is_empty() {
                 arrays.push(

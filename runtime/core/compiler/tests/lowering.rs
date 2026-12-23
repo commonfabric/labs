@@ -7648,9 +7648,15 @@ fn every_drawn_property_belongs_to_its_component() {
 #[test]
 fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer() {
     let page = |readers: &str, value: &str, jsx: &str| {
-        request(&format!(
+        let library = value.starts_with("Label(");
+        let import = if library {
+            "import { Label } from \"./label\";"
+        } else {
+            ""
+        };
+        let mut page = request(&format!(
             r#"
-import {{ type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
 type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
 type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
 type State = {{
@@ -7667,8 +7673,28 @@ export default pattern((s: PatternState<State>) => {{
   const value = {value};
   return {{ [UI]: <div>{jsx}</div> }};
 }});
+type Two = {{ open: string; note: string }};
+const Pair = pattern((s: PatternState<Two>) => {{
+  const both = {{ open: s.open, note: s.note }};
+  return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
+}});
+const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<{{ title: string; body: string }}> }}>) => ({{
+  [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
 "#
-        ))
+        ));
+        if library {
+            page.modules.insert(
+                "label.ts".into(),
+                r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{ open: string; note: string }>) => ({ short: s.open + "!", long: s.note }));
+"#
+                .into(),
+            );
+        }
+        page
     };
     let mine = "readonly [Me]";
     for readers in [mine, "readonly [Alice]", "readonly [UserRole<\"editors\">]"] {
@@ -7719,6 +7745,19 @@ export default pattern((s: PatternState<State>) => {{
             "s.rows.toSorted((a, b) => a.mine < b.mine ? -1 : 1)",
             "{value.map((r) => <cf-copy-button text={r.text} />)}",
         ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{s.rows.map((q) => <i>{q.text}</i>)}<cf-copy-button text={r.text} /></p>)}",
+        ),
+        (
+            "s.rows.at(0)?.mine",
+            "<cf-button aria-label={value}>Go</cf-button>",
+        ),
+        ("s.rows.map((r) => r.mine)", "<cf-tags tags={value} />"),
+        (
+            "s.open",
+            "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
+        ),
     ] {
         refused(&page(mine, value, jsx), "D18");
     }
@@ -7736,6 +7775,24 @@ export default pattern((s: PatternState<State>) => {{
         (
             "{ open: s.open, note: s.note }",
             "<Copy text={value.open} />",
+        ),
+        ("s.open", "<Pair open={value} note={s.note} />"),
+        (
+            "s.open; const pair: [string, string] = [value, s.note]",
+            "<cf-copy-button text={pair[0]} />",
+        ),
+        (
+            "s.open; const pairs: [string, string][] = [[\"Note\", s.note]]",
+            "{pairs.map(([name, text]) => <p>{text}<cf-copy-button text={name} /></p>)}",
+        ),
+        ("[s.note]", "<cf-copy-button text={`${value.length}`} />"),
+        (
+            "Label({ open: s.open, note: s.note })",
+            "<p>{value.long}<cf-copy-button text={value.short} /></p>",
+        ),
+        (
+            "Source({ open: s.open, note: s.note })",
+            "<Reader source={value} />",
         ),
         (
             "s.rows",
