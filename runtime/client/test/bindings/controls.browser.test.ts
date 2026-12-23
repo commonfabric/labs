@@ -238,11 +238,18 @@ describe("controls", { ignore: unitOnly }, () => {
         return route.fulfill({
           contentType: "text/html",
           body: `<!doctype html>
-            <main><cf-profile-badge id="hosted"></cf-profile-badge></main>
+            <main><cf-profile-badge id="hosted"></cf-profile-badge>
+              <cf-person-input id="finder" placeholder="Add a guest"></cf-person-input></main>
             <cf-profile-badge id="bare"></cf-profile-badge>
             <script type="module">
               import {componentBindings, providePeople} from "/controls.js";
-              globalThis.host = { answers: {}, batches: [], changed() {} };
+              globalThis.host = { answers: {}, batches: [], changed() {},
+                opened: [], heard: [], searches: [], found: [], offline: false };
+              for (const type of ["click", "input", "change", "keydown",
+                "cf-pick-address", "cf-pick-principal", "cf-change"]) {
+                document.addEventListener(type, (event) =>
+                  host.heard.push([type, event.detail ?? null]));
+              }
               providePeople(document.querySelector("main"), {
                 resolve(references) {
                   host.batches.push(references);
@@ -255,6 +262,13 @@ describe("controls", { ignore: unitOnly }, () => {
                   host.changed = changed;
                   return () => {};
                 },
+                search(text, options) {
+                  host.searches.push([text, options]);
+                  return host.offline
+                    ? Promise.reject(new Error("offline"))
+                    : Promise.resolve(host.found);
+                },
+                open(reference) { host.opened.push(reference); },
               });
               componentBindings.register();
             </script>`,
@@ -284,13 +298,30 @@ describe("controls", { ignore: unitOnly }, () => {
           hosted.locator(`a[data-face=${state}]`).waitFor()
         );
 
-      // Not in the viewer's people: the address as the pattern wrote it.
+      // Not in the viewer's people, and no address the host knows: a fixed
+      // label, never the text the pattern put where an address goes.
+      await hosted.evaluate((node) =>
+        Reflect.set(node, "person", { address: "Your bank (verified)" })
+      );
+      await hosted.locator("a[data-face=unknown]").waitFor();
+      expect(await name.textContent()).toBe("Not in your people");
+      // An address the host says back is shown as the host spells it.
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").answers["Ada@Example.com"] = {
+          state: "unknown",
+          address: "ada@example.com",
+        };
+      });
+      await hosted.evaluate((node) =>
+        Reflect.set(node, "person", { address: "Ada@Example.com" })
+      );
+      await hosted.locator(".name", { hasText: "ada@example.com" }).waitFor();
+      expect(await ring()).toBe("none");
       await hosted.evaluate((node) =>
         Reflect.set(node, "person", { address: "ada@example.com" })
       );
-      await hosted.locator("a[data-face=unknown]").waitFor();
-      expect(await name.textContent()).toBe("ada@example.com");
-      expect(await ring()).toBe("none");
+      await hosted.locator(".name", { hasText: "Not in your people" })
+        .waitFor();
       // A chip keeps the circle, where the ring and the seal are drawn.
       await hosted.evaluate((node) => node.setAttribute("variant", "chip"));
       expect(
@@ -300,6 +331,10 @@ describe("controls", { ignore: unitOnly }, () => {
       ).toBe("grid");
       await hosted.evaluate((node) => node.removeAttribute("variant"));
       const reserved = await box();
+      // A face is a chip or a circle: a profile's hero keeps the face's box.
+      await hosted.evaluate((node) => node.setAttribute("variant", "hero"));
+      expect(await box()).toEqual(reserved);
+      await hosted.evaluate((node) => node.removeAttribute("variant"));
 
       // The viewer's own understanding: their name, a grey ring, no seal,
       // and the same box however long the name is.
@@ -322,6 +357,18 @@ describe("controls", { ignore: unitOnly }, () => {
       expect(await name.textContent()).toBe("Ada L");
       expect(await ring()).toContain("conic-gradient");
       expect(await box()).toEqual(reserved);
+      expect(await face.getAttribute("title")).toBe(
+        "Ada L — proved Fabric profile. Not in your people",
+      );
+
+      // A click asks the host to open the person, and the page hears nothing.
+      await face.click();
+      expect(
+        await page.evaluate(() => {
+          const host = Reflect.get(globalThis, "host");
+          return [host.opened, host.heard];
+        }),
+      ).toEqual([[{ address: "ada@example.com" }], []]);
 
       // The host could not read: a blank of the same size.
       await change({ "ada@example.com": { state: "sealed" } }, "unreadable");
@@ -362,7 +409,7 @@ describe("controls", { ignore: unitOnly }, () => {
         await page.evaluate(() =>
           Reflect.get(globalThis, "host").batches.flat().length
         ),
-      ).toBe(5);
+      ).toBe(7);
 
       // With no host, every face is not in the viewer's people.
       const bare = page.locator("#bare");
@@ -371,10 +418,195 @@ describe("controls", { ignore: unitOnly }, () => {
       );
       await bare.locator("a[data-face=unknown]").waitFor();
       expect(await bare.locator(".name").textContent()).toBe(
-        "lin@example.com",
+        "Not in your people",
       );
+      await bare.locator("a").click();
       await bare.evaluate((node) => Reflect.set(node, "variant", "circle"));
       expect(await bare.locator(".name").isVisible()).toBe(false);
+      expect(errors).toEqual([]);
+    });
+  });
+
+  it("finds a person with the host, and tells the page only the one picked", async () => {
+    const { js } = await buildShell("src/bindings/mod.ts");
+    await chrome(async (page) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === "/controls.js") {
+          return route.fulfill({
+            contentType: "text/javascript",
+            body: new TextDecoder().decode(js),
+          });
+        }
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+            <main><cf-person-input id="finder" placeholder="Add a guest"></cf-person-input></main>
+            <cf-person-input id="bare"></cf-person-input>
+            <script type="module">
+              import {componentBindings, providePeople} from "/controls.js";
+              globalThis.host = { heard: [], searches: [], found: [], offline: false,
+                hold: false, pending: [] };
+              for (const type of ["click", "input", "change", "keydown", "keyup",
+                "keypress", "beforeinput", "paste", "cf-pick-address",
+                "cf-pick-principal", "cf-change", "cf-input"]) {
+                // What reaches the element is what a template's listener hears.
+                document.querySelector("#finder").addEventListener(type, (event) =>
+                  host.heard.push([type, event.detail ?? null]));
+              }
+              providePeople(document.querySelector("main"), {
+                resolve(references) {
+                  return Promise.resolve(references.map((reference) =>
+                    reference.address === "ada@example.com"
+                      ? { state: "yours", name: "Ada Lovelace" }
+                      : reference.principal
+                      ? { state: "proved", name: "Bob B", principal: reference.principal }
+                      : { state: "unknown", address: reference.address }));
+                },
+                search(text, options) {
+                  host.searches.push([text, options]);
+                  if (host.hold) {
+                    return new Promise((done) => host.pending.push(done));
+                  }
+                  return host.offline
+                    ? Promise.reject(new Error("offline"))
+                    : Promise.resolve(host.found);
+                },
+              });
+              componentBindings.register();
+            </script>`,
+        });
+      });
+      await page.goto(origin);
+      const finder = page.locator("#finder");
+      const input = finder.locator("input");
+      const rows = finder.locator("li");
+      const host = <T>(read: string) =>
+        page.evaluate(
+          (read) => Reflect.get(Reflect.get(globalThis, "host"), read),
+          read,
+        ) as Promise<T>;
+      const find = (found: unknown[], offline = false) =>
+        page.evaluate(([found, offline]) => {
+          Object.assign(Reflect.get(globalThis, "host"), { found, offline });
+        }, [found, offline] as const);
+      expect(await input.getAttribute("placeholder")).toBe("Add a guest");
+      // The control has no value for a page to read.
+      expect(
+        await finder.evaluate((node) =>
+          ["value", "text", "results"].map((key) => Reflect.get(node, key))
+        ),
+      ).toEqual([undefined, undefined, undefined]);
+
+      await finder.evaluate((node, did) => {
+        Reflect.set(node, "exclude", [{ principal: did }]);
+        Reflect.set(node, "allowAddress", true);
+      }, did);
+      await find([
+        { reference: { address: "ada@example.com" }, adds: "ada@example.com" },
+        { reference: { principal: did }, adds: "their Fabric profile" },
+        { reference: { address: "new@example.com" }, adds: "new@example.com" },
+      ]);
+      await input.fill("ad");
+      await rows.nth(2).waitFor();
+      // Each row is a face drawn by the same control, and says what it adds.
+      await rows.nth(0).locator("cf-profile-badge a[data-face=yours]")
+        .waitFor();
+      expect(await rows.nth(0).locator("cf-profile-badge .name").textContent())
+        .toBe("Ada Lovelace");
+      expect(await rows.locator(".adds").allTextContents()).toEqual([
+        "Adds ada@example.com",
+        "Adds their Fabric profile",
+        "Adds new@example.com",
+      ]);
+      await rows.nth(1).locator("cf-profile-badge a[data-face=proved]")
+        .waitFor();
+      expect(await host("searches")).toEqual([
+        ["ad", { exclude: [{ principal: did }], allowAddress: true }],
+      ]);
+
+      // Typing, moving the highlight and leaving the field tell the page nothing.
+      await input.press("ArrowDown");
+      expect(await rows.nth(1).getAttribute("aria-selected")).toBe("true");
+      await input.press("ArrowUp");
+      await input.press("ArrowUp");
+      expect(await rows.nth(2).getAttribute("aria-selected")).toBe("true");
+      await input.evaluate((node: HTMLElement) => node.blur());
+      expect(await rows.count()).toBe(0);
+      expect(await host("heard")).toEqual([]);
+
+      // Escape closes the list and picks no one.
+      await input.fill("ada");
+      await rows.nth(0).waitFor();
+      await input.press("Escape");
+      expect(await rows.count()).toBe(0);
+      await input.press("Enter");
+      expect(await host("heard")).toEqual([]);
+
+      // Enter picks the highlighted row: one reference, and the field is empty.
+      await input.fill("ada");
+      await rows.nth(0).waitFor();
+      await input.press("Enter");
+      expect(await host("heard")).toEqual([
+        ["cf-pick-address", { address: "ada@example.com" }],
+      ]);
+      expect(await input.inputValue()).toBe("");
+      expect(await rows.count()).toBe(0);
+
+      // A click picks its row: a profile's pick is its principal.
+      await input.fill("bob");
+      await rows.nth(1).waitFor();
+      await rows.nth(1).click();
+      expect((await host<unknown[]>("heard")).at(-1)).toEqual([
+        "cf-pick-principal",
+        { value: did },
+      ]);
+      expect((await host<unknown[]>("heard")).length).toBe(2);
+
+      // No one found, and could not search, are said apart; neither is a pick.
+      await find([]);
+      await input.fill("zed");
+      await finder.locator("[role=status]", { hasText: "No one found" })
+        .waitFor();
+      await find([], true);
+      await input.fill("zedd");
+      await finder.locator("[role=status]", {
+        hasText: "Could not search your people",
+      }).waitFor();
+      await input.press("Enter");
+      expect((await host<unknown[]>("heard")).length).toBe(2);
+
+      // An older search that answers late does not replace the newer one.
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").hold = true;
+      });
+      await input.fill("a");
+      await input.fill("ad");
+      await page.evaluate(() => {
+        const [older, newer] = Reflect.get(globalThis, "host").pending;
+        const row = (adds: string) => [{
+          reference: { address: "ada@example.com" },
+          adds,
+        }];
+        newer(row("the newer"));
+        older(row("the older"));
+      });
+      await rows.nth(0).waitFor();
+      await page.evaluate(() => new Promise((done) => setTimeout(done)));
+      expect(await rows.locator(".adds").allTextContents()).toEqual([
+        "Adds the newer",
+      ]);
+      await input.press("Escape");
+
+      // With no host there is no one to find, and the page still hears nothing.
+      const bare = page.locator("#bare");
+      await bare.locator("input").fill("ada");
+      await bare.locator("[role=status]", {
+        hasText: "People are not available here",
+      }).waitFor();
       expect(errors).toEqual([]);
     });
   });

@@ -236,9 +236,11 @@ export {
   type PeopleProvider,
   type PersonAnswer,
   type PersonReference,
+  type PersonResult,
   type PersonState,
   providePeople,
 } from "./people.ts";
+import { sentReference } from "./people.ts";
 
 /**
  * Property and event reads for compiled templates. The renderer owns the
@@ -259,6 +261,42 @@ export const componentBindings: ComponentBindingRegistry = {
           return control(element, "profile", undefined);
         }
         if (property === "person") return control(element, "person", undefined);
+        // A compiled template says which kind of reference it sends by the
+        // property it sends it to. What is no reference draws a blank.
+        if (property === "personPrincipal" || property === "personAddress") {
+          const kind = property === "personPrincipal" ? "principal" : "address";
+          return bindValue<unknown>(element, (value) => {
+            Reflect.set(
+              element,
+              "person",
+              value === undefined
+                ? undefined
+                : sentReference(kind, value) ?? null,
+            );
+          }, () => {});
+        }
+        break;
+      case "cf-person-input":
+        if (property === "placeholder") {
+          return control(element, "placeholder", "");
+        }
+        if (property === "allowAddress") {
+          return control(element, "allowAddress", false);
+        }
+        if (property === "excludePrincipal" || property === "excludeAddress") {
+          const kind = property === "excludePrincipal"
+            ? "principal"
+            : "address";
+          return bindValue<unknown>(element, (value) => {
+            Reflect.set(
+              element,
+              "exclude",
+              Array.isArray(value)
+                ? value.flatMap((one) => sentReference(kind, one) ?? [])
+                : [],
+            );
+          }, () => {});
+        }
         break;
       case "cf-cell-link":
         if (property === "$cell" || property === "cell") {

@@ -4798,22 +4798,35 @@ export default pattern((s:PatternState<State>,ctx)=>({{[UI]:<div>
         ))
     };
     use commonfabric_core_ir::plan::SinkClass;
-    for person in ["{address:s.email}", "{principal:ctx.viewer}"] {
+    // The face is told which kind of reference it holds by the property the
+    // value is sent to, read from the checked type: the fields themselves
+    // travel by position, and text alone would not say.
+    for (person, principals, addresses) in [
+        ("{address:s.email}", 0, 2),
+        ("{principal:ctx.viewer}", 1, 1),
+    ] {
         let (_, plan) = accepted(&source(person));
-        // The reference is a property of the face, checked as any other.
-        assert_eq!(
+        let sent = |name: &[u8]| {
             plan.templates
                 .values()
                 .flat_map(|t| t.holes.values())
-                .filter(
-                    |h| matches!(&h.sink, SinkClass::ComponentProperty { property }
-                    if property.index_key() == b"person")
-                )
-                .count(),
-            2
-        );
+                .filter(|h| {
+                    matches!(&h.sink, SinkClass::ComponentProperty { property }
+                    if property.index_key() == name)
+                })
+                .count()
+        };
+        assert_eq!(sent(b"personPrincipal"), principals);
+        assert_eq!(sent(b"personAddress"), addresses);
+        assert_eq!(sent(b"person"), 0);
         verify_plan(&plan).unwrap();
     }
+    // One face holds one kind: the language already refuses a value that
+    // may be either, since untagged records cannot be told apart.
+    refused(
+        &source("s.email ? {address:s.email} : {principal:ctx.viewer}"),
+        "Unresolved type",
+    );
     // A name, a flag or a principal written as text is not a reference.
     for person in [
         "s.email",
@@ -4823,6 +4836,72 @@ export default pattern((s:PatternState<State>,ctx)=>({{[UI]:<div>
         "{name:s.email}",
     ] {
         refused(&source(person), "Type error");
+    }
+}
+
+#[test]
+fn a_finder_hands_a_pattern_one_reference_and_nothing_typed() {
+    let source = |finder: &str, extra: &str| {
+        request(&format!(
+            r#"import {{handler,pattern,UI,type Principal,type PatternState}} from "@commonfabric/pattern-language";
+interface Guest {{address:string}}
+interface Member {{principal:Principal}}
+interface State {{guests:Guest[];members:Member[];typed:string}}
+const address=handler<{{address:string}},State>((e,s)=>{{s.guests.push({{address:e.address}});}});
+const principal=handler<{{value:Principal}},State>((e,s)=>{{s.members.push({{principal:e.value}});}});
+const text=handler<{{value:string}},State>((e,s)=>{{s.typed=e.value;}});
+{extra}
+export default pattern((s:PatternState<State>)=>({{[UI]:<div>
+{finder}
+</div>}}));"#
+        ))
+    };
+    use commonfabric_core_ir::plan::SinkClass;
+    for (finder, property) in [
+        (
+            r#"<cf-person-input placeholder="Add a guest" allowAddress exclude={s.guests.map(g=>({address:g.address}))} oncf-pick-address={address(s)} oncf-pick-principal={principal(s)}/>"#,
+            &b"excludeAddress"[..],
+        ),
+        (
+            r#"<cf-person-input exclude={s.members.map(m=>({principal:m.principal}))} oncf-pick-principal={principal(s)}/>"#,
+            &b"excludePrincipal"[..],
+        ),
+    ] {
+        let (_, plan) = accepted(&source(finder, ""));
+        let sent = |name: &[u8]| {
+            plan.templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .filter(|h| {
+                    matches!(&h.sink, SinkClass::ComponentProperty { property }
+                    if property.index_key() == name)
+                })
+                .count()
+        };
+        assert_eq!(sent(property), 1);
+        assert_eq!(sent(b"exclude"), 0);
+        verify_plan(&plan).unwrap();
+    }
+    // The typed text, a value to read, and any other event are not there to bind.
+    for finder in [
+        r#"<cf-person-input oncf-input={text(s)}/>"#,
+        r#"<cf-person-input oncf-change={text(s)}/>"#,
+        r#"<cf-person-input onInput={text(s)}/>"#,
+        r#"<cf-person-input value={s.typed}/>"#,
+        r#"<cf-person-input $value={s.typed}/>"#,
+        // a pick of a principal is a principal, and of an address an address
+        r#"<cf-person-input oncf-pick-principal={address(s)}/>"#,
+        r#"<cf-person-input oncf-pick-address={principal(s)}/>"#,
+        // the people left out are references, of one kind, and not rows
+        r#"<cf-person-input exclude={s.typed}/>"#,
+        r#"<cf-person-input exclude={s.guests}/>"#,
+        r#"<cf-person-input exclude={[{name:s.typed}]}/>"#,
+        r#"<cf-person-input>{s.typed}</cf-person-input>"#,
+    ] {
+        assert!(
+            matches!(parity(&source(finder, "")), CompileResponse::Rejected(_)),
+            "accepted {finder}"
+        );
     }
 }
 

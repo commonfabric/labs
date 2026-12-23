@@ -546,7 +546,9 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                if tag == "cf-principal-input" && k == "oncf-change" {
+                                if (tag == "cf-principal-input" && k == "oncf-change")
+                                    || (tag == "cf-person-input" && k == "oncf-pick-principal")
+                                {
                                     let T::Verb(event) = c.expr(expr, None)? else {
                                         return Err(c.error(a.span, "bind a principal handler"));
                                     };
@@ -657,6 +659,19 @@ impl<'a> Checker<'a, '_> {
                                 one => names(&one),
                             }
                         }
+                        // The people a finder leaves out: references of one
+                        // kind, since a face and a list hold one kind each.
+                        Some(&"PersonReferences") => {
+                            matches!(&actual.present(), T::Array(item, _) if item.fields().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && (fields
+                                        .get("principal")
+                                        .is_some_and(|f| f.ty.present() == T::Principal)
+                                        || fields
+                                            .get("address")
+                                            .is_some_and(|f| f.ty.wide() == T::String))
+                            }))
+                        }
                         Some(&"CellLike<any>") if tag == "cf-profile-badge" => {
                             matches!(
                                 actual.present(),
@@ -686,7 +701,11 @@ impl<'a> Checker<'a, '_> {
         if tag == "cf-url-param" && !x.children.is_empty() {
             return Err(c.error(open.span, "URL parameters have no children"));
         }
-        if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
+        if matches!(
+            tag,
+            "cf-principal" | "cf-principal-input" | "cf-person-input"
+        ) && !x.children.is_empty()
+        {
             return Err(c.error(open.span, "principal controls have no children"));
         }
         if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
@@ -873,6 +892,7 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
             T::record([("checked", T::Bool), ("index", T::Number)])
         }
         ("cf-message-input", "oncf-send") => T::record([("message", T::String)]),
+        ("cf-person-input", "oncf-pick-address") => T::record([("address", T::String)]),
         ("cf-submit-input", "onSubmit") => T::record([
             ("text", T::String),
             ("value", T::String),

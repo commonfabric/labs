@@ -4,12 +4,14 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   checkedAnswer,
+  checkedResults,
   face,
   People,
   type PeopleProvider,
   type PersonAnswer,
   type PersonReference,
   personReference,
+  sentReference,
 } from "../../src/bindings/people.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 
@@ -47,12 +49,22 @@ function host(answer: (reference: PersonReference) => unknown) {
 const settled = () => new Promise((resolve) => setTimeout(resolve));
 
 describe("person references", () => {
-  it("reads the record a compiled template sends by position", () => {
-    expect(personReference({ 0: did })).toEqual({ principal: did });
-    expect(personReference({ 0: "ada@example.com" })).toEqual(ada);
-    expect(personReference({ 0: "" })).toBeUndefined();
-    expect(personReference({ 0: 7 })).toBeUndefined();
-    expect(personReference({ 0: did, 1: "Ada" })).toBeUndefined();
+  it("reads what a compiled template sends by the kind its compiler checked, never by the text", () => {
+    expect(sentReference("principal", { 0: did })).toEqual({ principal: did });
+    expect(sentReference("address", { 0: "ada@example.com" })).toEqual(ada);
+    // An address that reads as a principal's identifier is still an address,
+    // and text sent as a principal that is none names no one.
+    expect(sentReference("address", { 0: did })).toEqual({ address: did });
+    expect(sentReference("principal", { 0: "ada@example.com" }))
+      .toBeUndefined();
+    for (
+      const value of [{ 0: "" }, { 0: 7 }, { 0: did, 1: "Ada" }, did, null]
+    ) {
+      expect(sentReference("address", value)).toBeUndefined();
+      expect(sentReference("principal", value)).toBeUndefined();
+    }
+    // A record by position is not a reference without its kind.
+    expect(personReference({ 0: did })).toBeUndefined();
   });
 
   it("reads a principal or an address and nothing else", () => {
@@ -93,12 +105,63 @@ describe("a host's answer", () => {
   });
 
   it("takes a picture only from this origin", () => {
-    const picture = (value: string) =>
-      checkedAnswer({ state: "yours", name: "Ada", picture: value }).picture;
+    const origin = "https://cfs.example";
+    const picture = (value: string, ...page: [string | undefined] | []) =>
+      checkedAnswer(
+        { state: "yours", name: "Ada", picture: value },
+        page.length ? page[0] : origin,
+      ).picture;
     expect(picture("/people/picture/1")).toBe("/people/picture/1");
     for (
-      const value of ["//evil.example/a", "https://evil.example/a", "/\\a", ""]
+      const value of [
+        "//evil.example/a",
+        "https://evil.example/a",
+        "/\\a",
+        // The URL parser drops a tab or a newline, which leaves "//host".
+        "/\t/evil.example/a",
+        "/\n/evil.example/a",
+        "people/picture/1",
+        "",
+      ]
     ) expect(picture(value)).toBeUndefined();
+    // A page with no origin of its own has no pictures.
+    expect(picture("/people/picture/1", undefined)).toBeUndefined();
+    expect(picture("/people/picture/1", "null")).toBeUndefined();
+  });
+
+  it("keeps the address of someone unknown only where it is an address", () => {
+    expect(checkedAnswer({ state: "unknown", address: "ada@example.com" }))
+      .toEqual({ state: "unknown", address: "ada@example.com" });
+    expect(checkedAnswer({ state: "unknown", address: "+14155550100" }).address)
+      .toBe("+14155550100");
+    for (
+      const address of ["Ada Lovelace", "Your bank", "a@b c", "+1", "", 7, did]
+    ) {
+      expect(checkedAnswer({ state: "unknown", address })).toEqual({
+        state: "unknown",
+      });
+    }
+    // An address is said only of someone unknown.
+    expect(
+      checkedAnswer({ state: "yours", name: "Ada", address: "ada@example.com" })
+        .address,
+    ).toBeUndefined();
+  });
+
+  it("keeps the results of a search that are a reference and what it adds", () => {
+    expect(
+      checkedResults([
+        { reference: ada, adds: "ada@example.com", name: "Ada" },
+        { reference: { principal: did }, adds: "their Fabric profile" },
+        { reference: { name: "Ada" }, adds: "Ada" },
+        { reference: ada },
+        "ada@example.com",
+      ]),
+    ).toEqual([
+      { reference: ada, adds: "ada@example.com" },
+      { reference: { principal: did }, adds: "their Fabric profile" },
+    ]);
+    expect(() => checkedResults({ results: [] })).toThrow();
   });
 });
 
@@ -114,17 +177,51 @@ describe("a face", () => {
     }
   });
 
-  it("shows an address as written when it is not in the viewer's people", () => {
-    expect(face(ada, { state: "unknown" })).toMatchObject({
-      state: "unknown",
-      name: "ada@example.com",
-      initial: "",
-      ring: "",
-    });
-    // A principal's identifier is not text a face shows.
-    expect(face({ principal: did }, { state: "unknown" }).name).toBe(
-      "Not in your people",
+  it("shows the address the host said back, and never what the pattern wrote", () => {
+    expect(face(ada, { state: "unknown", address: "ada@example.com" }))
+      .toMatchObject({
+        state: "unknown",
+        name: "ada@example.com",
+        initial: "",
+        ring: "",
+      });
+    // Text a pattern put where an address goes is not drawn: it could be a name.
+    for (
+      const reference of [
+        { address: "Ada Lovelace" },
+        ada,
+        { principal: did },
+      ]
+    ) {
+      expect(face(reference, { state: "unknown" })).toMatchObject({
+        name: "Not in your people",
+        title: "Not in your people",
+      });
+    }
+  });
+
+  it("says in its title whether a proved person is in the viewer's people, and as whom", () => {
+    const title = (answer: Partial<PersonAnswer>) =>
+      face({ principal: did }, {
+        state: "proved",
+        name: "Ada L.",
+        principal: did,
+        ...answer,
+      }).title;
+    expect(title({})).toBe(
+      "Ada L. — proved Fabric profile. Not in your people",
     );
+    expect(title({ inPeople: true, yourName: "Ada Lovelace" })).toBe(
+      "Ada L. — proved Fabric profile. In your people as Ada Lovelace",
+    );
+    expect(title({ inPeople: true, yourName: "Ada L." })).toBe(
+      "Ada L. — proved Fabric profile. In your people",
+    );
+    // The viewer's name for someone is said only of a proved profile.
+    expect(
+      checkedAnswer({ state: "yours", name: "Ada", yourName: "A" }).yourName,
+    )
+      .toBeUndefined();
   });
 
   it("draws the viewer's own name on a grey ring", () => {
@@ -205,9 +302,6 @@ describe("the faces of a mount", () => {
     expect(subscribed).toEqual([[ada, { principal: did }]]);
     stopOther();
     await settled();
-    // The host hears which references are still drawn.
-    expect(subscribed.at(-1)).toEqual([ada]);
-    expect(listeners.size).toBe(1);
     name = "Ada Lovelace";
     change();
     await settled();
@@ -219,6 +313,72 @@ describe("the faces of a mount", () => {
     change();
     await settled();
     expect(batches.length).toBe(2);
+  });
+
+  it("keeps one subscription while any face is drawn, whatever faces come and go", async () => {
+    const { provider, subscribed, listeners, batches, change } = host(() => ({
+      state: "yours",
+      name: "Ada",
+    }));
+    const people = new People(provider);
+    const stops = [people.watch(ada, () => {})];
+    await settled();
+    // A hundred more faces, and half of them gone again, subscribe nothing more.
+    for (let n = 0; n < 100; n++) {
+      stops.push(people.watch({ address: n + "@example.com" }, () => {}));
+    }
+    await settled();
+    for (const stop of stops.splice(1, 50)) stop();
+    await settled();
+    expect(subscribed.length).toBe(1);
+    expect(listeners.size).toBe(1);
+    // The one subscription still covers a face drawn after it began.
+    change();
+    await settled();
+    expect(batches.at(-1)!.length).toBe(51);
+    // The last face going ends it, and a later face begins another.
+    for (const stop of stops) stop();
+    await settled();
+    expect(listeners.size).toBe(0);
+    people.watch(ada, () => {});
+    await settled();
+    expect(subscribed.length).toBe(2);
+  });
+
+  it("searches through the host, and a host that cannot is a failure and not no one", async () => {
+    const asked: unknown[] = [];
+    const people = new People({
+      resolve: () => Promise.resolve([]),
+      search(text, options) {
+        asked.push([text, options]);
+        return Promise.resolve([
+          { reference: ada, adds: "ada@example.com" },
+          // deno-lint-ignore no-explicit-any -- what a broken host could send
+          { reference: { name: "Ada" }, adds: "Ada" } as any,
+        ]);
+      },
+    });
+    expect(await people.search("Ada", { exclude: [ada], allowAddress: true }))
+      .toEqual([{ reference: ada, adds: "ada@example.com" }]);
+    expect(asked).toEqual([["Ada", { exclude: [ada], allowAddress: true }]]);
+    const none = new People({ resolve: () => Promise.resolve([]) });
+    await expect(none.search("Ada", {})).rejects.toThrow();
+    const broken = new People({
+      resolve: () => Promise.resolve([]),
+      search: () => Promise.reject(new Error("offline")),
+    });
+    await expect(broken.search("Ada", {})).rejects.toThrow();
+  });
+
+  it("asks the host to open a person, and says nothing back", () => {
+    const opened: PersonReference[] = [];
+    const people = new People({
+      resolve: () => Promise.resolve([]),
+      open: (reference) => void opened.push(reference),
+    });
+    expect(people.open(ada)).toBeUndefined();
+    expect(opened).toEqual([ada]);
+    new People({ resolve: () => Promise.resolve([]) }).open(ada);
   });
 
   it("draws could not read when the host fails or answers short", async () => {

@@ -520,6 +520,24 @@ pub fn language() -> Table {
             attributes: Names::from([("oncf-change", "?(event: { value: Principal }) => void")]),
         },
     );
+    // A finder for one person. A pick hands the pattern one reference and
+    // nothing else: an address, or a principal by the principal event.
+    components.insert(
+        "cf-person-input",
+        Component {
+            element: "CFPersonInput",
+            attributes: Names::from([
+                ("allowAddress", "?boolean"),
+                ("exclude", "?PersonReferences"),
+                ("oncf-pick-address", "?(event: { address: string }) => void"),
+                (
+                    "oncf-pick-principal",
+                    "?(event: { value: Principal }) => void",
+                ),
+                ("placeholder", "?string"),
+            ]),
+        },
+    );
     components.insert(
         "cf-url-param",
         Component {

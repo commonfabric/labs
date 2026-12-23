@@ -119,6 +119,7 @@ function declarations(ts: typeof TS) {
     "cf-code-editor",
     "cf-profile-badge",
     "cf-submit-input",
+    "cf-person-input",
     "cf-copy-button",
     "cf-render",
     "cf-tags",
@@ -197,6 +198,7 @@ function declarations(ts: typeof TS) {
   const rowDeclared = [
     "cf-principal",
     "cf-principal-input",
+    "cf-person-input",
     "cf-space-act",
     "cf-url-param",
     "cf-text",
@@ -425,6 +427,13 @@ describe("T-LANG-20", () => {
           "wordWrap": "?boolean",
         },
       },
+      "cf-person-input": {
+        "element": "CFPersonInput",
+        "attributes": {
+          ...expected.components["cf-person-input"].attributes,
+          "exclude": "?PersonReferences",
+        },
+      },
       "cf-profile-badge": {
         "element": "CFProfileBadge",
         "attributes": {
@@ -472,6 +481,7 @@ describe("T-LANG-20", () => {
       "cf-custody-answer": "CFCustodyAnswer",
       "cf-file": "CFFile",
       "cf-image-input": "CFImageInput",
+      "cf-person-input": "CFPersonInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
       "cf-space-act": "CFSpaceAct",

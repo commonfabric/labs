@@ -46,6 +46,7 @@ export type { HostTheme, PeopleProvider };
 export type {
   PersonAnswer,
   PersonReference,
+  PersonResult,
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 

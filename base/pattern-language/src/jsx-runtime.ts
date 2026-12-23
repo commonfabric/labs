@@ -186,6 +186,18 @@ export declare namespace JSX {
       value: string;
       "oncf-change": (event: { detail: { value: string } }) => void;
     };
+    // A finder for one person among the viewer's people. The pattern hears
+    // only a pick, as one reference: an address, or a principal. The typed
+    // text and the candidates stay with the viewer's host.
+    "cf-person-input": {
+      placeholder?: string;
+      allowAddress?: boolean;
+      exclude?:
+        | readonly { principal: Principal }[]
+        | readonly { address: string }[];
+      "oncf-pick-address"?: (event: { address: string }) => void;
+      "oncf-pick-principal"?: (event: { value: Principal }) => void;
+    };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.
     "cf-text":

@@ -10,10 +10,12 @@ import {
   type Face,
   face,
   notInYourPeople,
+  type People,
   peopleFor,
   type PersonAnswer,
   type PersonReference,
   personReference,
+  type PersonResult,
 } from "./people.ts";
 
 /** Reads plain field values without invoking an accessor or coercing an object. */
@@ -332,9 +334,11 @@ export function registerRowControls() {
    * (`{ principal }` or `{ address }`), it asks the embedding host who that
    * is and draws the host's answer: a proved profile with its identity seal,
    * the viewer's own understanding, or not in the viewer's people. No other
-   * property takes part in that drawing. Without `person` it is a plain
-   * profile display, whose row values carry no identity verification and
-   * never a seal.
+   * property takes part in that drawing, and a click asks the host to open
+   * that person. A face is drawn as a `chip` (circle and name, the default)
+   * or a `circle`; the other variants are for a profile and draw a face as
+   * a chip. Without `person` it is a plain profile display, whose row
+   * values carry no identity verification and never a seal.
    */
   class ProfileBadge extends Control {
     readonly #badge = document.createElement("a");
@@ -345,6 +349,8 @@ export function registerRowControls() {
     #followed = "";
     #unfollow: (() => void) | undefined;
     #answer: PersonAnswer | undefined;
+    #people: People | undefined;
+    #reference: PersonReference | undefined;
 
     /** Constructs an instance with a slot for template-supplied content. */
     constructor() {
@@ -360,30 +366,43 @@ export function registerRowControls() {
         :host([variant=hero]) .avatar { width:3.5em; height:3.5em }
         /* A face reserves its whole box before the host answers, and a long
            name is cut, so layout says nothing of the viewer's private name. */
-        a[data-face] { padding:0; background:none; gap:.5em; width:11em;
-          height:2em; flex:none; flex-direction:row; font-size:1em;
-          font-weight:inherit; overflow:hidden }
+        :host a[data-face] { padding:0; background:none; gap:.5em;
+          width:11em; height:2em; flex:none; flex-direction:row;
+          font-size:1em; font-weight:inherit; overflow:hidden;
+          cursor:pointer }
         :host([variant=circle]) a[data-face] { width:2em }
-        :host([variant=chip]) a[data-face] .avatar { display:grid }
-        a[data-face] .avatar { display:grid; flex:none; box-sizing:border-box;
-          width:2em; height:2em; padding:.16em; background:var(--ring,none) }
+        :host a[data-face] .avatar { display:grid; flex:none;
+          box-sizing:border-box; width:2em; height:2em; padding:.16em;
+          background:var(--ring,none) }
         a[data-face] .disc { display:grid; place-items:center; width:100%;
           height:100%; border-radius:50%; overflow:hidden; color:#fff;
           background:#555b63; font-size:.8em; font-weight:600 }
-        a[data-face] .name { display:block; flex:1; min-width:0;
+        :host a[data-face] .name { display:block; flex:1; min-width:0;
           overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
         :host([variant=circle]) a[data-face] .name { display:none }
-        a[data-face=unknown] .avatar { padding:0; border:.1em dashed #8a9099 }
+        :host a[data-face=unknown] .avatar { padding:0;
+          border:.1em dashed #8a9099 }
         a[data-face=unknown] .disc, a[data-face=pending] .disc,
         a[data-face=unreadable] .disc { background:none }
         a[data-face=unknown] .name { color:#6b7280 }
-        a[data-face=pending] .avatar, a[data-face=unreadable] .avatar {
-          background:#8881 }
+        :host a[data-face=pending] .avatar,
+        :host a[data-face=unreadable] .avatar { background:#8881 }
+        a[data-face=pending], a[data-face=unreadable] { cursor:default }
       `);
       this.#avatar.className = "avatar";
       this.#name.className = "name";
       this.#badge.append(this.#avatar, this.#name);
       this.shadowRoot!.append(this.#badge, document.createElement("slot"));
+      // A click on a face asks the host to open that person. The pattern
+      // hears nothing of it: the click stops here.
+      this.#badge.addEventListener("click", (event) => {
+        if (!this.#reference || !this.#answer) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.#answer.state !== "unreadable") {
+          this.#people?.open(this.#reference);
+        }
+      });
     }
 
     /** Profile record or scalar display value. */
@@ -417,8 +436,10 @@ export function registerRowControls() {
       this.#unfollow = undefined;
       this.#followed = key;
       this.#answer = undefined;
+      this.#reference = reference;
+      this.#people = undefined;
       if (!reference) return;
-      const people = peopleFor(this);
+      const people = this.#people = peopleFor(this);
       if (!people) {
         this.#answer = notInYourPeople;
         return;
@@ -525,6 +546,241 @@ export function registerRowControls() {
     }
   }
 
+  /**
+   * A finder for one person. The viewer types a name or an address, the
+   * embedding host says who that names among the viewer's people, and the
+   * viewer picks a row. Only then does the pattern hear anything, and what
+   * it hears is one reference: `cf-pick-address` with `{ address }`, or
+   * `cf-pick-principal` with `{ value }`, a principal. The typed text, the
+   * rows and the viewer's names for people stay in this shadow tree: there
+   * is no value to read, and nothing is sent on typing, highlight or blur.
+   *
+   * `exclude` names the people the page already holds, which the host
+   * leaves out. With `allowAddress`, the host offers typed text that is an
+   * address of no one found as that address. Each row is a face, drawn by
+   * the same control as any other, and says what picking it adds.
+   */
+  class PersonInput extends Control {
+    readonly #input = document.createElement("input");
+    readonly #list = document.createElement("ul");
+    readonly #status = document.createElement("div");
+    #results: PersonResult[] = [];
+    #highlighted = -1;
+    #search = 0;
+
+    /** People the page already holds, for the host to leave out. */
+    exclude: readonly PersonReference[] = [];
+
+    /** Constructs the field, its list of rows and its status line. */
+    constructor() {
+      super(`
+        :host { position:relative; display:inline-block; width:18em }
+        input { box-sizing:border-box; width:100%; font:inherit;
+          padding:.45em .7em; border:1px solid #8886; border-radius:.5em;
+          background:var(--cf-theme-color-surface,#fff); color:inherit }
+        ul { position:absolute; z-index:10; left:0; right:0; top:100%;
+          margin:.2em 0 0; padding:.25em; list-style:none;
+          border:1px solid #8886; border-radius:.5em;
+          background:var(--cf-theme-color-surface,#fff);
+          box-shadow:0 .3em 1em #0002 }
+        ul[hidden], div[hidden] { display:none }
+        li { display:flex; align-items:center; gap:.6em; padding:.3em .4em;
+          border-radius:.4em; cursor:pointer }
+        li[aria-selected=true] { background:#8883 }
+        li cf-profile-badge { pointer-events:none }
+        .adds { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis;
+          white-space:nowrap; color:#6b7280; font-size:.85em }
+        div { position:absolute; left:0; right:0; top:100%; margin:.2em 0 0;
+          padding:.4em .7em; color:#6b7280; font-size:.85em }
+      `);
+      this.#input.type = "text";
+      this.#input.autocomplete = "off";
+      this.#input.spellcheck = false;
+      this.#input.setAttribute("role", "combobox");
+      this.#input.setAttribute("aria-autocomplete", "list");
+      this.#input.setAttribute("aria-expanded", "false");
+      this.#list.id = "results";
+      this.#list.setAttribute("role", "listbox");
+      this.#input.setAttribute("aria-controls", "results");
+      this.#list.hidden = this.#status.hidden = true;
+      this.#status.setAttribute("role", "status");
+      this.shadowRoot!.append(this.#input, this.#list, this.#status);
+      this.#input.addEventListener("input", (event) => {
+        // The typed text is the viewer's own. It goes to the host and to
+        // no listener of the pattern's.
+        event.stopPropagation();
+        this.#ask();
+      });
+      for (
+        const type of [
+          "change",
+          "keyup",
+          "keypress",
+          "beforeinput",
+          "compositionstart",
+          "compositionupdate",
+          "compositionend",
+          "paste",
+          "cut",
+          "copy",
+          "select",
+        ]
+      ) this.#input.addEventListener(type, (e) => e.stopPropagation());
+      this.#input.addEventListener("keydown", (event) => this.#key(event));
+      // A press on a row picks it. Holding the press off the field keeps
+      // the field's focus, so the list does not close under the click.
+      this.#list.addEventListener("mousedown", (e) => e.preventDefault());
+      this.#list.addEventListener("click", (event) => {
+        const row = event.composedPath().find((at) =>
+          at instanceof HTMLLIElement
+        );
+        const index = row
+          ? [...this.#list.children].indexOf(row as Element)
+          : -1;
+        event.stopPropagation();
+        if (index >= 0) this.#pick(index);
+      });
+      this.#input.addEventListener("blur", () => this.#close());
+    }
+
+    /** Whether typed text that is an address of no one found is offered. */
+    get allowAddress() {
+      return this.hasAttribute("allow-address");
+    }
+    set allowAddress(value: boolean) {
+      this.toggleAttribute("allow-address", !!value);
+    }
+
+    /** The hint shown in the empty field. */
+    get placeholder() {
+      return this.getAttribute("placeholder") ?? "";
+    }
+    set placeholder(value: string) {
+      this.setAttribute("placeholder", value ?? "");
+    }
+
+    /** @inheritDoc */
+    render() {
+      this.#input.placeholder = this.placeholder;
+      this.#input.setAttribute(
+        "aria-label",
+        this.label || this.placeholder || "Find a person",
+      );
+    }
+
+    /** Asks the host who the typed text names, and draws its newest answer. */
+    #ask() {
+      const search = ++this.#search;
+      const text = this.#input.value.trim();
+      if (!text) return this.#close();
+      const people = peopleFor(this);
+      if (!people) return this.#say("People are not available here");
+      people.search(text, {
+        exclude: this.exclude,
+        allowAddress: this.allowAddress,
+      }).then(
+        (results) => {
+          // An older search that settles late must not replace a newer one.
+          if (search === this.#search) this.#show(results);
+        },
+        () => {
+          if (search === this.#search) {
+            this.#say("Could not search your people");
+          }
+        },
+      );
+    }
+
+    #say(text: string) {
+      this.#results = [];
+      this.#highlighted = -1;
+      this.#list.replaceChildren();
+      this.#list.hidden = true;
+      this.#status.textContent = text;
+      this.#status.hidden = !text;
+      this.#input.setAttribute("aria-expanded", "false");
+      this.#input.removeAttribute("aria-activedescendant");
+    }
+
+    #close() {
+      this.#search++;
+      this.#say("");
+    }
+
+    #show(results: PersonResult[]) {
+      if (!results.length) return this.#say("No one found");
+      this.#say("");
+      this.#results = results;
+      this.#list.replaceChildren(...results.map((result, index) => {
+        const row = document.createElement("li");
+        row.id = "result-" + index;
+        row.setAttribute("role", "option");
+        // The same face as anywhere else: it asks the host who this is.
+        const face = document.createElement("cf-profile-badge");
+        Reflect.set(face, "person", result.reference);
+        const adds = document.createElement("span");
+        adds.className = "adds";
+        adds.textContent = "Adds " + result.adds;
+        row.append(face, adds);
+        return row;
+      }));
+      this.#list.hidden = false;
+      this.#input.setAttribute("aria-expanded", "true");
+      this.#highlight(0);
+    }
+
+    #highlight(index: number) {
+      this.#highlighted = index;
+      for (const [at, row] of [...this.#list.children].entries()) {
+        row.setAttribute("aria-selected", String(at === index));
+      }
+      if (index >= 0) {
+        this.#input.setAttribute("aria-activedescendant", "result-" + index);
+      } else this.#input.removeAttribute("aria-activedescendant");
+    }
+
+    #key(event: KeyboardEvent) {
+      // Keys in the field are the viewer's typing: none reaches the pattern.
+      event.stopPropagation();
+      const count = this.#results.length;
+      if (event.key === "Escape") {
+        if (count || !this.#status.hidden) event.preventDefault();
+        return this.#close();
+      }
+      if (!count) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : count - 1;
+        this.#highlight((Math.max(this.#highlighted, 0) + step) % count);
+      } else if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        if (this.#highlighted >= 0) this.#pick(this.#highlighted);
+      }
+    }
+
+    /** Hands the pattern the one reference the viewer picked. */
+    #pick(index: number) {
+      const picked = this.#results[index]?.reference;
+      if (!picked) return;
+      this.#input.value = "";
+      this.#close();
+      this.dispatchEvent(
+        "principal" in picked
+          ? new CustomEvent("cf-pick-principal", {
+            detail: { value: picked.principal },
+          })
+          : new CustomEvent("cf-pick-address", {
+            detail: { address: picked.address },
+          }),
+      );
+    }
+
+    /** Attributes that change the field's hint or what a search offers. */
+    static get observedAttributes() {
+      return ["placeholder", "label", "allow-address"];
+    }
+  }
+
   /** A native link that only targets an instance in this deployment. */
   class CellLink extends Control {
     readonly #anchor = document.createElement("a");
@@ -594,6 +850,7 @@ export function registerRowControls() {
       "cf-submit-input": SubmitInput,
       "cf-copy-button": CopyButton,
       "cf-profile-badge": ProfileBadge,
+      "cf-person-input": PersonInput,
       "cf-cell-link": CellLink,
     })
   ) {

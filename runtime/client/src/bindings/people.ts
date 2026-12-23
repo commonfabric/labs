@@ -9,7 +9,11 @@
  * make a face look proved, and cannot learn the viewer's name for someone.
  *
  * A page with no provider (the labs shell) draws every face as not in the
- * viewer's people.
+ * viewer's people, by a fixed label and never by the pattern's text.
+ *
+ * The finder (`cf-person-input`) asks the same host who the viewer's typed
+ * text names. The text, the candidates and the viewer's names stay inside
+ * the control; a pick hands the pattern one reference.
  */
 
 import { isPlainObject } from "@commonfabric/js-values/types";
@@ -49,6 +53,21 @@ export interface PersonAnswer {
 
   /** Whether the person is in the viewer's people. */
   readonly inPeople?: boolean;
+
+  /** With `proved`: the viewer's own name for the person, where they have one. */
+  readonly yourName?: string;
+
+  /**
+   * With `unknown`: the address the reference names, as the host spells it.
+   * Absent where the reference is no address the host recognises.
+   */
+  readonly address?: string;
+}
+
+/** One person a search found: what a pick hands the pattern, and what the row says it adds. */
+export interface PersonResult {
+  readonly reference: PersonReference;
+  readonly adds: string;
 }
 
 /** The embedding host's answers. */
@@ -59,21 +78,32 @@ export interface PeopleProvider {
   ): Promise<readonly PersonAnswer[]>;
 
   /**
-   * Calls `onChange` whenever the answer for one of `references` may differ
-   * from the last one given. Returns the function that ends the subscription.
+   * Calls `onChange` whenever an answer the host gave may differ from the
+   * last one. It is called once, when the first face is drawn, with the
+   * references drawn then, and stands for every face drawn later; the
+   * returned function ends it when the last face goes.
    */
   subscribe?(
     references: readonly PersonReference[],
     onChange: () => void,
   ): () => void;
 
-  /** Finds people by text, for a picker. Not called yet. */
+  /**
+   * The viewer's people that `text` names, for a finder. `exclude` names
+   * people the page already holds: the host leaves them out, since only it
+   * knows that an address and an identity are one person. With
+   * `allowAddress`, text that is itself an address of no one found is
+   * offered as that address. A failure rejects: it is not "no one".
+   */
   search?(
     text: string,
-    options: { readonly exclude?: readonly PersonReference[] },
-  ): Promise<readonly PersonReference[]>;
+    options: {
+      readonly exclude?: readonly PersonReference[];
+      readonly allowAddress?: boolean;
+    },
+  ): Promise<readonly PersonResult[]>;
 
-  /** Opens the host's own page for a person. Not called yet. */
+  /** Opens the host's own page for a person, when the viewer clicks a face. */
   open?(reference: PersonReference): void;
 }
 
@@ -86,28 +116,33 @@ function ownString(value: object, key: string): string | undefined {
 }
 
 /**
- * Reads a reference from a template-supplied value: a record with exactly
- * one field, `principal` or `address`. Anything else is not a reference.
+ * Reads a reference: a record with exactly one field, `principal` or
+ * `address`. Anything else is not a reference.
  */
 export function personReference(value: unknown): PersonReference | undefined {
   if (!isPlainObject(value)) return;
   const keys = Object.keys(value);
   if (keys.length !== 1) return;
-  // A compiled template sends a record by position, so both forms arrive as
-  // one unnamed text. A principal's identifier names a principal; any other
-  // text is an address as written. The host's answer decides what is drawn
-  // either way.
-  const sent = ownString(value, "0");
-  if (sent !== undefined) {
-    if (parseDid(sent)) return { principal: sent };
-    return sent && sent.length <= ADDRESS_LIMIT ? { address: sent } : undefined;
-  }
   const principal = ownString(value, "principal");
   if (principal !== undefined) {
     return parseDid(principal) ? { principal } : undefined;
   }
   const address = ownString(value, "address");
   if (address && address.length <= ADDRESS_LIMIT) return { address };
+}
+
+/**
+ * Reads the reference a compiled template sends. A record's fields travel by
+ * position, so the template's compiler says which kind it checked, in the
+ * property the value is sent to; the text alone never decides.
+ */
+export function sentReference(
+  kind: "principal" | "address",
+  value: unknown,
+): PersonReference | undefined {
+  if (!isPlainObject(value) || Object.keys(value).length !== 1) return;
+  const sent = ownString(value, "0");
+  return sent === undefined ? undefined : personReference({ [kind]: sent });
 }
 
 function referenceKey(reference: PersonReference): string {
@@ -119,11 +154,34 @@ function referenceKey(reference: PersonReference): string {
 const UNREADABLE: PersonAnswer = Object.freeze({ state: "unreadable" });
 const UNKNOWN: PersonAnswer = Object.freeze({ state: "unknown" });
 
-/** Keeps only the fields of an answer that a face draws, each checked. */
-export function checkedAnswer(value: unknown): PersonAnswer {
+/** An email address or a number with its country, and nothing with a space. */
+const ADDRESS = /^(?:[^\s@\p{Cc}]+@[^\s@\p{Cc}]+|\+\d{4,20})$/u;
+
+/** `picture` where it names a file on `origin` itself, by an absolute path. */
+function ownPicture(picture: string | undefined, origin: string | undefined) {
+  if (!picture || !origin || !picture.startsWith("/")) return;
+  // The URL parser drops tabs and newlines, so "/\t/host" names another
+  // origin: compare what it resolves to, not how it is written.
+  const url = URL.parse(picture, origin);
+  return url && url.origin === origin ? picture : undefined;
+}
+
+/**
+ * Keeps only the fields of an answer that a face draws, each checked.
+ * `origin` is the page's own, which a picture must be on.
+ */
+export function checkedAnswer(
+  value: unknown,
+  origin: string | undefined = globalThis.location?.origin,
+): PersonAnswer {
   if (!isPlainObject(value)) return UNREADABLE;
   const state = ownString(value, "state");
-  if (state === "unknown") return UNKNOWN;
+  if (state === "unknown") {
+    const address = ownString(value, "address");
+    return address && address.length <= ADDRESS_LIMIT && ADDRESS.test(address)
+      ? { state, address }
+      : UNKNOWN;
+  }
   if (state !== "proved" && state !== "yours") return UNREADABLE;
   const name = ownString(value, "name")?.slice(0, NAME_LIMIT);
   const picture = ownString(value, "picture");
@@ -132,8 +190,7 @@ export function checkedAnswer(value: unknown): PersonAnswer {
   return {
     state,
     name,
-    // An absolute path on this origin. `//host` names another origin.
-    picture: picture && /^\/[^/\\]/.test(picture) ? picture : undefined,
+    picture: ownPicture(picture, origin),
     principal: state === "proved" && principal && parseDid(principal)
       ? principal
       : undefined,
@@ -142,7 +199,28 @@ export function checkedAnswer(value: unknown): PersonAnswer {
       : undefined,
     inPeople: Object.getOwnPropertyDescriptor(value, "inPeople")?.value ===
       true,
+    yourName: state === "proved"
+      ? ownString(value, "yourName")?.slice(0, NAME_LIMIT)
+      : undefined,
   };
+}
+
+const ADDS_LIMIT = 200;
+const RESULTS_LIMIT = 20;
+
+/** Keeps the results of a search that are whole, each checked. */
+export function checkedResults(value: unknown): PersonResult[] {
+  if (!Array.isArray(value)) throw new TypeError("Expected search results");
+  return value.slice(0, RESULTS_LIMIT).flatMap((item) => {
+    if (!isPlainObject(item)) return [];
+    const reference = personReference(
+      Object.getOwnPropertyDescriptor(item, "reference")?.value,
+    );
+    const adds = ownString(item, "adds");
+    return reference && adds
+      ? [{ reference, adds: adds.slice(0, ADDS_LIMIT) }]
+      : [];
+  });
 }
 
 /** What a face draws. Every field comes from the reference or the host. */
@@ -163,6 +241,8 @@ export interface Face {
   /** The hover text. */
   readonly title: string;
 }
+
+const NOT_IN_PEOPLE = "Not in your people";
 
 const GREYS = ["#8a9099", "#9a9388", "#8c9a90", "#978c99", "#8f97a3"];
 
@@ -188,13 +268,14 @@ export function face(
   if (!answer) return { state: "pending", ...blank };
   if (answer.state === "unreadable") return { state: "unreadable", ...blank };
   if (answer.state === "unknown") {
-    const written = "address" in reference ? reference.address : "";
+    // Only an address the host said back is shown. What the pattern wrote
+    // could be any text, a name included, and is never drawn.
     return {
       state: "unknown",
-      name: written || "Not in your people",
+      name: answer.address || NOT_IN_PEOPLE,
       initial: "",
       ring: "",
-      title: (written ? written + " — " : "") + "not in your people",
+      title: (answer.address ? answer.address + " — " : "") + NOT_IN_PEOPLE,
     };
   }
   const name = answer.name?.trim() || "";
@@ -213,7 +294,12 @@ export function face(
       initial,
       ring: identitySeal(sealed!, answer.profileSpace).ringGradient,
       picture: answer.picture,
-      title: name + " — proved Fabric profile",
+      title: name + " — proved Fabric profile. " +
+        (!answer.inPeople
+          ? NOT_IN_PEOPLE
+          : answer.yourName && answer.yourName !== name
+          ? "In your people as " + answer.yourName
+          : "In your people"),
     };
   }
   return {
@@ -248,8 +334,6 @@ export class People {
   readonly #queued = new Set<string>();
   #batch = 0;
   #stop: (() => void) | undefined;
-  /** Whether the host's subscription names the references watched now. */
-  #subscribed = true;
 
   constructor(provider: PeopleProvider) {
     this.#provider = provider;
@@ -266,7 +350,6 @@ export class People {
     if (!entry) {
       entry = { reference, listeners: new Set(), applied: 0 };
       this.#watched.set(key, entry);
-      this.#subscribed = false;
       this.#ask(key);
     }
     entry.listeners.add(listener);
@@ -277,8 +360,13 @@ export class People {
       if (watched.listeners.size) return;
       if (this.#watched.get(key) !== watched) return;
       this.#watched.delete(key);
-      this.#subscribed = false;
-      if (!this.#queued.size) queueMicrotask(() => this.#flush());
+      // The last face is gone: so is the host's subscription. Faces that
+      // are redrawn in the same task keep it.
+      queueMicrotask(() => {
+        if (this.#watched.size) return;
+        this.#stop?.();
+        this.#stop = undefined;
+      });
     };
   }
 
@@ -287,19 +375,38 @@ export class People {
     this.#queued.add(key);
   }
 
-  /** Tells the host which references are drawn now. */
+  /**
+   * One subscription for as long as any face is drawn. The set of faces
+   * changing does not end it: the host's change covers all of its people.
+   */
   #subscribe() {
-    if (this.#subscribed) return;
-    this.#subscribed = true;
-    this.#stop?.();
-    this.#stop = this.#watched.size
-      ? this.#provider.subscribe?.(
-        [...this.#watched.values()].map((entry) => entry.reference),
-        () => {
-          for (const key of this.#watched.keys()) this.#ask(key);
-        },
-      )
-      : undefined;
+    if (this.#stop || !this.#watched.size) return;
+    this.#stop = this.#provider.subscribe?.(
+      [...this.#watched.values()].map((entry) => entry.reference),
+      () => {
+        for (const key of this.#watched.keys()) this.#ask(key);
+      },
+    ) ?? (() => {});
+  }
+
+  /**
+   * The viewer's people that `text` names. Rejects where the host has no
+   * search or could not answer.
+   */
+  async search(
+    text: string,
+    options: {
+      readonly exclude?: readonly PersonReference[];
+      readonly allowAddress?: boolean;
+    },
+  ): Promise<PersonResult[]> {
+    if (!this.#provider.search) throw new Error("The host has no search");
+    return checkedResults(await this.#provider.search(text, options));
+  }
+
+  /** Asks the host to open its own page for a person. */
+  open(reference: PersonReference) {
+    this.#provider.open?.(reference);
   }
 
   #flush() {
