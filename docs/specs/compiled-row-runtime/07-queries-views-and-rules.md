@@ -801,17 +801,21 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   commit changed the time or the event of the call. A row that the event refers
   to is not part of the event. The handler reads it as it is when the firing
   runs, and each value in it keeps the integrity of whoever wrote it
-  (LABEL-108). In the user scope the principal is the user it fires for. For a period it is the record of the
-  instance's creation. The check of VIEW-67 is made for that principal when the
-  firing runs. No session of theirs has to be open. A chain that holds only
-  `represents` links, none of which narrows the person's access, does not bind
-  the firing, because its session was the person (IDENT-9). A device whose
-  delegation has ended therefore leaves the times set on it as they were. Any
-  other chain is recorded with the time, and the firing is bound by it as of
-  when it runs (IDENT-14, VIEW-90): one whose delegation has expired or been
-  revoked by then is refused. An issue that is
-  refused reads as an error of its call and is not sent again. A period that is
-  refused records the refusal and comes due again at its next time.
+  (LABEL-108). In the user scope the principal is the user it fires for. For a
+  period it is the record of the instance's creation. The check of VIEW-67 is
+  made for that principal when the firing runs. No session of theirs has to be
+  open. The chain of that event's session is recorded with the time, and the
+  scope of each of its links bounds the firing (IDENT-14). A firing is refused
+  where a delegation of the chain has been revoked by the time it runs. An
+  expiry refuses it only where the chain has an `acts-for` link (VIEW-90). In
+  any other chain the person set the time (IDENT-9), and an expiry ends the
+  device's sessions and not what the person asked for. An issue that is refused
+  because its chain no longer holds reads as an error of its call, and its row
+  stays, marked as refused. A later change of the time or the event replaces
+  the row and its record, as any such change does, and the event is then sent
+  at its time. An issue that is refused for another reason reads as an error of
+  its call and is not sent again. A period that is refused records the refusal
+  and comes due again at its next time.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 
@@ -983,8 +987,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that the event holds, a handler that only an owner may run is refused. Where
   the writer changes the same value in a row the event refers to, the handler
   runs as the owner and reads the writer's value without the owner's
-  integrity. An event whose time was set by a delegate whose delegation has
-  expired is refused. A
+  integrity. An event whose time was set on a device is sent after the device's
+  delegation has expired, and refused after it was revoked. Once the person
+  changes the time on another device, it is sent. An event whose time was set
+  by an agent whose delegation has expired is refused. A
   trigger query past its fuel fires nothing, and the record of the
   evaluation says that it failed. Two such commits give one report, which
   names the bound, and another rule of the same plan still fires.
