@@ -19,6 +19,7 @@ import {
 import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
+  type Column,
   decodeRows,
   type Describe,
   type Described,
@@ -41,7 +42,6 @@ import {
   type ReadableExport,
   type Resolve,
   type ResultValue,
-  type RowColumns,
   type SavePattern,
   type SourceBundle,
   spacePosition,
@@ -897,36 +897,14 @@ export class RowDriver {
     return this.#connection.close();
   }
 
-  async #listing<T>(view: number, project: (row: RowColumns) => T) {
-    const instance = await this.spaceInstance();
-    const rows = await this.#all(
-      view,
-      instance,
-      await this.describe(instance),
-    );
-    return rows.map(project);
-  }
-
-  /**
-   * Reads every item of an exported list in its order. The result is the same
-   * whether the pattern delivers the list as one array or as a row per item.
-   */
-  async list(
-    view: ReadableExport,
-    { instance = this.#rootFor().instanceId }: { instance?: string } = {},
-    description?: Described,
-  ) {
-    const rows = await this.#all(
-      view.id,
-      instance,
-      description ?? await this.describe(instance),
-    );
-    return listItems(view.name, view.rows, rows);
-  }
-
   /** Reads complete windows in server order, advancing by the last row ID. */
-  async #all(view: number, instance: string, description: Described) {
-    const result: RowColumns[] = [];
+  async #listing<T>(
+    view: number,
+    project: (fields: ReadonlyMap<number, Column | undefined>) => T,
+  ) {
+    const instance = await this.spaceInstance();
+    const description = await this.describe(instance);
+    const result: T[] = [];
     let cursor = new Uint8Array();
     while (true) {
       const rows = await this.read(view, {
@@ -944,15 +922,35 @@ export class RowDriver {
       for (const { id } of placed) {
         const fields = updates.get(id);
         if (!fields) throw new TypeError("Missing row fields");
-        result.push(fields);
+        result.push(project(fields));
       }
       if (!rows.hasMore) return result;
       const last = placed.at(-1);
       if (!last || cursor.toHex() === last.id) {
-        throw new Error("Incomplete listing");
+        throw new Error("Incomplete space listing");
       }
       cursor = Uint8Array.fromHex(last.id);
     }
+  }
+
+  /**
+   * Reads every item of an exported list in its order. The result is the same
+   * whether the pattern delivers the list as one array or as a row per item.
+   */
+  async list(
+    view: ReadableExport,
+    options: { instance?: string } = {},
+    description?: Described,
+  ) {
+    if (view.kind === "query") throw new TypeError("Expected an exported list");
+    // One read sees one position. Pages could repeat or miss an item.
+    const count = this.#welcome?.limits.window;
+    const rows = await this.read(view.id, {
+      instance: options.instance ?? view.origin?.instance,
+      ...(count && { window: { count, cursor: new Uint8Array() } }),
+    }, description);
+    if (rows.hasMore) throw new Error("The list is longer than one window");
+    return listItems(view.name, view.rows, rows.edits);
   }
 
   /** Requires an acknowledged space operation before changing local state. */

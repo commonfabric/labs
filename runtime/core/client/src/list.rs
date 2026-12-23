@@ -1,4 +1,4 @@
-//! The items of an exported list, in either form in which a pattern delivers it.
+//! The items of an exported list, in each form in which a pattern delivers it.
 //!
 //! The form depends on the pattern's plan. The list can be one row whose only
 //! column holds an array, or a row per item. A row then holds the item in its
@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_protocol::describe::{Field, Type};
+use commonfabric_core_ir::plan::UnavailableReason;
+use commonfabric_core_protocol::describe::{ExportKind, Field, Type};
 
 use crate::{
     Address, Client, ClientError, ClientResult, FollowHandle, Id, Read, TypedDelivery, TypedEdit,
@@ -17,11 +18,20 @@ use crate::{
 /// The items of a list. An entry is `None` where the value is absent.
 pub type Items = Vec<Option<TypedValue>>;
 
+/// A column has a value, no value, or the reason why it cannot have one.
+type Column = Result<Option<TypedValue>, UnavailableReason>;
+
+#[derive(Default)]
+struct Row {
+    placed: bool,
+    columns: Option<BTreeMap<u32, Column>>,
+}
+
 /// The rows of one list, kept from its deliveries.
 #[derive(Default)]
 struct Rows {
     order: Vec<Id>,
-    columns: BTreeMap<Id, BTreeMap<u32, Option<TypedValue>>>,
+    rows: BTreeMap<Id, Row>,
 }
 
 impl Rows {
@@ -37,11 +47,15 @@ impl Rows {
         for edit in edits {
             match edit {
                 TypedEdit::Remove(id) => {
-                    self.order.retain(|row| *row != id);
-                    self.columns.remove(&id);
+                    if self.rows.remove(&id).is_some_and(|row| row.placed) {
+                        self.order.retain(|row| *row != id);
+                    }
                 }
                 TypedEdit::Place { id, at } => {
-                    self.order.retain(|row| *row != id);
+                    let row = self.rows.entry(id).or_default();
+                    if std::mem::replace(&mut row.placed, true) {
+                        self.order.retain(|row| *row != id);
+                    }
                     let at = at as usize;
                     if at > self.order.len() {
                         return Err(malformed("Row placed past the end of its list"));
@@ -49,14 +63,21 @@ impl Rows {
                     self.order.insert(at, id);
                 }
                 TypedEdit::Update(row) if row.support.is_none() => {
-                    let columns = self.columns.entry(row.id).or_default();
+                    let columns = &mut self.rows.entry(row.id).or_default().columns;
+                    let columns = columns.get_or_insert_default();
                     for id in row.removed {
                         columns.remove(&id);
                     }
-                    columns.extend(row.fields.into_iter().map(|f| (f.field_id, f.value)));
+                    for field in row.fields {
+                        columns.insert(field.field_id, field.reason.map_or(Ok(field.value), Err));
+                    }
                 }
-                TypedEdit::Update(_) | TypedEdit::Existence(_) => {}
+                TypedEdit::Update(_) => return Err(malformed("Unexpected support row")),
+                TypedEdit::Existence(_) => {}
             }
+        }
+        if self.order.len() != self.rows.len() {
+            return Err(malformed("Row without a place"));
         }
         Ok(())
     }
@@ -64,23 +85,28 @@ impl Rows {
     /// Returns the items of the list `name` in order. `schema` describes the
     /// columns of a row.
     fn items(&self, name: &str, schema: &[Field]) -> ClientResult<Items> {
-        let mut rows = self.order.iter().map(|id| {
-            self.columns
-                .get(id)
-                .ok_or_else(|| malformed("Row without columns"))
-        });
+        let mut rows = Vec::with_capacity(self.order.len());
+        for id in &self.order {
+            let Some(columns) = &self.rows[id].columns else {
+                return Err(malformed("Row without columns"));
+            };
+            if let Some(reason) = columns.values().find_map(|c| c.as_ref().err()) {
+                return Err(ClientError::Unavailable(*reason));
+            }
+            rows.push(|id: u32| columns.get(&id)?.as_ref().ok()?.clone());
+        }
         if let [column] = schema
             && column.name == name
         {
-            let mut values = rows.map(|row| Ok(row?.get(&column.id).cloned().flatten()));
+            let mut values = rows.iter().map(|value| value(column.id));
             let ty = match &column.ty {
                 Type::Optional(ty) => ty,
                 ty => ty,
             };
             if !matches!(ty, Type::Array(_)) {
-                return values.collect();
+                return Ok(values.collect());
             }
-            return match (values.next().transpose()?, values.next()) {
+            return match (values.next(), values.next()) {
                 (Some(Some(TypedValue::Array(items))), None) => Ok(items),
                 _ => Err(malformed("Expected one row with an array")),
             };
@@ -88,15 +114,12 @@ impl Rows {
         // An array numbers the fields of its records in the order of their names.
         let mut names: Vec<_> = schema.iter().map(|f| (f.name.as_str(), f.id)).collect();
         names.sort_unstable();
-        rows.by_ref()
-            .map(|row| {
-                let row = row?;
-                let field =
-                    |(n, (_, id)): (usize, &(&str, u32))| Some((n as u32, row.get(id)?.clone()?));
-                let fields = names.iter().enumerate().filter_map(field);
-                Ok(Some(TypedValue::Record(fields.collect())))
-            })
-            .collect()
+        let record = |value: &dyn Fn(u32) -> Option<TypedValue>| {
+            let fields = names.iter().zip(0..);
+            let fields = fields.filter_map(|((_, id), n)| Some((n, value(*id)?)));
+            TypedValue::Record(fields.collect())
+        };
+        Ok(rows.iter().map(|value| Some(record(value))).collect())
     }
 }
 
@@ -112,7 +135,9 @@ pub struct ListHandle {
 }
 
 impl ListHandle {
-    /// Waits for the list or for its next change, and returns every item.
+    /// Waits for the list or for its next change, and returns every item. One
+    /// column without a value makes the whole list [`ClientError::Unavailable`].
+    /// A later call can then still return the items.
     pub async fn next(&mut self) -> ClientResult<Items> {
         self.rows.apply(self.stream.next().await?)?;
         if self.rows.order.len() >= self.window {
@@ -121,6 +146,7 @@ impl ListHandle {
             ));
         }
         let export = self.stream.export();
+        let export = export.filter(|e| e.kind != ExportKind::Query);
         let Some((name, Type::Record(schema))) =
             export.and_then(|e| Some((e.name.as_str(), e.rows.as_ref()?)))
         else {
@@ -334,7 +360,40 @@ mod tests {
                 Err(ClientError::Protocol(_))
             ));
         }
-        let mut rows = Rows::default();
-        assert!(rows.apply(delivery(false, vec![place(1, 1)])).is_err());
+        for edits in [vec![place(1, 1)], vec![update(1, &[(9, array())])]] {
+            assert!(Rows::default().apply(delivery(false, edits)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_column_without_a_value_makes_the_list_unavailable_until_it_has_one() {
+        let withheld = |edit: TypedEdit| {
+            let TypedEdit::Update(mut row) = edit else {
+                panic!()
+            };
+            row.fields[0].value = None;
+            row.fields[0].reason = Some(UnavailableReason::Pending);
+            TypedEdit::Update(row)
+        };
+        let array = Type::Array(Box::new(scalar("string")));
+        let items = TypedValue::Array(vec![Some(text("one"))]);
+        for (name, ty, value) in [
+            ("list", array, items),
+            ("list", scalar("string"), text("one")),
+            ("title", scalar("string"), text("one")),
+        ] {
+            let schema = [field(9, name, ty)];
+            let update = || update(1, &[(9, value.clone())]);
+            let mut rows = Rows::default();
+            rows.apply(delivery(false, vec![place(1, 0), withheld(update())]))
+                .unwrap();
+            let refused = rows.items("list", &schema);
+            let Err(error @ ClientError::Unavailable(UnavailableReason::Pending)) = refused else {
+                panic!("{refused:?}")
+            };
+            assert_eq!(error.to_string(), "List unavailable: pending");
+            rows.apply(delivery(true, vec![update()])).unwrap();
+            assert_eq!(rows.items("list", &schema).unwrap().len(), 1);
+        }
     }
 }

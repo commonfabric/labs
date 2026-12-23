@@ -1221,7 +1221,11 @@ impl Worker {
         loop {
             let notices = tokio::select! {
                 Some(_) = active.next(), if !active.is_empty() => continue,
-                notices = list.next() => notices?,
+                // An unavailable list says nothing about its notices.
+                notices = list.next() => match notices {
+                    Err(client::ClientError::Unavailable(_)) => continue,
+                    notices => notices?,
+                },
             };
             let mut seen = HashSet::new();
             for value in notices.into_iter().flatten() {

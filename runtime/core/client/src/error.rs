@@ -1,6 +1,7 @@
 //! Classifies service failures while preserving the CLI's structured replies.
 
 use crate::Failure;
+use commonfabric_core_ir::plan::UnavailableReason;
 use std::io;
 
 /// Result of a service operation. A committed or rejected verb has a normal outcome.
@@ -20,6 +21,8 @@ pub enum ClientError {
     },
     #[error("{0}")]
     NotFound(String),
+    #[error("List unavailable: {}", format!("{:?}", .0).to_lowercase())]
+    Unavailable(UnavailableReason),
     /// The deployment asked for the request again later: the space is
     /// moving, waking or over a quota. The client retries for itself
     /// first, as its [`BusyRetry`](crate::BusyRetry) policy allows.
