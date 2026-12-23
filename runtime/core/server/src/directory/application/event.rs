@@ -2612,6 +2612,7 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             external.get(&id).copied(),
                             (&mut labels, &mut Default::default()),
+                            None,
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -4973,7 +4974,7 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        let projection = self.projection(peer, instance, installed, false, None)?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

@@ -136,7 +136,7 @@ cross-space queries (D51).
   reference from the page and after 1,024 at two or more, so that what each
   page itself refers to comes first. A reference that is not followed looks
   like one that closes a cycle: it is unavailable, and a page is left out
-  at that place.
+  at that place. A wish for an instance is a reference in this rule.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,

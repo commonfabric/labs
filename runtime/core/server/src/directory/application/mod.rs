@@ -666,6 +666,7 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
+        path: Option<&crate::exec_core::composition::ReadPath<'_>>,
     ) -> Option<Projection> {
         self.execution().composed(
             peer,
@@ -673,7 +674,7 @@ impl Live {
             installed,
             skip,
             LabelDictionary::new(),
-            None,
+            path,
         )
     }
 
