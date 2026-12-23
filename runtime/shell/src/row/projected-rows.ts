@@ -1,6 +1,8 @@
 /** Renders a released directory projection and its argument-free actions. */
 
 import {
+  besideNull,
+  isNull,
   type ResultValue,
   spaceArguments,
   type StructuralType,
@@ -17,6 +19,10 @@ export function outputText(type: StructuralType, value: ResultValue): string {
     const tag = value.kind === "enum" ? value.value : value.tag;
     const variant = type.fields.find((field) => field.id === tag);
     if (!variant) return "—";
+    if (isNull(variant.type)) return "null";
+    if (value.kind === "union" && value.value && besideNull(type)) {
+      return outputText(variant.type, value.value);
+    }
     return value.kind === "union" && value.value
       ? variant.name + " · " + outputText(variant.type, value.value)
       : variant.name;

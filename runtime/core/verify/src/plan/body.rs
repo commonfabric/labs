@@ -690,6 +690,38 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         require(self.result == ty, ResultType)
     }
 
+    /// Requires the result of a decoder for `value`: a union of the records
+    /// `{ status, value }` and `{ reason, status }`.
+    fn decoded(&self, value: TypeId) -> Check {
+        let schema = self.schema();
+        let string = |ty| -> Check<bool> { Ok(*schema.ty(ty)? == TypeDef::String) };
+        let fields = |case| -> Check<[TypeId; 2]> {
+            let TypeDef::Record { fields } = schema.ty(case)? else {
+                return Err(ResultType);
+            };
+            let slot = |slot| match fields.get(&slot) {
+                Some(field) if !field.optional && field.requires_integrity.is_none() => {
+                    Ok(field.ty)
+                }
+                _ => Err(ResultType),
+            };
+            require(fields.len() == 2, ResultType)?;
+            Ok([slot(0)?, slot(1)?])
+        };
+        let TypeDef::Union { cases } = self.outcome()? else {
+            return Err(ResultType);
+        };
+        let (Some(&fulfilled), Some(&rejected), 2) = (cases.get(&0), cases.get(&1), cases.len())
+        else {
+            return Err(ResultType);
+        };
+        let ([status, decoded], [reason, refused]) = (fields(fulfilled)?, fields(rejected)?);
+        require(
+            decoded == value && string(status)? && string(reason)? && string(refused)?,
+            ResultType,
+        )
+    }
+
     fn field_value(&self, id: ValueId, field: &FieldType) -> Check<&Value> {
         let value = self.value(id)?;
         require(

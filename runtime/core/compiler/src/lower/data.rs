@@ -1,7 +1,6 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
-use commonfabric_core_ir::plan::FunctionType;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -156,9 +155,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Principal => "Principal".into(),
             TypeDef::Time => "Time".into(),
             TypeDef::Date => "Date".into(),
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null,
-            } => "null".into(),
+            TypeDef::Null => "null".into(),
             TypeDef::Opaque => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
@@ -1285,6 +1282,7 @@ impl<'a> Lower<'a, '_> {
                 yes.trace = v.trace;
                 Ok(yes)
             }
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("unsupported truth value")),
         }
     }

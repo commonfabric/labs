@@ -114,6 +114,14 @@ change can introduce a second transitive copy or a native binary. Then run the
 checks named by the relevant section, followed by `deno task check` and
 `deno task test`.
 
+### Rust toolchain and Unicode data
+
+`runtime/core/rust-toolchain.toml` pins the Rust version, and with it the
+standard library's Unicode tables. A version that moves them needs the other
+Unicode tables updated in the same change and stored search indexes rebuilt.
+Installed patterns need no approval and no recompile. See
+[Changing Unicode or time zone data](../common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data).
+
 ### Deno toolchain
 
 `mise.toml` is the canonical pin. Everything else follows it or is checked
