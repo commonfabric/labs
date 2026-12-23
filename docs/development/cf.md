@@ -190,6 +190,10 @@ cf read "$app/count"
   the signed `/.well-known/cf-server` description and the session welcome.
   `--deployment DID` or `CF_DEPLOYMENT` pins the expected server identity.
   Plain WebSocket traffic is unencrypted even with a pin.
+  The signed description may place the session socket on another host, such as
+  `wss://ws.example.com/ws` for `--server wss://example.com`. Without a pin,
+  that host must be the server's own or a subdomain of it. A `wss://` server
+  cannot move its socket to an unencrypted one.
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
@@ -289,6 +293,12 @@ cf read "$app/count"
   plain scalar columns with inline values when the update only adds
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
+- An update keeps the search index of a `searchText` call that searches the
+  same stored fields of the same collection in the same order. The server
+  builds the index again when someone next opens or writes to the pattern if
+  the update changes those fields, if a release rewrites the rows into another
+  schema, or if the server's index format changed. That takes longer for a
+  large collection. SEARCH-17 lists every condition.
 - A successful update can replace the handlers and paired controls
   authorized to modify existing fields or collections. Look for
   `ReauthorizedWriters` in the `check` report. It shows the target and
@@ -784,9 +794,10 @@ To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
 selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. An explicit template binding takes
-precedence in both modes. If its inputs differ from the mounted
-control's inputs, the directory refuses the action. Calling the
+addresses its handler directly. Its `action` is the text that the review
+shows as its title and that the gesture signs. An explicit template
+binding takes precedence in both modes. If its inputs differ from the
+mounted control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct
