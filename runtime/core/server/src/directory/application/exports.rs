@@ -382,7 +382,7 @@ impl SourceRead<'_> {
             LabelDictionary::new(),
             None,
         )?;
-        let mut nested = live.compose_projection(self.peer, installed, true, current, 0)?;
+        let mut nested = live.compose_projection(self.peer, installed, true, current, None)?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;

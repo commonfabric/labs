@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::{
-    directory::application::Program, exec_core::composition::projected_member, http::web_view,
+    directory::application::Program,
+    exec_core::composition::{ReadPath, projected_member},
+    http::web_view,
 };
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
@@ -133,7 +135,12 @@ pub(crate) trait Source {
         None
     }
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
-    fn member(&mut self, id: Id, labels: &mut LabelDictionary, depth: usize) -> Option<Member>;
+    fn member(
+        &mut self,
+        id: Id,
+        labels: &mut LabelDictionary,
+        path: &ReadPath<'_>,
+    ) -> Option<Member>;
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
@@ -162,7 +169,7 @@ pub(crate) fn collect<'a>(
     image: &views::Image,
     labels: &mut LabelDictionary,
     parent: u32,
-    depth: usize,
+    path: &ReadPath<'_>,
     audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
 ) -> Option<()> {
@@ -174,8 +181,8 @@ pub(crate) fn collect<'a>(
     {
         return Some(());
     }
-    if depth >= 12 {
-        return None;
+    if path.is_full() {
+        return Some(());
     }
     let owners = match source.checked_owners() {
         Some(owners) => owners,
@@ -193,6 +200,7 @@ pub(crate) fn collect<'a>(
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let mut context = None;
+            let next;
             let (hash, instance, view, world, assets) = match node {
                 TemplateNode::MemberView {
                     member,
@@ -204,7 +212,12 @@ pub(crate) fn collect<'a>(
                         continue;
                     }
                     let id = projected::member(value)?;
-                    let member = source.member(id, labels, depth)?;
+                    // A page that would contain itself is left out.
+                    let Some(entered) = path.enter(*id.as_bytes()) else {
+                        continue;
+                    };
+                    let member = source.member(id, labels, &entered)?;
+                    next = entered;
                     let hash = member.hash;
                     context = member.context;
                     let contract = host.interface.requires.get(interface)?;
@@ -222,6 +235,7 @@ pub(crate) fn collect<'a>(
                     (hash, id, view, member.world, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
+                    next = path.mounted();
                     let site = &host.sub_plans[sub_plan];
                     let mut captures = site.bindings.clone();
                     captures.extend(bindings.clone());
@@ -383,7 +397,7 @@ pub(crate) fn collect<'a>(
             let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
                 if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
                     && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
-            let cache = if depth == 0
+            let cache = if path.depth() == 0
                 && single_capture
                 && !dynamic
                 && !verified.reads_membership()
@@ -459,7 +473,7 @@ pub(crate) fn collect<'a>(
                 &image,
                 labels,
                 ordinal,
-                depth + 1,
+                &next,
                 selected,
                 with_members,
             )?;
@@ -743,7 +757,7 @@ impl Source for Windows<'_, '_> {
         Some(self.read.host.assets.clone())
     }
 
-    fn member(&mut self, id: Id, _: &mut LabelDictionary, depth: usize) -> Option<Member> {
+    fn member(&mut self, id: Id, _: &mut LabelDictionary, path: &ReadPath<'_>) -> Option<Member> {
         let read = self.read;
         let visible =
             |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
@@ -784,7 +798,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
-                depth + 1,
+                &path.alone(),
             )
             .ok()?;
         read.roots

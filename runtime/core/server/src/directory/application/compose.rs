@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame, MemberSelection, Unreadable, transfer_export},
+    exec_core::composition::{
+        Declaration, Frame, MemberSelection, ReadPath, Reads, Unreadable, transfer_export,
+    },
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -1099,7 +1101,7 @@ impl Live {
             LabelDictionary::new(),
             None,
         )?;
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, 0) else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, None) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1242,7 +1244,7 @@ impl Live {
             let projection = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, 0);
+                let projection = live.compose_projection(peer, &target, true, current, None);
                 exports.remote = loan.touched();
                 projection
             };
@@ -1478,11 +1480,8 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
         labels: LabelDictionary,
-        depth: usize,
+        path: Option<&ReadPath<'_>>,
     ) -> Option<Projection> {
-        if depth >= 12 {
-            return None;
-        }
         let current = self.project_with(
             peer.session.principal,
             Some(peer),
@@ -1493,7 +1492,7 @@ impl Execution<'_> {
             None,
         )?;
         self.live?
-            .compose_projection(peer, installed, skip, current, depth)
+            .compose_projection(peer, installed, skip, current, path)
     }
 }
 
@@ -1548,7 +1547,7 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         mut current: Projection,
-        depth: usize,
+        path: Option<&ReadPath<'_>>,
     ) -> Option<Projection> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
@@ -1678,6 +1677,9 @@ impl Live {
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
+        let reads = Reads::default();
+        let start = ReadPath::new(current.policy.instance, &reads);
+        let path = path.unwrap_or(&start);
         for (id, edges) in targets {
             current.dependencies.insert(*id.as_bytes());
             let external = self
@@ -1743,6 +1745,15 @@ impl Live {
             }) {
                 continue;
             }
+            let Some(next) = path.enter(*id.as_bytes()) else {
+                for (_, _, interface, mark) in edges {
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    program
+                        .external_arguments(id, interface, &mut host.world)
+                        .ok()?;
+                }
+                continue;
+            };
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
             let mut execution = self.execution();
@@ -1753,7 +1764,7 @@ impl Live {
                 &target,
                 true,
                 current.labels,
-                depth + 1,
+                Some(&next),
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
@@ -1823,6 +1834,24 @@ impl Live {
                     Frame::project_view(&mut host.world, id, interface, &mark, available);
                     for (owner, (installed, fields)) in groups {
                         current.dependencies.insert(owner);
+                        let path = if owner == *id.as_bytes() {
+                            None
+                        } else if let Some(path) = path.enter(owner) {
+                            Some(path)
+                        } else {
+                            for export in fields.fields {
+                                let slot = (id, interface, Some(export));
+                                host.world.member_values.remove(&slot);
+                                host.world.member_unavailable.insert(
+                                    slot,
+                                    commonfabric_core_exec::Datum::new(
+                                        Value::Bool(true),
+                                        mark.clone(),
+                                    ),
+                                );
+                            }
+                            continue;
+                        };
                         let selected = Program::load(self, &installed)?;
                         let declaration = selected.declaration();
                         let extra;
@@ -1835,7 +1864,7 @@ impl Live {
                                 &installed,
                                 true,
                                 current.labels,
-                                depth + 1,
+                                path.as_ref(),
                             )?;
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;

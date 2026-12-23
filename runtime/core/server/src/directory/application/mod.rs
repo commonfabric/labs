@@ -654,8 +654,14 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.execution()
-            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution().composed(
+            peer,
+            instance,
+            installed,
+            skip,
+            LabelDictionary::new(),
+            None,
+        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -682,7 +688,7 @@ impl Live {
             LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, 0)
+        self.compose_projection(peer, installed, skip, current, None)
     }
 }
 
