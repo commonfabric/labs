@@ -2216,6 +2216,24 @@ impl Effects {
         Some((id, (&child.plan, child.instance.plan)))
     }
 
+    /// The values that [`Self::commit`] stores outside the row overlay.
+    pub(super) fn owned_values(
+        &self,
+    ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
+        let arguments = self
+            .child
+            .iter()
+            .flat_map(|child| child.bindings.values())
+            .filter_map(|binding| match &binding.source {
+                Source::Value(value) => Some(&value.value),
+                _ => None,
+            });
+        self.flags
+            .iter()
+            .map(|(.., value)| &value.value)
+            .chain(arguments)
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,

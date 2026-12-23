@@ -6481,6 +6481,10 @@ mod lookup;
 mod null;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/foreign_files.rs"]
+mod foreign_files;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
 
