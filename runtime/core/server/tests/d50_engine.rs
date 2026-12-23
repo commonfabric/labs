@@ -472,6 +472,7 @@ fn t_view_28_link_release_retains_blob_and_checks_only_changed_destinations() {
         value: Some(value),
         labels: vec![label],
         wrapped: false,
+        reason: None,
         references: Default::default(),
     };
     let mut output = views::Output::default();
