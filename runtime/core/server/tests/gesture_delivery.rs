@@ -1938,6 +1938,69 @@ export default pattern((s: PatternState<Chat>) => {
     app.shutdown().await;
 }
 
+/// The server loads a page that waits for a generated answer without the rows
+/// that its viewer may not read. A total on that page still needs all of them.
+#[tokio::test]
+async fn a_total_beside_a_generated_answer_needs_every_row() {
+    let source = r#"
+import {generateText, handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Review { text: string }
+type State = {
+  draft: PerSession<Confidential<Default<string, "">, Own>>;
+  reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>>;
+  samples: Default<Review[], []>;
+};
+const edit = handler<{detail: {value: string}}, State>(({detail}, s) => {
+  s.draft = detail.value;
+});
+const add = handler<{text: Confidential<string, Own>}, State>(({text}, s) => {
+  s.reviews.push({text});
+});
+const sample = handler<void, State>((_, s) => {
+  s.samples.push({text: "Sample"});
+});
+export default pattern((s: PatternState<State>) => ({[UI]: <div>
+  <cf-input value={s.draft} oncf-submit={edit(s)} />
+  <button onClick={() => add(s)({text: s.draft})}>Send</button>
+  <button onClick={sample(s)}>Sample</button>
+  <ul>{listWithSkip(s.reviews).map((r) => <li>{r.text} {r.text.length}</li>)}</ul>
+  <p>TOTAL</p>
+  <b>{generateText({prompt: ""}).result ?? "idle"}</b>
+</div>}));
+"#;
+    // What the page shows below the list, its text for the author of the review,
+    // and whether a viewer who may not read the review gets the page.
+    for (total, shown, admitted) in [
+        ("none", "none", true),
+        ("{s.reviews.length}", "1", false),
+        (
+            "{s.reviews.reduce((n, r) => n + r.text.length, 0)}",
+            "9",
+            false,
+        ),
+        ("{s.samples.length}", "1", true),
+    ] {
+        let source = source.replace("TOTAL", total);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.leave().await;
+        app.fire(0, publish("Too sweet")).await;
+        for button in ["Send", "Sample"] {
+            let delivery = app.fire(0, click(button)).await;
+            assert!(
+                matches!(delivery.outcome, Some(Outcome::Committed { .. })),
+                "{total}: {:?}",
+                delivery.outcome
+            );
+        }
+        assert_eq!(app.view(0).one("li").text, "Too sweet 9", "{total}");
+        assert_eq!(app.view(0).one("p").text, shown, "{total}");
+        assert_eq!(app.refusal(1).await, None, "{total}");
+        assert_eq!(app.refusal(2).await.is_none(), admitted, "{total}");
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn a_mounted_response_and_an_array_field_refresh_together() {
     let source = r#"

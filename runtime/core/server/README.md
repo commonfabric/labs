@@ -104,12 +104,15 @@ lowercase hexadecimal ID. Readers also accept flat entries directly under each
 tree. A deleted space keeps its registration tombstone.
 
 Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
-backup. A directory without a catalog requires a one-time scan to import
-registrations and recover writers. Subsequent starts reconcile only marked
-writers, interrupted creations and deletions, and pending effects. Disabling
-connectors leaves pending effects marked for recovery. The catalog also holds
-creator counts, revocations, one-shot wake deadlines and follow subscriptions.
-Deleting the catalog loses schedules and subscriptions.
+backup. Copy and restore each space directory whole, so `space.sqlite`, its
+`-wal` file and its `-synced` file come from one moment. A space whose log is
+older than its `-synced` file does not open. A directory without a catalog
+requires a one-time scan to import registrations and recover writers. Subsequent
+starts reconcile only marked writers, interrupted creations and deletions, and
+pending effects. Disabling connectors leaves pending effects marked for
+recovery. The catalog also holds creator counts, revocations, one-shot wake
+deadlines and follow subscriptions. Deleting the catalog loses schedules and
+subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -210,13 +213,15 @@ projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
 
-Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
-with a full load of the instance. The server panics if the two evaluations
-disagree on rows, labels, positions, dependencies, or bounds. The comparison
-deliberately scans relations and disables page reuse. Leave it unset when
-measuring indexed read costs. It does not apply to projections over already
-resident inputs. The server reads the setting once at startup. It has no field
-in the configuration file.
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
+the rows loaded for a rule with a full load of the instance. The server panics
+if the two evaluations disagree on rows, labels, positions, dependencies,
+bounds, or the events of the rule. It also evaluates each rule that a commit
+skips because nothing that its query reads has changed, and panics if that rule
+has an event to send. The comparison deliberately scans relations and disables
+page reuse. Leave it unset when measuring indexed read costs. It does not apply
+to projections over already resident inputs. The server reads the setting once
+at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -301,6 +306,13 @@ For browser boot, a live unrestricted reader can send its session token as
 `/spaces/<hex space digest>/api/bootstrap` for that space's visible root. The
 client receives verified plan bytes through its subscription. Public assets,
 discovery and health provide no space index or executable download.
+
+An HTML file of the build is served with the content security policy in
+[src/page_policy.rs](src/page_policy.rs), which admits scripts from this server
+and the inline scripts the file holds. `/.guest` serves the document in which
+the shell places a guest frame. A proxy must pass both through with their
+headers (CLIENT-74, CLIENT-133 in
+[Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
 
 See
 [Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
@@ -406,3 +418,43 @@ and puts it in the header's delegation extension, and the server verifies it
 again when the stream opens. `verify_routed_open` currently lives in
 `session/chain.rs` alongside the core workspace crates (`core-abi`, `core-exec`,
 `core-identity`, `core-kernel`, `core-protocol`, and `core-store`).
+
+## Peer reads
+
+Another server of the deployment can read exports of this server's spaces for
+its own viewers over `cf-peer/1`. The
+[`abi` README](../abi/README.md#peer-reads) lists the messages.
+`PeerSource::new` takes the identity on which the deployment's sessions open and
+returns a `PeerAcceptor` with the source. Give the source to
+`Auth::with_peer_source`. The directory needs an interconnect, whose gate names
+the epoch of each space. The embedding server owns the transport: it
+authenticates the consumer server, limits how many streams that server opens,
+and passes each stream to `PeerAcceptor::accept`.
+
+A stream serves one viewer in one space. Its `Open` forwards the evidence the
+consumer server got from its router. The source verifies the client's signature,
+the delegation and its revocations again, and refuses evidence that does not
+name its own server and authority. It caps the viewer at reader, whatever the
+viewer's role in the space. It refuses a signed read proof.
+
+> **Security:** Forwarded evidence names neither the consumer server nor a
+> space, and has no expiry of its own. A server that holds it can read whatever
+> that viewer can read here. For a delegated session that lasts until the
+> delegation ends. For a session on the viewer's own key it has no end. Accept
+> streams only from servers of the same deployment.
+
+The source sends an image of each watched export set and a new one when it
+changes. A revocation, a closed gate, another epoch and expired evidence each
+end the stream without waiting for a request. The source finds a delegation that
+another server revoked at its next read or renewal. `Renewed` states that every
+watch is current to its cut. The source checks the gate and the evidence first,
+and has already sent every change up to that cut. A consumer renews on its own
+schedule and stops showing an image that it has not renewed.
+
+A space that is unknown, deleted or closed to the viewer gets the same bytes in
+reply. So does an instance. The gate comes before the viewer's access, as it
+does for a router, so `Ended` can show that a space exists here. A consumer
+server must not show its viewer which of the two it got. A plan is sent only
+after an image on the stream has named it. A stream holds at most 64 watches.
+The source refuses a watch with arguments, because it does not select from
+parameterized exports.

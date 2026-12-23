@@ -394,10 +394,15 @@ fn an_open_invitation_leaves_only_a_digest_in_the_database_and_wal() {
     let store = Outbox::open(admission).unwrap().into_store();
     assert_eq!(
         files(dir.path()),
-        ["space.sqlite", "space.sqlite-shm", "space.sqlite-wal"]
+        [
+            "space.sqlite",
+            "space.sqlite-shm",
+            "space.sqlite-synced",
+            "space.sqlite-wal"
+        ]
     );
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
     let mut store = Store::open(&path).unwrap();
     for (actor, verb, key) in [(OWNER, 5, 1), (USER, 8, 2), (OWNER, 7, 3), (USER, 8, 4)] {
         assert!(matches!(
@@ -651,7 +656,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     assert!(Branch::open(&store, OWNER, 43).is_err());
     assert!(store.write(|w| w.fork_branch(42, 0)).is_err());
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
 }
 
 #[test]

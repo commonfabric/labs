@@ -227,6 +227,25 @@ export interface Suite {
   sourcesOf?(unit: Unit): readonly string[];
 
   /**
+   * The repository files `test`, one of the tests of `unit`, is written in,
+   * for a suite whose units hold tests written in different files, as a
+   * Rust target's tests are written in its modules' files. A change
+   * touching such a unit makes mandatory only its tests written in a file
+   * the change names. Absent, a change touching a unit makes all its tests
+   * mandatory.
+   */
+  filesOfTest?(unit: Unit, test: TestIdentity): readonly string[];
+
+  /**
+   * The repository files of `unit` that hold a test, for a suite that says
+   * `filesOfTest`. A change to one of them in which no recorded test of the
+   * unit is written may bring tests nothing has recorded, which run only
+   * where the unit does, so it makes the unit's cheapest recorded test
+   * mandatory too.
+   */
+  filesHoldingTests?(unit: Unit): readonly string[];
+
+  /**
    * What this suite's coverage is gated on: one entry per workspace
    * member whose lines a subset of these units is scored over. Absent
    * where nothing here is measured, which is every suite whose runner

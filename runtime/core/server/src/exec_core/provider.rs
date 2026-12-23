@@ -98,7 +98,17 @@ impl<'a> Provider<'a> {
         views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
-        let mut provider = Self::empty(evaluator, assets, labels);
+        let mut provider = Self {
+            plan,
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: BTreeMap::new(),
+            members: BTreeMap::new(),
+            handles: BTreeSet::new(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+        };
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
@@ -108,54 +118,12 @@ impl<'a> Provider<'a> {
                     )
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
-                    && (evaluator.world.inputs.contains_key(input)
-                        || plan.inputs[input].default.is_some())
                 {
                     provider.array(evaluator, labels, *input, collection)?;
                 }
             }
         }
         Ok(provider)
-    }
-
-    /// Builds array inputs from the values that a parent passes to a child.
-    pub(crate) fn captured(
-        evaluator: &Evaluator<'a>,
-        assets: &'a PlanAssets,
-        collection: impl FnOnce() -> Id,
-        labels: &LabelDictionary,
-        values: &BTreeMap<InputId, Datum>,
-    ) -> Self {
-        let mut provider = Self::empty(evaluator, assets, labels);
-        let mut arrays = values
-            .iter()
-            .filter(|(_, value)| matches!(&*value.value, Value::Array(_)))
-            .peekable();
-        if arrays.peek().is_some() {
-            let collection = collection();
-            provider.inputs = arrays
-                .filter_map(|(&input, value)| {
-                    let value = value.clone();
-                    QueryOutput::array_input(evaluator.identity, collection, input, value)
-                        .map(|rows| (input, rows))
-                })
-                .collect();
-        }
-        provider
-    }
-
-    fn empty(evaluator: &Evaluator<'a>, assets: &'a PlanAssets, labels: &LabelDictionary) -> Self {
-        Self {
-            plan: evaluator.plan(),
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        }
     }
 
     fn array(
@@ -165,6 +133,16 @@ impl<'a> Provider<'a> {
         input: InputId,
         collection: Id,
     ) -> HostResult<()> {
+        // Projected member arrays remain with their checked occurrence.
+        // The query resolves those inputs as it enters the corresponding node.
+        // A withheld member has no value here, and only the query knows whether
+        // a guard covers the read.
+        if evaluator.world.member_arrays.contains_key(&input)
+            || !evaluator.world.inputs.contains_key(&input)
+                && evaluator.plan().inputs[&input].default.is_none()
+        {
+            return Ok(());
+        }
         let array = checked(evaluator.input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
@@ -937,6 +915,7 @@ impl BrowserBindings {
                         id,
                         interface,
                         &mut mark,
+                        demand.is_some(),
                     )?
                 } else {
                     None
@@ -983,6 +962,9 @@ impl BrowserBindings {
                     interface,
                     mark,
                 );
+                reader
+                    .declaration()
+                    .input_arguments(name, id, interface, &mut parent.world)?;
                 continue;
             };
             let contract = &consumer.interface.requires[&interface];
@@ -1138,7 +1120,9 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if site.methods(&consumer).next().is_some() {
+                let dictionary = if site.methods(&consumer).next().is_some()
+                    || site.windows(&consumer).next().is_some()
+                {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {
@@ -1156,6 +1140,10 @@ impl BrowserBindings {
                     &caller,
                 )?);
             }
+            // Members withheld above still need their reasons.
+            reader
+                .declaration()
+                .input_arguments(name, id, interface, &mut parent.world)?;
         }
         Ok(arguments)
     }
@@ -1249,7 +1237,16 @@ pub(super) fn resolve_external_handles(
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
-                    external, homes, verified, world, session, labels, id, interface, &mut mark,
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                    targets_read.is_some(),
                 )?,
                 None => None,
             };
