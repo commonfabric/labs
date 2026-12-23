@@ -343,3 +343,41 @@ async fn a_providers_read_stays_within_its_reach() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_loopback_service_is_read_within_the_callers_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/loaves", listener.local_addr().unwrap());
+    for (reply, expected) in [
+        (
+            "200 OK\r\nContent-Length: 3\r\n\r\nrye",
+            Ok((200, b"rye".to_vec())),
+        ),
+        (
+            "200 OK\r\nContent-Length: 4\r\n\r\nryes",
+            Err(ReadError::Size),
+        ),
+        (
+            "404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            Ok((404, vec![])),
+        ),
+        ("not a status\r\n\r\n", Err(ReadError::Unreachable)),
+    ] {
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (read, ()) = tokio::join!(read(&url, "*/*", 3, Reach::Loopback), serve);
+        assert_eq!(read, expected, "{reply}");
+    }
+    drop(listener);
+    let gone = read(&url, "*/*", 3, Reach::Loopback).await;
+    assert_eq!(gone, Err(ReadError::Unreachable));
+}

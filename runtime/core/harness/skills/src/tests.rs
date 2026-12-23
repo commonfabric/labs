@@ -2,18 +2,21 @@
 
 use super::{
     acquire::Acquisition,
+    provider,
     remote::{Fetched, Id, Refusal, Remote, Services, blob_id, clean},
     store::{PER_SESSION, Record, Resource, Store, sweep},
 };
-use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Progress, Provider};
+use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Opening, Progress, Provider};
 use harness_records::{
-    CallContext, Digest, FileRef, IngestSource, Label, SessionId, StatedOrigin, Timestamp, ToolName,
+    CallContext, Digest, EffectClass, FileRef, IngestSource, Label, ParentRef, SessionId,
+    SnapshotProfile, StatedOrigin, Timestamp, ToolName,
 };
 use harness_web::Reach;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -108,6 +111,17 @@ impl Registry {
         for (path, bytes) in files {
             self.answer(format!("/raw/baker/skills/{COMMIT}/{path}"), 200, *bytes);
         }
+    }
+
+    /// A profile's entry for this registry.
+    fn entry(&self) -> Value {
+        let services = &self.remote.services;
+        json!({
+            "name":"registry","source":{"built_in":{"provider":"skills","settings":{"acquired":"public",
+                "registry":{"search":services.search,"repositories":services.repositories,"files":services.files}}}},
+            "trust":"labeled-by-origin","destination":{"kind":"tool-endpoint"},"mediator":"skill-store",
+            "default_label":Label::default(),"required":true,"tools":["search_skills","acquire_skill"]
+        })
     }
 
     async fn acquire(&self, skill: &str) -> Result<Fetched, Refusal> {
@@ -578,6 +592,48 @@ impl Progress for Unused {
     fn report(&self, _: &str) {}
 }
 
+/// What a [`Call`] borrows.
+struct Made {
+    context: CallContext,
+    tool: ToolName,
+    input: Value,
+    canceled: Canceled,
+}
+
+impl Made {
+    fn new(tool: &str, input: Value) -> Self {
+        Self {
+            context: CallContext {
+                call: "call".into(),
+                session: "one".into(),
+                run: "run".into(),
+                ceiling: Label::default(),
+                conversation: Label::default(),
+                evidence: vec![],
+                delegate: None,
+                deadline: Timestamp(u64::MAX / 2),
+            },
+            tool: ToolName::new(tool).unwrap(),
+            input,
+            canceled: Canceled::new(),
+        }
+    }
+
+    fn call(&self) -> Call<'_> {
+        Call {
+            observations: None,
+            ifc: None,
+            context: &self.context,
+            tool: &self.tool,
+            input: &self.input,
+            references: &[],
+            canceled: &self.canceled,
+            files: &Unused,
+            progress: &Unused,
+        }
+    }
+}
+
 /// Acquires `bread` as the call `id` of a conversation with this label, and
 /// returns the refusal's class or the provider's record of the call.
 async fn acquire_as(
@@ -585,32 +641,11 @@ async fn acquire_as(
     id: &str,
     conversation: &Label,
 ) -> Result<Value, &'static str> {
-    let context = CallContext {
-        call: id.into(),
-        session: "one".into(),
-        run: "run".into(),
-        ceiling: Label::default(),
-        conversation: conversation.clone(),
-        evidence: vec![],
-        delegate: None,
-        deadline: Timestamp(u64::MAX / 2),
-    };
-    let tool = ToolName::new("acquire_skill").unwrap();
-    let input = json!({"id":"baker/skills/bread"});
-    let canceled = Canceled::new();
-    let call = || Call {
-        observations: None,
-        ifc: None,
-        context: &context,
-        tool: &tool,
-        input: &input,
-        references: &[],
-        canceled: &canceled,
-        files: &Unused,
-        progress: &Unused,
-    };
-    let done = provider.acquire(&call()).await.map_err(|r| r.class)?;
-    let recovered = provider.outcome(call()).await.unwrap().unwrap();
+    let mut made = Made::new("acquire_skill", json!({"id":"baker/skills/bread"}));
+    made.context.call = id.into();
+    made.context.conversation = conversation.clone();
+    let done = provider.acquire(&made.call()).await.map_err(|r| r.class)?;
+    let recovered = provider.outcome(made.call()).await.unwrap().unwrap();
     assert_eq!(recovered, done);
     Ok(serde_json::to_value(done).unwrap())
 }
@@ -621,14 +656,7 @@ async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
     registry.repository(&[("bread/SKILL.md", NOTE.as_bytes())]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let services = &registry.remote.services;
-    let entry = serde_json::from_value(json!({
-        "name":"registry","source":{"built_in":{"provider":"skills","settings":{"acquired":"public",
-            "registry":{"search":services.search,"repositories":services.repositories,"files":services.files}}}},
-        "trust":"labeled-by-origin","destination":{"kind":"tool-endpoint"},"mediator":"skill-store",
-        "default_label":Label::default(),"required":true,"tools":["acquire_skill"]
-    }))
-    .unwrap();
+    let entry = serde_json::from_value(registry.entry()).unwrap();
     let provider = Acquisition::new(&entry, &home, &home).unwrap();
     let asked = || registry.asked.lock().unwrap().len();
     let public = Label::default();
@@ -655,4 +683,316 @@ async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
         Err("too-many")
     );
     assert_eq!(asked(), after);
+}
+
+/// A home, a work root and a directory of local skills, each apart.
+struct Place {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    work: PathBuf,
+    local: PathBuf,
+}
+
+const FEED: &str = "#!/bin/bash\necho fed\n";
+
+impl Place {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let local = base.join("local");
+        fs::create_dir_all(local.join("starter/scripts")).unwrap();
+        fs::write(
+            local.join("starter/SKILL.md"),
+            "---\nname: starter\ndescription: Feed it\n---\nDaily.\n",
+        )
+        .unwrap();
+        fs::write(local.join("starter/scripts/feed.sh"), FEED).unwrap();
+        for name in ["home", "work"] {
+            fs::create_dir(base.join(name)).unwrap();
+        }
+        Self {
+            _temp: temp,
+            home: base.join("home"),
+            work: base.join("work"),
+            local,
+        }
+    }
+
+    /// An entry that reads the local skill and the acquired ones.
+    fn reader(&self) -> Value {
+        json!({
+            "name":"skills","source":{"built_in":{"provider":"skills","settings":{
+                "acquired":"public","roots":[self.local],
+                "host_scripts":{"starter:scripts/feed.sh":Digest::of(FEED.as_bytes())}}}},
+            "trust":"mediator","default_label":Label::default(),"required":true,
+            "tools":["list_skills","read_skill_resource","run_skill_script"]
+        })
+    }
+
+    fn provider(&self, entry: &Value) -> Result<Arc<dyn Provider>, Fault> {
+        let approved = BTreeMap::from([(
+            "starter:scripts/feed.sh".to_owned(),
+            Digest::of(FEED.as_bytes()),
+        )]);
+        let entry = serde_json::from_value(entry.clone()).unwrap();
+        provider(&entry, &self.home, &self.work, approved)
+    }
+
+    /// Opens `entry` for `session`, whose parent is `parent`.
+    async fn open(&self, entry: &Value, session: &str, parent: Option<&str>) -> Arc<dyn Provider> {
+        let opened = self.provider(entry).unwrap();
+        let mut profile: SnapshotProfile =
+            serde_json::from_str(include_str!("../../kit/scenarios/profiles/child.json")).unwrap();
+        profile.skills = vec!["starter".into()];
+        profile.providers.clear();
+        profile.mounts.clear();
+        let parent = parent.map(|parent| ParentRef {
+            session: parent.into(),
+            run: "run".into(),
+            call: "delegate".into(),
+        });
+        let tools = opened
+            .open(Opening {
+                session: &session.into(),
+                profile: &profile,
+                entry: &serde_json::from_value(entry.clone()).unwrap(),
+                workspace: "/",
+                parent: parent.as_ref(),
+            })
+            .await
+            .unwrap();
+        let names: Vec<_> = tools.iter().map(|t| t.descriptor.name.as_str()).collect();
+        assert_eq!(json!(names), entry["tools"]);
+        assert!(opened.health().await.reachable);
+        opened
+    }
+}
+
+/// The outcome of one call, as JSON.
+async fn called(provider: &Arc<dyn Provider>, tool: &str, input: Value) -> Value {
+    let made = Made::new(tool, input);
+    let outcome = provider.invoke(made.call()).await.unwrap();
+    serde_json::to_value(outcome).unwrap()
+}
+
+#[tokio::test]
+async fn an_acquired_skill_is_read_beside_a_local_one_and_never_runs_on_the_host() {
+    let registry = Registry::start().await;
+    registry.repository(&[
+        ("bread/SKILL.md", NOTE.as_bytes()),
+        ("bread/scripts/bake.sh", FEED.as_bytes()),
+        ("bread/loaf.png", b"\x89PNG\0"),
+    ]);
+    registry.answer(
+        "/search?q=rye&limit=10",
+        200,
+        json!({"skills":[]}).to_string(),
+    );
+    let place = Place::new();
+    let entry = registry.entry();
+    let finder = place.open(&entry, "one", None).await;
+    let reader = place.open(&place.reader(), "one", None).await;
+    let id = json!("baker/skills/bread");
+
+    let found = called(&finder, "search_skills", json!({"query":"rye"})).await;
+    assert_eq!(found["view"]["fields"], json!({"skills":[],"rejected":0}));
+    let kept = called(&finder, "acquire_skill", json!({"id":id})).await;
+    assert_eq!(kept["disposition"], json!({"state":"ok"}));
+    assert_eq!(kept["view"]["fields"]["files"].as_array().unwrap().len(), 3);
+
+    let listed = called(&reader, "list_skills", json!({})).await;
+    let skills = listed["view"]["fields"]["skills"].as_array().unwrap();
+    let names: Vec<_> = skills.iter().map(|s| s["name"].clone()).collect();
+    assert_eq!(names, [json!("starter"), id.clone()]);
+
+    let read = |skill: &Value, path: &str, max: usize| {
+        called(
+            &reader,
+            "read_skill_resource",
+            json!({"skill":skill,"path":path,"maxBytes":max}),
+        )
+    };
+    let text = read(&id, "SKILL.md", 8).await;
+    assert_eq!(text["view"]["text"], json!([{"text":&NOTE[..8]}]));
+    assert_eq!(text["view"]["fields"]["truncated"], true);
+    let ingested = &text["label"]["integrity"][0]["external_ingest"];
+    assert!(
+        ingested["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/bread/SKILL.md")
+    );
+    let image = read(&id, "loaf.png", 100).await;
+    assert_eq!(image["view"]["fields"]["binary"], true);
+    let missing = read(&id, "none.md", 100).await;
+    assert_eq!(missing["disposition"]["class"], "not-found");
+    let local = read(&json!("starter"), "SKILL.md", 100).await;
+    assert_eq!(local["label"]["integrity"], json!([]));
+    for (skill, path) in [("starter", "none.md"), ("unknown", "SKILL.md")] {
+        let refused = read(&json!(skill), path, 100).await;
+        assert_eq!(refused["disposition"]["class"], "authority");
+    }
+
+    // The same bytes run on the host only from the skill that was approved.
+    let run = |skill: &Value, path: &str, check: bool| {
+        called(
+            &reader,
+            "run_skill_script",
+            json!({"skill":skill,"path":path,"check_only":check}),
+        )
+    };
+    let local = json!("starter");
+    let checked = run(&local, "scripts/feed.sh", true).await;
+    assert_eq!(checked["view"]["fields"]["approved"], true);
+    let ran = run(&local, "scripts/feed.sh", false).await;
+    assert!(ran["view"]["text"].to_string().contains("fed"));
+    let refused = run(&id, "scripts/bake.sh", false).await;
+    assert_eq!(refused["disposition"]["class"], "authority");
+
+    let content = kept["resources"][0]["locator"].as_str().unwrap();
+    fs::write(PathBuf::from(content).join("SKILL.md"), "Changed.").unwrap();
+    let changed = read(&id, "SKILL.md", 100).await;
+    assert_eq!(changed["disposition"]["class"], "changed");
+}
+
+#[tokio::test]
+async fn a_child_reads_its_parents_skills_and_a_damaged_record_is_reported() {
+    let registry = Registry::start().await;
+    registry.repository(&[("bread/SKILL.md", NOTE.as_bytes())]);
+    let place = Place::new();
+    let finder = place.open(&registry.entry(), "one", None).await;
+    called(&finder, "acquire_skill", json!({"id":"baker/skills/bread"})).await;
+    let names = |listed: Value| listed["view"]["fields"]["skills"].as_array().unwrap().len();
+    let child = place.open(&place.reader(), "two", Some("one")).await;
+    assert_eq!(names(called(&child, "list_skills", json!({})).await), 2);
+    let other = place.open(&place.reader(), "two", None).await;
+    assert_eq!(names(called(&other, "list_skills", json!({})).await), 1);
+
+    let sessions = place.home.join("acquired-skills/public/sessions");
+    let own = fs::read_dir(sessions).unwrap().next().unwrap().unwrap();
+    fs::write(own.path().join("one/torn.json"), "").unwrap();
+    let listed = called(&child, "list_skills", json!({})).await;
+    assert!(
+        listed["view"]["fields"]["diagnostics"]
+            .to_string()
+            .contains("Unreadable record")
+    );
+    assert_eq!(names(listed), 2);
+}
+
+#[tokio::test]
+async fn a_closed_or_canceled_provider_does_no_work() {
+    let registry = Registry::start().await;
+    let place = Place::new();
+    for (entry, tool, input, change) in [
+        (
+            registry.entry(),
+            "acquire_skill",
+            json!({"id":"baker/skills/bread"}),
+            EffectClass::Change,
+        ),
+        (
+            place.reader(),
+            "run_skill_script",
+            json!({"skill":"starter","path":"scripts/feed.sh"}),
+            EffectClass::External,
+        ),
+    ] {
+        let opened = place.open(&entry, "one", None).await;
+        assert!(opened.authority().is_some());
+        let made = Made::new(tool, input);
+        assert_eq!(opened.effect_of(&made.tool, &made.input), change);
+        let reads = ToolName::new("list_skills").unwrap();
+        assert_eq!(opened.effect_of(&reads, &json!({})), EffectClass::Read);
+        // No earlier call left an outcome, and none is ever pending.
+        assert!(opened.outcome(made.call()).await.unwrap().is_none());
+        assert!(opened.settled(made.call()).await.is_err());
+        let absent = called(&opened, "absent_tool", json!({})).await;
+        assert_eq!(absent["disposition"]["class"], "authority");
+        made.canceled.cancel();
+        let canceled = opened.invoke(made.call()).await.unwrap();
+        let canceled = serde_json::to_value(canceled).unwrap();
+        assert_ne!(canceled["disposition"]["state"], "ok");
+        opened.cancel(&"call".into()).await;
+        opened.close().await;
+        assert!(!opened.health().await.reachable);
+        assert!(opened.invoke(made.call()).await.is_err());
+    }
+    assert!(registry.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_call_states_its_class_and_whether_to_correct_it() {
+    let registry = Registry::start().await;
+    let place = Place::new();
+    let finder = place.open(&registry.entry(), "one", None).await;
+    let id = json!({"id":"baker/skills/bread"});
+    for (tool, input, state, class) in [
+        ("search_skills", json!({"query":" x "}), "failed", "invalid"),
+        (
+            "search_skills",
+            json!({"query":"rye","owner":"a/b"}),
+            "failed",
+            "invalid",
+        ),
+        ("acquire_skill", json!({"id":"bread"}), "failed", "invalid"),
+        ("acquire_skill", id.clone(), "failed", "not-found"),
+    ] {
+        let outcome = called(&finder, tool, input).await["disposition"].clone();
+        assert_eq!(outcome["correctable"], true);
+        assert_eq!(
+            (&outcome["state"], &outcome["class"]),
+            (&json!(state), &json!(class))
+        );
+    }
+    registry.answer(format!("{REPOSITORY}/commits/HEAD"), 429, "");
+    let limited = called(&finder, "acquire_skill", id.clone()).await;
+    assert_eq!(limited["disposition"]["correctable"], false);
+    registry.repository(&[("bread/SKILL.md", NOTE.as_bytes()), ("bread/.env", b"")]);
+    let refused = called(&finder, "acquire_skill", id).await;
+    assert_eq!(
+        refused["disposition"],
+        json!({"state":"refused","class":"payload"})
+    );
+    assert_eq!(refused["view"]["fields"]["paths"], json!([".env"]));
+}
+
+#[test]
+fn an_unusable_skills_entry_is_refused() {
+    let place = Place::new();
+    let services = json!({"search":"https://example.org/s","repositories":"https://example.org/r","files":"https://example.org/f"});
+    let registry = json!({
+        "name":"registry","source":{"built_in":{"provider":"skills","settings":{"acquired":"public","registry":services}}},
+        "trust":"labeled-by-origin","destination":{"kind":"open-internet"},"mediator":"skill-store",
+        "default_label":Label::default(),"required":true,"tools":["acquire_skill"]
+    });
+    let reader = place.reader();
+    assert!(place.provider(&registry).is_ok() && place.provider(&reader).is_ok());
+    let settings = "/source/built_in/settings";
+    for (entry, pointer, value) in [
+        (&registry, "/trust", json!("mediator")),
+        (&registry, "/destination", Value::Null),
+        (&registry, "/destination", json!({"kind":"tool-endpoint"})),
+        (&registry, "/mediator", Value::Null),
+        (&registry, "/default_label", Value::Null),
+        (&registry, &*format!("{settings}/registry"), json!({})),
+        (
+            &registry,
+            &*format!("{settings}/registry/files"),
+            json!("https://example.org/?q"),
+        ),
+        (&registry, &*format!("{settings}/acquired"), json!("..")),
+        (&reader, "/trust", json!("unvouched")),
+        (&reader, settings, json!({})),
+        (&reader, settings, json!({"unknown":true})),
+        (
+            &reader,
+            settings,
+            json!({"acquired":"public","host_scripts":{"starter:scripts/other.sh":Digest::of(b"")}}),
+        ),
+    ] {
+        let mut wrong = entry.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        assert!(place.provider(&wrong).is_err(), "{wrong}");
+    }
 }
