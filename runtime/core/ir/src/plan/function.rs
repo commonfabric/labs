@@ -164,6 +164,21 @@ impl Operation {
         false
     }
 
+    /// Reports whether a block of this instruction ends with a `throw`.
+    pub fn may_throw(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            if matches!(block.exit, Exit::Fault { .. }) {
+                return true;
+            }
+            for instruction in &block.instructions {
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        false
+    }
+
     /// The variables that a block of this instruction can assign.
     pub fn assigned_locals(&self) -> Vec<LocalId> {
         let mut pending = Vec::new();

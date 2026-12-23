@@ -275,11 +275,14 @@ transport carries unchanged.
   row is unavailable. Each field is u32 field number, u32 label class, and
   optional stored value. Handler support rows are excluded from view membership
   even when their relation is visible.
-- Each field of a view row update has a state byte. State 0 is followed by an
-  optional stored value. State 1 marks a value inside an optional field, and the
-  same value follows. State 2 is an unavailable field: a reason byte follows in
-  place of the value (0 pending, 1 syncing, 2 refused, 3 error, 4 obsolete), and
-  the field has exactly one label, which is the label of the reason.
+- Each field of a view row update is its u32 field number and a presence byte.
+  Presence 0 removes the field, and nothing follows. Presence 1 is followed by a
+  state byte. After state 0 or 1 comes an optional stored value, which is a
+  presence byte and then the value if there is one. State 1 marks that the value
+  is inside an optional field. After state 2 comes a reason byte and no value (0
+  pending, 1 syncing, 2 refused, 3 error, 4 obsolete). After each state come the
+  list of labels and the list of row references. A field with a reason has
+  exactly one label, which is the label of the reason.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
   update preserves an existing row's support status. A zero-length blob leaves

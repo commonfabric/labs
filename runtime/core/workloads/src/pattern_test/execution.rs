@@ -2037,9 +2037,9 @@ export const check = test("read a code", t => {
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
     assert_eq!(refused, ["query refused: Refused"; 2]);
-    let [beside_failed, beside_fine] =
-        [5, 6].map(|step| runner.step(&test.steps[step].action).map(|_| ()));
-    assert_eq!(beside_failed, beside_fine);
+    for step in [5, 6] {
+        runner.step(&test.steps[step].action).unwrap();
+    }
     let mut read = |index: usize| {
         let decl = runner.instances[index].declaration(0).unwrap();
         let view = decl.output("code").unwrap();

@@ -729,6 +729,83 @@ export const bad = test("bad", (t) => {
 }
 
 #[test]
+fn a_function_that_guards_its_argument_runs_with_a_failed_one() {
+    let report = list_test(
+        r#"import { type Available, type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { size: number; sizes: Default<{ size: number }[], []> };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+const shown = (n: Available<number>): string => isUnavailable(n) ? "?" : `${n}`;
+const framed = (n: Available<number>, open: boolean): string => open ? `[${shown(n)}]` : "";
+const second = (n: number, text: string): string => n > 100 ? "large" : text;
+const constant = (_n: number): string => "same";
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <p role="status" aria-label="Direct">{shown(checked(s.size))}</p>
+    <p role="status" aria-label="Nested">{framed(checked(s.size), true)}</p>
+    <p role="status" aria-label="Unguarded">{second(checked(s.size), "text")}</p>
+    <p role="status" aria-label="Unused">{constant(checked(s.size))}</p>
+    <div role="group" aria-label="Rows">{s.sizes.map((row) => <i>{shown(checked(row.size))}</i>)}</div>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: 3, sizes: [{ size: 1 }, { size: -1 }, { size: 2 }] });
+  return [
+    a.sees(control("status", "Direct").textContent, "3"), a.sees(control("status", "Nested").textContent, "[3]"),
+    a.sees(control("status", "Unguarded").textContent, "text"), a.sees(control("status", "Unused").textContent, "same"),
+    a.sees(control("group", "Rows").textContent, "1?2"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: -3 });
+  return [
+    a.sees(control("status", "Direct").textContent, "?"), a.sees(control("status", "Nested").textContent, "[?]"),
+    a.sees(control("status", "Unguarded").textContent, ""), a.sees(control("status", "Unused").textContent, ""),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_row_whose_check_could_not_decide_shows_nothing() {
+    let report = list_test(
+        r#"import { type Default, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+const add = (to: string[], word: string): void => { to.push(word); };
+export default pattern((s: PatternState<{ orders: Default<Order[], []> }>) => ({
+  [UI]: <main>
+    <div role="group" aria-label="Orders">{s.orders.map((o) => {
+      const words = ["small"];
+      if (checked(o.loaves) > 5) { add(words, "large"); } else if (checked(o.loaves) === 0) { throw new Error("none"); }
+      return <i>{o.name} {words.length}, </i>;
+    })}</div>
+    <div role="group" aria-label="Sizes">{s.orders.map((o) => {
+      const words = ["small"];
+      if (checked(o.loaves) > 5) { add(words, "large"); }
+      return <i>{o.name} {words.length}, </i>;
+    })}</div>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const local = test("rows", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ orders: [{ name: "Rye", loaves: 9 }, { name: "Oat", loaves: -1 }, { name: "Nut", loaves: 0 }, { name: "Bun", loaves: 1 }] });
+  return [
+    a.sees(control("group", "Sizes").textContent, "Rye 2, Oat , Nut 1, Bun 1, "),
+    a.sees(control("group", "Orders").textContent, "Rye 2,  ,  , Bun 1, "),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_failed_style_address_or_picture_shows_nothing() {
     let report = list_test(
         r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";

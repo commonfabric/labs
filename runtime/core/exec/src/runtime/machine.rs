@@ -1139,8 +1139,12 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    for input in &inputs {
-                        self.available(input.datum.clone())?;
+                    for (index, input) in inputs.iter().enumerate() {
+                        if let Err(failure) = self.available(input.datum.clone())
+                            && !self.guards(*callee, index)?
+                        {
+                            return Err(failure);
+                        }
                     }
                     let result = self.nested_call(
                         *callee,

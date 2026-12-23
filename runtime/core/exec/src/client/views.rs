@@ -511,6 +511,10 @@ pub fn release_links(
                 let Some(field) = row.fields.get_mut(&hole.field.0) else {
                     continue;
                 };
+                // The viewer may read the reason, which holds no address.
+                if field.reason.is_some() {
+                    continue;
+                }
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes)))

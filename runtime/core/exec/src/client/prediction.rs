@@ -225,6 +225,7 @@ pub(super) fn captured(
             let row = mounted()?.record.clone();
             let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
+            observed.extend_reads(run.observations);
             run.result.map_err(|_| Refusal::Refused)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,

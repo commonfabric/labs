@@ -8,7 +8,8 @@ impl Machine<'_, '_, '_> {
     /// changed. The failure passes to the enclosing instruction where this one
     /// could have left its block, since what follows may then not run, and
     /// where it has nothing to make unavailable, as a call of a function that
-    /// only checks its arguments does. Such a failure ends at a result.
+    /// only checks its arguments does, or has a `throw` of its own. Such a
+    /// failure ends at a result.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
         let Some(reason) = failure.reason() else {
@@ -26,6 +27,7 @@ impl Machine<'_, '_, '_> {
                 .filter(|instruction| !instruction.operation.may_leave_block());
             if let Some(instruction) = failed {
                 let changed = self.spoil_changes(frame, &instruction.operation, &result)?;
+                checked |= instruction.operation.may_throw();
                 if instruction.result.is_some() || (changed && !checked) {
                     return self.publish(frame, Some(result));
                 }
@@ -79,6 +81,22 @@ impl Machine<'_, '_, '_> {
         Ok(!found.is_empty() || !assigned.is_empty())
     }
 
+    /// Reports whether a function asks if this parameter is available
+    /// (VIEW-81). It then runs without the value, and fails where it needs it.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn guards(&mut self, function: FunctionId, parameter: usize) -> Step<bool> {
+        let mut held = vec![false; parameter];
+        held.push(true);
+        let mut guards = Guards {
+            plan: self.plan,
+            calls: Vec::new(),
+            steps: 0,
+        };
+        let found = guards.call(function, &held);
+        self.charge(guards.steps)?;
+        Ok(found)
+    }
+
     /// Replaces each collection that the slot holds by a reason.
     fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<()> {
         let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
@@ -109,6 +127,56 @@ impl Slot {
 
 /// Bounds the analysis of one failure. A larger one counts as a change.
 const MAX_STEPS: u64 = 10_000;
+
+/// Finds out whether code asks if a parameter is available. A parameter that
+/// is stored in a variable counts, since the variable is not followed.
+struct Guards<'p> {
+    plan: &'p ExecutablePlan,
+    calls: Vec<FunctionId>,
+    steps: u64,
+}
+
+impl Guards<'_> {
+    /// `held` marks the leading values of the block that are the parameter.
+    fn block(&mut self, block: &Block, held: &[bool]) -> bool {
+        use Operation::*;
+        let at = |id: &ValueId| held.get(id.0 as usize) == Some(&true);
+        let passed = |ids: &[ValueId]| ids.iter().map(at).collect::<Vec<_>>();
+        block.instructions.iter().any(|instruction| {
+            self.steps += 1;
+            let mut arm = |arm: &Arm| self.block(&arm.body, &passed(&arm.arguments));
+            match &instruction.operation {
+                Library { op, arguments, .. } => {
+                    *op == LibraryOpId::UNAVAILABLE && arguments.iter().any(at)
+                }
+                ReasonIs { value, .. } | LocalSet { value, .. } => at(value),
+                Block { arm: body } => arm(body),
+                If { yes, no, .. } => arm(yes) || arm(no),
+                Switch { arms, default, .. } => arms.values().chain(default.as_deref()).any(arm),
+                Loop { initial, body } => self.block(body, &passed(initial)),
+                Call {
+                    function,
+                    arguments,
+                } => self.call(*function, &passed(arguments)),
+                _ => false,
+            }
+        })
+    }
+
+    fn call(&mut self, id: FunctionId, held: &[bool]) -> bool {
+        if !held.contains(&true) || self.calls.contains(&id) {
+            return false;
+        }
+        if self.calls.len() >= MAX_CALLS || self.steps > MAX_STEPS {
+            return true;
+        }
+        self.calls.push(id);
+        let body = &self.plan.functions[id.0 as usize].body;
+        let found = self.block(body, held);
+        self.calls.pop();
+        found
+    }
+}
 
 /// Finds out whether code can change a collection that a value or a variable
 /// holds. What it does not follow, such as a value stored in a variable or in
