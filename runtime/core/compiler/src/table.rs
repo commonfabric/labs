@@ -234,6 +234,7 @@ pub fn language() -> Table {
         ("nearest", "function", &[2][..]),
         ("pattern", "function", &[3, 2][..]),
         ("searchText", "function", &[1][..]),
+        ("sha256", "function", &[0][..]),
         ("toVector", "function", &[0][..]),
         ("unavailable", "function", &[1][..]),
         ("v", "function", &[0][..]),
@@ -1144,7 +1145,8 @@ pub fn language() -> Table {
     let mut standard: Names<Names<Operation>> = Names::new();
     // Positional signatures use n (number), i (bigint), s (string),
     // r (string or regex), k (key), t (element), c (concat input),
-    // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
+    // f (callback), N (number or undefined), v (inferred value), b (bytes),
+    // o (constant options). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
     for (owner, name, signature, writes, op) in [
         ("String", "length", ":number", false, Some(Op::StringLength)),
@@ -1514,6 +1516,42 @@ pub fn language() -> Table {
             "v:entries",
             false,
             Some(Op::RecordEntries),
+        ),
+        (
+            "Uint8Array",
+            "fromBase64",
+            "so?:bytes",
+            false,
+            Some(Op::BytesFromBase64),
+        ),
+        (
+            "Uint8Array",
+            "fromHex",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromHex),
+        ),
+        (
+            "Bytes",
+            "toBase64",
+            "o?:string",
+            false,
+            Some(Op::BytesToBase64),
+        ),
+        ("Bytes", "toHex", ":string", false, Some(Op::BytesToHex)),
+        (
+            "TextEncoder",
+            "encode",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromText),
+        ),
+        (
+            "TextDecoder",
+            "decode",
+            "b:string",
+            false,
+            Some(Op::BytesToText),
         ),
         ("JSON", "parse", "s:decoded", false, None),
         ("JSON", "stringify", "v:string", false, None),

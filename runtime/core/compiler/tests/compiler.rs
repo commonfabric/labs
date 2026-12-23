@@ -471,6 +471,25 @@ fn lock_parser_rejects_corrupt_namespaces() {
 }
 
 #[test]
+fn a_repeated_declaration_is_refused_with_its_name() {
+    let error = |policies: &[&str]| {
+        let declarations = Declarations {
+            policies: policies.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        };
+        match LockMode::Init.reconcile(None, &"a".repeat(64), &declarations, &BTreeMap::new()) {
+            Err(LockError::Invalid(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        error(&["Page.title:floor", "Page.title:floor"]),
+        "duplicate declaration Page.title:floor in policies"
+    );
+    assert_eq!(error(&[""]), "empty declaration");
+}
+
+#[test]
 fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
     let lineage = "a".repeat(64);
     let mut decl = Declarations {
