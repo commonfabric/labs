@@ -2227,6 +2227,14 @@ async fn before_timeout(steps: impl Future<Output = ()>) {
     assert!(sent.is_ok(), "no event was sent");
 }
 
+/// Waits for the row of the page that counts the visits.
+async fn expect_visits(tab: &mut socket::Socket, visits: f64) {
+    let frame = expect_frame(tab, &[1], None).await;
+    let delta = &frame.deltas[0].delta;
+    let mut numbers = delta.windows(8);
+    assert!(numbers.any(|n| n == visits.to_le_bytes()), "{frame:?}");
+}
+
 /// A person's first read of a call in the user scope sends its event
 /// (LANG-136), also where the queue delivers the page.
 #[tokio::test]
@@ -2242,12 +2250,12 @@ async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
         let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
         before_timeout(async {
             let (mut page, _) = open(1).await;
-            expect_update(&mut page, None, "visits: 1").await;
+            expect_visits(&mut page, 1.).await;
             // The same person's next page has nothing to send.
             let (_again, _) = open(1).await;
             let (mut other, _) = open(2).await;
-            expect_update(&mut other, None, "visits: 2").await;
-            expect_update(&mut page, None, "visits: 2").await;
+            expect_visits(&mut other, 2.).await;
+            expect_visits(&mut page, 2.).await;
         })
         .await;
         stop.send(()).unwrap();
@@ -2272,7 +2280,7 @@ async fn opening_a_page_sends_the_calls_of_its_lists() {
         let outcome = settle(&mut page, &event).await;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         let (mut other, _) = open(2).await;
-        expect_update(&mut other, None, "visits: 2").await;
+        expect_visits(&mut other, 2.).await;
     })
     .await;
     stop.send(()).unwrap();
