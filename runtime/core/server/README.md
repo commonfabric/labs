@@ -67,6 +67,13 @@ configure
 [reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
 Both modes require the person's signed confirmation.
 
+The `record_delegate_authors` flag in `creation.json` defaults to false. An
+agent's session acts for a person, and what it writes never carries that
+person's authorship. Set the flag to true to store a claim that names both of
+them, as
+[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
+describes.
+
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
 `creation.json`. Each defaults to zero. The optional `file_retention_ms`
@@ -82,9 +89,9 @@ event. For `POST /api/fetch`, use the same authorization header and a JSON body
 with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value. If the file belongs to another
-space, the session also needs a role that reads there. While a space that the
-value reads is unavailable, the answer is 503, and `Retry-After` says when that
-space can answer again.
+space, the session also needs a role that reads there. If the value cannot be
+evaluated because a space that it reads is unavailable, the answer is 503, and
+`Retry-After` says when that space can answer again.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
@@ -463,6 +470,44 @@ A space that is unknown, deleted or closed to the viewer gets the same bytes in
 reply. So does an instance. The gate comes before the viewer's access, as it
 does for a router, so `Ended` can show that a space exists here. A consumer
 server must not show its viewer which of the two it got. A plan is sent only
-after an image on the stream has named it. A stream holds at most 64 watches.
-The source refuses a watch with arguments, because it does not select from
-parameterized exports.
+after an image on the stream has named it, or as an import of a plan sent for a
+current watch. A stream holds at most 64 watches. The source refuses a watch
+with arguments, because it does not select from parameterized exports.
+
+### Showing exports of other servers
+
+`peer_protocol::consumer::RemoteExports` is the reading side. Give it to
+`Auth::with_remote_view`. The directory needs a gate, which says which spaces
+this server has. The embedding server implements `PeerConnector`, which says
+where a space is served, opens a stream to that server and asks for a parked
+space to be opened. The connector authenticates the servers to each other.
+
+> **Security:** Whoever `connect` reaches receives the viewers' evidence. Return
+> a stream only to an authenticated server of the same deployment.
+
+A view reads a remote export from memory and shows it as syncing while it is
+absent. An event that names a remote instance is set aside until its image
+arrives. One task for each viewer, space and path fetches the images and keeps
+them current, so no space turn, lock or permit waits for the network. A handler
+never reads a remote value.
+
+A consumer renews every 5 seconds. It shows an image for at most 15 seconds
+after it sent the renewal that confirmed the image, however late the answer
+came. A refusal removes the image at once. A lost stream is opened again with a
+growing delay, and its images stay until they lapse. An image goes unwanted when
+no open view reads its space and no turn has read it for 10 seconds. `Limits`
+bounds the images and bytes held in total, and the images held for one viewer.
+
+The consumer forwards evidence only while the session that brought it is open.
+Only a session that a router opened over the interconnect brings evidence. An
+image belongs to a viewer and an authority, not to a session. A direct WebSocket
+session can therefore show the images of a routed session with the same viewer
+and authority, and finds other remote exports unavailable. `Route::Unknown`
+refuses the viewer at once, as a server that has the space does. A connector
+whose routes can trail the deployment must therefore yield no route until they
+have caught up.
+
+A source evaluates only its own spaces, so an export that itself needs a third
+server stays pending. An export that takes arguments is unavailable. When an
+instance inherits some of the watched exports from another plan, only those of
+one plan are available.

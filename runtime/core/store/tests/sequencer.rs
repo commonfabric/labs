@@ -4,6 +4,7 @@
 
 use std::{cell::Cell, collections::BTreeMap, path::Path};
 
+use commonfabric_core_ir::identity::{Id, SiteId};
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId, RelationSource, RowKind,
@@ -12,16 +13,21 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store},
+    events::PrincipalId,
+    instances::Labeled,
     log::{
         BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, read_batch, rebuild_at_batch,
+        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
+        rebuild_at_batch,
     },
-    schema::{Index, RelationKey, Value},
+    schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, BatchView, ChangeWindow, DeriveHook, DerivedBatch,
-        DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, QueuedEvent, RowWrites,
-        RuleFiring, Sequencer, SequencerState, SpacePositions, read_changes,
+        DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, OwnedWrite,
+        QueuedEvent, RowWrites, RuleFiring, Sequencer, SequencerState, SpacePositions,
+        read_changes,
     },
+    space::Genesis,
 };
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -695,6 +701,110 @@ fn version_guards_require_an_unchanged_pre_batch_observation() {
     assert_eq!(current[&RELATION][&id(1)].fields[&1], Value::Int(20));
     assert!(!current[&RELATION].contains_key(&id(2)));
     assert!(!current[&RELATION].contains_key(&id(4)));
+}
+
+#[test]
+fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()> {
+    const SPACE: [u8; 32] = [7; 32];
+    let file = |space| {
+        Value::Blob(Box::new(BlobRef {
+            space,
+            hash: [8; 32],
+            size: 3,
+            media_type: "image/png".into(),
+            upload: None,
+        }))
+    };
+    let mut plan = plan();
+    plan.types.push(TypeDef::Blob);
+    let blob = TypeId(plan.types.len() as u32 - 1);
+    plan.types.push(TypeDef::Record {
+        fields: BTreeMap::from([(
+            1,
+            FieldType {
+                ty: blob,
+                optional: true,
+                requires_integrity: None,
+            },
+        )]),
+    });
+    let nested = TypeId(plan.types.len() as u32 - 1);
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    for (id, ty) in [(8, blob), (9, nested)] {
+        let mut field = relation.fields[&FieldId(2)].clone();
+        field.ty.ty = ty;
+        relation.fields.insert(FieldId(id), field.clone());
+        let TypeDef::Row { fields } = &mut plan.types[4] else {
+            unreachable!()
+        };
+        fields.insert(FieldId(id), field.ty);
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("files");
+    let mut store = Store::open(&path)?;
+    store.initialize_space(Genesis {
+        space_id: SPACE,
+        first_owner: PrincipalId(SPACE_PRINCIPAL),
+        root_lineage: None,
+        created_at_ms: 0,
+    })?;
+    store.install_plan(&plan)?;
+    store.prepare_instances()?;
+    let holds = |number, field, value| {
+        let mut row = row(number, 0, 1);
+        row.fields.insert(field, value);
+        put(row)
+    };
+    let owned = |space| {
+        let mut overlay = accepted();
+        overlay.owned.push(OwnedWrite {
+            lineage: LINEAGE,
+            site: SiteId([5; 32]),
+            owner: Id::from_bytes(id(1)),
+            value: Labeled {
+                value: file(space),
+                label: 0,
+            },
+        });
+        overlay
+    };
+    let record = |space| Value::Record(BTreeMap::from([(1, file(space))]));
+    let mut overlays = [
+        holds(1, 8, file(SPACE)),
+        holds(2, 8, file([9; 32])),
+        holds(3, 9, record(SPACE)),
+        holds(4, 9, record([9; 32])),
+        owned(SPACE),
+        owned([9; 32]),
+        put(row(5, 0, 1)),
+    ]
+    .into_iter();
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        (1..=7).map(event).collect(),
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
+        BatchOptions::default(),
+    )?;
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let stored = EventOutcome::Accepted(vec![1]);
+    assert_eq!(
+        report.outcomes,
+        [
+            (1, stored.clone()),
+            (2, refused.clone()),
+            (3, stored.clone()),
+            (4, refused.clone()),
+            (5, stored.clone()),
+            (6, refused),
+            (7, stored),
+        ]
+    );
+    drop(store);
+    let current = rows(&Store::open(&path)?);
+    assert_eq!(
+        current[&RELATION].keys().copied().collect::<Vec<_>>(),
+        [id(1), id(3), id(5)]
+    );
+    Ok(())
 }
 
 #[test]
@@ -2579,6 +2689,34 @@ fn upgrade_checks_handler_plans_only_in_the_retained_window() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The time of the last commit survives the park of a space, for a server that
+/// has the log and for one that keeps the state of its sequencer (SERVER-16).
+#[test]
+fn the_time_of_the_last_commit_is_known_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("time");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    assert_eq!(store.read(last_time).unwrap(), 0);
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(1)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 7))),
+            BatchOptions {
+                coarse_time_ms: 9_000,
+                ..BatchOptions::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.read(last_time).unwrap(), 9_000);
+    let state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
+    assert_eq!(state.coarse_time_ms(), 9_000);
 }
 
 #[test]

@@ -318,6 +318,7 @@ pub(crate) fn integrity_floor(
                 sender: Some(who),
                 message_id: None,
             },
+            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
             _ => return Err("Unbound integrity atom".into()),
         };
         floors.push(floor);
@@ -377,6 +378,24 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
         Label {
             confidentiality: owner.confidentiality,
             ..represented
+        },
+    ]
+}
+
+/// The classes a delegate's writes need beside the
+/// ones of the principal it acts for.
+pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> [Label; 2] {
+    let principal = subject(principal);
+    let owner = private(&principal);
+    let written = claim(IntegrityAtom::AuthoredFor {
+        principal,
+        delegate: subject(delegate),
+    });
+    [
+        written.clone(),
+        Label {
+            confidentiality: owner.confidentiality,
+            ..written
         },
     ]
 }
@@ -1471,6 +1490,11 @@ impl BrowserBindings {
         }) {
             return decline(ReasonClass::Invalid);
         }
+        if let Some(disposition) =
+            run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
+        {
+            return finish(disposition);
+        }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor) {
@@ -1565,18 +1589,22 @@ impl BrowserBindings {
             Ok(()) => {
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted
+                persisted.map(|()| None)
             }
         };
-        if let Err(error) = staged {
-            if error.is::<binding::Error>() {
-                return Err(error);
+        let refusal = match staged {
+            Ok(refusal) => refusal,
+            Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) => {
+                self.report_event(verified.hash(), request, &*error);
+                Some(refused(ReasonClass::Policy))
             }
+        };
+        if let Some(disposition) = refusal {
             // The other events of the batch must neither fail with this one
             // nor read the changes it had already applied to the projection.
             worlds.invalidate_instance(request.target.instance);
-            self.report_event(verified.hash(), request, &*error);
-            return decline(ReasonClass::Policy);
+            return finish(disposition);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);
@@ -2959,7 +2987,10 @@ impl Bindings for BrowserBindings {
             if external(&event)
                 || crate::directory::files::admit(
                     &mut event,
-                    actor,
+                    (
+                        actor,
+                        client::supplied_label(subject(actor)).integrity.first(),
+                    ),
                     Some(read.store()),
                     &mut labels,
                 )

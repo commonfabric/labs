@@ -12,7 +12,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::ViewId;
+use commonfabric_core_ir::plan::{PlanHash, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -63,7 +63,7 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-const PROFILE: &str = r#"
+pub(crate) const PROFILE: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
 "#;
@@ -85,18 +85,6 @@ export default pattern((s:PatternState<State>)=>({
 const TAGS: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
-"#;
-
-/// Shows the pictures of other instances.
-const SHELF: &str = r#"
-import {pattern, handler, type BlobRef, type PatternState, type InstanceRef,
-    type Default} from "@commonfabric/pattern-language";
-type Entry = {cover:InstanceRef<{picture?:BlobRef}>};
-type State = {books:Default<Entry[],[]>};
-const add = handler<Entry,State>(({cover},s)=>{s.books.push({cover});});
-export default pattern((s:PatternState<State>)=>({
-    add:add(s), pictures:s.books.map(row=>({file:row.cover.picture}))
-}));
 "#;
 
 const NOTES: &str = r#"
@@ -139,7 +127,7 @@ const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
 const SECOND: [u8; 32] = [0x56; 32];
 
-fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
+pub(crate) fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -158,7 +146,7 @@ fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
 }
 
 /// Returns the image of a profile with one name, which anyone may read.
-fn profile(name: &str, position: u64) -> ExportImage {
+pub(crate) fn profile(name: &str, position: u64) -> ExportImage {
     image(PROFILE, "name", |_| Value::Text(name.into()), position)
 }
 
@@ -187,12 +175,12 @@ fn image(
         role: Role::Reader,
         audience: Label::default(),
         existence: Label::default(),
-        fields: [(name.into(), field)].into(),
+        fields: Arc::new([(name.into(), field)].into()),
         pending: Default::default(),
         members: None,
         sources: vec![],
         hops: 0,
-        plan,
+        plan: Arc::new(plan),
     }
 }
 
@@ -796,27 +784,29 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
             ..profile("Ada", 1)
         })
     };
-    let reader = host.plan.verified().hash();
-    let key = |space, instance| ImageKey {
+    let key = |space, instance, viewer| ImageKey {
         space,
         instance: Id::from_bytes(instance),
-        viewer: PrincipalId([1; 32]),
+        viewer: PrincipalId([viewer; 32]),
         authority: [2; 32],
-        reader,
-        interface: InterfaceId(0),
+        exports: Arc::new(["name".to_owned()].into()),
+        path: [host.home].into(),
     };
     let first = image([0x99; 32], 1);
-    for (second, mixed) in [
-        (image([0x99; 32], 1), false),
-        (image([0x99; 32], 2), true),
+    for (second, viewer, mixed) in [
+        (image([0x99; 32], 1), 1, false),
+        (image([0x99; 32], 2), 1, true),
         // The first image is itself at position 1 of its space.
-        (image(ELSEWHERE, 2), true),
+        (image(ELSEWHERE, 2), 1, true),
+        // The same turn evaluated a view of someone else.
+        (image([0x99; 32], 2), 3, false),
     ] {
+        let keys = [key(ELSEWHERE, INSTANCE, 1), key([0x78; 32], SECOND, viewer)];
         let mut pass = Pass {
             display: true,
+            viewer: Some(keys[1].read_by()),
             ..Default::default()
         };
-        let keys = [key(ELSEWHERE, INSTANCE), key([0x78; 32], SECOND)];
         pass.reads.extend([
             (keys[0].clone(), RemoteLookup::Ready(first.clone())),
             (keys[1].clone(), RemoteLookup::Ready(second.clone())),
@@ -1053,7 +1043,8 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
 #[tokio::test]
 async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<()> {
     let mut failed = profile("Ada", 1);
-    let name = failed.fields.get_mut("name").unwrap();
+    let fields = Arc::get_mut(&mut failed.fields).unwrap();
+    let name = fields.get_mut("name").unwrap();
     name.value = None;
     name.reason = Some(commonfabric_core_ir::plan::UnavailableReason::Error);
     let host = Host::new(ready(failed)).await?;
@@ -1138,6 +1129,12 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
 }
 
 #[test]
+fn a_directory_that_has_closed_watches_nothing() {
+    let arrivals = Arrivals(Weak::new());
+    assert!(!arrivals.watched(ELSEWHERE, PrincipalId([1; 32]), [2; 32]));
+}
+
+#[test]
 fn a_peer_request_inside_a_turn_panics() {
     assert_not_in_turn();
     let turn = Active::enter();
@@ -1157,7 +1154,10 @@ fn a_pass_knows_the_files_that_its_images_name() {
     };
     let picture = Stored::Blob(Box::new(file.clone()));
     let mut image = profile("Ada", 1);
-    image.fields.get_mut("name").unwrap().value = Some(Stored::Array(vec![
+    Arc::make_mut(&mut image.fields)
+        .get_mut("name")
+        .unwrap()
+        .value = Some(Stored::Array(vec![
         None,
         Some(Stored::Record(
             [(0, Stored::Union(1, Some(picture.into())))].into(),
@@ -1168,8 +1168,8 @@ fn a_pass_knows_the_files_that_its_images_name() {
         instance: Id::from_bytes(INSTANCE),
         viewer: PrincipalId([1; 32]),
         authority: [2; 32],
-        reader: image.plan.verified().hash(),
-        interface: InterfaceId(0),
+        exports: Arc::new(["name".to_owned()].into()),
+        path: [[1; 32]].into(),
     };
     let mut pass = Pass::default();
     assert!(!pass.names(&file));
@@ -1206,7 +1206,7 @@ async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResu
 
 #[tokio::test]
 async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<()> {
-    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut host = Host::with(ALBUM, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let shelf = host.open(&client, 4, COVER).await?;
     let file = host.upload(&client, b"picture").await?;
@@ -1217,7 +1217,7 @@ async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<
     let cover = std::mem::replace(&mut host.place, shelf);
     let link = host.link("add", cover.home, cover.people, 2);
     committed(host.settle(&mut client, link).await?);
-    let at = host.locate(&mut client, "pictures").await?;
+    let at = host.locate(&mut client, "picture").await?;
     let shared = &host.directory.shared;
     let read = || {
         let at = Location {
@@ -1252,7 +1252,7 @@ async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<
 
 #[tokio::test]
 async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
-    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut host = Host::with(ALBUM, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let shelf = host.open(&client, 4, COVER).await?;
     let file = host.upload(&client, b"picture").await?;
@@ -1267,11 +1267,14 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
     let outer = std::mem::replace(&mut host.place, shelf);
     let link = host.link("add", outer.home, outer.people, 4);
     committed(host.settle(&mut client, link).await?);
-    let at = host.locate(&mut client, "pictures").await?;
+    let at = host.locate(&mut client, "picture").await?;
     let shared = &host.directory.shared;
     shared.hold_fences.store(true, Relaxed);
     let fetch = async || -> HostResult<Fetched> {
         let mut page = shared.turn(host.home).await?;
+        // A kept answer stays valid until its space changes, and needs no turn.
+        let live = page.slot.live.as_ref().unwrap();
+        live.application.foreign.borrow_mut().clear();
         Ok(shared.fetch(&mut page, Default::default(), &client.peer, &at))
     };
     let needs_inner = |fetched| match fetched {
@@ -1294,7 +1297,7 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
 
 #[tokio::test]
 async fn a_file_that_another_server_names_is_not_fetched() -> HostResult<()> {
-    let host = Host::with(SHELF, RemoteLookup::Pending).await?;
+    let host = Host::with(ALBUM, RemoteLookup::Pending).await?;
     let mut client = host.connect();
     host.upload(&client, b"picture").await?;
     let named = Value::Blob(Box::new(host.file(b"picture")));
@@ -1306,7 +1309,7 @@ async fn a_file_that_another_server_names_is_not_fetched() -> HostResult<()> {
     );
     host.peers.answer(ready(image));
     committed(host.settle(&mut client, host.remote("add", 1)).await?);
-    let at = host.locate(&mut client, "pictures").await?;
+    let at = host.locate(&mut client, "picture").await?;
     let mut page = host.directory.shared.turn(host.home).await?;
     let fetched = host
         .directory

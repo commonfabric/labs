@@ -91,6 +91,10 @@ impl App {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
 
+    pub(super) fn plan(&self) -> &ExecutablePlan {
+        self.installed.verified().executable()
+    }
+
     fn handler(&self, name: &str) -> HandlerId {
         HandlerId(self.compiled.updated_lock.handlers.active[&format!("entry#{name}")])
     }
@@ -124,15 +128,23 @@ impl App {
         let run = eval
             .trace_handler(handler, args.clone(), 1, &mut self.labels, 1_000_000)
             .unwrap();
-        let clearance = Clearance::new(
-            &make_principal(0, &[Atom::User(viewer.into())]),
-            &[],
-            MemoPosition::default(),
-        );
+        let clearance = clearance(viewer);
         let outcome = eval
             .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
             .err();
         (run, outcome)
+    }
+
+    /// Returns the refusal that `viewer` receives if `run` stores a file of a
+    /// space other than `space`.
+    pub(super) fn refuse_foreign_files(
+        &mut self,
+        run: &Run,
+        space: &[u8; 32],
+        viewer: &str,
+    ) -> Option<Disposition> {
+        let plan = self.installed.verified().executable();
+        run.refuse_foreign_files(space, plan, &clearance(viewer), &mut self.labels)
     }
 
     pub(super) fn load(&mut self, source: &str) -> Run {
@@ -209,6 +221,12 @@ impl App {
             })
             .unwrap_or_else(|| panic!("nothing was written: {:?}", run.result))
     }
+}
+
+fn clearance(viewer: &str) -> Clearance {
+    let person = [Atom::User(viewer.into())];
+    let viewer = make_principal(0, &person);
+    Clearance::new(&viewer, &[], MemoPosition::default())
 }
 
 fn text(value: &str) -> Value {
@@ -951,5 +969,65 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
             };
             assert_eq!(outcome, Some(expected), "{owner} {viewer} {name}");
         }
+    }
+}
+
+#[test]
+fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    // An event pays for reading its own text. The 1,000,000 units of the
+    // handler pay for the result, once to write it and once to store it.
+    let item = r#"<li class="entry item"><a href="/a">word</a></li>"#;
+    let page = format!("<ul>{}", item.repeat((1_048_576 - 4) / item.len()));
+    let run = app.load(&page);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let Value::Text(markdown) = app.written(&run, "out") else {
+        panic!("the field holds text");
+    };
+    assert!(String::from_utf16_lossy(&markdown.to_utf16()).ends_with("- [word](/a)"));
+    let hostile = "<b><!--".repeat(1_048_576 / 7);
+    assert!(app.load(&hostile).result.is_ok());
+    assert!(app.load(&"word ".repeat(90_000)).result.is_ok());
+    let refused = app.load(&"word ".repeat(110_000)).result.unwrap_err();
+    assert_eq!(refused.fault, RunFault::FuelExhausted);
+}
+
+#[test]
+fn markdown_keeps_the_label_of_the_html() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let run = app.load("<p>a <b>b</b><!-- c -->");
+    assert_eq!(app.written(&run, "out"), text("a **b**"));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    // The field that receives the text is public. A text without visible
+    // content is refused too.
+    for html in ["<p>a", "<!-- a -->"] {
+        let html = Datum::new(text(html), private.clone());
+        let (run, _) = app.send("load", Value::Record([(0, html)].into()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private);
     }
 }
