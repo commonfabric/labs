@@ -160,7 +160,7 @@ fn holder(node: &AstKind, start: u32) -> Option<String> {
 fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String> {
     let mut place = String::new();
     let mut work = 0;
-    for ((_, begin, end), (call, operation, _)) in graph
+    for ((_, _, end), (call, operation, _)) in graph
         .facts
         .calls
         .range((file.into(), body.start, 0)..(file.into(), start, 0))
@@ -172,7 +172,6 @@ fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String
             && start >= member.span().end
             && let Some(name) = last_name(graph, file, member.object(), false)
         {
-            debug_assert!(*begin < start);
             place.push_str(&format!("/map:{name}"));
         }
     }
@@ -190,12 +189,13 @@ fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String
     Ok(place)
 }
 
-/// Returns the path of each site in the lock. A path names the declaration that contains the site and what the site calls,
-/// so no other site changes it.
+/// Returns the path of each site in the lock. A path names the constant or the
+/// property that holds the site and what the site calls, so no other site
+/// changes it.
 ///
-/// A lock can also number the sites by their order. Only the source that the lock was made from shows
-/// which site has which number. Without it, one site continues the only number
-/// of its kind, and the author decides about several.
+/// A lock can also number the sites by their order. Only the source that the
+/// lock was made from shows which site has which number. Without it, one site
+/// continues the only number of its kind, and the author decides about several.
 pub(super) fn paths(
     graph: &mut Graph,
     root: &str,

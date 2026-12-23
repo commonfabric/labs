@@ -543,7 +543,7 @@ impl Save {
                     ..
                 } = response
                 {
-                    lock.take_site_names(&plan.updated_lock);
+                    lock.take_site_names(&plan.updated_lock, &request.edits);
                 }
             }
         }

@@ -12213,12 +12213,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         ));
         assert!(
             shared
-                .prepare_source(
-                    shared.available(id).unwrap(),
-                    &peer,
-                    &request,
-                    &options
-                )?
+                .prepare_source(shared.available(id).unwrap(), &peer, &request, &options)?
                 .is_none()
         );
         // Only the first rehearsal includes a schema change report.
@@ -12254,7 +12249,10 @@ export default pattern((s: PatternState<State>) => {{
 }});"#
             )
         };
-        let both = source(&format!("{FIRST}{SECOND}"), "first.pending || second.pending");
+        let both = source(
+            &format!("{FIRST}{SECOND}"),
+            "first.pending || second.pending",
+        );
         let modules = |source: &str| [("main.tsx".to_owned(), source.to_owned())].into();
         let initial = compiler::CompileRequest {
             entry: "main.tsx".into(),
@@ -12357,7 +12355,10 @@ export default pattern((s: PatternState<State>) => {{
         // The same source keeps the lock as it is.
         let same = save(id, &both, LockMode::Check, true).await?;
         assert_eq!(lock(same), numbered);
-        let swapped = source(&format!("{SECOND}{FIRST}"), "first.pending || second.pending");
+        let swapped = source(
+            &format!("{SECOND}{FIRST}"),
+            "first.pending || second.pending",
+        );
         refused(save(id, &swapped, LockMode::Check, true).await?);
         // Another space does not have the source of this lock.
         let (other, _) = create_space(&directory, &peer)?;
@@ -14160,7 +14161,7 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         let [line] = &lines[..] else {
             panic!("{lines:?}")
         };
-        let (site, plan) = ("Tasks/request/", crate::auth::hex(&space.hash));
+        let (site, plan) = ("Tasks/map:tasks/key:pending/once:save", crate::auth::hex(&space.hash));
         assert!(line.contains(site) && line.contains(&plan), "{line}");
         assert!(line.ends_with("it passed the fuel bound of 2048"), "{line}");
 

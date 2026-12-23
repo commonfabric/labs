@@ -4378,7 +4378,9 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
         type Input={editor:PatternRef<{},{title:string}>};
         export const Composer=pattern((s:PatternState<Input>)=>{
             const current=s.editor({});
-            return {[UI]:<div>before{current.title}<s.editor/><s.editor/>after</div>};
+            const first=<s.editor/>;
+            const second=<s.editor/>;
+            return {[UI]:<div>before{current.title}{first}{second}after</div>};
         });"#,
     );
     let mut plans = vec![];

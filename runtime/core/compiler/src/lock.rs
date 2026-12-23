@@ -451,22 +451,26 @@ impl PlanLock {
 
     /// Takes the names of `named` for the sites that this lock numbers by their
     /// order. Both locks have the same lineage, and an identifier means the
-    /// same declaration in both.
-    pub fn take_site_names(&mut self, named: &PlanLock) {
+    /// same declaration in both. A site that the author names by its number in
+    /// `edits` keeps that number for the decision.
+    pub fn take_site_names(&mut self, named: &PlanLock, edits: &BTreeMap<String, Edits>) {
         let mut named = named.clone();
+        let decided: Vec<_> = edits
+            .values()
+            .flat_map(|e| e.renames.iter().map(|(from, _)| from).chain(&e.retire))
+            .collect();
+        let numbered = |name: &str| {
+            is_numbered(name) && !decided.iter().any(|d| renamed(name, d, d).is_some())
+        };
         for ((_, scope), (_, names)) in self.sections().into_iter().zip(named.sections()) {
-            for (name, &id) in &names.active {
-                let numbered = |(old, number): &(&String, &u32)| **number == id && is_numbered(old);
-                if let Some(old) = scope
-                    .active
-                    .iter()
-                    .find(numbered)
-                    .map(|(old, _)| old.clone())
-                    && !scope.active.contains_key(name)
-                {
-                    scope.active.remove(&old);
-                    scope.active.insert(name.clone(), id);
-                }
+            let own = names.active.iter().filter_map(|(name, id)| {
+                let mut active = scope.active.iter();
+                let (old, _) = active.find(|(old, number)| *number == id && numbered(old))?;
+                (!scope.active.contains_key(name)).then(|| (old.clone(), name.clone(), *id))
+            });
+            for (old, name, id) in own.collect::<Vec<_>>() {
+                scope.active.remove(&old);
+                scope.active.insert(name, id);
             }
         }
     }

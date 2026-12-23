@@ -259,8 +259,18 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
     assert_eq!(&names.updated_lock, named);
     assert_eq!(names.plan_hash, plan.plan_hash);
     let mut taken = old.clone();
-    taken.take_site_names(named);
+    taken.take_site_names(named, &BTreeMap::new());
     assert_eq!(&taken, named);
+
+    // An author can decide about a site by the number that the lock shows.
+    let decision = Edits {
+        retire: vec!["entry#default/request/0".into()],
+        ..Default::default()
+    };
+    let mut taken = old.clone();
+    taken.take_site_names(named, &[("relations".to_owned(), decision)].into());
+    assert_eq!(numbers(&taken, "/request/0"), numbers(&old, "/request/0"));
+    assert_eq!(numbers(&taken, SECOND_SITE), numbers(named, SECOND_SITE));
 
     // Only the caller knows that a source belongs to the lock. Without that, the
     // numbers can stand for other requests than the ones in the source.
