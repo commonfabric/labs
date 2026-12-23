@@ -90,7 +90,7 @@ const TREE = new Tree([
   "deno.jsonc",
   "docs/development/skill-audit.md",
   "runtime/client/src/mod.ts",
-  "scripts/check-local-dev.sh",
+  "scripts/install-cf.sh",
   "skills/agent-browser/SKILL.md",
   "skills/agent-browser/scripts/form-automation.sh",
   "skills/lit-component/SKILL.md",
@@ -149,8 +149,8 @@ test("citedPath accepts a plain path", () => {
 
 test("citedPath strips a leading ./ or /, a #fragment, and trailing slashes", () => {
   assertEquals(
-    citedPath("./scripts/check-local-dev.sh"),
-    "scripts/check-local-dev.sh",
+    citedPath("./scripts/install-cf.sh"),
+    "scripts/install-cf.sh",
   );
   // skills/README.md writes the skill mirrors this way.
   assertEquals(citedPath("/.claude/skills/"), ".claude/skills");
@@ -164,7 +164,7 @@ test("citedPath strips a leading ./ or /, a #fragment, and trailing slashes", ()
 test("citedPath rejects command lines", () => {
   // Skills backtick whole commands; the path inside one is not the citation.
 
-  assertEquals(citedPath("./scripts/restart-local-dev.sh --force"), null);
+  assertEquals(citedPath("./scripts/install-cf.sh --force"), null);
   assertEquals(citedPath("deno run -A runtime/cli/mod.ts"), null);
   assertEquals(citedPath("cat ~/code/labs/patterns/index.md"), null);
 });
@@ -192,7 +192,7 @@ test("citedPath rejects a token that is only slashes", () => {
 
 test("isRooted accepts a repo-root directory", () => {
   assert(isRooted("runtime/client/src/mod.ts", "skills/cf-review", TREE));
-  assert(isRooted("scripts/check-local-dev.sh", "skills/cf", TREE));
+  assert(isRooted("scripts/install-cf.sh", "skills/cf", TREE));
 });
 
 test("isRooted accepts a directory inside the citing skill", () => {
@@ -219,7 +219,7 @@ test("isRooted rejects prose, flags, specifiers, and mount paths", () => {
 });
 
 test("resolvesInTree accepts a repo-root-relative citation", () => {
-  assert(resolvesInTree("scripts/check-local-dev.sh", "skills/cf", TREE));
+  assert(resolvesInTree("scripts/install-cf.sh", "skills/cf", TREE));
 });
 
 test("resolvesInTree accepts a skill-relative citation", () => {

@@ -10,7 +10,8 @@ import type { BlobRef } from "../protocol/blob.ts";
 import type { FileLocation, FileSession } from "../render/files.ts";
 import type { Welcome } from "../protocol/mod.ts";
 import type { EventValue, InstanceRef, RenderEvent } from "../render/change.ts";
-import type { GuestNode, GuestShape } from "../render/ir.ts";
+import type { GuestNode, ValueShape } from "../render/ir.ts";
+import { restoreNames } from "../render/names.ts";
 import type { GuestEventResult, GuestHost } from "./bridge.ts";
 import { createGuestMount } from "./mount.ts";
 import type { GuestBindings, GuestSnapshot } from "./snapshot.ts";
@@ -86,14 +87,14 @@ export function guestSession(
 /** Session services used by the renderer. */
 export type GuestSession = ReturnType<typeof guestSession>;
 
-function fields(shape: GuestShape): GuestFields {
+function fields(shape: ValueShape): GuestFields {
   return Object.fromEntries(
     shape.fields.map((field) => [field.name, guestType(field)]),
   );
 }
 
 /** Restores the names erased from numeric record columns by the core. */
-function guestType(shape: GuestShape): GuestType {
+function guestType(shape: ValueShape): GuestType {
   switch (shape.kind) {
     case "optional":
       return { optional: guestType(shape.fields[0]) };
@@ -118,26 +119,6 @@ function guestType(shape: GuestShape): GuestType {
   }
 }
 
-function project(shape: GuestShape, value: unknown): unknown {
-  if (value === undefined) return value;
-  switch (shape.kind) {
-    case "record":
-      if (!isPlainObject(value)) throw new TypeError("Expected a guest record");
-      return Object.fromEntries(
-        shape.fields.map((f, i) => [f.name, project(f, value[i])]),
-      );
-    case "array":
-      if (!Array.isArray(value)) throw new TypeError("Expected a guest array");
-      return value.map((v) => project(shape.fields[0], v));
-    case "optional":
-      return project(shape.fields[0], value);
-    case "literal":
-      return shape.fields[Number(value)]?.name;
-    default:
-      return value;
-  }
-}
-
 /** Locates a delivered blob by the numeric field and element path used by the file service. */
 function blobPath(value: unknown, ref: BlobRef): number[] | undefined {
   if (!isPlainObject(value) && !Array.isArray(value)) return;
@@ -152,7 +133,7 @@ function blobPath(value: unknown, ref: BlobRef): number[] | undefined {
   }
 }
 
-function eventValue(shape: GuestShape, value: unknown): EventValue {
+function eventValue(shape: ValueShape, value: unknown): EventValue {
   if (shape.kind === "record" && isPlainObject(value)) {
     return new Map(
       shape.fields.map((f, i) => [i, eventValue(f, value[f.name])]),
@@ -332,7 +313,7 @@ export function compiledGuestHost(
                 typeof item[0].id !== "string"
               ) throw new TypeError("Invalid guest row");
               references.set(item[0].id, item[0]);
-              const data = project(shape, item[1]);
+              const data = restoreNames(shape, item[1]);
               if (!isPlainObject(data)) {
                 throw new TypeError("Expected guest row fields");
               }
@@ -349,7 +330,7 @@ export function compiledGuestHost(
           };
           continue;
         }
-        const data = project(shape, values.get(hole));
+        const data = restoreNames(shape, values.get(hole));
         switch (kind) {
           case "input":
             snapshot.inputs![name] = labeled(data);

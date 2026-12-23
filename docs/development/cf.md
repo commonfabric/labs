@@ -22,9 +22,13 @@ seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
 and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. Copy the four printed
-`CF_HARNESS_FABRIC_*` exports into the agent's environment. Keep the personal
-key out of that environment.
+the home space with further delegation disabled. It writes the matching
+Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
+JSON object into the `providers` list of a
+[harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The object names the agent's key and link by path. Keep the personal key out
+of the agent's environment. Run the command again to renew the link; the
+provider entry stays valid while the port and the deployment are the same.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -288,6 +292,14 @@ cf read "$app/count"
   `LoosenedIntegrity`. Neither `--rename` nor `--retire` converts the
   reservation into a paired writer. A different contract needs a new
   field or lineage and an explicit decision about existing values.
+- To return a pattern to its earlier source, save the earlier modules with
+  the present lock and `--update-lock`. The save takes the next revision and
+  keeps every row. It is checked like any other update. Rows keep their
+  present values. Use `undo` or `recover` to change them back. Take the
+  modules from version control, because `cf source` serves only the present
+  bundle. Reverse a `--rename` with another one. A name that only the later
+  version had is retired, and declaring it again gives it a new identifier
+  and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,

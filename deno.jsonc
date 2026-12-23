@@ -191,7 +191,6 @@
     "commonfabric": "./base/api/index.ts",
     "commonfabric/cfc": "./base/api/cfc-authoring.ts",
     "commonfabric/schema": "./base/api/schema.ts",
-    "@commonfabric/ports": "./ports.json",
     "@astral/astral": "jsr:@astral/astral@0.5.6",
     // Cliffy rolls as a set; see the "Cliffy" section in the dependency guide.
     "@cliffy/command": "jsr:@cliffy/command@1.0.0-rc.8",
