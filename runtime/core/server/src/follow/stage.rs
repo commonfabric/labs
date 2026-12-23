@@ -768,6 +768,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         if changed || installed {
             live.publication_changed(installed)?;
         }
+        compare::start(dir, live);
         if installed && matches!(&dest, Destination::Automatic(Some(_))) {
             dir.invalidate_home(id);
         }
@@ -790,7 +791,11 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     let shared = directory.shared.clone();
     shared
         .following
-        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
         .unwrap();
     let [sealed, open] = [[1; 32], [2; 32]];
     for id in [sealed, open] {
