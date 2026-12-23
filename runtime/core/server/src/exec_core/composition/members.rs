@@ -1,7 +1,7 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
-use commonfabric_core_exec::runtime::{ListingOmission, Staged};
+use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::TimedLabel;
 
 /// An export resolved at the same policy position as its reader.
@@ -65,6 +65,7 @@ impl Declaration<'_> {
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         let mut missing = BTreeSet::new();
+        let mut withheld = BTreeMap::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
             let Some(&argument) = self
@@ -75,7 +76,12 @@ impl Declaration<'_> {
             else {
                 continue;
             };
-            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
+            let member = (id, interface, Some(export));
+            if let Some(source) = world.withheld.source(&member) {
+                missing.insert(InputId(argument));
+                world.withheld.input(InputId(argument), source);
+                withheld.insert(InputId(argument), source);
+            } else if let Some(value) = world.member_values.get(&member) {
                 arguments.insert(InputId(argument), value.clone());
             } else {
                 missing.insert(InputId(argument));
@@ -88,6 +94,9 @@ impl Declaration<'_> {
                         world.query_parameters.insert((q, param.id), value.clone());
                     } else if missing.contains(&input) {
                         world.query_parameters.remove(&(q, param.id));
+                        if let Some(&source) = withheld.get(&input) {
+                            world.withheld.parameter((q, param.id), source);
+                        }
                     }
                 }
             }
@@ -136,13 +145,13 @@ impl Frame {
         Self::project_exports(
             reader,
             site,
-            provider,
+            &provider.plan,
             &self.actor.principal,
             labels,
             world,
             session,
             |name, _, labels| {
-                if let Some((source, audience)) = source_labels.as_mut() {
+                let value = if let Some((source, audience)) = source_labels.as_mut() {
                     self.export(provider, identity, source, name, &mut counters)
                         .ok()
                         .and_then(|p| {
@@ -155,7 +164,8 @@ impl Frame {
                     self.export(provider, identity, labels, name, &mut counters)
                         .ok()
                         .map(|p| p.datum)
-                }
+                };
+                self.confirmed(value)
             },
         )?;
         if !queries.is_empty() {
@@ -178,18 +188,30 @@ impl Frame {
         Ok(())
     }
 
+    /// Returns an export this frame computed, or the space of a withheld
+    /// member the frame has read. An evaluation can keep results for later
+    /// exports, so such a read withholds every export that follows it.
+    pub(crate) fn confirmed(&self, value: Option<Datum>) -> Result<Option<Datum>, WithheldSource> {
+        self.world.withheld.read().map_or(Ok(value), Err)
+    }
+
     /// Applies the same interface, occurrence and clearance checks to live
-    /// and cached exports. Each lookup returns a value in the reader's dictionary.
+    /// and cached exports. Each lookup returns a value in the reader's
+    /// dictionary, or the space that withholds it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_exports(
         reader: &VerifiedPlan,
         site: ReferenceSite,
-        provider: &Declaration,
+        provider: &VerifiedPlan,
         principal: &str,
         labels: &mut LabelDictionary,
         world: &mut World,
         session: &Session,
-        mut lookup: impl FnMut(&str, &FieldType, &mut LabelDictionary) -> Option<Datum>,
+        mut lookup: impl FnMut(
+            &str,
+            &FieldType,
+            &mut LabelDictionary,
+        ) -> Result<Option<Datum>, WithheldSource>,
     ) -> HostResult<()> {
         let ReferenceSite {
             selected,
@@ -199,7 +221,7 @@ impl Frame {
             audience,
             label,
         } = site;
-        if selected.is_none() && !reader.accepts_slot(interface, &provider.plan) {
+        if selected.is_none() && !reader.accepts_slot(interface, provider) {
             return Err("Mismatched instance".into());
         }
         if !role.can_read() {
@@ -229,11 +251,10 @@ impl Frame {
                     }
                 )
             }) {
-                projected.push((slot, Some(Datum::new(Value::Undefined, label.clone()))));
+                projected.push((slot, Ok(Some(Datum::new(Value::Undefined, label.clone())))));
                 continue;
             }
             let output = provider
-                .plan
                 .interface
                 .outputs
                 .values()
@@ -244,41 +265,42 @@ impl Frame {
                     .values()
                     .find(|f| f.name.accepts(&required.name));
                 let matched = column.filter(|c| {
-                    reader.accepts_export(required.ty.ty, &provider.plan, c.ty.ty)
-                        || optional_inner.is_some_and(|inner| {
-                            reader.accepts_export(inner, &provider.plan, c.ty.ty)
-                        })
+                    reader.accepts_export(required.ty.ty, provider, c.ty.ty)
+                        || optional_inner
+                            .is_some_and(|inner| reader.accepts_export(inner, provider, c.ty.ty))
                 });
                 if let Some(column) = matched {
                     let wrap_some = optional_inner.is_some()
                         && !matches!(
-                            provider.plan.types[column.ty.ty.0 as usize],
+                            provider.types[column.ty.ty.0 as usize],
                             TypeDef::Optional { .. }
                         );
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     let datum = lookup(&name, &column.ty, labels);
-                    datum.map(|d| {
-                        if wrap_some
-                            && !matches!(
-                                *d.value,
-                                Value::Undefined | Value::Some(_) | Value::Reason(_)
-                            )
-                        {
-                            let l = d.label.clone();
-                            Datum::new(Value::Some(d), l)
-                        } else {
-                            d
-                        }
+                    datum.map(|value| {
+                        value.map(|d| {
+                            if wrap_some
+                                && !matches!(
+                                    *d.value,
+                                    Value::Undefined | Value::Some(_) | Value::Reason(_)
+                                )
+                            {
+                                let l = d.label.clone();
+                                Datum::new(Value::Some(d), l)
+                            } else {
+                                d
+                            }
+                        })
                     })
                 } else if is_optional {
-                    Some(Datum::new(Value::Undefined, label.clone()))
+                    Ok(Some(Datum::new(Value::Undefined, label.clone())))
                 } else if column.is_none() {
                     return Err("Missing export field".into());
                 } else {
                     return Err("Mismatched export".into());
                 }
             } else if is_optional {
-                Some(Datum::new(Value::Undefined, label.clone()))
+                Ok(Some(Datum::new(Value::Undefined, label.clone())))
             } else {
                 return Err("Missing required export".into());
             };
@@ -295,10 +317,19 @@ impl Frame {
                 handle,
                 interface,
                 &label,
-                Some(crate::http::web_view(&provider.plan).is_some()),
+                Some(crate::http::web_view(provider).is_some()),
             );
         }
         for (slot, value) in projected {
+            let value = match value {
+                Ok(value) => value,
+                Err(source) => {
+                    world.member_unavailable.remove(&slot);
+                    world.member_values.remove(&slot);
+                    world.withheld.member(slot, source);
+                    continue;
+                }
+            };
             let value = value.filter(|v| {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
             });
