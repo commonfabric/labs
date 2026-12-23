@@ -28,8 +28,18 @@ pub(in crate::directory) struct Settled {
     cut: Cut,
     /// The relations whose rows decide the events.
     relations: BTreeSet<RelationId>,
-    /// The last second in which every row of those relations is live.
+    /// The second of the evaluation.
+    time: i64,
+    /// The last second in which every row that was live then still is.
     expiry: Option<i64>,
+}
+
+impl Settled {
+    /// Whether the same rows are live at `time` as in the evaluation. A clock
+    /// that is set back makes an expired row live again.
+    fn same_rows_live(&self, time: i64) -> bool {
+        self.time <= time && self.expiry.is_none_or(|end| time <= end)
+    }
 }
 
 /// A rule of an instance, and the person whose rows or identity it reads.
@@ -145,7 +155,7 @@ impl Live {
             || from.unlogged != head.unlogged
             || from.batch > head.batch
             || head.batch - from.batch > LIMIT
-            || settled.expiry.is_some_and(|end| end < time)
+            || !settled.same_rows_live(time)
         {
             return Ok(None);
         }
@@ -213,9 +223,45 @@ impl Live {
                 plan: installed.hash,
                 cut,
                 relations,
+                time,
                 expiry,
             },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_is_skipped_only_while_the_same_rows_are_live() {
+        let settled = |expiry| Settled {
+            outcome: Ok(()),
+            plan: PlanHash([0; 32]),
+            cut: Cut {
+                generation: 1,
+                batch: 1,
+                unlogged: 0,
+            },
+            relations: BTreeSet::new(),
+            time: 100,
+            expiry,
+        };
+        for (expiry, time, live) in [
+            (None, 100, true),
+            (None, 200, true),
+            (None, 99, false),
+            (Some(150), 150, true),
+            (Some(150), 151, false),
+            (Some(150), 99, false),
+        ] {
+            assert_eq!(
+                settled(expiry).same_rows_live(time),
+                live,
+                "{expiry:?} {time}"
+            );
+        }
     }
 }
