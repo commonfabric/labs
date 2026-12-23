@@ -38,6 +38,7 @@ pub use sender::SenderLimits;
 mod source;
 mod source_event;
 pub(crate) mod steps;
+mod text;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -98,6 +99,29 @@ pub const COMMIT_PAGES: i32 = 12_288;
 
 /// Recovery must accept the largest commit starting just below high water.
 pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+
+/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
+#[derive(Clone, Copy)]
+struct WalLimits {
+    /// A transaction that leaves this many frames asks for a passive checkpoint.
+    checkpoint: u32,
+    /// A transaction that finds this many pages waits for the WAL to drain.
+    high_water: u32,
+}
+
+impl WalLimits {
+    const ORDINARY: Self = Self {
+        checkpoint: CHECKPOINT_PAGES,
+        high_water: BACKPRESSURE_PAGES,
+    };
+    /// A single bulk event can cross the ordinary checkpoint threshold many
+    /// times. These limits leave room for a full commit while the
+    /// checkpointer drains the preceding frames on its own connection.
+    const BULK: Self = Self {
+        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
+        high_water: COMMIT_PAGES as u32,
+    };
+}
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -577,6 +601,16 @@ fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
+    Ok(db
+        .query(
+            "SELECT v FROM meta WHERE k=?",
+            [active_plan_key(lineage)],
+            |r| Ok(PlanHash(r.get(0)?)),
+        )?
+        .pop())
+}
+
 #[cfg(feature = "test-support")]
 static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
     std::sync::Mutex::new(BTreeMap::new());
@@ -603,14 +637,7 @@ pub fn pause_space_reads_for_test(
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
-        Ok(self
-            .db
-            .query(
-                "SELECT v FROM meta WHERE k=?",
-                [active_plan_key(lineage)],
-                |r| Ok(PlanHash(r.get(0)?)),
-            )?
-            .pop())
+        active_plan(&self.db, lineage)
     }
 
     /// Derives a stable mint from this database's private random instance key.
@@ -1164,7 +1191,9 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        let result = self.transact_bounded(frames, |db, catalog| {
+        // A step at the ordinary limits would wait for the WAL of a
+        // preceding bulk commit to drain.
+        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1378,6 +1407,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                changed_relations: RefCell::default(),
                 unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
@@ -1686,6 +1716,31 @@ impl Store {
         self.checkpointer()?.truncate()
     }
 
+    /// Commits bulk transactions until the next one would drain the WAL.
+    #[cfg(feature = "test-support")]
+    pub fn fill_wal_for_test(&mut self) -> Result<()> {
+        let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+        // A snapshot keeps the WAL from restarting between the transactions.
+        // SQLite writes no page whose content stays the same.
+        self.reader()?.read(|snapshot| {
+            snapshot
+                .db
+                .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
+            for _ in 0..2 {
+                self.transact_bounded(COMMIT_PAGES, |db, _| {
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
+                        [bytes],
+                    )
+                })?;
+            }
+            Ok(())
+        })?;
+        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
+        assert!(self.wal_bytes()? >= full);
+        Ok(())
+    }
+
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
         self.transact_bounded(WAL_BATCH_FRAMES, f)
     }
@@ -1695,17 +1750,22 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        self.ensure_writable_connection()?;
-        // A single bulk event can cross the ordinary checkpoint threshold
-        // many times. Leave room for a full commit while the checkpointer
-        // drains the preceding frames on its own connection.
-        let bulk = frames == COMMIT_PAGES;
-        let (checkpoint, high_water) = if bulk {
-            (COMMIT_PAGES as u32 * 2 / 3, COMMIT_PAGES as u32)
+        let limits = if frames == COMMIT_PAGES {
+            WalLimits::BULK
         } else {
-            (CHECKPOINT_PAGES, BACKPRESSURE_PAGES)
+            WalLimits::ORDINARY
         };
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, high_water) {
+        self.transact_limited(frames, limits, f)
+    }
+
+    fn transact_limited<T>(
+        &mut self,
+        frames: i32,
+        limits: WalLimits,
+        f: impl FnOnce(&Database, &Catalog) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writable_connection()?;
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
@@ -1717,7 +1777,7 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= checkpoint {
+        if probe::take_wal_frames() >= limits.checkpoint {
             self.checkpointer
                 .as_mut()
                 .expect("writer connection")
@@ -1930,6 +1990,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Relations whose rows changed during an administrative write.
+    pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
     /// Whether this transaction changed rows without a batch record.
     unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
@@ -2019,7 +2081,7 @@ impl Writer<'_> {
             false,
             None,
         )?;
-        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
+        self.advance_instances(plan, executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -2083,14 +2145,18 @@ impl Writer<'_> {
                         .intern_class_shape(&shape)
                         .map_err(invalid)
                 })?;
+                let lineage = item.plan.header.lineage;
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog)?;
+                if source.is_some() {
+                    self.advance_instances(item.plan, hash)?;
+                }
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
                     "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                    params![active_plan_key(item.plan.header.lineage), hash.0],
+                    params![active_plan_key(lineage), hash.0],
                 )?;
                 if let Some(source) = source {
-                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,
@@ -2574,7 +2640,7 @@ impl Writer<'_> {
             if !stale(&site)? {
                 continue;
             }
-            if id < 1 << 31 {
+            if id < crate::search::DIRECTORY_BASE {
                 self.write_op(|db| register_root_text_site(db, id))?;
             }
             self.start_text_reset(crate::search::Index { id, fields: 1 })?;
@@ -2628,8 +2694,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Reserves a posting index for one installed call site. Its definition
-    /// includes the verified executable, so incompatible keys need a rebuild.
+    /// Reserves a posting index for one installed call site. An index that is
+    /// published under another definition starts again from empty.
     pub fn prepare_text_site(
         &self,
         index: crate::search::Index,
@@ -2641,7 +2707,7 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
-            if index.id < 1 << 31 {
+            if index.id < crate::search::DIRECTORY_BASE {
                 register_root_text_site(db, index.id)?;
             }
             let existing = db.query(
@@ -2719,7 +2785,7 @@ impl Snapshot<'_> {
     }
 
     /// Resolves retirement by the complete directory definition. A changed
-    /// executable or storage format receives its own ordinal.
+    /// search or storage format receives its own ordinal.
     pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
         if !self.has_directory_text_sites()? {
             return Ok(None);

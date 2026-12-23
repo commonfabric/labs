@@ -13,6 +13,66 @@ pub(super) struct Application {
     pub has_view: bool,
 }
 
+impl<'a> Graph<'a, '_> {
+    /// Declaration and emission must agree on which maps expand in place.
+    pub(super) fn static_length(
+        &self,
+        file: &str,
+        source: &'a Expression<'a>,
+    ) -> Result<Option<usize>> {
+        let mut literal = source.get_inner_expression();
+        for _ in 0..64 {
+            literal = match literal {
+                Expression::Identifier(id) => {
+                    let Some(init) = self.symbol(file, id).and_then(|key| self.initializer(&key))
+                    else {
+                        break;
+                    };
+                    init.get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| self.error(file, call.span, "PLAN-4", "expected an array"))?
+                        .get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
+                    call.callee
+                        .as_member_expression()
+                        .ok_or_else(|| {
+                            self.error(file, call.span, "PLAN-4", "expected array method")
+                        })?
+                        .object()
+                        .get_inner_expression()
+                }
+                _ => break,
+            };
+        }
+        if let Expression::ArrayExpression(a) = literal
+            && !a
+                .elements
+                .iter()
+                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
+        {
+            return Ok(Some(a.elements.len()));
+        }
+        Ok(None)
+    }
+}
+
+// Preserve an existing single child's lock ID. The other positions depend
+// only on their enclosing indices, even if a nested list grows.
+pub(super) fn positioned_site(site: &str, positions: &[usize]) -> String {
+    if positions.iter().all(|&i| i == 0) {
+        return site.to_owned();
+    }
+    let mut key = format!("{site}/item");
+    for i in positions {
+        key.push_str(&format!("/{i}"));
+    }
+    key
+}
+
 type Handler<'a> = ((String, u32), String, Body<'a>, Vec<Ty>);
 
 impl Field {
@@ -370,7 +430,6 @@ pub(super) fn declarations<'a>(
             if let Some(field) = output.get(&name) {
                 // A direct export shares the stored column's write policy.
                 // Output lowering checks the lexical binding before publication.
-                let mut output = field.clone();
                 for attr in field.write_attributes() {
                     let column = state.get_mut(&name).ok_or_else(|| {
                         graph.error(
@@ -384,10 +443,6 @@ pub(super) fn declarations<'a>(
                         column.attributes.push(attr.clone());
                     }
                 }
-                output
-                    .attributes
-                    .retain(|(role, _)| !schema::write_attribute(role));
-                schema::declare_policies(&path, &output, decl)?;
             }
         }
         if let Some(source) = delegate {
@@ -485,6 +540,7 @@ pub(super) fn declarations<'a>(
             // Different named projections of one relation own distinct slots.
             // Moving one list must leave the other application's identity alone.
             let mut owner = String::new();
+            let mut dimensions = vec![];
             for ((module, begin, end), (call, _, _)) in graph
                 .facts
                 .calls
@@ -494,6 +550,11 @@ pub(super) fn declarations<'a>(
                     && lists.contains_key(&(module.clone(), *begin))
                     && let Some(member) = call.callee.as_member_expression()
                 {
+                    if *start >= member.object().span().end
+                        && let Some(count) = graph.static_length(module, member.object())?
+                    {
+                        dimensions.push(count);
+                    }
                     let name = match member.object().get_inner_expression() {
                         Expression::Identifier(id) => Some(id.name.as_str()),
                         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
@@ -526,6 +587,27 @@ pub(super) fn declarations<'a>(
                     "PLAN-12",
                     "indistinguishable applications, use separate declarations",
                 ));
+            }
+            if dimensions.contains(&0) {
+                continue;
+            }
+            let count = dimensions.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+            if count > 1 {
+                graph.budget.charge(
+                    &body_file,
+                    count.saturating_mul(64 + site.len() + dimensions.len() * 12),
+                )?;
+                let mut positions = vec![0; dimensions.len()];
+                for _ in 1..count {
+                    for (index, length) in positions.iter_mut().zip(&dimensions).rev() {
+                        *index += 1;
+                        if *index < *length {
+                            break;
+                        }
+                        *index = 0;
+                    }
+                    decl.derived_sites.push(positioned_site(&site, &positions));
+                }
             }
             decl.derived_sites.push(site.clone());
             applications.insert(
@@ -576,10 +658,8 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
-                if !matches!(name.as_str(), "embed" | "once" | "agent") {
-                    decl.exports.push(format!("response:{path}"));
-                }
                 if name == "llmDialog" {
+                    decl.exports.push(format!("response:{path}"));
                     decl.handlers.extend([
                         format!("{path}/add"),
                         format!("{path}/stop"),
@@ -871,7 +951,7 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
-    facts: &crate::types::Facts,
+    graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
@@ -880,14 +960,81 @@ pub(super) fn storage(
         let needs_owner = pattern
             .applications
             .keys()
-            .any(|key| facts.instance_args.contains_key(key));
+            .any(|key| graph.facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
+            .map_err(|message| {
+                let (file, start) = &pattern.origin;
+                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+            })?;
         for app in pattern.applications.values() {
             owners
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
+        }
+    }
+    Ok(())
+}
+
+/// Declares the policies of the outputs, after those of the stored fields.
+///
+/// A stored field and an output of the same name can each have a policy, and
+/// the two can differ. The output's policy then has a name of its own. A lock
+/// can hold the shorter name for an output, from before the stored field had a
+/// policy or from an earlier compiler. The output keeps that name, because a
+/// lock never gives a name to another ID (LIFE-2).
+pub(super) fn output_policies(
+    graph: &Graph,
+    patterns: &Map<String, Pattern>,
+    decl: &mut Declarations,
+) -> Result<()> {
+    let lock = graph.request.lock.as_ref();
+    let held = |name: &str| lock.is_some_and(|l| l.policies.active.contains_key(name));
+    let stored: Set<_> = decl.policies.iter().cloned().collect();
+    for (root, pattern) in patterns {
+        for (name, field) in &pattern.output {
+            let Some(value) = pattern.outputs.get(name) else {
+                continue;
+            };
+            // The stored column has the write policies of a direct export.
+            let mut field = field.clone();
+            field
+                .attributes
+                .retain(|(role, _)| !schema::write_attribute(role));
+            let path = format!("{root}.{name}");
+            let own = schema::own_output_path(&path);
+            let mut output = Declarations::default();
+            schema::declare_policies(&path, &field, &mut output)?;
+            for policy in output.policies {
+                let role = &policy[path.len() + 1..];
+                let shared = held(&schema::policy_path(lock, &path, role));
+                let path = if held(&schema::policy_path(lock, &own, role)) {
+                    &own
+                } else if stored.contains(&policy) {
+                    // Without the stored field, the shorter name was the
+                    // output's.
+                    if shared
+                        && lock.is_some_and(|l| {
+                            !l.exports.active.contains_key(&format!("input:{path}"))
+                        })
+                    {
+                        return Err(graph.error(
+                            &pattern.body_file,
+                            value.span(),
+                            "PLAN-10",
+                            format!(
+                                "the lock keeps the policy of the output `{name}` under the name that the new stored field `{name}` needs. Give the stored field another name"
+                            ),
+                        ));
+                    }
+                    &own
+                } else if pattern.state.contains_key(name) && !shared {
+                    &own
+                } else {
+                    &path
+                };
+                decl.policies.push(format!("{path}:{role}"));
+            }
         }
     }
     Ok(())
@@ -995,19 +1142,26 @@ impl<'a> Lower<'a, '_> {
         if values.len() != app.inputs.len() {
             return Err(f.fail("provide each library input"));
         }
+        let positioned = positioned_site(&app.site, &self.positions);
+        let path = if title && self.lock.derived_sites.active.contains_key(&positioned) {
+            positioned
+        } else {
+            app.site
+        };
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing library site"))?;
-        self.pending.insert(
-            SubPlanUseId(self.lock.derived_sites.active[&app.site]),
-            PendingUse {
-                site,
-                mode: SubPlanMode::Once,
-                target: app.target,
-                bindings: captures,
-            },
-        );
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
+        // A title is a projection of the same child. Its captures must not
+        // replace the bindings of an already mounted application.
+        self.pending.entry(sub_plan).or_insert(PendingUse {
+            site,
+            mode: SubPlanMode::Once,
+            target: app.target,
+            bindings: captures,
+            element: None,
+        });
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
         let prior = std::mem::replace(&mut f.file, file);
@@ -1207,6 +1361,9 @@ impl<'a> Lower<'a, '_> {
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        if let Ty::Pattern(inputs, _) = &contract {
+            self.portable_inputs(f, &app.target, inputs, c.span)?;
+        }
         let ty = self.scalar(&contract)?;
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
         let site = self
@@ -1246,10 +1403,9 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                f.slots
-                    .get(&source)
-                    .ok_or_else(|| f.fail("pass a collection reference"))?
-                    .clone()
+                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+            } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
+                value
             } else {
                 let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?
@@ -1266,6 +1422,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: Map::new(),
                 mode: SubPlanMode::Once,
+                element: None,
             },
         );
         if let Some(remaining) = remaining {

@@ -77,6 +77,7 @@ impl LocalCollection {
         let capacity = match &*datum.value {
             Value::Array(items) | Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
+            Value::Reason(_) => 0,
             _ => unreachable!(),
         };
         Self {
@@ -267,6 +268,19 @@ impl Datum {
         }
     }
 
+    /// The same occurrence, with the same label and selection, sharing the
+    /// data of another value.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_data(&self, other: Self) -> Self {
+        Self {
+            query_cursor: self.query_cursor.clone(),
+            label: self.label.clone(),
+            selected: self.selected || other.selected,
+            pending_selection: other.pending_selection || (self.selected && other.height != 0),
+            ..other
+        }
+    }
+
     /// Record a projected occurrence without retaining provider sort fields.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
@@ -328,9 +342,55 @@ impl Datum {
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
+
+    /// Joins the labels of this value and of every value that it holds.
+    pub fn joined_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
+        let mut label = self.label.clone();
+        let mut parts: Vec<_> = self.children().collect();
+        while let Some(part) = parts.pop() {
+            label = labels.join_ids(&label, &part.label)?;
+            parts.extend(part.children());
+        }
+        Ok(label)
+    }
+
+    /// Whether this value is a failed computation, which a view goes on
+    /// without (VIEW-79). No other reason is a failure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    }
+
+    /// Whether this value or one that it holds is a failed computation.
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed() || self.children().any(Self::has_failure)
+    }
+
+    /// Gives the first-ranked reason that this value, or one that it holds, is
+    /// unavailable (VIEW-80).
+    pub fn reason(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason) => Some(reason),
+            _ => self
+                .children()
+                .filter_map(Self::reason)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority()),
+        }
+    }
 }
 
 impl Value {
+    /// Reports whether this value holds a file kept by a space other than
+    /// `space`, at any depth.
+    pub(super) fn holds_foreign_file(&self, space: &[u8; 32]) -> bool {
+        matches!(self, Self::Blob(file) if file.space != *space)
+            || self
+                .children()
+                .any(|child| child.value.holds_foreign_file(space))
+    }
+
     /// Collects shape properties in one traversal of the immediate children.
     fn shape(&self) -> (usize, bool, bool) {
         let mut height = 0;
@@ -482,6 +542,16 @@ impl Value {
         }
     }
 
+    /// Whether the value is `NaN`, also as a case of a union. It has a key, but
+    /// `===` holds for no value beside it, not even for another `NaN`.
+    pub(super) fn is_nan(&self) -> bool {
+        match self.key_payload() {
+            Self::Number(n) => f64::from_bits(n.bits()).is_nan(),
+            Self::Union { payload, .. } => payload.value.is_nan(),
+            _ => false,
+        }
+    }
+
     /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
@@ -554,6 +624,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -589,6 +660,10 @@ impl Value {
         let child = |value: &Datum| value.value.to_literal();
         Some(match self {
             Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
+            Self::Opaque(value) => Literal::Opaque {
+                value: value.clone(),
+            },
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {
@@ -851,4 +926,23 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         media_type: "text/html".into(),
         ..file
     })));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_selected_place_stays_selected_when_its_data_changes() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let new = |value| Datum::new(value, public.clone());
+        let mut place = new(Value::Int(1));
+        place.strip_authorship(&mut labels).unwrap();
+        assert!(place.selected && !place.pending_selection);
+
+        let nested = new(Value::Record([(0, new(Value::Int(2)))].into()));
+        let changed = place.with_data(nested);
+        assert!(changed.selected && changed.pending_selection);
+    }
 }

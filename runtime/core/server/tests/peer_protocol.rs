@@ -9,6 +9,8 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "peer_protocol/two_servers.rs"]
+mod two_servers;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,15 +27,18 @@ use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_identity::{
     Delegation, DelegationId, Kind, MlDsa65Did, Role as Ceiling, Scope, SigningKey, Target,
 };
-use commonfabric_core_ir::{bundle::content_hash, plan::PlanHash};
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, SubPlanTarget, UnavailableReason, decode_executable},
+};
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, did},
-    directory::CreationPolicy,
+    directory::{CreationPolicy, remote::RemoteView},
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, Interconnect, InterconnectGate, SessionBinding,
-        SessionDelegation, WritePermit, read_frame, write_frame,
+        SessionDelegation, SpaceControl, WritePermit, read_frame, write_frame,
     },
     lifecycle::{
         SessionConfig,
@@ -86,6 +91,28 @@ export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// Exports of which two fail until `fill` runs, one from a private value.
+const FAILING: &str = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential, type Verb}
+    from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {open: Default<string,"">; secret: Confidential<Default<string,"">, Owner>};
+const filled = (text: string): string => {
+    if (text === "") throw new Error("empty");
+    return text;
+};
+const fill = handler<void,State>((_,s)=>{s.open="open"; s.secret="secret";});
+type Output = {
+    fill: Verb<void>;
+    title: string;
+    shown: string;
+    hidden: Confidential<string, Owner>;
+};
+export const Failing = pattern<State,Output>((s: PatternState<State>) => ({
+    fill: fill(s), title: "Title", shown: filled(s.open), hidden: filled(s.secret)
+}));
+"#;
+
 const CARD: &str = r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Default}
     from "@commonfabric/pattern-language";
@@ -95,6 +122,16 @@ const add = handler<Entry,State>(({profile},s)=>{s.entries.push({profile});});
 export const Card = pattern((s: PatternState<State>)=>({
     add: add(s), title: s.entries.map(row=>row.profile.name).at(0) ?? "Nobody"
 }));
+"#;
+
+/// A pattern whose plan needs the plan of another.
+const COMPOSED: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Shout = pattern((s: PatternState<{text: string}>) => ({loud: s.text + "!"}));
+export const Composed = pattern((s: PatternState<{word: Default<string,"Ada">}>) => {
+    const shout = Shout({text: s.word});
+    return {name: shout.loud};
+});
 "#;
 
 const FRAMED: &str = r#"
@@ -184,6 +221,11 @@ impl InterconnectGate for Gate {
 /// A gated directory that serves clients on a socket and peers on streams.
 struct Host {
     addr: SocketAddr,
+    /// The authority that sessions open at.
+    authority: String,
+    /// Where routers connect, and with what.
+    router: (SocketAddr, quinn::ClientConfig),
+    spaces: SpaceControl,
     gate: Arc<Gate>,
     records: Arc<Records>,
     peers: PeerAcceptor,
@@ -215,35 +257,72 @@ impl Installed {
     }
 }
 
-/// The directory takes its gate from an interconnect, which nothing dials here.
-fn interconnect(gate: Arc<Gate>) -> Interconnect {
-    let mut params = rcgen::CertificateParams::new(vec!["host.test".to_owned()]).unwrap();
+/// The interconnect that gives the directory its gate, and the configuration
+/// of a router that it trusts.
+fn interconnect(gate: Arc<Gate>) -> (Interconnect, quinn::ClientConfig) {
+    let generate = || rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-    let cert = params.self_signed(&key).unwrap().der().clone();
+    let key = generate();
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.clone()).unwrap();
-    let config = interconnect::server_config(
-        vec![cert],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        roots,
-        interconnect::transport(1 << 20, 8 << 20, 64),
-    )
-    .unwrap();
-    Interconnect::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config, gate).unwrap()
+    roots
+        .add(params.self_signed(&key).unwrap().der().clone())
+        .unwrap();
+    let issuer = rcgen::Issuer::new(params, key);
+    let issue = |name: &str, usage| {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.extended_key_usages = vec![usage];
+        let key = generate();
+        let cert = params.signed_by(&key, &issuer).unwrap().der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        (vec![cert], key.into())
+    };
+    let (chain, key) = issue("host.test", rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    let transport = interconnect::transport(1 << 20, 8 << 20, 64);
+    let config = interconnect::server_config(chain, key, roots.clone(), transport).unwrap();
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let bound = Interconnect::bind(address, config, gate).unwrap();
+
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    let (chain, key) = issue("router.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    tls.alpn_protocols = vec![interconnect::ALPN.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    (bound, quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
 impl Host {
     async fn start() -> Self {
+        Self::start_with(None, None).await
+    }
+
+    /// Serves at `authority` in place of the listen address, and reads other
+    /// servers through `remote`.
+    async fn start_with(authority: Option<&str>, remote: Option<Arc<dyn RemoteView>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let public = dir.path().join("public");
         std::fs::create_dir_all(&public).unwrap();
         let gate = Arc::new(Gate::default());
         let records = Arc::new(Records::default());
         let (peers, source) = PeerSource::new(key(DEPLOYMENT).did().clone());
-        let auth = Auth::new(
+        let (interconnect, router) = interconnect(gate.clone());
+        let router = (interconnect.local_addr().unwrap(), router);
+        let spaces = interconnect.spaces();
+        let mut auth = Auth::new(
             key(DEPLOYMENT),
             SessionConfig {
+                authority: authority.map(str::to_owned),
                 delegations: Some(Policy {
                     represents_ms: 120_000,
                     reads_for_ms: 120_000,
@@ -254,8 +333,11 @@ impl Host {
             },
         )
         .unwrap()
-        .with_interconnect(interconnect(gate.clone()))
+        .with_interconnect(interconnect)
         .with_peer_source(source);
+        if let Some(remote) = remote {
+            auth = auth.with_remote_view(remote);
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
@@ -278,6 +360,9 @@ impl Host {
         ));
         Self {
             addr,
+            authority: authority.map_or_else(|| addr.to_string(), str::to_owned),
+            router,
+            spaces,
             gate,
             records,
             peers,
@@ -294,7 +379,8 @@ impl Host {
 
     async fn client(&self, n: u8) -> Client {
         Client::connect(
-            &format!("ws://{}", self.addr),
+            // A server with another authority admits this name as well.
+            &format!("ws://localhost:{}", self.addr.port()),
             Arc::new(Credentials {
                 signer: key(n),
                 chain: vec![],
@@ -398,7 +484,7 @@ impl Host {
 
     /// The evidence a router gives the consumer server for `viewer`.
     fn evidence(&self, viewer: u8) -> ForwardedSession {
-        self.opened_on(viewer, &self.addr.to_string(), DEPLOYMENT)
+        self.opened_on(viewer, &self.authority, DEPLOYMENT)
     }
 
     /// Evidence of a session that `viewer` opened at `authority` on `server`.
@@ -679,6 +765,42 @@ async fn t_xspace_50_updates_and_a_revocation_are_pushed() {
     let args = json!({"subject": hex::encode(id(READER))});
     administer(&mut owner, &format!("{}/revoke", profile.base), args, 16).await;
     assert_eq!(peer.rest().await, [refusal(None)]);
+    host.stop().await;
+}
+
+/// VIEW-80, LABEL-33. A failed value arrives with its reason. One that fails on a value
+/// the reader may not read looks like an export that does not exist, whether
+/// it fails or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_export_gives_its_reason_only_to_who_may_read_its_cause() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let failing = host.install(&mut owner, 10, FAILING).await;
+    grant(&mut owner, &failing, READER, 13).await;
+    let exports = ["title", "shown", "hidden"];
+    let failed = |image: &Image, name: &str| {
+        let field = &image.fields[name];
+        assert_eq!((&field.value, field.labels.len()), (&None, 1));
+        assert_eq!(field.reason, Some(UnavailableReason::Error));
+    };
+
+    let mut reader = host.open(READER, failing.space()).await;
+    reader.watch(1, &failing, exports).await;
+    let first = reader.image().await;
+    assert_eq!(text(&first, "title"), "Title");
+    failed(&first, "shown");
+    let withheld = BTreeMap::from([("hidden".into(), Pending::Unavailable)]);
+    assert_eq!(first.pending, withheld);
+    let mut own = host.open(OWNER, failing.space()).await;
+    own.watch(1, &failing, exports).await;
+    failed(&own.image().await, "hidden");
+
+    let fill = format!("{}/fill", failing.instance);
+    call(&mut owner, &fill, json!({}), 14).await;
+    let second = reader.image().await;
+    assert_eq!(text(&second, "shown"), "open");
+    assert_eq!(second.pending, withheld);
+    assert_eq!(text(&own.image().await, "hidden"), "secret");
     host.stop().await;
 }
 
@@ -991,6 +1113,45 @@ async fn a_plan_request_answers_only_for_a_plan_an_image_named() {
         peer.send(Request::Plan { plan_hash }).await;
         assert_eq!(peer.rest().await, [refusal(None)]);
     }
+    host.stop().await;
+}
+
+/// The consumer verifies a plan against its imports, which it can ask for only
+/// once it has the plan that names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_request_answers_for_the_imports_of_a_plan_it_sent() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let composed = host.install(&mut owner, 10, COMPOSED).await;
+    let mut peer = host.open(OWNER, composed.space()).await;
+    peer.watch(1, &composed, ["name"]).await;
+    let plan_hash = peer.image().await.provider_plan_hash;
+    peer.send(Request::Plan { plan_hash }).await;
+    let Reply::PlanData { bytes, .. } = peer.reply().await else {
+        panic!("Expected a plan")
+    };
+    let plan = decode_executable(&bytes).unwrap();
+    let imports: BTreeSet<_> = plan
+        .sub_plans
+        .values()
+        .filter_map(|sub| match sub.target {
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { .. } => None,
+        })
+        .collect();
+    let import = *imports.first().expect("An import");
+    peer.send(Request::Plan { plan_hash: import }).await;
+    let Reply::PlanData { plan_hash, .. } = peer.reply().await else {
+        panic!("Expected the import")
+    };
+    assert_eq!(plan_hash, import);
+
+    // Nothing that names the import has been sent on this stream.
+    let mut peer = host.open(OWNER, composed.space()).await;
+    peer.watch(1, &composed, ["name"]).await;
+    peer.image().await;
+    peer.send(Request::Plan { plan_hash: import }).await;
+    assert_eq!(peer.rest().await, [refusal(None)]);
     host.stop().await;
 }
 

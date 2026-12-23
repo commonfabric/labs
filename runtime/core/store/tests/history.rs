@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
@@ -23,11 +23,12 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
+    space::Genesis,
 };
 
 const OWNER: PrincipalId = PrincipalId([1; 32]);
@@ -43,6 +44,10 @@ const CLAIM: ConsumedClaim = ConsumedClaim {
 };
 
 fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
+    claim(readers, atom_kind::AUTHORED_BY, author)
+}
+
+fn claim(readers: &[&str], kind: u32, author: Option<&str>) -> PolicyDef {
     let atom = |kind, name: &str| PolicyAtom {
         kind,
         parameters: vec![AtomParameter::Principal {
@@ -61,7 +66,7 @@ fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
                 .collect(),
         },
         integrity: author.map_or(IntegrityExpr::None, |name| IntegrityExpr::Atom {
-            atom: atom(atom_kind::AUTHORED_BY, name),
+            atom: atom(kind, name),
         }),
         authorship: None,
         represented_principal: None,
@@ -798,6 +803,26 @@ fn merge_rechecks_both_floors() {
 }
 
 #[test]
+fn a_branch_can_raise_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    let written_for = |name| claim(&["a"], atom_kind::AUTHORED_FOR, Some(name));
+    b.tighten(&mut s, OWNER, P, written_for("owner")).unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("member"))),
+        Err(Error::PolicyLoosening(P))
+    ));
+    b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("owner")))
+        .unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, written_for("owner")),
+        Err(Error::PolicyLoosening(P))
+    ));
+}
+
+#[test]
 fn recovery_refuses_all_failing_fields() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
@@ -911,9 +936,96 @@ fn owner_and_retention_bounds() {
     assert_eq!(undo(&mut s, 2, input(5)).unwrap().skipped.len(), 1);
 }
 
+/// Numbers new events after those that a test numbers by hand.
 fn outbox(s: Store) -> Outbox {
-    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 0, |_| Ok(())).unwrap())
+    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 100, |_| Ok(())).unwrap())
         .unwrap()
+}
+
+/// Lets a dispatcher send the effect that the second batch enqueued.
+fn bind_effect(s: &mut Store) {
+    let key = effect().idempotency_key;
+    s.write(|writer| {
+        outbox::bind(
+            writer,
+            2,
+            key,
+            10,
+            false,
+            &outbox::Binding {
+                grant: grant(2).id,
+                idempotent: true,
+                response_label: Default::default(),
+                instance: [1; 32],
+                handler: 1,
+                owning_row: None,
+            },
+        )
+    })
+    .unwrap();
+}
+
+/// The restore journal copies each attempt and compares how many there are. It
+/// leaves out a request that has ended and whose time is over.
+#[test]
+fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut effects = writes(vec![row(1, 10)], &[]);
+    effects.outbox.push(effect());
+    submit(&mut s, 2, effects);
+    // No dispatcher has installed its tables yet.
+    assert!(outbox::attempts(&s, 0).unwrap().is_empty());
+    assert_eq!(outbox::count_attempts(&s, 0).unwrap(), [0, 0]);
+
+    let key = effect().idempotency_key;
+    bind_effect(&mut s);
+    let mut queue = outbox(s);
+    let count = |queue: &Outbox, over| outbox::count_attempts(queue.store(), over).unwrap();
+    assert_eq!(count(&queue, 0), [0, 0]);
+    let sent = |response, retry| Egress {
+        response,
+        recorded_at_ms: 12,
+        retry,
+    };
+    let unknown = sent(OutboxResponse::Unknown, true);
+    let answered = sent(OutboxResponse::Ok(vec![22]), false);
+    for (number, end) in [(1, unknown), (2, answered)] {
+        let ended = u64::from(number - 1);
+        queue
+            .reserve(&queue.request(key).unwrap().unwrap(), 11)
+            .unwrap();
+        let started = queue.attempt(key, number).unwrap().unwrap();
+        assert_eq!((started.number, started.egress), (number, None));
+        let counts = count(&queue, 0);
+        assert_eq!(counts, [u64::from(number), ended]);
+
+        queue
+            .record(&queue.request(key).unwrap().unwrap(), end.clone())
+            .unwrap();
+        let attempt = queue.attempt(key, number).unwrap().unwrap();
+        assert_eq!(attempt.egress, Some(end));
+        let counts = count(&queue, 0);
+        assert_eq!(counts, [u64::from(number), ended + 1]);
+    }
+    let named = |queue: &Outbox, over| outbox::attempts(queue.store(), over).unwrap();
+    assert_eq!(named(&queue, 0), [(key, 1), (key, 2)]);
+    assert_eq!(queue.attempt(key, 3).unwrap(), None);
+
+    // The space has not yet passed the answer on, so the request goes on.
+    let expires = effect().expires_at_ms;
+    assert_eq!(outbox::ended(queue.store(), key).unwrap(), None);
+    assert_eq!(count(&queue, expires), [2, 2]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue
+        .settle(&request, OutboxResponse::Ok(vec![22]))
+        .unwrap();
+    let ended = outbox::ended(queue.store(), key).unwrap();
+    assert_eq!(ended, Some([10, expires]));
+    assert_eq!(count(&queue, expires - 1), [2, 2]);
+    assert_eq!(count(&queue, expires), [0, 0]);
+    assert!(named(&queue, expires).is_empty());
 }
 
 #[test]
@@ -939,24 +1051,7 @@ fn authority_and_egress_survive_both_restores() {
     s.set_member(Subject::Principal(WRITER), Some(Role::Reader))
         .unwrap();
     let key = effect().idempotency_key;
-    s.write(|writer| {
-        outbox::bind(
-            writer,
-            2,
-            key,
-            10,
-            false,
-            &outbox::Binding {
-                grant: grant(2).id,
-                idempotent: true,
-                response_label: Default::default(),
-                instance: [1; 32],
-                handler: 1,
-                owning_row: None,
-            },
-        )
-    })
-    .unwrap();
+    bind_effect(&mut s);
     let mut queue = outbox(s);
     let pending = queue.request(key).unwrap().unwrap();
     queue.reserve(&pending, 11).unwrap();
@@ -1055,6 +1150,58 @@ fn branch_denial_discards_writes_and_effects() {
     let result = merge_branch(&mut s, &branch, input(3), |_, _| panic!()).unwrap();
     assert!(!result.outcomes[0].1.applied());
     assert!(get(&s, 1).is_none());
+}
+
+#[test]
+fn a_branch_refuses_a_file_of_another_space() {
+    const SPACE: [u8; 32] = [7; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("test")).unwrap();
+    s.initialize_space(Genesis {
+        space_id: SPACE,
+        first_owner: OWNER,
+        root_lineage: None,
+        created_at_ms: 0,
+    })
+    .unwrap();
+    s.set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut plan = plan();
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32 - 1);
+    let fields = &mut plan.relations.get_mut(&R.relation).unwrap().fields;
+    let mut field = fields[&FieldId(3)].clone();
+    field.ty.ty = ty;
+    fields.insert(FieldId(4), field.clone());
+    let TypeDef::Row { fields } = &mut plan.types[2] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(4), field.ty);
+    s.install_plan(&plan).unwrap();
+    declare(&mut s, declaration(&[], None));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    for (n, space) in [(1, SPACE), (2, [8; 32])] {
+        let mut held = row(n, 9);
+        held.fields.insert(
+            4,
+            Value::Blob(Box::new(BlobRef {
+                space,
+                hash: [6; 32],
+                size: 3,
+                media_type: "image/png".into(),
+                upload: None,
+            })),
+        );
+        branch
+            .record(&mut s, event(n.into()), writes(vec![held], &[]))
+            .unwrap();
+    }
+    let branch = Branch::open(&s, OWNER, 9).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    assert_eq!(
+        branch.events()[1].outcome,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
 }
 
 #[test]
@@ -1421,6 +1568,34 @@ fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() 
         );
         operation(&mut s);
         assert_eq!(ids(&s), [1]);
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
+/// SEARCH-17. The creation of an instance writes its starting rows this way.
+#[test]
+fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() {
+    let changes: [fn(&Writer) -> binding::Result<()>; 2] = [
+        |w| w.upsert(R, &row(3, 3)),
+        |w| w.delete(R, &[1; 32]).map(|_| ()),
+    ];
+    for change in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| change(w))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
         assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
         assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
     }

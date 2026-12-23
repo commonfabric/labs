@@ -78,9 +78,11 @@ fn schema(t: &Ty) -> Json {
             }
             json!({"anyOf":cases})
         }
+        // The cases have the order of the plan's union.
+        Ty::Nullable(t) => json!({"anyOf":[{"type":"null"},schema(t)]}),
         Ty::Number => json!({"type":"number"}),
         Ty::Bool => json!({"type":"boolean"}),
-        Ty::Record(fields) | Ty::Row(_, fields) => {
+        Ty::Record(fields) | Ty::Headers(fields) | Ty::Row(_, fields) => {
             json!({"type":"object","additionalProperties":false,
             "required":fields.iter().filter_map(|(k,f)|(!matches!(f.ty,Ty::Optional(_))).then_some(k)).collect::<Vec<_>>(),
             "properties":fields.iter().map(|(k,f)|(k,schema(&f.ty))).collect::<Map<_,_>>() })
@@ -89,7 +91,34 @@ fn schema(t: &Ty) -> Json {
     }
 }
 
+/// The function that computes a request, and what the demand rule's query
+/// passes to it.
+pub(super) struct RequestProjection {
+    pub values: Vec<ValueId>,
+    pub nodes: Vec<QueryNode>,
+    pub sources: Vec<QueryEdge>,
+    pub parameters: Vec<Parameter>,
+    pub inputs: Set<ViewInput>,
+}
+
+/// How a pattern reads the response to a request.
+#[derive(Clone, Copy)]
+pub(super) enum Response {
+    /// The host stores the vector and answers from its own index.
+    Embedding,
+    Dialog {
+        input: InputId,
+        max: u32,
+    },
+    Typed {
+        output: TypeId,
+        max: u32,
+    },
+}
+
 impl<'a> Lower<'a, '_> {
+    /// Binds the transcript of each dialog, and records the parameters and
+    /// inputs that a request in the pattern body can read.
     pub(super) fn response_inputs(
         &mut self,
         f: &mut Frame,
@@ -109,34 +138,27 @@ impl<'a> Lower<'a, '_> {
             else {
                 return Err(f.fail("missing request"));
             };
-            let response = self.graph.checked(&file, call.span)?.clone();
-            let ty =
-                if let Some(fields) = response.fields().filter(|m| m.contains_key("addMessage")) {
-                    self.scalar(&Ty::record([
-                        (
-                            crate::table::DIALOG_FIELDS[0],
-                            fields[crate::table::DIALOG_FIELDS[0]].ty.clone(),
-                        ),
-                        ("pending", Ty::Bool),
-                    ]))?
-                } else {
-                    self.scalar(&response)?
-                };
-            let input = InputId(number);
-            let dialog = response
+            let messages = crate::table::DIALOG_FIELDS[0];
+            let list = self
+                .graph
+                .checked(&file, call.span)?
                 .fields()
-                .is_some_and(|m| m.contains_key("addMessage"));
-            let mut fields = vec![];
-            if dialog {
-                fields.push(LiteralField {
+                .and_then(|fields| fields.get(messages))
+                .ok_or_else(|| f.fail("missing dialog messages"))?
+                .ty
+                .clone();
+            let ty = self.scalar(&Ty::record([(messages, list), ("pending", Ty::Bool)]))?;
+            let input = InputId(number);
+            let fields = vec![
+                LiteralField {
                     field: 0,
                     value: Literal::Array { elements: vec![] },
-                });
-            }
-            fields.push(LiteralField {
-                field: 1,
-                value: Literal::Bool { value: !dialog },
-            });
+                },
+                LiteralField {
+                    field: 1,
+                    value: Literal::Bool { value: false },
+                },
+            ];
             let default = Some(self.constant(ty, Literal::Record { fields }));
             self.plan.inputs.insert(
                 input,
@@ -159,7 +181,16 @@ impl<'a> Lower<'a, '_> {
             f.slots.insert(path, v);
         }
         self.request_parameters = parameters.clone();
+        self.request_inputs = inputs.clone();
         Ok(())
+    }
+
+    /// The stored row that a list callback at the top level of the pattern
+    /// receives. It follows the parameters of the pattern body.
+    fn request_row(&self, f: &Frame) -> Option<(ValueId, TypeId)> {
+        let at = self.request_parameters.len();
+        let base = f.slots.get("$issueOwner")?;
+        (base.id.0 as usize == at).then_some((base.id, base.ty))
     }
 
     // Retain only the actual payload dependencies. A viewer cannot supply a
@@ -170,18 +201,32 @@ impl<'a> Lower<'a, '_> {
         payload: &Value,
         projection: &mut Frame,
         int: TypeId,
-    ) -> Result<(Vec<ValueId>, Vec<Parameter>, Set<ViewInput>)> {
+    ) -> Result<RequestProjection> {
         if !f.path.is_empty() || !f.pure || !f.calls.is_empty() {
-            return Err(f.fail("declare demand at the top level of the pattern"));
+            return Err(f.fail(
+                "declare a request in the pattern body or in a map over stored rows, outside a helper, an inner loop or an if statement. The callback of the map does not use the index. In a returned list it does not use a value computed before the map either. Write that expression in the request",
+            ));
+        }
+        let mut parameters = self.request_parameters.clone();
+        let row = self.request_row(f);
+        if let Some((id, ty)) = row {
+            parameters.push(Parameter {
+                id: ParameterId(id.0),
+                ty,
+                source: ParameterSource::Caller,
+            });
+        } else if f.block.parameters.len() > parameters.len() {
+            return Err(f.fail(
+                "a request in a list needs the stored row. Put it in a map directly over the stored list, or over its filter, toSorted or slice",
+            ));
         }
         let mut body = f.clone_with_budget(self.graph.budget)?;
         self.fork_projection(&mut body);
         body.block.exit = Exit::Return {
             value: Some(payload.id),
         };
-        let mut parameters = self.request_parameters.clone();
-        let mut inputs = Set::new();
-        view::compact(
+        let mut inputs = self.request_inputs.clone();
+        let slots = view::compact(
             &self.plan.functions,
             &mut body.block,
             &mut inputs,
@@ -194,29 +239,111 @@ impl<'a> Lower<'a, '_> {
                 "A rule cannot read the viewer's role",
             ));
         }
-        let mut args = vec![];
-        for p in &parameters {
+        let row = row.and_then(|(id, _)| slots.get(&id));
+        let mut nodes = vec![];
+        let mut sources = vec![];
+        let mut retained = vec![];
+        // Sources precede the scalar arguments of the applied function.
+        let (lists, scalars): (Vec<_>, Vec<_>) = parameters.into_iter().partition(|p| {
+            matches!(p.source, ParameterSource::Input { input }
+                if self.plan.inputs[&input].wish.is_none()
+                    && self.state.values().any(|s| s.input == input && s.field.is_none()))
+        });
+        let mut args = Map::new();
+        for p in lists {
+            let ParameterSource::Input { input } = p.source else {
+                unreachable!()
+            };
+            let relation = self
+                .state
+                .values()
+                .find(|slot| slot.input == input)
+                .unwrap()
+                .relation;
+            let TypeDef::Array { element } = self.plan.types[p.ty.0 as usize] else {
+                return Err(f.fail("expected a stored list"));
+            };
+            let node = NodeId(nodes.len() as u32);
+            nodes.push(QueryNode {
+                row_type: element,
+                operator: Operator::Scan { relation },
+            });
+            sources.push(QueryEdge {
+                node,
+                row_type: element,
+            });
+            inputs.insert(ViewInput::Relation { relation });
+            args.insert(p.id, projection.param(p.ty).id);
+        }
+        for p in scalars {
             inputs.insert(match p.source {
                 ParameterSource::Input { input } if self.plan.inputs[&input].ty == p.ty => {
                     ViewInput::Binding { input }
                 }
                 ParameterSource::Viewer => ViewInput::Viewer,
                 ParameterSource::CurrentDate => ViewInput::CurrentDate,
-                _ => return Err(f.fail("use scalar pattern inputs for this request")),
+                ParameterSource::Caller if row.is_some_and(|id| id.0 == p.id.0) => {
+                    args.insert(p.id, projection.param(p.ty).id);
+                    retained.push(p);
+                    continue;
+                }
+                ParameterSource::Caller => {
+                    return Err(f.fail(
+                        "a request cannot use the argument of an exported query. Store the value in a field first",
+                    ));
+                }
+                _ => return Err(f.fail("use stored fields for this request")),
             });
-            args.push(projection.param(p.ty).id);
+            args.insert(p.id, projection.param(p.ty).id);
+            retained.push(p);
         }
         let function = self.finish(body, payload.ty, false)?;
+        let reads = &self.plan.functions[function.0 as usize].effects.reads;
+        inputs.extend(
+            reads
+                .relations
+                .iter()
+                .map(|&relation| ViewInput::Relation { relation }),
+        );
         let interval = projection.param(int);
         let value = projection.push(
             payload.ty,
             Operation::Call {
                 function,
-                arguments: args,
+                arguments: args.into_values().collect(),
             },
             payload.trace.clone(),
         );
-        Ok((vec![value.id, interval.id], parameters, inputs))
+        Ok(RequestProjection {
+            values: vec![value.id, interval.id],
+            nodes,
+            sources,
+            parameters: retained,
+            inputs,
+        })
+    }
+
+    /// Returns the freshness interval of a request in milliseconds, or 0 for a
+    /// request without one.
+    pub(super) fn freshness_interval(&self, f: &Frame, opts: &Options<'_>) -> Result<i64> {
+        let least = MIN_PERIOD_SECONDS * 1000;
+        match opts.get("freshness_interval_ms") {
+            None => Ok(0),
+            Some(Expression::NumericLiteral(n))
+                if n.value.fract() == 0.0
+                    && (least as f64..=9_007_199_254_740_991.0).contains(&n.value) =>
+            {
+                Ok(n.value as i64)
+            }
+            Some(value) => Err(self.graph.error(
+                &f.file,
+                value.span(),
+                "EFFECT-27",
+                format!(
+                    "Use a whole number of milliseconds as the freshness interval, at least {least} (one minute)"
+                ),
+            )),
+        }
     }
 
     fn option_text(&mut self, f: &mut Frame, o: &Options<'a>, key: &str) -> Result<Value> {
@@ -240,7 +367,7 @@ impl<'a> Lower<'a, '_> {
                 Ty::Record(fields) | Ty::Row(_, fields) => {
                     check.extend(fields.values().map(|f| &f.ty))
                 }
-                Ty::Array(t, _) | Ty::Optional(t) => check.push(t),
+                Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => check.push(t),
                 Ty::Union(items) if data.printable() => check.extend(items.iter()),
                 Ty::Number
                 | Ty::Bool
@@ -272,7 +399,7 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         o: &Options<'a>,
         derived: bool,
-        schema: Option<&str>,
+        expects: Option<&str>,
     ) -> Result<Value> {
         let url = o.get("url").ok_or_else(|| f.fail("fetch requires a url"))?;
         let method = string(f, o, "method", "GET")?;
@@ -292,8 +419,8 @@ impl<'a> Lower<'a, '_> {
         let method = self.text_value(f, &method);
         let body = self.option_text(f, o, "body")?;
         let mut values = vec![url, method, body];
-        if let Some(schema) = schema {
-            values.push(self.text_value(f, schema));
+        if let Some(expects) = expects {
+            values.push(self.text_value(f, expects));
         }
         let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
         Ok(self.value_record(f, ty, &values))
@@ -311,11 +438,6 @@ impl<'a> Lower<'a, '_> {
             .get(&(f.file.clone(), c.span.start))
             .cloned()
             .ok_or_else(|| f.fail("declare a demand request in the pattern body"))?;
-        let mut out = f
-            .slots
-            .get(&path)
-            .cloned()
-            .ok_or_else(|| f.fail("use a derived request in the pattern body"))?;
         let opts = request_options(f, c)?;
         let http = name.starts_with("fetch");
         let sink = string(f, &opts, "sink", if http { "http" } else { "model" })?;
@@ -324,7 +446,7 @@ impl<'a> Lower<'a, '_> {
                 k.as_str(),
                 "sink" | "maxRequests" | "freshness_interval_ms" | "repeatable" | "allow_demand"
             ) && !(if http {
-                matches!(k.as_str(), "url" | "method")
+                matches!(k.as_str(), "url" | "method") || k == "responseHeaders" && name == "fetch"
             } else {
                 matches!(
                     k.as_str(),
@@ -342,12 +464,19 @@ impl<'a> Lower<'a, '_> {
             None => String::new(),
         };
         let payload = if http {
-            self.http(
-                f,
-                &opts,
-                true,
-                (name == "fetchJson").then_some(descriptor.as_str()),
-            )?
+            let expects = match name {
+                "fetchJson" => Some(descriptor),
+                "fetch" => {
+                    let checked = self.graph.checked(&f.file, c.span)?;
+                    let response = checked
+                        .fields()
+                        .map(|fields| schema(&fields["result"].ty))
+                        .ok_or_else(|| f.fail("missing response"))?;
+                    Some(json!({ "response": response }).to_string())
+                }
+                _ => None,
+            };
+            self.http(f, &opts, true, expects.as_deref())?
         } else {
             let descriptor = self.text_value(f, &descriptor);
             let prompt = self.demand_text(f, &opts, "prompt")?;
@@ -372,12 +501,9 @@ impl<'a> Lower<'a, '_> {
             let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
             self.value_record(f, ty, &values)
         };
-        let interval = limit(f, &opts, "freshness_interval_ms", 0)?;
-        if interval == 0 && opts.contains_key("freshness_interval_ms") {
-            return Err(f.fail("use a positive freshness interval"));
-        }
+        let interval = self.freshness_interval(f, &opts)?;
         let max = limit(f, &opts, "maxRequests", 64)?;
-        let input = InputId(self.lock.exports.active[&format!("response:{path}")]);
+        let output = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
         // Keep the condition in the independent request projection. An
         // inactive arm has no payload and evaluates none of its options.
         let guarded;
@@ -414,13 +540,32 @@ impl<'a> Lower<'a, '_> {
             c.span,
             &sink,
             &payload,
-            interval.into(),
-            Some((input, max)),
+            interval,
+            Response::Typed { output, max },
         )?;
-        out.trace = payload.trace;
-        out.trace
-            .insert(self.influence(f, &sink, c.span, None, true));
-        Ok(out)
+        let rule = RuleId(self.lock.relations.active[&path]);
+        let query = self.plan.rules[&rule].query;
+        let arguments = if self.plan.queries[&query]
+            .parameters
+            .iter()
+            .any(|p| p.source == ParameterSource::Caller)
+        {
+            vec![f.slots["$issueOwner"].id]
+        } else {
+            vec![]
+        };
+        let mut trace = payload.trace;
+        trace.insert(self.influence(f, &sink, c.span, None, true));
+        let owner = f.slots.get("$issueOwner").map(|row| row.id);
+        Ok(f.push(
+            output,
+            Operation::Request {
+                rule,
+                arguments,
+                owner,
+            },
+            trace,
+        ))
     }
 
     pub(super) fn enqueue_fetch(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<()> {
@@ -433,6 +578,12 @@ impl<'a> Lower<'a, '_> {
             .cloned()
             .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
         let opts = request_options(f, c)?;
+        if opts.contains_key("responseHeaders") {
+            return Err(f.fail(
+                "a handler does not wait for the response of `fetch`, so it cannot read \
+                 `responseHeaders`",
+            ));
+        }
         if opts.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -630,7 +781,10 @@ impl<'a> Lower<'a, '_> {
             &sink,
             &payload,
             0,
-            Some((input, limit(f, &budget, "stepsPerTurn", 8)?)),
+            Response::Dialog {
+                input,
+                max: limit(f, &budget, "stepsPerTurn", 8)?,
+            },
         )?;
         let mut state = f.slots[&path].clone();
         state

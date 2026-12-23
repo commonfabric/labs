@@ -1,12 +1,17 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, sync::OnceLock};
+#[path = "support/compiler.rs"]
+mod compiler;
+
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::OnceLock};
 
 use commonfabric_core_exec::{
     demand::Consumer,
     outbox::{Failure, OutboxCheck, OutboxResponse, RequestId, SinkSpec, State, derived::*},
 };
-use commonfabric_core_ir::plan::decode_hashed_executable;
+use commonfabric_core_ir::plan::{
+    Constant, ExecutablePlan, Literal, decode_hashed_executable, executable_hash,
+};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, make_principal,
 };
@@ -46,40 +51,15 @@ impl Drop for Temp {
 fn plan() -> &'static [u8] {
     static PLAN: OnceLock<Vec<u8>> = OnceLock::new();
     PLAN.get_or_init(|| {
-        let dir = Temp::new();
-        let source = dir.0.join("main.ts");
-        fs::write(
-            &source,
+        compiler::compile(
             r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
             interface Input { query: PerSpace<string> }
             export const Search=pattern<Input,{ waiting:boolean }>(s=>{
-                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:1000});
+                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:60000});
                 return {waiting:answer.pending};
             });"#,
         )
-        .unwrap();
-        let output = Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "run",
-                "--locked",
-                "--quiet",
-                "-p",
-                "commonfabric-core-compiler",
-                "--",
-                "--compile",
-            ])
-            .arg(source)
-            .arg("--out-dir")
-            .arg(&dir.0)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::read(dir.0.join("root.plan")).unwrap()
+        .plan_bytes
     })
 }
 
@@ -126,7 +106,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let (p, hash) = decode_hashed_executable(plan()).unwrap();
+        let f = Self::install(decode_hashed_executable(plan()).unwrap().0);
+        assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 60_000);
+        f
+    }
+
+    fn install(p: ExecutablePlan) -> Self {
+        let hash = executable_hash(&p).unwrap();
         let verified = commonfabric_core_verify::verify_plan(&p).unwrap();
         let site = Site::from_plan(
             &verified,
@@ -135,7 +121,6 @@ impl Fixture {
             "encoder",
         )
         .unwrap();
-        assert_eq!(site.freshness_interval_ms.unwrap().get(), 1000);
         let dir = Temp::new();
         let mut store = Store::open(dir.0.join("space")).unwrap();
         store.install_plan(&p).unwrap();
@@ -188,7 +173,7 @@ impl Fixture {
             allow_demand: true,
             payer: Some(PayerConfig::Viewer),
             grant: GRANT,
-            expires_at_ms: 100_000,
+            expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
             charge_per_request: 1,
@@ -312,6 +297,36 @@ impl Fixture {
             1
         );
     }
+}
+
+#[test]
+fn a_shorter_interval_of_an_installed_plan_counts_as_one_minute() {
+    let (mut p, _) = decode_hashed_executable(plan()).unwrap();
+    let interval = p.constants.iter_mut().find_map(|constant| match constant {
+        Constant::Value {
+            value: Literal::Int { value },
+            ..
+        } if *value == 60_000 => Some(value),
+        _ => None,
+    });
+    *interval.unwrap() = 1000;
+    let mut f = Fixture::install(p);
+    assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 1000);
+    assert_eq!(f.site.freshness_period_ms(), Some(60_000));
+
+    // The answer arrives three seconds after the request. The page shows it, and
+    // the request is not issued again before the minute ends.
+    f.ask(1, 1, b"query", 61_000);
+    let id = f.fire(61_000).outbox[0].idempotency_key;
+    f.settle(id, OutboxResponse::Ok(b"answer".to_vec()), 64_000);
+    for time in [64_000, 119_999] {
+        assert!(matches!(
+            f.read(1, 1, time),
+            Some(DerivedState::Ready { .. })
+        ));
+        assert!(f.fire(time as i64).outbox.is_empty());
+    }
+    assert_eq!(f.fire(120_000).outbox.len(), 1);
 }
 
 #[test]
@@ -450,20 +465,20 @@ fn bucket_boundary_rotates_a_live_consumer_only() {
     f.ask(1, 0, b"first", 0);
     let id = f.fire(0).outbox[0].idempotency_key;
     f.settle(id, OutboxResponse::Ok(vec![42]), 1);
-    assert!(f.fire(999).outbox.is_empty());
+    assert!(f.fire(59_999).outbox.is_empty());
     assert!(matches!(
-        f.read(1, 0, 999),
+        f.read(1, 0, 59_999),
         Some(DerivedState::Ready { .. })
     ));
-    assert_eq!(f.read(1, 0, 1000), None);
-    assert_eq!(f.fire(1000).outbox.len(), 1);
+    assert_eq!(f.read(1, 0, 60_000), None);
+    assert_eq!(f.fire(60_000).outbox.len(), 1);
     assert_eq!(f.rows().len(), 2);
     assert!(matches!(
-        f.read(1, 0, 1000),
+        f.read(1, 0, 60_000),
         Some(DerivedState::Pending { .. })
     ));
     f.rule.release(demand(1));
-    assert!(f.fire(2000).outbox.is_empty());
+    assert!(f.fire(120_000).outbox.is_empty());
     assert!(f.outbox.ready().unwrap().is_empty());
 }
 

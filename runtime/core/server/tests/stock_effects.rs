@@ -75,6 +75,7 @@ fn payload() -> Vec<u8> {
         headers: Default::default(),
         method: "POST".into(),
         path: "/write".into(),
+        response_headers: Default::default(),
     }
     .encode(b"one")
 }

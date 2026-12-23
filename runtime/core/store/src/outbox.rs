@@ -320,6 +320,96 @@ pub struct Attempt {
     pub egress: Option<Egress>,
 }
 
+/// The requests that have ended and whose time was over at a given moment.
+const OVER: &str = "SELECT idempotency_key FROM outbox
+    WHERE state NOT IN (0,1,2) AND expires_at_ms<=?";
+
+/// Names the attempts that the space holds, in their order. It leaves out the
+/// requests that have ended and expired by `over`.
+pub fn attempts(store: &Store, over: i64) -> Result<Vec<(RequestId, u32)>> {
+    if !dispatches(store)? {
+        return Ok(vec![]);
+    }
+    store.db().query(
+        &format!(
+            "SELECT request_id,attempt FROM outbox_attempts WHERE request_id NOT IN ({OVER})
+             ORDER BY request_id,attempt"
+        ),
+        [over],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// How many [`attempts`] there are, and how many of them have an end.
+pub fn count_attempts(store: &Store, over: i64) -> Result<[u64; 2]> {
+    if !dispatches(store)? {
+        return Ok([0, 0]);
+    }
+    let count = |table: &str| {
+        let rows = format!("SELECT count(*) FROM {table} WHERE request_id NOT IN ({OVER})");
+        let counts = store.db().query(&rows, [over], |r| r.get(0))?;
+        Result::Ok(counts.into_iter().next().unwrap_or_default())
+    };
+    Ok([count("outbox_attempts")?, count("outbox_egress")?])
+}
+
+/// When a request was made and when it expires. None for a request that has
+/// not ended or that the space does not hold.
+pub fn ended(store: &Store, id: RequestId) -> Result<Option<[i64; 2]>> {
+    let found = store.db().query(
+        "SELECT enqueued_at_ms,expires_at_ms FROM outbox
+         WHERE idempotency_key=? AND state NOT IN (0,1,2)",
+        [id],
+        |r| Ok([r.get(0)?, r.get(1)?]),
+    )?;
+    Ok(found.into_iter().next())
+}
+
+/// Whether a dispatcher has installed its tables. A space that never sent a
+/// request can be without them.
+fn dispatches(store: &Store) -> Result<bool> {
+    let tables = store.db().query(
+        "SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name IN ('outbox_attempts','outbox_egress')",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(tables.len() == 2)
+}
+
+pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attempt>> {
+    let bytes = store
+        .db()
+        .query(
+            "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
+            params![id, number],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop();
+    bytes
+        .map(|bytes| {
+            Ok(Attempt {
+                number,
+                reservation: decode(&bytes)?,
+                egress: egress(store, id, number)?,
+            })
+        })
+        .transpose()
+}
+
+fn egress(store: &Store, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
+    store
+        .db()
+        .query(
+            "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
+            params![id, attempt],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop()
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// Owns the space writer during dispatch.
 pub struct Outbox {
     admission: EventAdmission<'static>,
@@ -482,16 +572,7 @@ impl Outbox {
     }
 
     pub fn egress(&self, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
-        self.store()
-            .db()
-            .query(
-                "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
-                params![id, attempt],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop()
-            .map(|bytes| decode(&bytes))
-            .transpose()
+        egress(self.store(), id, attempt)
     }
 
     fn finish_write(&mut self, result: Result<()>) -> Result<()> {
@@ -574,24 +655,7 @@ impl Outbox {
 
     /// Reads the synced attempt and any outcome for directory replication.
     pub fn attempt(&self, id: RequestId, number: u32) -> Result<Option<Attempt>> {
-        let bytes = self
-            .store()
-            .db()
-            .query(
-                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
-                params![id, number],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop();
-        bytes
-            .map(|bytes| {
-                Ok(Attempt {
-                    number,
-                    reservation: decode(&bytes)?,
-                    egress: self.egress(id, number)?,
-                })
-            })
-            .transpose()
+        attempt(self.store(), id, number)
     }
 
     /// Reconciles one trusted directory record, in attempt order, before

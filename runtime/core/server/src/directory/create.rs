@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
 use super::remote::{Arrivals, NoRemoteView, RemoteView};
-use super::restore::{Restore, read_restore, record_bound};
+use super::restore::{Restore, read_restore, record_bound, save};
 use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
@@ -61,6 +61,11 @@ pub struct CreationPolicy {
     pub upload_lifetime_ms: u64,
     #[serde(default)]
     pub file_retention_ms: u64,
+    /// How long the restore journal keeps a request after it has expired, 30
+    /// days if absent (SERVER-48). An older backup no longer gets its answer.
+    #[serde(default)]
+    pub journal_retention_ms: Option<u64>,
+
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
@@ -89,6 +94,11 @@ pub struct CreationPolicy {
     /// Require deployment approval for verified template bindings (CLIENT-70).
     #[serde(default)]
     pub require_plan_endorsement: bool,
+
+    /// Record an `AuthoredFor` claim on what a
+    /// delegate writes into a field that declares authorship.
+    #[serde(default)]
+    pub record_delegate_authors: bool,
 
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
@@ -856,11 +866,11 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
-    weak: std::sync::Weak<Self>,
+    pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
-    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.
@@ -904,6 +914,9 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    pub(super) view_timers: Mutex<super::clock::Timers>,
+    /// Limits the spaces that wait for `deliveries` at the end of a period.
+    pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1216,6 +1229,8 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            view_timers: Default::default(),
+            view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1399,13 +1414,13 @@ fn reconcile(
         }
         Registration::Deleted => (),
         Registration::Unknown if active.creating => {
-            remove_unpublished(root, id)?;
+            abandon_creation(root, id)?;
             catalog.release(id)?;
             return Ok(false);
         }
         _ => return Err("Missing or inconsistent active registration".into()),
     }
-    remove_data(root, id)?;
+    remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
     Ok(false)
 }
@@ -1435,7 +1450,7 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
             state.revocations.push(bytes);
         }
     }
-    replace(&path, &serde_json::to_vec(&state)?)
+    save(&path, &state)
 }
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
@@ -1451,6 +1466,32 @@ pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
         File::open(path.parent().unwrap())?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes every file of a space whose creation did not finish. Only the
+/// catalog's mark or the creation itself can tell that. A missing registration
+/// alone can also be a loss.
+fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    // Without the checkpoint, a flat journal can no longer be located.
+    let journal = layout::locate(&root.join("restore"), id)?;
+    remove_unpublished(root, id)?;
+    super::restore::remove_entries(&journal)
+}
+
+/// Removes the files of a space whose record says that it is deleted, after
+/// `keep` has taken the statements that outlive it. If they cannot be read, the
+/// data goes nevertheless. The journal stays, and the error keeps the space
+/// marked, so that the next start tries again.
+pub(super) fn remove_deleted(
+    root: &Path,
+    id: SpaceId,
+    keep: impl FnOnce(&[Vec<u8>]) -> HostResult<()>,
+) -> HostResult<()> {
+    let mut revocations = vec![];
+    let cleared = super::restore::clear(root, id, &mut revocations);
+    keep(&revocations)?;
+    remove_data(root, id)?;
+    cleared
 }
 
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
@@ -1575,6 +1616,7 @@ impl SpaceSlot {
                 || !reader
                     .read(commonfabric_core_store::events::pending_internal)?
                     .is_empty();
+            application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
@@ -2133,7 +2175,9 @@ impl Shared {
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
-        remove_data(&root, id)?;
+        remove_deleted(&root, id, |revoked| {
+            self.catalog.recover_revocations(id, revoked)
+        })?;
         self.catalog.release(id)
     }
 
@@ -2209,8 +2253,10 @@ impl Shared {
             return Ok(Refused);
         };
         let root = self.space_root(id);
+        let journal = layout::locate(&root.join("restore"), id)?;
         if layout::locate(&root.join("data"), id)?.try_exists()?
-            || layout::locate(&root.join("restore"), id)?.try_exists()?
+            || journal.try_exists()?
+            || journal.with_extension("entries").try_exists()?
         {
             return Err("Unregistered space data".into());
         }
@@ -2226,7 +2272,7 @@ impl Shared {
         let (record, live, directory) = match initialize() {
             Ok(result) => result,
             Err(error) => {
-                remove_unpublished(&root, id)?;
+                abandon_creation(&root, id)?;
                 self.catalog.release(id)?;
                 slot.record = Registration::Unknown;
                 return Err(error);
@@ -2753,6 +2799,8 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                     }
                 }
                 assert!(store.text_maintenance_pending());
+                // Merge steps have the larger WAL limits of bulk commits.
+                store.fill_wal_for_test()?;
                 live.core = resume(store)?;
                 Ok(live)
             })

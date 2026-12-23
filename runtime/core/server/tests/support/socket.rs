@@ -493,3 +493,44 @@ pub(super) fn open_files(root: &Path) -> Vec<String> {
     files.dedup();
     files
 }
+
+/// Saves an installed pattern's source as principal 1, and returns the new
+/// revision of the source. A handler can create instances of a pattern only
+/// from saved source.
+#[allow(dead_code)]
+pub async fn save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> u64 {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        session::ClientKind,
+        source::{LockMode, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = SourceMessage::SavePattern {
+        request_id: 1,
+        space: space.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::ExpectedRevision(revision)),
+        client_event_id: Some(vec![revision as u8; 32]),
+        ..Default::default()
+    })
+    .unwrap();
+    owner.send(Message::Binary(save.into())).await.unwrap();
+    let reply = owner.next().await.unwrap().unwrap().into_data();
+    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
+    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+}

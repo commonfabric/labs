@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             world.cursors.insert(Bytes(b"page".to_vec()), cursor);
         }
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,
