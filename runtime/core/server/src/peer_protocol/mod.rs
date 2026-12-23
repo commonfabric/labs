@@ -8,10 +8,11 @@
 //! [`PeerAcceptor`].
 //!
 //! The consumer forwards the evidence of the session its viewer opened. That
-//! evidence names neither the consumer nor the space, and does not expire, so
-//! a consumer can read whatever its viewers can read on this server for as long
-//! as it keeps the evidence. Accept streams only from servers of the same
-//! deployment.
+//! evidence names neither the consumer nor the space, and has no expiry of its
+//! own. A delegated session's evidence works until the delegation ends. The
+//! evidence of a session on the viewer's own key has no end, so a consumer that
+//! keeps it can read whatever that viewer can read on this server. Accept
+//! streams only from servers of the same deployment.
 
 mod evidence;
 mod stream;

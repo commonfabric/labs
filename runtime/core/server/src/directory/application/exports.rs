@@ -80,6 +80,11 @@ impl Basis {
         self.busy.is_empty()
             && self.expires.is_none_or(|end| crate::lifecycle::now() < end)
             && self.unchanged(directory)
+            // A space that was absent when it was read can appear later.
+            && self
+                .dependencies
+                .iter()
+                .all(|id| self.heads.contains_key(id) || directory.heads.get(*id).is_none())
     }
 
     /// How long the result still holds, if time alone ends it. A result that

@@ -175,6 +175,9 @@ A request takes at most 128 KiB and an image at most 256 KiB. `Open` carries at
 most 16 visited spaces, and refuses a path that repeats a space or contains the
 one it opens. The decoder checks plan and argument bytes against their digests.
 
+The server in this repository refuses a signed read proof and a watch with
+arguments. Both have an encoding only.
+
 A pending export has a reason: 0 while a deeper source has not supplied its
 value, 1 when it is unavailable, and 2 when the instance inherits it from
 another plan and needs a watch of its own. The reasons in `Ended` are 0 moving,

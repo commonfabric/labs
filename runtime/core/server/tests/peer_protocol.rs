@@ -1151,3 +1151,25 @@ async fn an_inherited_export_needs_its_own_watch() {
     assert_ne!(inherited.provider_plan_hash, both.provider_plan_hash);
     host.stop().await;
 }
+
+/// XSPACE-50. A source that refuses the viewer is read again once it admits
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deeper_source_appears_once_it_admits_the_viewer() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    let card = host.install(&mut owner, 20, CARD).await;
+    let args = json!({"profile": profile.instance.to_string()});
+    call(&mut owner, &format!("{}/add", card.instance), args, 30).await;
+    grant(&mut owner, &card, READER, 31).await;
+
+    let mut peer = host.open(READER, card.space()).await;
+    peer.watch(1, &card, ["title"]).await;
+    let refused = peer.image().await;
+    assert!(!format!("{refused:?}").contains("Ada"), "{refused:?}");
+
+    grant(&mut owner, &profile, READER, 32).await;
+    assert_eq!(text(&peer.image().await, "title"), "Ada");
+    host.stop().await;
+}

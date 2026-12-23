@@ -421,8 +421,9 @@ viewer's role in the space. It refuses a signed read proof.
 
 > **Security:** Forwarded evidence names neither the consumer server nor a
 > space, and has no expiry of its own. A server that holds it can read whatever
-> that viewer can read here until the viewer's delegation ends. Accept streams
-> only from servers of the same deployment.
+> that viewer can read here. For a delegated session that lasts until the
+> delegation ends. For a session on the viewer's own key it has no end. Accept
+> streams only from servers of the same deployment.
 
 The source sends an image of each watched export set and a new one when it
 changes. A revocation, a closed gate, another epoch and expired evidence each

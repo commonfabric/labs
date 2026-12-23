@@ -382,7 +382,8 @@ a reader.
 A stream forwards the evidence of the session its viewer opened. The source
 verifies the viewer's signature itself, so a consumer server cannot name a
 viewer who never opened a session. The evidence does not meet XSPACE-17: it
-names no consumer server and no export, and it has no expiry of its own. A
+names no consumer server and no export, and it has no expiry of its own, so
+the evidence of a session on the viewer's own key never ends. A
 source therefore accepts it only from servers of its own deployment. The
 statement that XSPACE-17 describes has a place in the messages, and a source
 refuses it until the last ruling [below](#rulings-needed) is made.
