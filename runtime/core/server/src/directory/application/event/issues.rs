@@ -605,10 +605,13 @@ impl Live {
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
         let id = Id::from_bytes(instance);
-        let writes = |&creator: &PrincipalId| self.core.role(creator).is_some_and(Role::can_write);
-        let Some(creator) = self.core.instance_creator(id).filter(writes) else {
+        let Some(creator) = self.core.instance_creator(id) else {
             return Ok(None);
         };
+        if !self.core.role(creator).is_some_and(Role::can_write) {
+            self.application.creators.remove(&creator);
+            return Ok(None);
+        }
         if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
             return Ok(None);
         }

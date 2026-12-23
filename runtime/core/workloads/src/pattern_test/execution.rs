@@ -1471,6 +1471,10 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        // The creator signs nothing that a rule sends for them (VIEW-90).
+        if firing.is_some_and(|firing| !firing.personal(&plan)) {
+            snap.session.clear_session_key();
+        }
         let mut edges = vec![];
         if commonfabric_core_exec::instances::visit_handles(
             &plan,
