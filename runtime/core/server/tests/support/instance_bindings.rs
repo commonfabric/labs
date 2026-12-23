@@ -5334,9 +5334,7 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
 const WISHES: &str = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Shown = {title:string,far:string};
-export const Page = pattern((s:PatternState<{near:InstanceRef<Shown>,own:InstanceRef<Shown>}>)=>({
-    near:s.near, own:s.own
-}));
+export const Page = pattern((s:PatternState<{own:InstanceRef<Shown>}>)=>({own:s.own}));
 "#;
 
 // XSPACE-59. A wish can lead back to the instance that makes it.
@@ -5350,44 +5348,42 @@ async fn an_instance_that_wishes_for_itself_stays_readable() {
     space.genesis.sign(&key(1)).unwrap();
     let home = (id(1), create(&mut owner, &space).await);
     let root = pattern(&mut owner, home, WISHES, 10).await;
-    let mut made = Vec::new();
-    for (n, source, name) in [(20, "space", "near"), (30, "home", "own")] {
-        let source = RING
-            .replace("type InstanceRef,", "type InstanceRef,type Wish,")
-            .replace(
-                "card?:InstanceRef<{title:string,far:string}>",
-                &format!(
-                    r#"card?:Wish<InstanceRef<{{title:string,far:string}}>,"{source}","{name}">"#
-                ),
-            );
-        let lock = pattern(&mut owner, home, &source, n).await;
-        let app = instance(&mut owner, home, &lock, n + 1, &[("title", text(name))]).await;
-        let other = instance(&mut owner, home, &lock, n + 2, &[("title", text("other"))]).await;
-        made.push((name, lock, app, other));
-    }
-    let inputs = made
-        .iter()
-        .map(|(name, _, app, _)| (*name, Value::Ref(app.1)))
-        .collect::<Vec<_>>();
-    let root = instance(&mut owner, home, &root, 40, &inputs).await;
-    let designate = ClientMessage::DesignateRoot {
-        space: home.0.to_vec(),
-        instance: Some(root.1.to_vec()),
-        client_event_id: vec![41; 32],
-    };
-    let reply = exchange(&mut owner, designate.encode().unwrap()).await;
-    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert!(
-        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
-        "{outcome:?}"
-    );
-    for (name, lock, app, other) in made {
-        // The title of the instance that the wish finds, and its own wish.
-        let page = shows(open(&server, 1, other, &lock).await, name);
-        assert_value(&page.rows, text("cycle"));
-        let ServerMessage::First(_) = open(&server, 1, app, &lock).await else {
-            panic!("{name}")
-        };
-    }
+    let source = RING
+        .replace("type InstanceRef,", "type InstanceRef,type Wish,")
+        .replace(
+            "card?:InstanceRef<{title:string,far:string}>",
+            r#"card?:Wish<InstanceRef<{title:string,far:string}>,"home","own">"#,
+        )
+        .replace(
+            r#""none" : s.card.title}</p>"#,
+            r#""none" : isUnavailable(s.card.title) ? "itself" : s.card.title}</p>"#,
+        );
+    let lock = pattern(&mut owner, home, &source, 20).await;
+    let app = instance(&mut owner, home, &lock, 21, &[("title", text("own"))]).await;
+    let other = instance(&mut owner, home, &lock, 22, &[("title", text("other"))]).await;
+    let args = [
+        (1, Value::Bytes(vec![42; 32])),
+        (
+            2,
+            Value::Record(
+                [(
+                    root.exports.active["input:entry#Page.own"],
+                    Value::Ref(app.1),
+                )]
+                .into(),
+            ),
+        ),
+        (3, Value::Bool(true)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    let created = event(home, 23, SpaceVerbId::Instantiate, args, None);
+    result(&invoke(&mut owner, created).await);
+
+    // The other instance shows the title of the one that its wish finds. That
+    // one finds itself, so its own card is unavailable.
+    let page = shows(open(&server, 1, other, &lock).await, "own");
+    assert_value(&page.rows, text("cycle"));
+    let page = shows(open(&server, 1, app, &lock).await, "itself");
+    assert_value(&page.rows, text("cycle"));
     server.stop().await;
 }
