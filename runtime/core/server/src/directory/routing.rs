@@ -7039,7 +7039,7 @@ export const Work = pattern((s: PatternState<State>) => {
         turn.slot.wake(shared, space)?;
         let live = turn.slot.live.as_mut().unwrap();
         grant_role(live, &author, 2, &first, Role::Writer)?;
-        grant_role(live, &author, 3, &other, Role::Writer)?;
+        grant_role(live, &author, 2, &other, Role::Writer)?;
         let (instance, ..) = install_setter(live, &author, GREETING)?;
         let plan = live.instance_plan(&first, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
