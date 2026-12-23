@@ -58,12 +58,15 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // reference without its values.
         _display: bool,
     ) -> HostResult<
-        Option<(
-            commonfabric_core_store::instances::ExternalInstance,
-            ProviderExpiry,
-        )>,
+        Result<
+            (
+                commonfabric_core_store::instances::ExternalInstance,
+                ProviderExpiry,
+            ),
+            UnavailableReason,
+        >,
     > {
-        Ok(None)
+        Ok(Err(UnavailableReason::Refused))
     }
 }
 pub use links::{LinkResolver, LinkWindow};
@@ -1496,6 +1499,11 @@ impl BrowserBindings {
         }) {
             return decline(ReasonClass::Invalid);
         }
+        if let Some(disposition) =
+            run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
+        {
+            return finish(disposition);
+        }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor) {
@@ -1590,18 +1598,22 @@ impl BrowserBindings {
             Ok(()) => {
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted
+                persisted.map(|()| None)
             }
         };
-        if let Err(error) = staged {
-            if error.is::<binding::Error>() {
-                return Err(error);
+        let refusal = match staged {
+            Ok(refusal) => refusal,
+            Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) => {
+                self.report_event(verified.hash(), request, &*error);
+                Some(refused(ReasonClass::Policy))
             }
+        };
+        if let Some(disposition) = refusal {
             // The other events of the batch must neither fail with this one
             // nor read the changes it had already applied to the projection.
             worlds.invalidate_instance(request.target.instance);
-            self.report_event(verified.hash(), request, &*error);
-            return decline(ReasonClass::Policy);
+            return finish(disposition);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);
@@ -2113,7 +2125,6 @@ impl BrowserBindings {
                 let mut policy = match policy {
                     Some(policy) => policy,
                     None if demand.projected_only && request.is_none() => {
-                        demand.begin();
                         // Even an empty image must resolve every declared policy.
                         // Reuse only the declarations already admitted for this
                         // subscription. Access facts and inputs stay empty.
@@ -2123,6 +2134,7 @@ impl BrowserBindings {
                             .ok_or("Missing previous policy")?;
                         let mut empty =
                             self.base_policy(instance, labels, peer.actor, delivery_time);
+                        demand.begin(empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
                         empty.policy_space = prior.policy_space;

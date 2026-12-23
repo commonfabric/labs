@@ -491,6 +491,53 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
 }
 
 #[test]
+fn bytes_and_their_converters_say_how_to_use_them() {
+    let direct = "call encode or decode on the new object directly";
+    for (outside, inside, message) in [
+        (
+            "",
+            "s.same = Uint8Array.fromHex(text) === Uint8Array.fromHex('00');",
+            "a.toHex() === b.toHex()",
+        ),
+        (
+            "",
+            "s.same = JSON.stringify({ file: Uint8Array.fromHex(text) }) === '';",
+            "write bytes as text with toBase64()",
+        ),
+        (
+            "",
+            "const c = new TextEncoder(); s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "",
+            "const c = new TextDecoder(); s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+        (
+            "const c = new TextEncoder();",
+            "s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "const c = new TextDecoder();",
+            "s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+    ] {
+        let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { same: Default<boolean, false> };
+OUTSIDE
+const load = handler<{ text: string }, State>(({ text }, s) => { INSIDE });
+export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s) }));"#
+            .replace("OUTSIDE", outside)
+            .replace("INSIDE", inside);
+        refused_with(&request(&source), message, inside);
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -1862,6 +1909,17 @@ fn private_map_aggregation_only_affects_its_consumers() {
     );
 }
 
+#[path = "fixtures/bytes.rs"]
+mod bytes;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_handler_converts_between_bytes_and_text() {
+    for (body, ..) in bytes::CONVERSIONS {
+        accepted(&request(&bytes::handler(body)));
+    }
+}
+
 #[path = "fixtures/null.rs"]
 mod null;
 
@@ -3210,6 +3268,128 @@ fn stored_row_references_mount_and_dispatch_from_a_list() {
 }
 
 #[test]
+fn a_private_field_can_be_exported_under_its_own_name() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type PatternState} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={title:Confidential<Default<string,''>,Team>;size:Default<number,1>};
+    type Output={title:Confidential<string,Team>};
+    export const Page=pattern((s:PatternState<State>):Output=>({title:s.title}));
+    "#;
+    for source in [
+        source.to_owned(),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title?:Confidential<string,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title?:Confidential<string,Team>}",
+            ),
+        source
+            .replace("string,Team>}", "string,Team>;size:number}")
+            .replace("title:s.title", "title:s.title,size:s.size"),
+        source.replace("title:s.title", "title:s.title,[UI]:<p>{s.size}</p>"),
+        source.replace("({title:s.title})", "({title:`${s.title}!`})"),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title:Confidential<Default<{text:string}[],[]>,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title:Confidential<number,Team>}",
+            )
+            .replace("title:s.title", "title:s.title.length"),
+    ] {
+        let mut request = request(&source);
+        let (compiled, _) = accepted(&request);
+        let policies = &compiled.updated_lock.policies.active;
+        assert_ne!(
+            policies["entry#Page.title:floor"],
+            policies["output:entry#Page.title:floor"]
+        );
+        request.lock = Some(compiled.updated_lock.clone());
+        request.lock_mode = LockMode::Check;
+        assert_eq!(accepted(&request).0.plan_bytes, compiled.plan_bytes);
+    }
+    // The field stays private to its own readers.
+    refused(
+        &request(&source.replace(
+            "Output={title:Confidential<string,Team>}",
+            "Output={title:Confidential<string,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}]>}",
+        )),
+        "D18",
+    );
+}
+
+#[test]
+fn an_output_with_the_name_of_a_passed_list_does_not_widen_its_readers() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    interface Item {name:string}
+    type List=Confidential<Default<Item[],[]>,Alice>;
+    export const Child=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Bob>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Page=pattern((s:PatternState<{list:List}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    let named = source.replace("size:", "items:");
+    for source in [source, &named] {
+        let diagnostic = refused(&request(source), "D18");
+        assert!(diagnostic.message.contains("alice"), "{diagnostic:?}");
+        let source = source.replace("number,Bob", "number,Alice");
+        linked(&request(&source));
+        // The input can declare the readers itself.
+        let source = source.replace("{items:Item[]}", "{items:Confidential<Item[],Alice>}");
+        linked(&request(&source));
+        linked(&request(&source.replace(
+            "List=Confidential<Default<Item[],[]>,Alice>",
+            "List=Confidential<MaxConfidentiality<Default<Item[],[]>,Alice>,Alice>",
+        )));
+    }
+}
+
+#[test]
+fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    interface Item {name:string}
+    export const Grand=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Alice>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Child=pattern((s:PatternState<{items:Confidential<Item[],Alice>}>)=>({[UI]:<Grand items={s.items}/>}));
+    export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    linked(&request(source));
+    refused(
+        &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
+        "D18",
+    );
+}
+
+#[test]
+fn a_write_ceiling_does_not_take_the_readers_of_an_output() {
+    let source = r#"
+    import {pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    type State={size:MaxConfidentiality<Default<number,1>,Alice>};
+    export const Page=pattern((s:PatternState<State>):{size:Confidential<number,Bob>}=>({size:s.size}));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|relation| relation.fields.values())
+        .find(|field| field.write_ceiling.is_some())
+        .unwrap();
+    let ceiling = &plan.policies[&field.write_ceiling.unwrap()];
+    assert_eq!(ceiling.confidentiality.clauses.len(), 1);
+    assert_eq!(field.floor, None);
+}
+
+#[test]
 fn a_confidential_member_output_cannot_be_published() {
     refused(
         &request(
@@ -4005,10 +4185,41 @@ fn member_text_resolves_the_provider_reference_and_refuses_a_computed_string() {
 }
 
 #[test]
+fn a_guard_asks_whether_a_member_of_an_instance_is_syncing() {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    let source = r#"
+import {pattern,UI,isSyncing,isUnavailable,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Entry { target:InstanceRef<{name?:string}> }
+const label = (entry:Entry): string => isSyncing(entry.target.name) ? "Loading"
+    : isUnavailable(entry.target.name) ? "Unavailable" : entry.target.name ?? "Unnamed";
+export default pattern((s:PatternState<{xs:Entry[]; one:InstanceRef<{name:string}>}>)=>({[UI]:<div>
+    {s.xs.map(entry=><p>{label(entry)}</p>)}
+    <p>{isSyncing(s.one.name) ? "Loading" : "Settled"}</p>
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    for kind in [LibraryOpId::MEMBER_SYNCING, LibraryOpId::MEMBER_UNAVAILABLE] {
+        let reads = plan.functions.iter().any(|function| {
+            function.body.contains_op(|op| {
+                matches!(op, Operation::Library { op, .. }
+                    if op.member_parts().is_some_and(|(found, ..)| found == kind))
+            })
+        });
+        assert!(reads, "{kind:#x}");
+    }
+
+    // Only the runtime can give this reason, and only for another instance.
+    refused_with(
+        &request(&source.replace("isSyncing(s.one.name)", "isSyncing(s.xs.length)")),
+        "check a member of a referenced instance",
+        "a count of the pattern's own rows",
+    );
+}
+
+#[test]
 fn system_wished_list_guards_its_own_query() {
     use commonfabric_core_ir::plan::Operator;
     let source = r#"
-import {pattern,UI,isReady,isUnavailable,isRefused,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,UI,isReady,isUnavailable,isRefused,isSyncing,type PatternState,type Wish} from "@commonfabric/pattern-language";
 interface Piece { name:string }
 interface Input { xs:Wish<Piece[],"home","favorites"> }
 export default pattern((s:PatternState<Input>)=>({[UI]:<div>
@@ -4028,7 +4239,7 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
         ),
         "PLAN-61",
     );
-    for guard in ["isUnavailable", "isRefused"] {
+    for guard in ["isUnavailable", "isRefused", "isSyncing"] {
         let (_, plan) = accepted(&request(
             &source.replace("isUnavailable(s.xs)", &format!("{guard}(s.xs)")),
         ));
@@ -6337,14 +6548,14 @@ export default pattern((s: PatternState<State>) => ({
         .filter(|hole| hole.sink == SinkClass::BlobSource)
         .collect::<Vec<_>>();
     assert_eq!(sources.len(), 4);
-    let optional = sources
-        .iter_mut()
-        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
-        .unwrap();
-    // An installed plan can present an optional file as an address. Its space
-    // still opens, and the display check refuses the file.
-    optional.sink = SinkClass::Url;
-    verify_plan(&plan).unwrap();
+    // The guard makes the optional file a file, which is no address.
+    assert!(
+        sources
+            .iter()
+            .all(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
 
     for replacement in [
         "s.file.hash",
@@ -13375,6 +13586,96 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         };
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
+    }
+}
+
+#[test]
+fn an_interface_whose_list_or_query_mixes_record_types_is_refused_with_its_name() {
+    const MIXED: &str = r#"{ kind: "text"; body: string } | { kind: "image"; width: number }"#;
+    let source = |board: &str, field: &str| {
+        format!(
+            r#"import {{ type Available, type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface Board {{ title: string; {board} }}
+type State = {{ size: number; {field} }};
+export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{s.size}}</p> }}));
+"#
+        )
+    };
+    let one = "board: InstanceRef<Board>";
+    for (board, field, member) in [
+        (format!("notes: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes?: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
+        (format!("notes: Available<({MIXED})[]>"), one, "board.notes"),
+        (format!("notes: Available<{MIXED}>[]"), one, "board.notes"),
+        (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
+        (
+            format!("find: (n: number) => ({MIXED})[]"),
+            "boards: InstanceRef<Board>[]",
+            "boards.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "rows: { board?: InstanceRef<Board> }[]",
+            "rows.board.notes",
+        ),
+        (
+            format!("find: (note: {MIXED}) => string"),
+            one,
+            "board.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "outer: InstanceRef<{ title: string; children: InstanceRef<Board>[] }>",
+            "outer.children.notes",
+        ),
+    ] {
+        let refusal = refused(&request(&source(&board, field)), "PLAN-14");
+        assert_eq!((refusal.line, refusal.column), (4, 24), "{board}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "No instance can supply `{member}`, because it mixes record types. Declare one \
+                 record type with a field that names the kind and optional fields for the rest, \
+                 or one list or query for each record type."
+            )
+        );
+    }
+    for board in [
+        r#"notes: { kind: "text" | "image"; body?: string; width?: number }[]"#.to_owned(),
+        "texts: { body: string }[]; images: { width: number }[]".to_owned(),
+        format!("note: {MIXED}"),
+    ] {
+        accepted(&request(&source(&board, one)));
+    }
+    // An event can be the only use of an interface.
+    let event = source(&format!("notes: ({MIXED})[]"), "")
+        .replace("import {", "import { handler,")
+        .replace(
+            "export default",
+            "const open = handler<{ board: InstanceRef<Board> }, State>(({ board }, s) => { \
+             s.size = board.title.length; });\nexport default",
+        )
+        .replace("({ size: s.size,", "({ size: s.size, open: open(s),");
+    // One case of an event can be the only use too.
+    let case = event
+        .replace(
+            "handler<{ board: InstanceRef<Board> }, State>",
+            r#"handler<{ kind: "size"; size: number } | { kind: "open"; board: InstanceRef<Board> }, State>"#,
+        )
+        .replace(
+            "({ board }, s) => { s.size = board.title.length; }",
+            r#"(e, s) => { s.size = e.kind === "open" ? e.board.title.length : e.size; }"#,
+        );
+    for source in [event, case] {
+        let refusal = refused(&request(&source), "PLAN-14");
+        assert!(
+            refusal
+                .message
+                .starts_with("No instance can supply `board.notes`"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.line, 4);
     }
 }
 

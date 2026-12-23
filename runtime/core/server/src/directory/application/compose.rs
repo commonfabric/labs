@@ -710,7 +710,10 @@ impl Live {
                 }
             },
         };
-        turn.slot.wake(&directory, space).ok()?;
+        if turn.slot.wake(&directory, space).is_err() {
+            worker.remote.borrow_mut().closed.insert(space);
+            return None;
+        }
         Some((turn, reserved))
     }
 
@@ -1610,7 +1613,13 @@ pub(crate) fn unavailable_instance(
     id: Id,
     interface: InterfaceId,
     mark: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
 ) {
+    let missing = match reason {
+        UnavailableReason::Syncing => Value::Reason(reason),
+        _ => Value::Bool(true),
+    };
+    let missing = commonfabric_core_exec::Datum::new(missing, mark);
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, _) if (*handle, *contract) == (id,interface)));
     for export in std::iter::once(None).chain(
@@ -1622,10 +1631,7 @@ pub(crate) fn unavailable_instance(
     ) {
         let slot = (id, interface, export);
         world.member_values.remove(&slot);
-        world.member_unavailable.insert(
-            slot,
-            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-        );
+        world.member_unavailable.insert(slot, missing.clone());
     }
 }
 
@@ -1647,6 +1653,20 @@ impl Live {
                 None
             }
         }
+    }
+
+    /// Why an instance that a view could not project has no values.
+    fn absence(
+        &self,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> UnavailableReason {
+        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
+        else {
+            return UnavailableReason::Refused;
+        };
+        let busy = self.application.busy_sources.borrow();
+        let remote = self.application.remote.borrow();
+        remote.absence(&directory, &target, &busy)
     }
 
     pub(super) fn compose_projection(
@@ -1778,7 +1798,8 @@ impl Live {
                 if let Some(expiry) = self.available(external, projected) {
                     current.provider_expiry.include(expiry);
                 } else {
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                 }
             }
         }
@@ -1806,7 +1827,8 @@ impl Live {
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
                     } else {
-                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                        let reason = self.absence(external);
+                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                     }
                     current.home_inputs.extend(
                         program
@@ -1818,7 +1840,8 @@ impl Live {
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
                 for (_, _, interface, mark) in edges {
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    let reason = UnavailableReason::Refused;
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                     program
                         .external_arguments(id, interface, &mut host.world)
                         .ok()?;
@@ -2126,6 +2149,15 @@ impl Live {
                             );
                             continue;
                         }
+                        Err(Unreadable::Syncing(reason)) => {
+                            let label = current.labels.join_ids(&mark, &reason).ok()?;
+                            let reason = Value::Reason(UnavailableReason::Syncing);
+                            host.world.member_unavailable.insert(
+                                (id, interface, Some(export)),
+                                commonfabric_core_exec::Datum::new(reason, label),
+                            );
+                            continue;
+                        }
                         Err(Unreadable::Withheld(source)) => {
                             let slot = (id, interface, Some(export));
                             host.world.member_values.remove(&slot);
@@ -2260,6 +2292,24 @@ impl Effects {
         let child = self.child.as_ref()?;
         let id = *child.instance.id.as_bytes();
         Some((id, (&child.plan, child.instance.plan)))
+    }
+
+    /// The values that [`Self::commit`] stores outside the row overlay.
+    pub(super) fn owned_values(
+        &self,
+    ) -> impl Iterator<Item = &commonfabric_core_store::schema::Value> {
+        let arguments = self
+            .child
+            .iter()
+            .flat_map(|child| child.bindings.values())
+            .filter_map(|binding| match &binding.source {
+                Source::Value(value) => Some(&value.value),
+                _ => None,
+            });
+        self.flags
+            .iter()
+            .map(|(.., value)| &value.value)
+            .chain(arguments)
     }
 
     pub(super) fn commit(
