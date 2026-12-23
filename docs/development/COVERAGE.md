@@ -241,3 +241,9 @@ in the figures. The `cargo` suite is the only one that measures them, so a targe
 feature, such as the harness's fault tests, counts towards no crate: the ignored and fault tests, the
 runtime's checks, the suites of `tasks/test-topology/native.ts`, the
 repository gates and the binary build collect no coverage.
+
+A Rust test that runs `cargo build` or `cargo run` replaces the measured
+programs in the target directory with ones that are not measured. The report
+then leaves out what the replaced program ran in every test of the same lane. A
+test that needs a plan compiles it in its own process, as `compile()` in
+`runtime/core/exec/tests/support/compiler.rs` does.

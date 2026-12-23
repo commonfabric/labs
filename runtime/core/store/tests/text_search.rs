@@ -2426,6 +2426,54 @@ fn scheduled_text_merges_yield_to_writes_and_resume_after_reopen() {
 }
 
 #[test]
+fn scheduled_text_merges_leave_the_log_for_a_later_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    store.schedule_text_maintenance();
+    for id in 0..16 {
+        let body = (0..20_000)
+            .map(|word| format!("w{id}x{word} "))
+            .collect::<String>();
+        seed(&mut store, FIRST, &[Note::new(id, "", &body)]);
+    }
+    // Waits for the checkpoints the writes above asked for.
+    store.take_checkpoint_work().unwrap();
+
+    store.take_work();
+    for _ in 0..32 {
+        store.maintain_text_indexes().unwrap();
+    }
+    assert!(!store.text_maintenance_pending());
+    let merged = store.take_work();
+    assert!(merged.transactions > 1);
+    // Together the steps write more than one ordinary transaction may.
+    let ordinary = binding::WAL_BATCH_FRAMES as u64 * 4096;
+    assert!(merged.bytes_written > ordinary, "{merged:?}");
+    assert_eq!(store.take_checkpoint_work().unwrap().syncs, 0);
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    assert_eq!(segments(&Connection::open(&path).unwrap()), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_8_a_text_merge_drains_a_full_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    store.schedule_text_maintenance();
+    for id in 0..16 {
+        seed(&mut store, FIRST, &[Note::new(id, "", "message")]);
+    }
+    store.fill_wal_for_test().unwrap();
+    let full = store.wal_bytes().unwrap();
+    assert!(store.text_maintenance_pending());
+    store.maintain_text_indexes().unwrap();
+    assert!(store.wal_bytes().unwrap() < full);
+}
+
+#[test]
 fn consecutive_oversized_postings_each_need_only_one_failed_probe_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");

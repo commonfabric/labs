@@ -1339,6 +1339,108 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
 }
 
 #[test]
+fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
+    let source = |body: &str| {
+        format!(
+            r#"
+            type Inner = {{ kind: "a"; x: number }} | {{ kind: "b"; y: string }};
+            type Outer = {{ tag: "x"; inner: Inner; z: number }} | {{ tag: "y"; n: number }};
+            type Nested = {{ tag: "x"; inner: Inner }} | {{ tag: "y"; inner: Inner }};
+            type Partly = {{ tag: "x"; opt?: string }} | {{ tag: "y"; n: number }};
+            type Maybe = {{ tag: "x"; opt?: Inner; z: number }} | {{ tag: "y"; n: number }};
+            function made(s: string): Inner | undefined {{
+                if (s === "") return undefined;
+                return {{ kind: "a", x: 1 }};
+            }}
+            function run(v: Outer, p: Partly, q: Maybe, r: Inner | undefined, t: Inner | null, list: string[]): number {{
+                let out = 0;
+                {body}
+                return out;
+            }}
+            "#
+        )
+    };
+    for body in [
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') out = v.inner.x; else if (v.inner.kind === 'b') out = v.inner.y.length; }",
+        "if (v.tag === 'x') { if (v.inner.kind !== 'a' && v.inner.kind !== 'b') out = 1; out = v.z; }",
+        "out = v.tag !== 'x' ? v.n : v.inner.kind === 'a' ? v.inner.x : v.inner.kind === 'b' ? 2 : v.z;",
+        "if (v.tag === 'x') { switch (v.inner.kind) { case 'a': out = v.inner.x; break; case 'b': out = v.inner.y.length; break; } out += v.z; }",
+        "if (r === undefined) out = 1; else if (r.kind === 'a') out = r.x; else if (r.kind === 'b') out = r.y.length;",
+        "if (t === null) out = 1; else if (t.kind === 'a') out = t.x; else if (t.kind === 'b') out = t.y.length;",
+        "out = r === undefined ? 1 : r.kind === 'a' ? r.x : r.kind === 'b' ? r.y.length : 3;",
+        "if (r !== undefined) { switch (r.kind) { case 'a': out = r.x; break; case 'b': out = r.y.length; break; } }",
+        "if (r) { if (r.kind === 'a') { out = r.x; } else if (r.kind === 'b') { out = 2; } else { out = 3; } }",
+        "if (v.tag === 'y') { const o: { m?: string } = {}; if (o.m === undefined) { if (o.m) out = v.n; } }",
+        "if (p.tag === 'x') { if (p.opt === undefined) out = 1; else if (p.opt) out = 2; if (p.opt === undefined && p.opt) out = 3; }",
+        // The code after the last case still knows the records around it.
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { if (v.inner.kind === 'a') out = v.inner.x + v.z; } }",
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') return 1; else if (v.inner.kind === 'b') {} out = v.inner.y.length + v.z; }",
+        "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') return 1; if (q.opt.kind === 'b') return 2; out = q.z; }",
+        "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') {} else if (q.opt.kind === 'b') {} else { out = q.z; } out += q.z; }",
+        // A later round of a loop has another value, also of the record around.
+        "let i: Inner = { kind: 'a', x: 1 }; for (const s of list) { if (i.kind === 'a') { i = { kind: 'b', y: s }; } else { out = i.y.length; } }",
+        "let n: Nested = { tag: 'x', inner: { kind: 'a', x: 1 } }; for (const s of list) { if (n.inner.kind === 'b') { out = n.inner.y.length; } else { n = { tag: 'y', inner: { kind: 'b', y: s } }; } }",
+        "let u = made(''); if (u === undefined || u.kind !== 'b') return 0; for (const s of list) { if (u !== undefined && u.kind === 'a') { out = u.x; } u = made(s); }",
+        // Every way out of the tests that goes on leaves the last case.
+        "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { c = { kind: 'b', y: '' }; return 2; } else if (c.kind === 'b') { out = c.y.length; } out += c.y.length;",
+    ] {
+        let result = check(&source(body));
+        assert!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            "{body}: {result:?}"
+        );
+    }
+    // Each program is refused at the mark.
+    for (body, message) in [
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { out = ^v.n; } }",
+            "unknown field n",
+        ),
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') { out = ^v.inner.x; } }",
+            "unknown field x",
+        ),
+        (
+            "if (r === undefined) {} else if (r.kind === 'a') {} else if (r.kind === 'b') out = ^r.x;",
+            "unknown field x",
+        ),
+        (
+            "if (r !== undefined) { switch (r.kind) { case 'a': break; case 'b': out = ^r.x; break; } }",
+            "unknown field x",
+        ),
+        (
+            "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') {} else if (q.opt.kind === 'b') {} else { out = ^q.n; } }",
+            "unknown field n",
+        ),
+        // What follows the tests knows no more than before them.
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} out = ^v.inner.x; }",
+            "unknown field x",
+        ),
+        (
+            "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { c = undefined; } else if (c.kind === 'b') { out = c.y.length; } out += ^c.y.length;",
+            "narrow the receiver",
+        ),
+        (
+            "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { return 2; } else if (c.kind === 'b') { c = { kind: 'a', x: 1 }; } out += ^c.y.length;",
+            "narrow the receiver",
+        ),
+    ] {
+        let marked = source(body);
+        let place = marked
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| Some((line + 1, text.find('^')? + 1)))
+            .unwrap();
+        let CompileResponse::Rejected(ds) = check(&marked.replace('^', "")) else {
+            panic!("accepted {body}")
+        };
+        assert!(ds[0].message.contains(message), "{body}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].column), place, "{body}: {ds:?}");
+    }
+}
+
+#[test]
 fn mixed_optional_chain() {
     let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = { a?: { b: { c: string } } };

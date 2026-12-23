@@ -467,6 +467,79 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
 }
 
 #[test]
+fn a_union_that_can_be_absent_takes_a_value_of_one_of_its_types() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{ handler, pattern, type Confidential, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Color = "green" | "yellow";
+type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string; must: number | string; all: boolean | number | string; secret: Confidential<number, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}]> }};
+function pick(flag: boolean): number | string | undefined {{ if (flag) return 1.5; return "few"; }}
+function maybe(flag: boolean): number | undefined {{ if (flag) return 2; return undefined; }}
+const run = handler<{{ given?: number }}, State>(({{ given }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ limit: s.limit, run: run(s) }}));"#
+        ))
+    };
+    for value in [
+        "1.5",
+        "s.count",
+        "s.maybe",
+        "given",
+        "s.color",
+        "s.spare",
+        "s.on ? 1.5 : 'few'",
+        "s.on ? 1.5 : 2",
+        "s.on ? 1.5 : undefined",
+        "s.on ? undefined : 'few'",
+        "s.on ? s.maybe : s.color",
+        "s.maybe && 3",
+        "s.maybe ?? s.limit",
+        "maybe(s.on)",
+        "pick(s.on)",
+    ] {
+        accepted(&source(&format!("s.limit = {value};")));
+        accepted(&source(&format!(
+            "let value: number | string | undefined = undefined; value = {value}; s.limit = value;"
+        )));
+        accepted(&source(&format!(
+            "const held: {{ value?: number | string }} = {{ value: {value} }}; s.limit = held.value;"
+        )));
+    }
+    // A union with more types takes one with fewer.
+    accepted(&source("s.mixed = s.limit;"));
+    accepted(&source("s.mixed = s.on;"));
+    // A test shows that the value is there for a union that cannot be absent.
+    for (field, value) in [
+        ("must", "maybe"),
+        ("must", "spare"),
+        ("must", "limit"),
+        ("all", "spare"),
+        ("all", "limit"),
+        ("all", "mixed"),
+    ] {
+        accepted(&source(&format!(
+            "s.{field} = s.{value} !== undefined ? s.{value} : 2;"
+        )));
+        accepted(&source(&format!(
+            "if (s.{value} !== undefined) s.{field} = s.{value};"
+        )));
+    }
+    // Without the test, the value can be absent.
+    for value in ["maybe", "spare", "limit"] {
+        let refused = refused(&source(&format!("s.must = s.{value};")), "Type error");
+        assert!(refused.message.contains("not assignable"), "{refused:?}");
+    }
+    // The converted value keeps its readers.
+    for value in [
+        "s.secret",
+        "s.on ? s.secret : 'few'",
+        "s.secret > 0 ? 1.5 : 2",
+    ] {
+        let refused = refused(&source(&format!("s.limit = {value};")), "D18");
+        assert!(refused.message.contains("secret"), "{refused:?}");
+    }
+}
+
+#[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {
         let error = refused(
@@ -1904,6 +1977,48 @@ fn child_handler_keeps_the_parents_supplied_state() {
             input: state("App")
         }
     );
+}
+
+#[test]
+fn child_verb_accepts_an_absent_or_supplied_note_and_checks_each_field() {
+    let source = r#"
+        import {UI,pattern,handler,type PatternState,type Verb} from '@commonfabric/pattern-language';
+        type Change = { stepId:string; status:"open"|"done"; note?:string };
+        type State = { message:string };
+        const change = handler<Change,State>(({note},s)=>{s.message=note??"none";});
+        export const Controls = pattern((s:PatternState<{set:Verb<Change>;draft?:string}>)=>({
+            [UI]:<div>
+                <button onClick={()=>s.set({stepId:"s1",status:"open"})}>Open</button>
+                <button onClick={()=>s.set({stepId:"s2",status:"done",note:s.draft})}>Done</button>
+            </div>
+        }));
+        export const App = pattern((s:PatternState<State>)=>({
+            [UI]:<Controls set={change(s)} draft={s.message}/>
+        }));
+    "#;
+    linked(&request(source));
+    for invalid in [
+        source.replace(r#"stepId:"s1","#, ""),
+        source.replace("note:s.draft", "note:42"),
+    ] {
+        refused(&request(&invalid), "Type error");
+    }
+}
+
+#[test]
+fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
+    accepted(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+        type Board = {set:Verb<{id:string;note?:string}>};
+        type State = {board:InstanceRef<Board>; draft?:string};
+        const send = handler<void,State>((_,s)=>{s.board.set({id:"a",note:s.draft});});
+        export const App = pattern((s:PatternState<State>)=>({
+            send:send(s),
+            [UI]:<button onClick={()=>s.board.set({id:"a"})}>Clear</button>
+        }));
+    "#,
+    ));
 }
 
 #[test]
@@ -6005,6 +6120,30 @@ export default pattern((s: PatternState<State>) => ({
     sources[0].sink = SinkClass::Url;
     assert!(verify_plan(&plan).is_err());
 
+    let guarded = source
+        .replace("other: BlobRef", "other?: BlobRef")
+        .replace("equal:s.file===s.other,", "")
+        .replace(
+            "<cf-file src={s.file}/>",
+            "{s.other !== undefined && <img src={s.other} alt=\"\"/>}",
+        );
+    let (_, mut plan) = accepted(&request(&guarded));
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| hole.sink == SinkClass::BlobSource)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    let optional = sources
+        .iter_mut()
+        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
+        .unwrap();
+    // An installed plan can present an optional file as an address. Its space
+    // still opens, and the display check refuses the file.
+    optional.sink = SinkClass::Url;
+    verify_plan(&plan).unwrap();
+
     for replacement in [
         "s.file.hash",
         "s.file.bytes",
@@ -7811,6 +7950,25 @@ fn guest_request() -> CompileRequest {
 }
 
 #[test]
+fn a_guest_input_can_be_an_optional_file() {
+    let mut req = guest_request();
+    let source = GUEST
+        .replace("type Default }", "type BlobRef,type Default }")
+        .replace(
+            "{ count:Default<number,0> }",
+            "{ count:Default<number,0>; icon?:BlobRef }",
+        )
+        .replace("count={s.count}", "count={s.count} icon={s.icon}");
+    req.modules.insert(req.entry.clone(), source);
+    let contract = format!(
+        "import type {{ BlobRef }} from \"@commonfabric/pattern-language\";\n{}",
+        req.modules["contract.ts"].replace("count:number", "count:number;icon?:BlobRef")
+    );
+    req.modules.insert("contract.ts".into(), contract);
+    accepted(&req);
+}
+
+#[test]
 fn guest_contract_and_files_are_verified() {
     use commonfabric_core_ir::plan::TemplateNode;
     let mut req = guest_request();
@@ -8899,6 +9057,61 @@ fn t_lang_31_links_opened_and_title() {
             "{to}"
         );
     }
+}
+
+#[test]
+fn static_lists_mount_a_stable_child_at_each_position() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
+export const App=pattern((s:PatternState<{}>)=>({
+    [UI]:<div>{["Steps","Topics","PRs","Steps"].map(t=><Leaf text={t}/>)}</div>
+}));
+export default App;
+"#,
+    );
+    let (before, plan) = linked(&req);
+    assert_eq!(plan.sub_plans.len(), 4);
+    let ids = plan
+        .sub_plans
+        .values()
+        .map(|s| s.site)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 4);
+    req.lock = Some(before.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace("Topics", "Updates");
+    assert_eq!(plan.sub_plans, linked(&req).1.sub_plans);
+    req.lock = None;
+    req.lock_mode = LockMode::Init;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace(
+        "<Leaf text={t}/>",
+        "<div>{[1,2].map(i=><Leaf text={t}/>)}</div>",
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 8);
+}
+
+#[test]
+fn reading_a_mapped_child_title_shares_its_mount() {
+    let req = request(
+        r#"
+import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Child=pattern((s:PatternState<{name:string}>)=>({
+    [TITLE]:s.name,[UI]:<span>{s.name}</span>
+}));
+export const App=pattern((s:PatternState<{name:string}>)=>({
+    [UI]:<div>{[1,2].map(i=>{
+        const child=Child({name:s.name});
+        return <div title={child[TITLE]}>{child[UI]}</div>;
+    })}</div>
+}));
+export default App;
+"#,
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 2);
 }
 
 #[test]
