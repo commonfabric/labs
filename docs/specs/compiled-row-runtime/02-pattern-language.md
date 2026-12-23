@@ -385,12 +385,12 @@ Policy is declared by types wrapped around a field's type, an input's type,
 or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
-`MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
-`AnyOf`, and the atom constructors. The compiled field declarations
-support a subset of the authoring types. For example, the compiler rejects
-`ExactCopy` and `Reclassified` on stored fields. This module adds no policy
-semantics. What a declaration decides is the CFC specification's, and how it
-is represented and enforced is in
+`MaxConfidentiality`, `AuthoredByCurrentUser`, `AuthoredForCurrentUser`,
+`RepresentsCurrentUser`, `AnyOf`, and the atom constructors. The compiled
+field declarations support a subset of the authoring types. For example, the
+compiler rejects `ExactCopy` and `Reclassified` on stored fields. This module
+adds no policy semantics. What a declaration decides is the CFC
+specification's, and how it is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation). The
 three types that say who writes a field, `WriteAuthorizedBy`,
 `TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
@@ -1089,10 +1089,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal
-  `"authored-by"` or `"represents-principal"`. The result is the
-  principal `p` for which the value carries the atom of that kind with
-  the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
-  principal and no second does. `value` is a field, a row, or a
+  `"authored-by"`, `"authored-for"` or `"represents-principal"`. The result
+  is the principal `p` for which the value carries the atom of that kind
+  with the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
+  principal and no second does. `"authored-for"` therefore also gives the
+  principal of an `authored-by` atom
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)),
+  and a view that compares the two kinds can tell what a person wrote from
+  what an agent wrote for them. `value` is a field, a row, or a
   reference, in this space or in another, and the label is the one the
   value has at the read (LABEL-92), so a row's label is over the fields
   that the reader's type names. A value that is unavailable gives a
@@ -1103,10 +1107,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `principalOf(profile, "represents-principal")` with `issuer`, or with a
   principal an event names, before it acts on the profile (LANG-34). The
   core writes these atoms, for the acting principal, on a field declared
-  `AuthoredByCurrentUser` or `RepresentsCurrentUser`, and no code of a
-  pattern supplies a subject. A statement's author is also its `issuer`
-  (LANG-15). The spelling is a placeholder, and this requirement is
-  proposed with LABEL-104.
+  `AuthoredByCurrentUser`, `AuthoredForCurrentUser` or
+  `RepresentsCurrentUser`, and no code of a pattern supplies a subject. A
+  statement's author is also its `issuer` (LANG-15). The spelling is a
+  placeholder, and this requirement is proposed with LABEL-104.
 - **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
   file's bytes, held outside the row. It is a field's type, an element
   of an array, an event's argument, and an output. `file.type` is its
@@ -1270,6 +1274,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. In a list that the
+  pattern returns, the callback does not use a value computed before the `map`
+  either; the request can hold that expression itself. The call stands in the
+  callback's own body, outside a helper, an inner loop, and an `if` statement.
+  A call in any other loop, helper, or `if` statement is a compile error that
+  says where to make the request. The value of a call can decide the event of
+  `once` (LANG-136). That is how a pattern stores each answer while nobody has
+  it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true

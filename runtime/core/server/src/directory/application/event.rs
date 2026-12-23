@@ -20,13 +20,13 @@ use commonfabric_core_exec::{
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
-    space_instance::{PrincipalId, Role, SpaceInstance},
+    space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
-    history::BranchEvent,
+    history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
     schema::RelationKey,
@@ -46,7 +46,12 @@ pub(super) use issues::{RuleKey, Settled};
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Live(&'a CreationPolicy),
-    Replay(Option<[u8; 32]>),
+    /// A merge runs an event that a branch recorded. The recorded signer and
+    /// delegate describe it. The session that merges can be another one.
+    Replay {
+        signer: Option<[u8; 32]>,
+        delegate: Option<PrincipalId>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +65,7 @@ pub(super) enum Input<'a> {
     ),
     Notice(&'a BTreeMap<u32, String>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
-    Demand(&'a Peer, &'a super::demand::Activation),
+    Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Response(&'a ResponseEvent),
 }
@@ -842,6 +847,10 @@ impl Live {
             let labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
+                .chain(
+                    self.application
+                        .delegate_labels(actor, peer.provenance().as_ref()),
+                )
             {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
                     certificates.push(label);
@@ -1300,16 +1309,23 @@ impl Live {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        self.core
-                            .branch_event_with_signer(
-                                peer.session,
-                                id,
-                                queued,
-                                overlay,
-                                signed,
-                                peer.provenance(),
-                            )
-                            .map_err(|_| "Branch commit failed")?;
+                        let committed = self.core.branch_event_with_signer(
+                            peer.session,
+                            id,
+                            queued,
+                            overlay,
+                            signed,
+                            peer.provenance(),
+                        );
+                        // A branch holds no row of a relation that declares
+                        // authorship or writers. The check precedes any write.
+                        if let Err(AdminError::History(HistoryError::PolicyUnavailable(_))) =
+                            committed
+                        {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                        }
+                        committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
                         let applied = applied(&receipt.disposition);
@@ -2397,7 +2413,7 @@ impl Execution<'_> {
             use commonfabric_core_exec::cfc::ReviewTarget;
             let (key, settings) = match origin {
                 Origin::Live(settings) => (Some(peer.session.session_signing_key), Some(settings)),
-                Origin::Replay(key) => (key, None),
+                Origin::Replay { signer, .. } => (signer, None),
             };
             if let Some(key) = key {
                 caller.bind_session_key(did(&key).as_str().into());
@@ -2735,9 +2751,25 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
-        if matches!(input, Input::Verb(..)) {
-            evaluator.origin = EventOrigin::Session;
-        }
+        let delegate = if let Input::Verb(peer, _, _, origin) = input {
+            let delegate = match origin {
+                Origin::Live(_) => peer.provenance().map(|p| p.delegate),
+                Origin::Replay { delegate, .. } => delegate,
+            };
+            evaluator.origin = if delegate.is_some() {
+                EventOrigin::Delegate
+            } else {
+                EventOrigin::Session
+            };
+            delegate
+        } else {
+            None
+        };
+        // A branch stores no field that declares authorship (LABEL-112).
+        let delegate = delegate
+            .filter(|_| self.application.record_delegate_authors && installed.branch.is_none())
+            .map(|id| did(&id.0));
+        evaluator.delegate = delegate.as_deref();
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
@@ -2790,6 +2822,8 @@ impl Execution<'_> {
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;
+        // A demand firing can send the requests of many rows in one commit.
+        let mut batch = vec![];
         let argument = match input {
             Input::Notice(fields) => Datum::new(
                 Value::Record(
@@ -2852,15 +2886,27 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::NotFound)?
                     .record
             }
-            Input::Demand(viewer, activation) => {
+            Input::Demand(reader, activation) => {
+                let mut remaining = plan.rules[&activation.id].budget.fuel;
+                batch = activation.arguments(self, reader, &mut labels, &mut remaining)?;
                 fuel = plan.rules[&activation.id].budget.fuel;
-                activation.argument(self, viewer, &mut labels, &mut fuel)?
+                batch.pop().ok_or(ReasonClass::Invalid)?
             }
             Input::Verb(..) => {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
+                let author = match (evaluator.origin, &delegate) {
+                    (EventOrigin::Session, _) => authored(actor).integrity.pop(),
+                    (EventOrigin::Delegate, Some(delegate)) => {
+                        Some(commonfabric_core_kernel::IntegrityAtom::AuthoredFor {
+                            principal: did(&actor.0),
+                            delegate: delegate.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 crate::directory::files::admit(
                     &mut argument,
-                    actor,
+                    (actor, author.as_ref()),
                     self.core.map(|c| c.store()),
                     &mut labels,
                 )
@@ -2912,11 +2958,15 @@ impl Execution<'_> {
                     .map_err(|error| self.application.unread(&world, error.into()))?,
             })
         }
-        let (execution, observation) =
-            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
-        if world.withheld.read().is_some() {
-            return Err(self.application.unread(&world, ReasonClass::Unavailable));
-        }
+        let invoke = |args, labels: &mut _| {
+            let invoked =
+                evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, &display);
+            if world.withheld.read().is_some() {
+                return Err(self.application.unread(&world, ReasonClass::Unavailable));
+            }
+            Ok(invoked)
+        };
+        let (execution, observation) = invoke(args, &mut labels)?;
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -2930,6 +2980,13 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        for argument in batch {
+            let (execution, _) = invoke(vec![argument], &mut labels)?;
+            // The row reads as pending until a later projection asks again.
+            if let Ok((next, _)) = execution {
+                run.changes.extend(next.changes);
+            }
+        }
         let fetched = fetched.into_inner();
         world
             .rows
@@ -3885,7 +3942,7 @@ impl Response {
 }
 
 /// Resolves delayed inputs against the current instance, plan and clearance.
-fn installation(
+pub(super) fn installation(
     reader: &mut binding::Reader,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
@@ -4056,6 +4113,7 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let mut replies = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
@@ -4152,10 +4210,10 @@ impl Live {
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
                     super::demand::resolve(
+                        &self,
                         installed,
                         reply.target.instance,
                         id,
-                        registry,
                         reply.queued.admitted_at_ms,
                     )
                     .filter(|(site, installer, binding)| {
@@ -4710,6 +4768,19 @@ fn commit_batch(
 }
 
 impl super::Worker {
+    /// The label classes for what a delegate writes for `actor`. Empty where
+    /// the event has no delegate or the deployment records no claim for one.
+    fn delegate_labels(
+        &self,
+        actor: PrincipalId,
+        provenance: Option<&commonfabric_core_store::space::Provenance>,
+    ) -> Vec<commonfabric_core_kernel::Label> {
+        provenance
+            .filter(|_| self.record_delegate_authors)
+            .map(|p| crate::exec_core::delegate_labels(actor, p.delegate).to_vec())
+            .unwrap_or_default()
+    }
+
     /// Re-admits a branch gesture under a separate retry scope so an
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
@@ -4719,7 +4790,7 @@ impl super::Worker {
         event: &BranchEvent,
         branch: u64,
         generation: u64,
-    ) -> Result<EventOutcome, commonfabric_core_exec::space_instance::AdminError> {
+    ) -> Result<EventOutcome, AdminError> {
         use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
@@ -4743,6 +4814,12 @@ impl super::Worker {
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
+        let claims = self.delegate_labels(actor, event.provenance.as_ref());
+        if !claims.is_empty() {
+            LabelStore::open(store)
+                .and_then(|mut labels| labels.intern_labels(store, &claims))
+                .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
+        }
         let reader = std::cell::RefCell::new(store.reader()?);
         let mut installed = installation(&mut reader.borrow_mut(), id, actor, hash)
             .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
@@ -4839,7 +4916,15 @@ impl super::Worker {
         };
         let prepared = execution
             .run(
-                Input::Verb(peer, &message, required, Origin::Replay(signing_key)),
+                Input::Verb(
+                    peer,
+                    &message,
+                    required,
+                    Origin::Replay {
+                        signer: signing_key,
+                        delegate: event.provenance.as_ref().map(|p| p.delegate),
+                    },
+                ),
                 &installed,
                 instance,
                 handler,
