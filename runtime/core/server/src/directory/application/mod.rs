@@ -774,16 +774,9 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        path: Option<&crate::exec_core::composition::ReadPath<'_>>,
     ) -> Option<Projection> {
-        self.execution().composed(
-            peer,
-            instance,
-            installed,
-            skip,
-            LabelDictionary::new(),
-            path,
-        )
+        self.execution()
+            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -810,7 +803,7 @@ impl Live {
             LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, None)
+        self.compose_projection(peer, installed, skip, current, 0)
     }
 }
 

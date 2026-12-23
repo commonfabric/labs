@@ -24,7 +24,7 @@ fn text(s: &str) -> Value {
 }
 
 async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
-    let (saved, _) = if [CARD, WISHES].contains(&source) {
+    let (saved, _) = if source == CARD {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -4816,228 +4816,6 @@ async fn a_label_that_a_caller_may_not_use_has_one_answer() {
     server.stop().await;
 }
 
-/// Shows another instance, and what that instance shows of its own.
-const RING: &str = r#"
-import {pattern,handler,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
-type State = {title:string;card?:InstanceRef<{title:string,far:string}>};
-const rename = handler<{},Pick<State,"title">>((_,s)=>{s.title="renamed "+s.title;});
-export const Page = pattern((s:PatternState<State>)=>({
-    title:s.title, rename:rename(s),
-    far:s.card===undefined ? "none" : s.card.title,
-    [UI]: <div>
-        <p>{s.card===undefined ? "none" : s.card.title}</p>
-        <p>{s.card===undefined ? "none" : isUnavailable(s.card.far) ? "cycle" : s.card.far}</p>
-    </div>
-}));
-"#;
-
-/// Creates the instances in order. Each shows the one created before it.
-async fn chain(
-    owner: &mut Socket,
-    target: Space,
-    lock: &PlanLock,
-    n: u8,
-    titles: &[&str],
-) -> Vec<Space> {
-    let mut made = Vec::<Space>::new();
-    for (title, n) in titles.iter().zip(n..) {
-        let mut inputs = vec![("title", text(title))];
-        if let Some(previous) = made.last() {
-            inputs.push(("card", Value::Ref(previous.1)));
-        }
-        made.push(instance(owner, target, lock, n, &inputs).await);
-    }
-    made
-}
-
-/// Sends the event `add` with a reference to an instance.
-async fn add_card(owner: &mut Socket, app: Space, card: Space, n: u8) {
-    use commonfabric_core_protocol::{
-        argument::{Argument, encode_arguments},
-        describe::Type,
-    };
-    let described = describe_app(owner, app).await;
-    let verb = described.exports.iter().find(|e| e.name == "add").unwrap();
-    let Some(Type::Record(fields)) = &verb.event else {
-        panic!()
-    };
-    let card = [(fields[0].id, Argument::Handle(card.1))].into();
-    let card = encode_arguments(&card).unwrap();
-    let mut call = event(app, n, SpaceVerbId::Leave, card, None);
-    call.handler = verb.id;
-    call.plan = Some(described.plan_hash.0);
-    assert_eq!(result(&invoke(owner, call).await), &Value::Unit);
-}
-
-// XSPACE-59 within one space. The input that closes a cycle is unavailable,
-// and the other exports on the path keep their values.
-#[tokio::test]
-async fn instances_that_show_each_other_stay_readable() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    commit(
-        &mut owner,
-        target,
-        10,
-        SpaceVerb::Grant(person(2), Role::Reader),
-    )
-    .await;
-    let lock = pattern(&mut owner, target, RING, 1).await;
-    let card = lock.exports.active["input:entry#Page.card"];
-    let pair = chain(&mut owner, target, &lock, 100, &["ay", "bee"]).await;
-    let three = chain(&mut owner, target, &lock, 110, &["one", "two", "three"]).await;
-    for (n, ring) in [(20, &pair), (21, &three)] {
-        let last = Value::Ref(ring.last().unwrap().1);
-        bind_input(&mut owner, target, ring[0].1, card, n, last).await;
-    }
-    let check = async |server: &Server, first: &str| {
-        for viewer in [1, 2] {
-            for (app, near, far) in [
-                (pair[0], "bee", "cycle"),
-                (pair[1], first, "cycle"),
-                (three[0], "three", "two"),
-                (three[1], "one", "three"),
-                (three[2], "two", "one"),
-            ] {
-                let page = shows(open(server, viewer, app, &lock).await, near);
-                assert_value(&page.rows, text(far));
-            }
-        }
-    };
-    check(&server, "ay").await;
-    let mut reader = watch(&server, 2, pair[1], &lock, "ay").await;
-    invoke_unit(&mut owner, pair[0], "rename", 30).await;
-    let updated = until(&mut reader, |frame, ended| {
-        assert_eq!(ended, 0);
-        frame
-            .deltas
-            .iter()
-            .any(|d| contains_value(&d.delta, text("renamed ay")))
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(8), updated)
-        .await
-        .unwrap();
-    check(&server, "renamed ay").await;
-    drop((owner, reader));
-    server.stop().await;
-    let server = Server::start(dir.path(), 99).await;
-    check(&server, "renamed ay").await;
-    server.stop().await;
-}
-
-// The end of a path that is too long is unavailable, not the whole page.
-#[tokio::test]
-async fn a_long_path_of_instances_ends_at_the_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    let lock = pattern(&mut owner, target, RING, 1).await;
-    let titles = (0..16).map(|n| format!("page {n}")).collect::<Vec<_>>();
-    let titles = titles.iter().map(String::as_str).collect::<Vec<_>>();
-    let made = chain(&mut owner, target, &lock, 100, &titles).await;
-    for n in 2..made.len() {
-        let page = shows(open(&server, 1, made[n], &lock).await, titles[n - 1]);
-        assert_value(&page.rows, text(titles[n - 2]));
-    }
-    server.stop().await;
-}
-
-/// How often each instance was read through a reference to it.
-static COMPOSED: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn count_compositions() {
-    use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
-    OBSERVER.get_or_init(|| {
-        |event| {
-            if let Observation::Composed(instance) = event {
-                *COMPOSED.lock().unwrap().entry(instance).or_default() += 1;
-            }
-        }
-    });
-}
-
-// Every path through these instances ends in a cycle. Seven instances have
-// 1,956 paths from each of them.
-#[tokio::test]
-async fn a_group_that_shows_all_its_members_composes_few_of_its_paths() {
-    count_compositions();
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    let source = r#"
-import {pattern,handler,isUnavailable,type InstanceRef,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
-type Card = {title:string,far:{title:string}[]};
-type State = {title:string;cards:Default<{card:InstanceRef<Card>}[],[]>};
-const add = handler<{card:InstanceRef<Card>},Pick<State,"cards">>(({card},s)=>{s.cards.push({card});});
-export const Page = pattern((s:PatternState<State>)=>({
-    title:s.title, add:add(s), far:s.cards.map(row=>({title:row.card.title})),
-    [UI]: <div><h1>{s.title}</h1>{s.cards.map(row=><p>{row.card.title}{isUnavailable(row.card.far) ? "cycle" : row.card.far.length}</p>)}</div>
-}));
-"#;
-    let lock = pattern(&mut owner, target, source, 1).await;
-    let titles = (0..7).map(|n| format!("member {n}")).collect::<Vec<_>>();
-    let mut made = Vec::new();
-    for (title, n) in titles.iter().zip(100..) {
-        made.push(instance(&mut owner, target, &lock, n, &[("title", text(title))]).await);
-    }
-    let pairs = made.iter().flat_map(|a| made.iter().map(move |b| (*a, *b)));
-    for ((app, card), n) in pairs.filter(|(app, card)| app != card).zip(120..) {
-        add_card(&mut owner, app, card, n).await;
-    }
-    let composed = || -> usize {
-        let counts = COMPOSED.lock().unwrap();
-        made.iter().filter_map(|app| counts.get(&app.1)).sum()
-    };
-    for (app, own) in made.iter().zip(&titles) {
-        let before = composed();
-        let page = shows(open(&server, 1, *app, &lock).await, own);
-        for title in titles.iter().filter(|title| *title != own) {
-            assert_value(&page.rows, text(title));
-        }
-        let composed = composed() - before;
-        assert!((1..1000).contains(&composed), "{composed}");
-    }
-    server.stop().await;
-}
-
-// Each page contains the other page's view. The view that would contain
-// itself is left out.
-#[tokio::test]
-async fn pages_that_contain_each_other_stay_readable() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    let source = r#"
-import {pattern,handler,type InstanceRef,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
-interface Shown {}
-type State = {title:string;cards:Default<{card:InstanceRef<Shown>}[],[]>};
-const add = handler<{card:InstanceRef<Shown>},Pick<State,"cards">>(({card},s)=>{s.cards.push({card});});
-export const Page = pattern((s:PatternState<State>)=>({
-    title:s.title, add:add(s),
-    [UI]: <div><p>{s.title}</p>{s.cards.map(row=><div>{row.card}</div>)}</div>
-}));
-"#;
-    let lock = pattern(&mut owner, target, source, 1).await;
-    let ay = instance(&mut owner, target, &lock, 2, &[("title", text("ay"))]).await;
-    let bee = instance(&mut owner, target, &lock, 3, &[("title", text("bee"))]).await;
-    add_card(&mut owner, ay, bee, 4).await;
-    add_card(&mut owner, bee, ay, 5).await;
-    add_card(&mut owner, ay, ay, 6).await;
-    drop(owner);
-    server.stop().await;
-    let server = Server::start(dir.path(), 99).await;
-    for (app, own, other) in [(ay, "ay", "bee"), (bee, "bee", "ay")] {
-        let page = shows(open(&server, 1, app, &lock).await, own);
-        assert!(
-            child_shows(&page.dictionaries.identifiers, false, other),
-            "{own}"
-        );
-    }
-    server.stop().await;
-}
-
 // EFFECT-56. A row holds a file only in the space that stores its bytes.
 #[tokio::test]
 async fn a_file_stays_in_the_space_that_stores_it() {
@@ -5110,7 +4888,15 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
-    let lock = pattern(&mut owner, target, RING, 1).await;
+    let source = r#"
+import {pattern,handler,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:string};
+const rename = handler<{},State>((_,s)=>{s.title="renamed "+s.title;});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, rename:rename(s), [UI]: <p>{s.title}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, target, source, 1).await;
     let app = instance(&mut owner, target, &lock, 2, &[("title", text("first"))]).await;
     invoke_unit(&mut owner, app, "rename", 3).await;
     let branches = [
@@ -5327,63 +5113,5 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     let edit = options(9, Condition::ExpectedRevision(1));
     let (_, saved) = save_message(&mut owner, update, edit).await;
     assert_eq!(saved.revision, Some(2));
-    server.stop().await;
-}
-
-/// The root of a space whose instances wish for its two exports.
-const WISHES: &str = r#"
-import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-type Shown = {title:string,far:string};
-export const Page = pattern((s:PatternState<{own:InstanceRef<Shown>}>)=>({own:s.own}));
-"#;
-
-// XSPACE-59. A wish can lead back to the instance that makes it.
-#[tokio::test]
-async fn an_instance_that_wishes_for_itself_stays_readable() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, _) = setup(&server).await;
-    let mut space = genesis(1, 1, 7);
-    space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
-    space.genesis.sign(&key(1)).unwrap();
-    let home = (id(1), create(&mut owner, &space).await);
-    let root = pattern(&mut owner, home, WISHES, 10).await;
-    let source = RING
-        .replace("type InstanceRef,", "type InstanceRef,type Wish,")
-        .replace(
-            "card?:InstanceRef<{title:string,far:string}>",
-            r#"card?:Wish<InstanceRef<{title:string,far:string}>,"home","own">"#,
-        )
-        .replace(
-            r#""none" : s.card.title}</p>"#,
-            r#""none" : isUnavailable(s.card.title) ? "itself" : s.card.title}</p>"#,
-        );
-    let lock = pattern(&mut owner, home, &source, 20).await;
-    let app = instance(&mut owner, home, &lock, 21, &[("title", text("own"))]).await;
-    let other = instance(&mut owner, home, &lock, 22, &[("title", text("other"))]).await;
-    let args = [
-        (1, Value::Bytes(vec![42; 32])),
-        (
-            2,
-            Value::Record(
-                [(
-                    root.exports.active["input:entry#Page.own"],
-                    Value::Ref(app.1),
-                )]
-                .into(),
-            ),
-        ),
-        (3, Value::Bool(true)),
-    ];
-    let args = arguments(&args.into()).unwrap();
-    let created = event(home, 23, SpaceVerbId::Instantiate, args, None);
-    result(&invoke(&mut owner, created).await);
-
-    // The other instance shows the title of the one that its wish finds. That
-    // one finds itself, so its own card is unavailable.
-    let page = shows(open(&server, 1, other, &lock).await, "own");
-    assert_value(&page.rows, text("cycle"));
-    let page = shows(open(&server, 1, app, &lock).await, "itself");
-    assert_value(&page.rows, text("cycle"));
     server.stop().await;
 }

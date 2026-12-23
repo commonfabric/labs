@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{
-        Declaration, Frame, MemberSelection, ReadPath, Unreadable, transfer_export,
-    },
+    exec_core::composition::{Declaration, Frame, MemberSelection, Unreadable, transfer_export},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -643,9 +641,6 @@ impl Live {
         )
     }
 
-    /// `path` leads to the reader. Without one, the read starts at the instance
-    /// that the handle names.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_handle(
         &self,
         peer: &Peer,
@@ -654,7 +649,6 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
-        path: Option<&ReadPath<'_>>,
     ) -> Option<HostResult<ProviderExpiry>> {
         if let Some(address) = external {
             let (handle, interface, label) = edge;
@@ -789,7 +783,6 @@ impl Live {
                 (handle, interface, label),
                 Some((live, address)),
                 (labels, dependencies),
-                None,
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
@@ -801,8 +794,7 @@ impl Live {
             observed?;
             result
         } else {
-            let sinks = (labels, dependencies);
-            self.project_provider(peer, host, reader, edge, None, sinks, path)
+            self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
         }
     }
 
@@ -973,7 +965,6 @@ impl Live {
         world: &mut commonfabric_core_exec::World,
         session: &commonfabric_core_exec::cfc::Session,
         labels: &mut LabelDictionary,
-        path: &ReadPath<'_>,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
         world.member_queries.remove(&(site.handle, site.interface));
@@ -1006,7 +997,11 @@ impl Live {
                 self.member_owner(peer, instance, &required.name).ok()?
             else {
                 let slot = (site.handle, site.interface, Some(field));
-                unavailable_member(world, slot, &site.label);
+                world.member_values.remove(&slot);
+                world.member_unavailable.insert(
+                    slot,
+                    commonfabric_core_exec::Datum::new(Value::Bool(true), site.label.clone()),
+                );
                 continue;
             };
             if installed.existence != Default::default() {
@@ -1028,14 +1023,7 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
-                let Some(path) = path.enter(owner) else {
-                    for export in fields.fields {
-                        let slot = (site.handle, site.interface, Some(export));
-                        unavailable_member(world, slot, &site.label);
-                    }
-                    continue;
-                };
-                nested = self.projection(peer, owner, &installed, true, Some(&path))?;
+                nested = self.projection(peer, owner, &installed, true)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1123,9 +1111,7 @@ impl Live {
             LabelDictionary::new(),
             None,
         )?;
-        let path = ReadPath::new(*address.instance.as_bytes());
-        let nested = self.compose_projection(peer, &target, true, current, Some(&path));
-        let Some(mut nested) = nested else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, 0) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1148,7 +1134,6 @@ impl Live {
                 world,
                 session,
                 labels,
-                &path,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1181,7 +1166,6 @@ impl Live {
         Some(Ok(expiry))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
         peer: &Peer,
@@ -1190,7 +1174,6 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
-        path: Option<&ReadPath<'_>>,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let (live, id, external) = match remote {
@@ -1253,10 +1236,6 @@ impl Live {
                 );
             }
         }
-        let path = match path {
-            Some(path) => path.enter(*id.as_bytes())?,
-            None => ReadPath::new(*id.as_bytes()),
-        };
         let mut nested = if let Some(address) = external {
             let mut execution = live.execution();
             execution.capture = Some(Capture::Provider);
@@ -1277,7 +1256,7 @@ impl Live {
             let projection = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, Some(&path));
+                let projection = live.compose_projection(peer, &target, true, current, 0);
                 exports.remote = loan.touched();
                 projection
             };
@@ -1299,7 +1278,7 @@ impl Live {
             };
             projection
         } else {
-            live.projection(peer, *id.as_bytes(), &target, true, Some(&path))?
+            live.projection(peer, *id.as_bytes(), &target, true)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1341,7 +1320,6 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
-                &path,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
@@ -1364,7 +1342,6 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
-                    &path,
                 );
                 exports.remote.append(&mut loan.touched());
                 inherited
@@ -1515,8 +1492,11 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
         labels: LabelDictionary,
-        path: Option<&ReadPath<'_>>,
+        depth: usize,
     ) -> Option<Projection> {
+        if depth >= 12 {
+            return None;
+        }
         let current = self.project_with(
             peer.session.principal,
             Some(peer),
@@ -1527,7 +1507,7 @@ impl Execution<'_> {
             None,
         )?;
         self.live?
-            .compose_projection(peer, installed, skip, current, path)
+            .compose_projection(peer, installed, skip, current, depth)
     }
 }
 
@@ -1547,20 +1527,13 @@ pub(crate) fn unavailable_instance(
             .copied()
             .map(Some),
     ) {
-        unavailable_member(world, (id, interface, export), &mark);
+        let slot = (id, interface, export);
+        world.member_values.remove(&slot);
+        world.member_unavailable.insert(
+            slot,
+            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+        );
     }
-}
-
-fn unavailable_member(
-    world: &mut World,
-    slot: (Id, InterfaceId, Option<ExportFieldId>),
-    mark: &commonfabric_core_kernel::TimedLabel,
-) {
-    world.member_values.remove(&slot);
-    world.member_unavailable.insert(
-        slot,
-        commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-    );
 }
 
 impl Live {
@@ -1589,7 +1562,7 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         mut current: Projection,
-        path: Option<&ReadPath<'_>>,
+        depth: usize,
     ) -> Option<Projection> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
@@ -1683,8 +1656,6 @@ impl Live {
             current.world = host.world;
             return Some(current);
         }
-        let start = ReadPath::new(current.policy.instance);
-        let path = path.unwrap_or(&start);
         for (id, edges) in wish_targets {
             current.dependencies.insert(*id.as_bytes());
             let external = self
@@ -1710,7 +1681,6 @@ impl Live {
                     (id, interface, &mut mark),
                     external,
                     (&mut current.labels, &mut current.dependencies),
-                    Some(path),
                 );
                 if let Some(expiry) = self.available(external, projected) {
                     current.provider_expiry.include(expiry);
@@ -1739,7 +1709,6 @@ impl Live {
                         (id, interface, &mut mark),
                         external,
                         (&mut current.labels, &mut current.dependencies),
-                        Some(path),
                     );
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
@@ -1788,15 +1757,6 @@ impl Live {
             }) {
                 continue;
             }
-            let Some(next) = path.enter(*id.as_bytes()) else {
-                for (_, _, interface, mark) in edges {
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
-                    program
-                        .external_arguments(id, interface, &mut host.world)
-                        .ok()?;
-                }
-                continue;
-            };
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
             let mut execution = self.execution();
@@ -1807,7 +1767,7 @@ impl Live {
                 &target,
                 true,
                 current.labels,
-                Some(&next),
+                depth + 1,
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
@@ -1850,7 +1810,11 @@ impl Live {
                             .ok()?
                         else {
                             let slot = (id, interface, Some(export));
-                            unavailable_member(&mut host.world, slot, &mark);
+                            host.world.member_values.remove(&slot);
+                            host.world.member_unavailable.insert(
+                                slot,
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                            );
                             continue;
                         };
                         groups
@@ -1873,17 +1837,6 @@ impl Live {
                     Frame::project_view(&mut host.world, id, interface, &mark, available);
                     for (owner, (installed, fields)) in groups {
                         current.dependencies.insert(owner);
-                        let path = if owner == *id.as_bytes() {
-                            None
-                        } else if let Some(path) = path.enter(owner) {
-                            Some(path)
-                        } else {
-                            for export in fields.fields {
-                                let slot = (id, interface, Some(export));
-                                unavailable_member(&mut host.world, slot, &mark);
-                            }
-                            continue;
-                        };
                         let selected = Program::load(self, &installed)?;
                         let declaration = selected.declaration();
                         let extra;
@@ -1896,7 +1849,7 @@ impl Live {
                                 &installed,
                                 true,
                                 current.labels,
-                                path.as_ref(),
+                                depth + 1,
                             )?;
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;

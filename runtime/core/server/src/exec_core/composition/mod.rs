@@ -11,10 +11,8 @@ use commonfabric_core_exec::{
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
 
 mod members;
-mod path;
 pub use commonfabric_core_compiler::PlanLock as Lock;
 pub use members::*;
-pub(crate) use path::ReadPath;
 
 /// Resolves a structural contract against this declaration's own installed lock.
 pub struct Declaration<'a> {

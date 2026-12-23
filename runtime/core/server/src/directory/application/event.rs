@@ -2612,7 +2612,6 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             external.get(&id).copied(),
                             (&mut labels, &mut Default::default()),
-                            None,
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -3126,7 +3125,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, None)
+                .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             frame
@@ -5011,7 +5010,7 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false, None)?;
+        let projection = self.projection(peer, instance, installed, false)?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

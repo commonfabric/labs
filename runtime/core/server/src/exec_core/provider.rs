@@ -11,7 +11,6 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow};
-use composition::ReadPath;
 use std::rc::Rc;
 
 type MemberText<'a> =
@@ -853,11 +852,14 @@ impl BrowserBindings {
         source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
-        path: &ReadPath<'_>,
+        depth: usize,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
+        }
+        if depth >= 12 {
+            return Err("Instance reference depth exceeded".into());
         }
         let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
@@ -1049,10 +1051,6 @@ impl BrowserBindings {
                     unavailable(parent);
                     continue;
                 };
-                let Some(next) = path.enter(edge.instance) else {
-                    unavailable(parent);
-                    continue;
-                };
                 let plan = provider.declaration().plan;
                 let Some(nested) = self.reader_policy(
                     edge.instance,
@@ -1082,7 +1080,7 @@ impl BrowserBindings {
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    &next,
+                    depth + 1,
                 )?;
                 let source = &mut *guard;
                 self.roots

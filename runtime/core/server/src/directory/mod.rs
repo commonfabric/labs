@@ -363,8 +363,6 @@ pub mod measurement {
         ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
-        /// A read of this instance through a reference to it.
-        Composed([u8; 32]),
         Checkpoint(usize),
         JournalAppend(bool),
         JournalMaintenance(bool),

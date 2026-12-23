@@ -121,22 +121,7 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A read that follows references between
-  the instances of one space has a similar rule. A reference is unavailable
-  to it when it leads back to an instance that is already on the path of the
-  read, or when the path would exceed 12 references. A page that would
-  contain itself is left out at that place. The rest of the read has its
-  values, so instances that refer to each other stay readable. Once a page
-  has met such a cycle, it composes each instance at most 16 times, apart
-  from those that it reaches with one or two references. A page inside
-  another one counts for itself. Beyond the first two references of each
-  path, the read of a page's values composes at most 4,096 instances, and
-  so does the read of the pages inside it. A read stops earlier at the
-  references that are farther from their page, after 2,048 instances at one
-  reference from the page and after 1,024 at two or more, so that what each
-  page itself refers to comes first. A reference that is not followed looks
-  like one that closes a cycle: it is unavailable, and a page is left out
-  at that place. A wish for an instance is a reference in this rule.
+  once, without recursion or waiting.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
