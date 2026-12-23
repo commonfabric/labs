@@ -1,8 +1,11 @@
-//! The events that wait for a time (VIEW-71).
+//! The events that wait for a time (VIEW-71), and the instances whose calls
+//! were not evaluated since they were made or upgraded (VIEW-90).
 
-use super::{Result, Store};
+use super::{Error, PlanHash, Result, Store, Writer, connection::Database, decode_retained_plan};
 use crate::events::EventTarget;
-use rusqlite::{Row, params};
+use commonfabric_core_ir::plan::{ExecutablePlan, RulePrincipal};
+use rusqlite::{Connection, OpenFlags, Row, params};
+use std::path::Path;
 
 /// An event that waits for a time.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,35 +44,26 @@ impl DueEvent {
 }
 
 impl Store {
-    /// Replaces the due times in `set` and removes those of `gone`, all in one
-    /// transaction. Sending an event removes its due time as well.
+    /// Removes the due times of `gone` and then stores those in `set`, in as
+    /// many transactions as the write-ahead log needs. Sending an event removes
+    /// its due time as well.
     pub fn set_due_events(&mut self, set: &[DueEvent], gone: &[EventTarget]) -> Result<()> {
-        if set.is_empty() && gone.is_empty() {
-            return Ok(());
+        let gone = gone.iter().map(|target| (*target, None));
+        let set = set.iter().map(|due| (due.target, Some(due)));
+        let changes = Vec::from_iter(gone.chain(set));
+        let mut limit = 256;
+        let mut done = 0;
+        while done < changes.len() {
+            let some = &changes[done..changes.len().min(done + limit)];
+            match self.transact(|db, _| write(db, some)) {
+                Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 4,
+                result => {
+                    result?;
+                    done += some.len();
+                }
+            }
         }
-        self.transact(|db, _| {
-            for target in gone {
-                db.execute("DELETE FROM due_events WHERE target=?", [target.encode()])?;
-            }
-            for due in set {
-                db.execute(
-                    "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    params![
-                        due.target.encode(),
-                        due.target.instance,
-                        due.target.handler,
-                        due.target.owning_row,
-                        due.owner,
-                        due.user,
-                        due.rule,
-                        due.at,
-                        due.period,
-                        due.class
-                    ],
-                )?;
-            }
-            Ok(())
-        })
+        Ok(())
     }
 
     /// Returns the due times of one rule of an instance, in marker order.
@@ -104,12 +98,135 @@ impl Store {
             )?
             .pop())
     }
+
+    /// Whether the calls of an instance still have to be evaluated.
+    pub fn has_unevaluated(&self) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM unevaluated_instances)";
+        Ok(self.db.query(sql, [], |r| r.get::<_, bool>(0))? == [true])
+    }
+
+    /// Returns the instances whose calls still have to be evaluated.
+    pub fn unevaluated_instances(&self) -> Result<Vec<[u8; 32]>> {
+        let sql = "SELECT id FROM unevaluated_instances ORDER BY id";
+        self.db.query(sql, [], |r| r.get(0))
+    }
+
+    /// Records that the calls of `instance` were evaluated.
+    pub fn evaluated_instance(&mut self, instance: [u8; 32]) -> Result<()> {
+        self.transact(|db, _| {
+            db.execute("DELETE FROM unevaluated_instances WHERE id=?", [instance])?;
+            Ok(())
+        })
+    }
+}
+
+/// Reads when the closed store in `file` needs a wake next, which is at once
+/// where an instance was not evaluated.
+pub fn next_due_at(file: &Path) -> Result<Option<i64>> {
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let sql = "SELECT count(*) FROM sqlite_schema
+               WHERE name IN ('due_events','unevaluated_instances')";
+    if db.query_row(sql, [], |r| r.get::<_, i32>(0))? != 2 {
+        return Ok(None);
+    }
+    let sql = "SELECT min(at) FROM (SELECT min(at) AS at FROM due_events
+               UNION ALL SELECT 0 FROM unevaluated_instances)";
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+
+fn write(db: &Database, changes: &[(EventTarget, Option<&DueEvent>)]) -> Result<()> {
+    for (target, due) in changes {
+        let Some(due) = due else {
+            db.execute("DELETE FROM due_events WHERE target=?", [target.encode()])?;
+            continue;
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                target.encode(),
+                target.instance,
+                target.handler,
+                target.owning_row,
+                due.owner,
+                due.user,
+                due.rule,
+                due.at,
+                due.period,
+                due.class
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Notes a plan with calls of `once`, `agent` or `every`, so that its instances
+/// are evaluated once they are made. A store without a server has no such notes
+/// until `install_origins` writes them.
+pub(crate) fn note_calls(db: &Database, hash: PlanHash, plan: &ExecutablePlan) -> Result<()> {
+    let mut rules = plan.rules.values();
+    if rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. })) && installed(db)? {
+        db.execute("INSERT OR IGNORE INTO issue_plans VALUES(?)", [hash.0])?;
+    }
+    Ok(())
+}
+
+impl Writer<'_> {
+    /// Notes every instance with calls, where an undo, a rewind or a merge
+    /// writes rows that no event of the instance wrote.
+    pub(crate) fn note_restored(&self) -> Result<()> {
+        self.write_op(|db| {
+            if installed(db)? {
+                db.execute(
+                    "INSERT OR IGNORE INTO unevaluated_instances
+                     SELECT id FROM instances WHERE plan IN (SELECT hash FROM issue_plans)",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn installed(db: &Database) -> Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='issue_plans')";
+    Ok(db.query(sql, [], |r| r.get::<_, bool>(0))? == [true])
+}
+
+/// Installs the tables. A store that had plans before them notes those with
+/// calls, and has their instances evaluated.
+pub(super) fn install(db: &Database) -> Result<()> {
+    let first = !installed(db)?;
+    db.batch(DUE_EVENTS)?;
+    if !first {
+        return Ok(());
+    }
+    let hashes: Vec<[u8; 32]> = db.query("SELECT hash FROM plans", [], |r| r.get(0))?;
+    for hash in hashes {
+        let sql = "SELECT executable FROM plans WHERE hash=?";
+        let plans: Vec<Vec<u8>> = db.query(sql, [hash], |r| r.get(0))?;
+        for bytes in plans {
+            let hash = PlanHash(hash);
+            note_calls(db, hash, &decode_retained_plan(hash, &bytes)?)?;
+        }
+    }
+    db.execute(
+        "INSERT INTO unevaluated_instances
+         SELECT id FROM instances WHERE plan IN (SELECT hash FROM issue_plans)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// The trigger removes a due time in the transaction that sends its event, so
 /// a restart neither loses nor repeats it. An event with a period has a retry
 /// key for each of its times, and the server moves its time after sending it.
-pub(super) const DUE_EVENTS: &str = "
+///
+/// A commit leaves a scan for its own instance only. The other triggers note, in
+/// the transaction of the change, each instance that something else can give an
+/// event: the act that made it, an upgrade, or another input. A member who gets
+/// access back can be the creator of a call whose time passed meanwhile.
+/// `Writer::note_restored` does this for the operations on the history.
+const DUE_EVENTS: &str = "
       CREATE TABLE IF NOT EXISTS due_events(
         target BLOB PRIMARY KEY,instance BLOB NOT NULL,handler INTEGER NOT NULL,
         marker BLOB NOT NULL,owner BLOB,user BLOB,rule INTEGER NOT NULL,
@@ -119,7 +236,41 @@ pub(super) const DUE_EVENTS: &str = "
       CREATE TRIGGER IF NOT EXISTS consume_due_event AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN DELETE FROM due_events
-        WHERE target=NEW.target AND period IS NULL; END;";
+        WHERE target=NEW.target AND period IS NULL; END;
+      CREATE TABLE IF NOT EXISTS issue_plans(hash BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS unevaluated_instances(id BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS evaluate_made_instance AFTER INSERT ON instances
+      WHEN NEW.plan IN (SELECT hash FROM issue_plans)
+      BEGIN INSERT OR IGNORE INTO unevaluated_instances VALUES(NEW.id); END;
+      CREATE TRIGGER IF NOT EXISTS evaluate_upgraded_instance AFTER UPDATE OF plan ON instances
+      WHEN NEW.plan<>OLD.plan AND NEW.plan IN (SELECT hash FROM issue_plans)
+      BEGIN INSERT OR IGNORE INTO unevaluated_instances VALUES(NEW.id); END;
+      CREATE TRIGGER IF NOT EXISTS evaluate_bound_instance AFTER INSERT ON bindings
+      BEGIN INSERT OR IGNORE INTO unevaluated_instances SELECT id FROM instances
+        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans); END;
+      CREATE TRIGGER IF NOT EXISTS evaluate_rebound_instance AFTER UPDATE OF payload ON bindings
+      WHEN NEW.payload<>OLD.payload
+      BEGIN INSERT OR IGNORE INTO unevaluated_instances SELECT id FROM instances
+        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans); END;
+      CREATE TRIGGER IF NOT EXISTS evaluate_after_member_change AFTER INSERT ON authority_log
+      WHEN NEW.detail IS NOT NULL
+      BEGIN INSERT OR IGNORE INTO unevaluated_instances
+        SELECT DISTINCT instance FROM due_events; END;";
+
+/// The names of the tables, indexes and triggers above.
+pub(super) const DUE_NAMES: [&str; 11] = [
+    "due_events",
+    "due_event_rules",
+    "due_event_times",
+    "consume_due_event",
+    "issue_plans",
+    "unevaluated_instances",
+    "evaluate_made_instance",
+    "evaluate_upgraded_instance",
+    "evaluate_bound_instance",
+    "evaluate_rebound_instance",
+    "evaluate_after_member_change",
+];
 
 #[cfg(test)]
 mod tests {
@@ -183,5 +334,177 @@ mod tests {
         store.transact(|db, _| db.execute(insert, sent))?;
         assert_eq!(store.due_events([1; 32], 3)?, [due(2, 50)]);
         Ok(())
+    }
+
+    /// The times take more pages than one transaction may write.
+    #[test]
+    fn the_times_of_a_long_list_are_stored_in_portions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        let times = Vec::from_iter((0..20_000u32).map(|n| {
+            let mut due = due(0, n.into());
+            // The keys of rows are in no order.
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&n.wrapping_mul(2_654_435_761).to_be_bytes());
+            due.target.owning_row = Some(key);
+            due
+        }));
+        store.set_due_events(&times, &[])?;
+        assert_eq!(store.due_events([1; 32], 3)?.len(), times.len());
+        let gone = Vec::from_iter(times.iter().map(|due| due.target));
+        store.set_due_events(&times[..1], &gone)?;
+        assert_eq!(store.due_events([1; 32], 3)?, times[..1]);
+        Ok(())
+    }
+
+    /// Makes an instance of a plan with calls and one of a plan without.
+    fn two_instances() -> Result<(tempfile::TempDir, Store)> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        store.transact(|db, _| {
+            db.execute("INSERT INTO issue_plans VALUES(?)", [[8u8; 32]])?;
+            for (id, plan) in [([1u8; 32], [8u8; 32]), ([2; 32], [9; 32])] {
+                db.execute(
+                    "INSERT INTO instances(id,plan,lineage) VALUES(?,?,zeroblob(32))",
+                    [id, plan],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok((dir, store))
+    }
+
+    #[test]
+    fn each_change_that_can_give_a_call_another_value_notes_the_instance() -> Result<()> {
+        let (dir, mut store) = two_instances()?;
+        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        let bind = "INSERT INTO bindings VALUES(?,0,x'01')";
+        let changes = [
+            (bind, true),
+            ("UPDATE bindings SET payload=x'02' WHERE instance=?", true),
+            ("UPDATE bindings SET payload=x'02' WHERE instance=?", false),
+            ("UPDATE instances SET plan=zeroblob(32) WHERE id=?", false),
+            (
+                "UPDATE instances SET plan=(SELECT hash FROM issue_plans) WHERE id=?",
+                true,
+            ),
+        ];
+        for (sql, noted) in changes {
+            store.evaluated_instance([1; 32])?;
+            assert!(!store.has_unevaluated()?);
+            store.transact(|db, _| db.execute(sql, [[1u8; 32]]))?;
+            assert_eq!(store.has_unevaluated()?, noted, "{sql}");
+        }
+        // An instance without calls is never noted.
+        store.evaluated_instance([1; 32])?;
+        store.transact(|db, _| db.execute(bind, [[2u8; 32]]))?;
+        assert!(!store.has_unevaluated()?);
+
+        let file = dir.path().join("space.sqlite");
+        assert_eq!(next_due_at(&file)?, None);
+        store.write(|w| w.note_restored())?;
+        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        store.park()?;
+        assert_eq!(next_due_at(&file)?, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_of_the_members_notes_the_instances_with_a_time() -> Result<()> {
+        use crate::members::{Role, Subject};
+        let (_dir, mut store) = two_instances()?;
+        store.evaluated_instance([1; 32])?;
+        let person = Subject::Principal(crate::events::PrincipalId([4; 32]));
+        store.set_member(person, Some(Role::Writer))?;
+        assert!(!store.has_unevaluated()?);
+        store.set_due_events(&[due(1, 50)], &[])?;
+        store.set_member(person, Some(Role::Owner))?;
+        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        Ok(())
+    }
+
+    /// A store that a server opened before it had these tables.
+    #[test]
+    fn the_tables_note_the_instances_that_were_there_before_them() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        for name in DUE_NAMES {
+            let kinds = "SELECT type FROM sqlite_schema WHERE name=?";
+            let kind: Vec<String> = store.db.query(kinds, [name], |r| r.get(0))?;
+            // A table takes its index and its triggers with it.
+            for kind in kind.iter().filter(|kind| *kind != "index") {
+                store.db.batch(&format!("DROP {kind} {name}"))?;
+            }
+        }
+        assert!(!installed(&store.db)?);
+        for (id, call) in [([1u8; 32], true), ([2; 32], false)] {
+            let plan = plan(call);
+            store.install_plan(&plan)?;
+            let hash = commonfabric_core_ir::plan::executable_hash(&plan)
+                .unwrap()
+                .0;
+            store.db.execute(
+                "INSERT INTO instances(id,plan,lineage) VALUES(?,?,zeroblob(32))",
+                [id, hash],
+            )?;
+        }
+        store.install_origins()?;
+        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        // A second opening notes nothing, and an installed plan is known.
+        store.evaluated_instance([1; 32])?;
+        store.install_origins()?;
+        store.install_plan(&plan(true))?;
+        assert!(!store.has_unevaluated()?);
+        Ok(())
+    }
+
+    fn plan(call: bool) -> ExecutablePlan {
+        use commonfabric_core_ir::plan::{
+            HandlerId, Header, LineageId, ProfileHash, QueryId, RuleBudget, RuleDef, RuleId,
+            RuleMode, RuleTrigger, Scope, SiteId, TypeId,
+        };
+        let rule = RuleDef {
+            query: QueryId(0),
+            trigger: RuleTrigger::Change,
+            handler: HandlerId(0),
+            principal: RulePrincipal::Writer {
+                site: SiteId([0; 32]),
+                scope: Scope::PerSpace,
+                output: TypeId(0),
+                agent: false,
+                ceiling: None,
+            },
+            mode: RuleMode::LatestState,
+            budget: RuleBudget {
+                fuel: 1,
+                effects: 0,
+                interval_seconds: 1,
+            },
+        };
+        ExecutablePlan {
+            header: Header {
+                format_version: 1,
+                language_version: 1,
+                execution_profile: ProfileHash([0; 32]),
+                lineage: LineageId([1; 32]),
+            },
+            types: vec![],
+            relations: Default::default(),
+            inputs: Default::default(),
+            queries: Default::default(),
+            views: Default::default(),
+            constants: vec![],
+            functions: vec![],
+            handlers: Default::default(),
+            rules: call.then_some((RuleId(0), rule)).into_iter().collect(),
+            effects: Default::default(),
+            templates: Default::default(),
+            sub_plans: Default::default(),
+            policies: Default::default(),
+            labels: Default::default(),
+            interface: Default::default(),
+        }
     }
 }

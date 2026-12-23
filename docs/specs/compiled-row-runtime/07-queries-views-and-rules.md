@@ -703,20 +703,24 @@ computation never receives an unavailable value as if it were data.
 Work that has to happen while nobody is looking is a declared _rule_: a
 trigger query, a handler, the principal it runs as, a budget, and a mode.
 
-- **VIEW-63.** A rule's trigger is a consumer of the query it reads
-  (VIEW-40). At step 4 of the sequencer, written rows are matched against
-  the rule's key ranges by the mechanism of VIEW-35. A firing comes from
-  one of three declared transitions and from nothing else. The first is
-  this matching of written rows. The second is a trigger that is gated on
-  demand gaining its first consumer while a key it would request has no
-  response row ([EFFECT-19](10-effects-and-agents.md)). The third is the
-  clock passing a time the rule declared: a schedule's due time (VIEW-71)
-  or the boundary of a freshness interval
-  ([EFFECT-27](10-effects-and-agents.md)). In the second and third cases
-  the server host submits the firing as an event of the rule's principal,
-  and the subscription or the tick itself writes nothing. No caller hands
-  the engine a change and asks it to fire, and a change to a relation the
-  trigger does not read fires nothing.
+- **VIEW-63.** A rule's trigger is a consumer of the query it reads (VIEW-40).
+  At step 4 of the sequencer, written rows are matched against the rule's key
+  ranges by the mechanism of VIEW-35. A firing comes from one of four declared
+  transitions and from nothing else. The first is this matching of written
+  rows. The second is a trigger that is gated on demand gaining its first
+  consumer while a key it would request has no response row
+  ([EFFECT-19](10-effects-and-agents.md)). The third is the clock passing a
+  time the rule declared: a schedule's due time (VIEW-71) or the boundary of a
+  freshness interval ([EFFECT-27](10-effects-and-agents.md)). The fourth is an
+  act that gives an issue (VIEW-90) other values without being an event of its
+  instance: the creation of the instance, an upgrade, another input, and a
+  change that was undone or rewound. The store notes the instance in the
+  transaction of that act and removes the note once its issues were evaluated,
+  so a restart in between loses none of them. In the second, third, and fourth
+  cases the server host submits the firing as an event of the rule's principal,
+  and the subscription or the tick itself writes nothing. No caller hands the
+  engine a change and asks it to fire, and a change to a relation the trigger
+  does not read fires nothing.
 - **VIEW-64.** The mode is one of two. A rule that fires _for each
   occurrence_ is tested against each event's writes, and fires once per
   event that matches. A rule that fires _for the latest state_ is tested
@@ -763,26 +767,28 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   evaluation. Where a time started the evaluation (VIEW-71), no person did, and
   an event of an `agent` call that the event at that time makes due has the
   principal of that event. An evaluation that a sender's commit started sends
-  no event of an `agent` call. The record that fixes the principal (LABEL-99)
-  is the record of the instance's creation, or the causing event's own record,
-  beside which the firing is written (VIEW-65), so no party chooses it
-  afterwards. The check of VIEW-67 is made for that principal when the firing
-  runs. A person whose access ended between the write and the firing causes a
-  refusal, which is recorded. Where the instance's creator may no longer write
-  to the space or read the instance, an event that would run as the creator is
-  refused at the next evaluation that a person who may write causes and in
-  which the trigger has the event for that person. The call then reads as the
-  error `creator-lost-access`, labeled with the trigger. The error tells
-  whoever reads the call that its creator has lost access. It needs no label
-  for that, because everyone who reads the space may read its member list
-  (SPACE-16). As after every refusal, that key sends nothing more, and events
-  under other keys are sent once the creator has access. An event that runs as
-  the creator does not depend on the act that caused it: where it was held
-  (VIEW-69) and its retry does not send it, or a newer change in another space
-  replaced the one that caused it, the next evaluation of the instance sends
-  it. Where the causing event of a person's firing came from a session with an
-  `acts-for` link, the firing is bound by that chain as the event was
-  (IDENT-14) and records the same delegate (IDENT-16).
+  no event of an `agent` call. Nor does one that the creation or another change
+  of an instance started (VIEW-63): it sends the events of the creator, and
+  those of a person wait for a commit or a read of theirs. The record that
+  fixes the principal (LABEL-99) is the record of the instance's creation, or
+  the causing event's own record, beside which the firing is written (VIEW-65),
+  so no party chooses it afterwards. The check of VIEW-67 is made for that
+  principal when the firing runs. A person whose access ended between the write
+  and the firing causes a refusal, which is recorded. Where the instance's
+  creator may no longer write to the space or read the instance, an event that
+  would run as the creator is refused at the next evaluation that a person who
+  may write causes and in which the trigger has the event for that person. The
+  call then reads as the error `creator-lost-access`, labeled with the trigger.
+  The error tells whoever reads the call that its creator has lost access. It
+  needs no label for that, because everyone who reads the space may read its
+  member list (SPACE-16). As after every refusal, that key sends nothing more,
+  and events under other keys are sent once the creator has access. An event
+  that runs as the creator does not depend on the act that caused it: where it
+  was held (VIEW-69) and its retry does not send it, or a newer change in
+  another space replaced the one that caused it, the next evaluation of the
+  instance sends it. Where the causing event of a person's firing came from a
+  session with an `acts-for` link, the firing is bound by that chain as the
+  event was (IDENT-14) and records the same delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -861,23 +867,26 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   as the principal of VIEW-90. An event that still has a value, and whose time
   has passed, is sent. A later time replaces the row's, and where the event or
   the time has no value the row is removed. Only an evaluation as the event's
-  own principal removes the row, because a query leaves out what its reader may
-  not see. No session of the principal has to be open, and which session or
-  device set the time has no effect: the check of VIEW-67 is made for the
-  principal alone. A row that the event refers to is not part of the event. The
-  handler reads it as it is when the firing runs, and each value in it keeps
-  the integrity of whoever wrote it (LABEL-108). The row of an issue is removed
-  in the transaction that writes the marker, so a restart repeats nothing. A
-  period has one marker, which holds its latest event, and admits an event once
-  for each of its times. Its row is moved to the next time after the event is
-  recorded, or after the query failed or had no event. Where the query of
-  another issue fails, or the principal may not write to the space at the time,
-  the row stays. It is tried again after the next commit in the space, which
-  refuses the event of a creator without access (VIEW-90), or the next time the
-  space opens (VIEW-95). The row of a call that an upgrade removed is removed
-  too. When its space parks, that time and the spaces its trigger watches are
-  written to the directory of parked spaces (STORE-60), so the rule fires in a
-  space that has nothing in memory.
+  own principal, with nothing that limits its session, removes the row, because
+  a query leaves out what its reader may not see. No session of the principal
+  has to be open, and which session or device set the time has no effect: the
+  check of VIEW-67 is made for the principal alone. A row that the event refers
+  to is not part of the event. The handler reads it as it is when the firing
+  runs, and each value in it keeps the integrity of whoever wrote it
+  (LABEL-108). The row of an issue is removed in the transaction that writes
+  the marker, so a restart repeats nothing. A period has one marker, which
+  holds its latest event, and admits an event once for each of its times. Its
+  row is moved to the next time after the event is recorded, or after the query
+  failed or had no event. Where the query of another issue fails, or the
+  principal may not write to the space at the time, the row stays. It is tried
+  again after the next commit in the space, which refuses the event of a
+  creator without access (VIEW-90), after a change of the space's members, or
+  the next time the space opens (VIEW-95). An upgrade that gives a call another
+  handler keeps the time and sends the event to that handler. The row of a call
+  that an upgrade removed, or moved to another scope, is removed. When its
+  space parks, that time and the spaces its trigger watches are written to the
+  directory of parked spaces (STORE-60), so the rule fires in a space that has
+  nothing in memory.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 

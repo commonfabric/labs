@@ -4,6 +4,9 @@ use super::*;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::DueEvent;
 
+/// How many times are stored together.
+const PORTION: usize = 256;
+
 /// An event without a marker.
 pub(super) struct Unsent {
     pub target: EventTarget,
@@ -62,30 +65,35 @@ impl Live {
         let period = i64::try_from(minutes * 60_000)?;
         let marker = issues::periodic(&self.application.identity, Id::from_bytes(instance), *site)
             .map_err(|_| "Invalid period")?;
+        let target = EventTarget {
+            instance,
+            handler: rule.handler.0,
+            owning_row: Some(*marker.as_bytes()),
+        };
         let recorded = self.core.store().due_events(instance, id.0)?;
         if let [due] = &recorded[..]
             && due.period == Some(period)
-            && due.target.owning_row == Some(*marker.as_bytes())
+            && due.target == target
         {
             let at = due.at;
             return Ok((self, (at <= now).then_some(at)));
         }
         let gone = Vec::from_iter(recorded.iter().map(|due| due.target));
+        // An upgrade that changes only the verb keeps the time.
+        let at = (recorded.iter())
+            .find(|due| due.period == Some(period) && due.target.owning_row == target.owning_row)
+            .map_or(now.saturating_add(period), |due| due.at);
         let due = DueEvent {
-            target: EventTarget {
-                instance,
-                handler: rule.handler.0,
-                owning_row: Some(*marker.as_bytes()),
-            },
+            target,
             owner: None,
             user: None,
             rule: id.0,
-            at: now.saturating_add(period),
+            at,
             period: Some(period),
             class: 0,
         };
         self = self.set_due_times(&[due], &gone, settings)?;
-        Ok((self, None))
+        Ok((self, (at <= now).then_some(at)))
     }
 
     /// Moves the time of a period past `now`, once its event was sent or there
@@ -111,7 +119,7 @@ impl Live {
         gone: &[EventTarget],
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        self = self.record_due_times(settings, |store| Ok(store.set_due_events(set, gone)?))?;
+        self = self.change_store(settings, |store| Ok(store.set_due_events(set, gone)?))?;
         if let Some(at) = set.iter().map(|due| due.at).min()
             && let Some(directory) = self.application.directory.upgrade()
         {
@@ -139,6 +147,8 @@ impl Live {
         let classes = LabelStore::open(self.core.store())?;
         let mut send = Vec::new();
         let mut set = Vec::new();
+        // An upgrade can give a call another verb.
+        let mut replaced = Vec::new();
         for mut event in events {
             let due = held.get(&event.marker);
             // That the event was not sent earlier depends on each time it had.
@@ -152,7 +162,14 @@ impl Live {
                 // A wake follows for an event that this evaluation leaves out
                 // after its time was moved into the past.
                 Some(at) if at > found.time || event.excluded && due.is_some() => {
-                    if due.is_none_or(|due| due.at != at) {
+                    let other = due.filter(|due| due.target != event.target);
+                    replaced.extend(other.map(|due| due.target));
+                    let same = |due: &&DueEvent| {
+                        due.at == at
+                            && due.target == event.target
+                            && classes.class_shape(due.class) == Some(&event.shape)
+                    };
+                    if !due.is_some_and(same) {
                         let due = DueEvent {
                             target: event.target,
                             owner: event.owner.map(|row| *row.as_bytes()),
@@ -175,6 +192,7 @@ impl Live {
             .filter(|due| (found.returned.as_ref()).is_some_and(|r| !r.contains(&marker(due))))
             .filter(|due| due.owner.is_none_or(|row| !found.failed.contains(&row)))
             .map(|due| due.target)
+            .chain(replaced)
             .collect();
         if set.is_empty() && gone.is_empty() {
             return Ok((self, send));
@@ -185,17 +203,25 @@ impl Live {
         let set_targets = set.iter().map(|(due, _)| due.target);
         restore::unpin_issues(path, &Vec::from_iter(set_targets.chain(gone.clone())))?;
         let next = set.iter().map(|(due, _)| due.at).min();
-        self = self.record_due_times(settings, |store| {
+        self = self.change_store(settings, |store| {
+            store.set_due_events(&[], &gone)?;
             let mut classes = LabelStore::open(store)?;
-            let set = classes.write(store, |tx| {
-                set.into_iter()
-                    .map(|(due, shape)| {
-                        let class = tx.intern_class_shape(&shape)?;
-                        Ok(DueEvent { class, ..due })
-                    })
-                    .collect::<commonfabric_core_store::labels::Result<Vec<_>>>()
-            })?;
-            Ok(store.set_due_events(&set, &gone)?)
+            // A list can have more times than one transaction may write.
+            for some in set.chunks(PORTION) {
+                let some = classes.write(store, |tx| {
+                    some.iter()
+                        .map(|(due, shape)| {
+                            let class = tx.intern_class_shape(shape)?;
+                            Ok(DueEvent {
+                                class,
+                                ..due.clone()
+                            })
+                        })
+                        .collect::<commonfabric_core_store::labels::Result<Vec<_>>>()
+                })?;
+                store.set_due_events(&some, &[])?;
+            }
+            Ok(())
         })?;
         if let Some(at) = next
             && let Some(directory) = self.application.directory.upgrade()
@@ -206,7 +232,7 @@ impl Live {
     }
 
     /// Opens the space again after `write` changed the due times.
-    fn record_due_times(
+    pub(super) fn change_store(
         mut self,
         settings: &CreationPolicy,
         write: impl FnOnce(&mut Store) -> HostResult<()>,
@@ -226,10 +252,6 @@ impl Live {
         time: i64,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<i64>)> {
-        #[cfg(test)]
-        {
-            self.application.issue_time = Some(time as u64);
-        }
         let mut groups = BTreeMap::<_, Vec<DueEvent>>::new();
         for due in self.core.store().events_due_by(time)? {
             let group = (due.target.instance, due.user);
@@ -244,16 +266,20 @@ impl Live {
                 Some(row) => installed_plan(&mut self.reader.borrow_mut(), id, row.plan)?,
                 None => None,
             };
-            // An upgrade can leave out a call, and an instance can be removed.
+            // An upgrade can leave out a call or change its scope, and an
+            // instance can be removed.
             let (due, gone): (Vec<_>, Vec<_>) = due.into_iter().partition(|due| {
                 let plan = installed.as_ref().map(|installed| &installed.plan);
                 plan.and_then(|plan| plan.rules.get(&RuleId(due.rule)))
-                    .is_some_and(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+                    .is_some_and(|rule| {
+                        matches!(rule.principal, RulePrincipal::Writer { .. })
+                            && firing::personal(&rule.principal) == user.is_some()
+                    })
             });
             let gone = Vec::from_iter(gone.into_iter().map(|due| due.target));
             if !gone.is_empty() {
                 self =
-                    self.record_due_times(settings, |store| Ok(store.set_due_events(&[], &gone)?))?;
+                    self.change_store(settings, |store| Ok(store.set_due_events(&[], &gone)?))?;
             }
             let Some(installed) = installed.filter(|_| !due.is_empty()) else {
                 continue;
@@ -278,6 +304,7 @@ impl Live {
             let person = person.as_deref().map(|p| (p.session.principal, Some(p)));
             let mut scan = LocalScan {
                 batch: None,
+                time: Some(time),
                 retained: Some(DeferredScan {
                     writer: RuleWriter::new(user.unwrap_or(PrincipalId(instance)), None),
                     deadline: 0,

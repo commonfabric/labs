@@ -2631,6 +2631,35 @@ fn an_event_with_a_time_runs_as_the_creator_whoever_changed_it() {
     }
 }
 
+#[test]
+fn an_event_with_a_value_from_the_start_is_sent_before_the_first_step() {
+    let source = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { told: PerUser<Default<string, "">> };
+const greet = handler<{ text: string }, State>(({ text }, s) => { s.told = s.told + text; });
+const poke = handler<{}, State>((_, s) => { s.told = s.told + "!"; });
+export default pattern((s: PatternState<State>) => {
+  const send = greet(s);
+  return { send, poke: poke(s), told: s.told, sent: once(send, { text: "hello" }) };
+});"#;
+    let tests = r#"import {test, wait} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const greets = test("greets", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ben.sees(app.sent, { pending: false }),
+    ada.sees(app.told, "hello"),
+    ben.sends(app.poke, {}),
+    wait(1),
+    ben.sees(app.told, "!"),
+    ada.sees(app.told, "hello"),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// `check` returns how often it ran, and `told` shows whose event it was.
 /// `EVENT` stands for the event of the call.
 const CHECKS: &str = r#"import {every, handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";

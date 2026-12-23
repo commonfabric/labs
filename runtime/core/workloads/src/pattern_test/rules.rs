@@ -356,6 +356,18 @@ impl Runner<'_> {
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
 
+    /// Runs the creator's rules of the instances that a test starts with. No
+    /// commit started them, so a call that runs as a person waits for one.
+    pub(super) fn start(&mut self) -> Result<()> {
+        for index in 0..self.instances.len() {
+            let plan = self.instances[index].plan.verified();
+            let mut rules = caused(&plan, None);
+            rules.retain(|rule| !firing::personal(&plan.rules[rule].principal));
+            self.run_rules((0, index, None), &rules, None)?;
+        }
+        Ok(())
+    }
+
     /// As `fire`, for the member that a response's request belongs to.
     pub(super) fn fire_for(&mut self, principal: PrincipalId, index: usize) -> Result<()> {
         let actor = self

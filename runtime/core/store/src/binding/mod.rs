@@ -8,7 +8,8 @@ pub(crate) use columns::LaterColumns;
 mod connection;
 mod due;
 pub(crate) mod files;
-pub use due::DueEvent;
+pub(crate) use due::note_calls;
+pub use due::{DueEvent, next_due_at};
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
@@ -358,6 +359,7 @@ impl Catalog {
         let executable = encode_executable(plan)?;
         let hash = executable_hash(plan)?;
         retain_plan_frame(db, hash, &executable)?;
+        due::note_calls(db, hash, plan)?;
         Ok(hash)
     }
 

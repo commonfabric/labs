@@ -10,26 +10,31 @@ impl Store {
     pub fn install_origins(&mut self) -> Result<()> {
         // The outbox may be installed after the space itself. In that case its
         // trigger must be installed before the dispatcher can accept effects.
+        let due = super::due::DUE_NAMES;
         let installed = self.db.query(
-            "SELECT
+            &format!(
+                "SELECT
             (SELECT count(*) FROM sqlite_schema WHERE name IN (
                 'engine_intent','rule_sources','rule_origins',
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source','due_events',
-                'due_event_rules','due_event_times','consume_due_event'))=18
+                'issue_sources','consume_issue_source','{}'))={}
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
         AND (NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='outbox')
           OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='remember_effect_origins'))",
+                due.join("','"),
+                14 + due.len(),
+            ),
             [],
             |r| r.get::<_, bool>(0),
         )?;
         if installed == [true] {
             return Ok(());
         }
+        self.prepare_instances()?;
         // Only the obsolete scan cache can be discarded before the schema
         // transition. A restart sees the same table with fewer rows. The
         // primary key can scatter deletes across many secure-delete pages.
@@ -59,7 +64,7 @@ impl Store {
         }
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
-            db.batch(super::due::DUE_EVENTS)?;
+            super::due::install(db)?;
             if !db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",

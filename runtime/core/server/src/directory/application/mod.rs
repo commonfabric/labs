@@ -80,6 +80,8 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// Whether a turn follows that evaluates new and changed instances.
+    pub(super) instances_wait: bool,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -400,6 +402,7 @@ impl Worker {
             response_writer: None,
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            instances_wait: false,
             creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),

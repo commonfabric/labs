@@ -270,7 +270,11 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        let applied = apply(*live).and_then(|mut live| {
+            live.start_instances()?;
+            Ok(live)
+        });
+        match applied {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
@@ -351,6 +355,10 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// The shortest delay that a fenced space asks of its clients, which covers
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
+
+/// How long events that are due wait after a failure of the space.
+const RESEND_MS: i64 = 1_000;
+
 /// The milliseconds since the start of 1970.
 fn millis(time: SystemTime) -> i64 {
     let since = time.duration_since(SystemTime::UNIX_EPOCH);
@@ -358,9 +366,6 @@ fn millis(time: SystemTime) -> i64 {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
     })
 }
-
-/// How long events that are due wait after a failure of the space.
-const RESEND_MS: i64 = 1_000;
 
 /// A space has at most one pending turn. More work after dequeue goes
 /// behind all spaces that were waiting when that turn started.
@@ -1383,6 +1388,7 @@ fn reconcile(
             if let Some(live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 let live = live.drain_issues(None, policy)?.0;
+                let (live, later) = live.evaluate_instances(policy)?;
                 if !live.core.store().list_follows()?.is_empty() {
                     catalog.replace_follows(id, &super::follow::index(&live)?)?;
                     checkpoint(root, id, live.core.store())?;
@@ -1399,7 +1405,9 @@ fn reconcile(
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
                 // The server can stop after a commit and before it armed the wake.
-                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
+                let later = later.map(i64::try_from).transpose()?;
+                let due = live.core.store().next_due_event(i64::MIN)?;
+                for at in due.into_iter().chain(later) {
                     catalog.wake_by(id, at)?;
                 }
                 let pending = live.application.pending;
@@ -1704,6 +1712,7 @@ impl SpaceSlot {
                 if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
                     directory.wake_by(id, at)?;
                 }
+                live.start_instances()?;
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -2642,11 +2651,19 @@ impl Shared {
             self.catalog
                 .index_revocations(id, &read_restore(&journal)?.revocations)?;
         }
+        // An event can wait here for a time. If that cannot be read, the space
+        // opens once.
+        let file = layout::locate(&root.join("data"), id)?.join("space.sqlite");
+        let due = match file.try_exists()? {
+            true => commonfabric_core_store::binding::next_due_at(&file).unwrap_or(Some(0)),
+            false => None,
+        };
         // Read again from the new root.
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().insert(id, root);
         self.clear_departed(id);
-        Ok(())
+        drop(turn);
+        self.wake_at_next(id, due)
     }
 
     /// Keeps `id`'s files under the host's root again. Only for a space the

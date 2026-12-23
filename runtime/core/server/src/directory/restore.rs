@@ -1108,7 +1108,7 @@ pub(super) struct IssueWriter {
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
+    pub fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,

@@ -283,9 +283,9 @@ impl Catalog {
         Ok(())
     }
 
-    /// Removes consumer-side dependency edges and queued rule work for a space
-    /// that has departed this host so local sources stop queueing rule waves
-    /// for it.
+    /// Removes consumer-side dependency edges, queued rule work and the timer of
+    /// a space that has departed this host so local sources stop queueing rule
+    /// waves for it.
     pub fn clear_departed_consumer(&self, id: SpaceId) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -296,6 +296,7 @@ impl Catalog {
         tx.execute("DELETE FROM view_sources WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM mounted_sources WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM dep_edges WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM next_due WHERE space_id=?", [id])?;
         mark_backed(&tx)?;
         tx.commit()?;
         Ok(())
@@ -1149,6 +1150,8 @@ mod tests {
         catalog.schedule([2; 32], None)?;
         catalog.wake_by([1; 32], i64::MAX)?;
         assert!(catalog.earliest()? > Some(millis(8_000_000_000_000)));
+        catalog.clear_departed_consumer([1; 32])?;
+        assert_eq!(catalog.earliest()?, None);
         Ok(())
     }
 

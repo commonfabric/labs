@@ -367,7 +367,8 @@ impl ReplayPlan {
     }
 
     pub(super) fn persist(&self, db: &Database, hash: &[u8; 32]) -> Result<()> {
-        crate::binding::retain_plan_frame(db, PlanHash(*hash), &self.bytes)
+        crate::binding::retain_plan_frame(db, PlanHash(*hash), &self.bytes)?;
+        crate::binding::note_calls(db, PlanHash(*hash), &self.executable)
     }
 }
 

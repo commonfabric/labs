@@ -3,7 +3,7 @@
 //! sequencer transaction.
 use super::*;
 use crate::directory::{
-    restore::{self, DeferredScan, Holder},
+    restore::{self, DeferredScan, Holder, IssueWriter},
     routing::{HeldBy, RuleWriter},
 };
 use commonfabric_core_compiler::PlanLock;
@@ -57,6 +57,9 @@ fn comparable(
 struct LocalScan {
     /// The commit that caused the scan. A wake has none.
     batch: Option<u64>,
+    /// The time by which a wake sends events. The clock can have moved back
+    /// since.
+    time: Option<i64>,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
@@ -237,6 +240,7 @@ impl Live {
             }
             let mut scan = LocalScan {
                 batch: Some(batch),
+                time: None,
                 unseen: retained
                     .as_ref()
                     .map(|s| s.targets.clone())
@@ -495,6 +499,58 @@ impl Live {
         )
     }
 
+    /// Has the calls evaluated of the instances that were made or changed by
+    /// something else than their own events, in a turn that follows this one.
+    pub(in crate::directory) fn start_instances(&mut self) -> HostResult<()> {
+        if self.application.instances_wait || !self.core.store().has_unevaluated()? {
+            return Ok(());
+        }
+        // Without a runtime for the tasks, the next turn or start does this.
+        if let Some(directory) = self.application.directory.upgrade()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.application.instances_wait = true;
+            let space = self.core.space_id();
+            directory.schedule_issue(space, HeldBy::Instances, now(), Default::default());
+        }
+        Ok(())
+    }
+
+    /// Evaluates the calls of those instances. No person's act starts this, so
+    /// a call that runs as a person waits for one. Returns when to go on, where
+    /// the allowance of a rule was used up.
+    pub(in crate::directory) fn evaluate_instances(
+        mut self,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<u64>)> {
+        let mut next = None;
+        for instance in self.core.store().unevaluated_instances()? {
+            let id = Id::from_bytes(instance);
+            let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
+            let installed = match row {
+                Some(row) => installed_plan(&mut self.reader.borrow_mut(), id, row.plan)?,
+                None => None,
+            };
+            let mut retry = None;
+            if let Some(installed) = installed {
+                let changed;
+                let place = (instance, &installed);
+                (self, changed, retry) =
+                    self.evaluate_issues(None, place, None, (None, None), settings)?;
+                if changed {
+                    self.publish_response(instance)?;
+                }
+            }
+            if retry.is_none() {
+                self =
+                    self.change_store(settings, |store| Ok(store.evaluated_instance(instance)?))?;
+            }
+            next = next.into_iter().chain(retry).min();
+        }
+        self.application.instances_wait = next.is_some();
+        Ok((self, next))
+    }
+
     /// Tells the operator that a rule, or some rows of its list, did not run for
     /// this principal (VIEW-95). A later commit can evaluate the same query with
     /// the same result, so only a new cause is logged.
@@ -621,6 +677,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().and_then(|scan| scan.batch);
+        let due_by = local.as_ref().and_then(|scan| scan.time);
+        let clock = |live: &Self| due_by.map_or(live.issue_time(), |by| by.max(live.issue_time()));
         let mut retry = None;
         let plan = &installed.plan;
         // A plan that links others is checked together with them.
@@ -676,8 +734,8 @@ impl Live {
                 // The period of the time that has come, and what it was due at.
                 let mut period = None;
                 if matches!(rule.trigger, RuleTrigger::Schedule { .. }) {
-                    let time = self.issue_time();
                     let place = (instance, id);
+                    let time = clock(&self);
                     (self, period) = self.period_due(place, rule, time, settings)?;
                     if period.is_none() {
                         continue;
@@ -745,7 +803,7 @@ impl Live {
                     };
                     failed(&mut self, &cause);
                     if period.is_some() {
-                        let time = self.issue_time();
+                        let time = clock(&self);
                         self = self.next_period((instance, id), time, settings)?;
                     }
                     continue;
@@ -759,7 +817,7 @@ impl Live {
                         if failure != Failure::Waiting {
                             failed(&mut self, &failure);
                         }
-                        let time = self.issue_time();
+                        let time = clock(&self);
                         self = self.next_period((instance, id), time, settings)?;
                         continue;
                     }
@@ -810,13 +868,14 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = self.issue_time();
+                let time = clock(&self);
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
-                // Another person's evaluation may miss events of the creator.
-                let returned = (!runner.stopped).then(|| {
+                // Another person's evaluation may miss events of the creator, and
+                // a restricted session those that its limits hide.
+                let returned = (!runner.stopped && full).then(|| {
                     events
                         .iter()
                         .map(|event| *event.marker.as_bytes())
@@ -905,13 +964,19 @@ impl Live {
                     }
                     continue;
                 }
-                let writers = crate::directory::restore::issue_writers(
-                    self.core.store().path(),
-                    source,
-                    cause,
-                    (&writer, passes.depth(), !firing::personal(&rule.principal)),
-                    unmarked.iter().map(|event| event.target),
-                )?;
+                // Any evaluation may send the event of a period, whose time says
+                // whether it was sent.
+                let creator = !firing::personal(&rule.principal);
+                let writers = match period {
+                    Some(_) => vec![(IssueWriter::new(&writer, 1, creator), true)],
+                    None => crate::directory::restore::issue_writers(
+                        self.core.store().path(),
+                        source,
+                        cause,
+                        (&writer, passes.depth(), creator),
+                        unmarked.iter().map(|event| event.target),
+                    )?,
+                };
                 for (event, (pinned, owns)) in unmarked.into_iter().zip(writers) {
                     let timed::Unsent {
                         target,
@@ -940,6 +1005,13 @@ impl Live {
                     let used = usage.entry(shape.clone()).or_default();
                     if !allowance.permits(*used) {
                         left = true;
+                        if period.is_some() {
+                            if let Some(directory) = self.application.directory.upgrade() {
+                                let at = allowance.renews_at().try_into()?;
+                                directory.wake_by(self.core.space_id(), at)?;
+                            }
+                            continue;
+                        }
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());

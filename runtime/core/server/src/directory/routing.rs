@@ -1124,6 +1124,8 @@ pub(super) enum HeldBy {
         instance: SpaceId,
         view: commonfabric_core_ir::plan::ViewId,
     },
+    /// The act that made or changed an instance.
+    Instances,
 }
 
 impl HeldBy {
@@ -3729,6 +3731,17 @@ impl Shared {
             return Err(error);
         }
         let ingress = match (held, reader) {
+            (HeldBy::Instances, _) => {
+                let _use = self.authority.read().expect("authority turn");
+                let mut next = None;
+                turn.slot.update(|live| {
+                    let (mut live, at) = live.evaluate_instances(&self.policy)?;
+                    next = at;
+                    self.finish_sources(&mut live)?;
+                    Ok(live)
+                })?;
+                return Ok(next.map_or(HeldRetry::Done, HeldRetry::At));
+            }
             (HeldBy::Commit(ingress), _) => ingress,
             (HeldBy::Read { instance, view }, Some(peer)) => {
                 let next = self.fire_read(&mut turn.slot, peer, instance, view)?;
