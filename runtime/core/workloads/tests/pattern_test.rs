@@ -264,6 +264,75 @@ export const query = test("follows provider rows and caller arguments", t=>{
 }
 
 #[test]
+fn a_reference_to_an_instance_and_what_it_offers_can_be_null() {
+    let app = r#"import {handler, pattern, type InstanceRef, type Default, type PatternState, type Verb} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{ note:string|null; tasks:{title:string; closed:string|null}[]; write:Verb<{note:string|null}>; closed:(q:{at:string|null})=>{title:string}[] }>;
+type State = { chosen:Default<Card|null,null>; seen:Default<{card:Card|null; title:string}[],[]> };
+const choose = handler<{card:Card|null; title:string}, State>(({card,title},s)=>{ s.chosen=card; s.seen.push({card,title}); });
+const write = handler<{note:string|null}, State>(({note},s)=>{ const card=s.chosen; if (card!==null) card.write({note}); });
+export const App = pattern((s:PatternState<State>)=>({
+    choose:choose(s),
+    write:write(s),
+    note:s.chosen===null ? "no card" : s.chosen.note===null ? "null" : s.chosen.note,
+    open:s.chosen===null ? 0 : s.chosen.tasks.filter(t=>t.closed===null).length,
+    asked:s.chosen===null ? 0 : s.chosen.closed({at:null}).length,
+    same:s.chosen===null ? 0 : s.chosen.closed({at:s.chosen.note}).length,
+    seen:s.seen.map(e=>e.card===null ? `${e.title}: no card` : `${e.title}: ${e.card.note===null ? "null" : e.card.note}`),
+}));"#;
+    let card = r#"import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = { note:Default<string|null,null>; tasks:Default<{title:string; closed:string|null}[],[]> };
+const write=handler<{note:string|null},State>(({note},s)=>{ s.note=note; s.tasks.push({title:"a",closed:note}); });
+export const Card = pattern((s:PatternState<State>)=>({
+    write:write(s), note:s.note, tasks:s.tasks.map(t=>({title:t.title,closed:t.closed})),
+    closed:(q:{at:string|null})=>s.tasks.filter(t=>t.closed===q.at).map(t=>({title:t.title})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Card} from "./card.ts";
+export const nulls = test("keeps null apart in a reference and in what it offers", t=>{
+    const ada=t.owner("Ada");
+    const card=Card({});
+    const app=App({});
+    return [
+        ada.sees(app.note,"no card"),
+        ada.sends(app.choose,{card:null,title:"first"}),
+        ada.sends(app.choose,{card,title:"second"}),
+        ada.sees(app.note,"null"),
+        ada.sees(app.seen,["first: no card","second: null"]),
+        ada.sends(card.write,{note:null}),
+        ada.sends(card.write,{note:null}),
+        ada.sees(app.open,2),
+        ada.sees(app.asked,2),
+        ada.sees(app.same,2),
+        ada.sends(card.write,{note:"milk"}),
+        ada.sees(app.note,"milk"),
+        ada.sees(app.open,2),
+        ada.sees(app.asked,2),
+        ada.sees(app.same,1),
+        ada.sees(app.seen,["first: no card","second: milk"]),
+        ada.sends(app.choose,{card:null,title:"third"}),
+        ada.sees(app.note,"no card"),
+    ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("card.ts".into(), card.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn instance_arrays_preserve_order_multiplicity_and_the_position_of_a_filter() {
     let app = r#"import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Row={repo:string;title:string};
@@ -585,6 +654,42 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
         seen,
         [(key, interface, public), (value, interface, private)]
     );
+}
+
+#[test]
+fn a_handler_stores_html_as_markdown_and_a_view_shows_it() {
+    let main = r##"import {type Default, handler, htmlToMarkdown, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; all: Default<string, ""> };
+const save = handler<{ html: string }, State>(({ html }, s) => {
+  s.text = htmlToMarkdown(html);
+});
+const join = (pages: string[]): string => pages.map((html) => htmlToMarkdown(html)).join("|");
+const saveAll = handler<{ pages: string[] }, State>(({ pages }, s) => {
+  s.all = join(pages);
+});
+export const App = pattern((s: PatternState<State>) => ({
+  text: s.text,
+  all: s.all,
+  save: save(s),
+  saveAll: saveAll(s),
+  [UI]: <div role="group" aria-label="Text">{s.text}</div>,
+}));"##;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const converts = test("converts", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.text, ""),
+    ada.sends(app.save, { html: "<script>x()</script><h1>Plan</h1><p>See <a href='/a'>this</a>." }),
+    ada.sees(app.text, "# Plan\n\nSee [this](/a)."),
+    ada.sees(control("group", "Text").textContent, "# Plan\n\nSee [this](/a)."),
+    ada.sends(app.saveAll, { pages: ["<b>a</b>", "<i>b</i>"] }),
+    ada.sees(app.all, "**a**|*b*"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]
@@ -1357,6 +1462,251 @@ export const items = test("items", t => {
     artifact.debug = encode_plan(&full).unwrap().split_off(artifact.bytes.len());
     let report = run_test_plan(&test_plan, 42, None);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_stored_field_can_hold_null_beside_every_kind_of_value() {
+    let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Row {
+    only: null;
+    count: number | null;
+    either: "a" | "b" | null;
+    list: (string | null)[];
+    record: { note: string | null } | null;
+    task: Task | null;
+}
+type State = { tasks: Task[]; rows: Row[]; starts: Default<{ title: string; due: string | null; rank?: number | null }[], [{ title: "one", due: null }, { title: "two", due: "today", rank: null }]> };
+const fill = handler<{ full: boolean }, State>(({ full }, s) => {
+    s.rows.push(full
+        ? { only: null, count: 0, either: "b", list: ["", null], record: { note: null }, task: s.tasks.at(0) ?? null }
+        : { only: null, count: null, either: null, list: [], record: null, task: null });
+});
+const empty = handler<void, State>((_, s) => {
+    for (const row of s.rows) {
+        row.count = null;
+        row.record = null;
+        row.task = null;
+    }
+});
+export const App = pattern((s: PatternState<State>) => ({
+    fill: fill(s),
+    empty: empty(s),
+    seen: s.rows.map((row) => ({
+        only: row.only === null,
+        count: row.count === null ? "null" : `${row.count}`,
+        either: row.either === null ? "null" : row.either,
+        list: row.list.map((item) => item === null),
+        record: row.record === null ? "null" : row.record.note === null ? "no note" : row.record.note,
+        task: row.task === null ? "null" : row.task.title,
+    })),
+    starts: s.starts.map((row) => `${row.title} ${row.due === null} ${row.rank === null} ${row.rank === undefined}`),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const kinds = test("each kind of value", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ tasks: [{ title: "task" }], rows: [] });
+    return [
+        ada.sees(app.starts, ["one true false true", "two false true false"]),
+        ada.sends(app.fill, { full: false }),
+        ada.sees(app.seen, [{ only: true, count: "null", either: "null", list: [], record: "null", task: "null" }]),
+        ada.sends(app.empty, undefined),
+        ada.sends(app.fill, { full: true }),
+        ada.sees(app.seen, [
+            { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
+            { only: true, count: "0", either: "b", list: [false, true], record: "no note", task: "task" },
+        ]),
+        ada.sends(app.empty, undefined),
+        ada.sees(app.seen, [
+            { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
+            { only: true, count: "null", either: "b", list: [false, true], record: "null", task: "null" },
+        ]),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_response_can_hold_null() {
+    let main = r#"import {fetchJson, pattern, type PatternState} from "@commonfabric/pattern-language";
+type Issue = { title: string; closed_at?: string | null; owner: { name: string } | null; rank: number | "none" | null };
+export const App = pattern((s: PatternState<{ path: string }>) => {
+    const issues = fetchJson<Issue[]>({ url: s.path });
+    const none: Issue[] = [];
+    return {
+        seen: (issues.result ?? none).map((i) => ({
+            closed: i.closed_at === undefined ? "absent" : i.closed_at === null ? "null" : i.closed_at,
+            owner: i.owner === null ? "null" : i.owner.name,
+            rank: i.rank === null ? "null" : `${i.rank}`,
+        })),
+        error: issues.error ?? "",
+    };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const response = test("null in a response", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ path: "/issues" });
+    return [
+        mock("http", { ok: '[{"title":"a","owner":null,"rank":null},{"title":"b","closed_at":null,"owner":{"name":"Bo"},"rank":2},{"title":"c","closed_at":"today","owner":null,"rank":"none"}]' }),
+        ada.sees(app.seen, []),
+        wait(1),
+        ada.sees(app.error, ""),
+        ada.sees(app.seen, [
+            { closed: "absent", owner: "null", rank: "null" },
+            { closed: "null", owner: "Bo", rank: "2" },
+            { closed: "today", owner: "null", rank: "none" },
+        ]),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_field_can_have_null_as_its_default() {
+    let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { title: string; due: Default<string | null, null>; list: Default<string | null, "inbox"> }
+type State = { tasks: Default<Task[], []>; chosen: Default<string | null, null>; only: Default<null, null> };
+const add = handler<{ title: string }, State>(({ title }, s) => {
+    s.tasks.push({ title });
+});
+const choose = handler<{ title: string | null }, State>(({ title }, s) => {
+    s.chosen = title;
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    choose: choose(s),
+    tasks: s.tasks,
+    chosen: s.chosen,
+    only: s.only,
+    label: s.chosen === null ? "nothing chosen" : s.chosen,
+}));"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const defaults = test("a missing value reads as null", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({});
+    return [
+        ada.sees(app.chosen, null),
+        ada.sees(app.only, null),
+        ada.sees(app.label, "nothing chosen"),
+        ada.sends(app.add, { title: "a" }),
+        ada.sees(app.tasks, [{ title: "a", due: null, list: "inbox" }]),
+        ada.sends(app.choose, { title: "a" }),
+        ada.sees(app.label, "a"),
+        ada.sends(app.choose, { title: null }),
+        ada.sees(app.chosen, null),
+    ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_stored_field_keeps_absent_null_and_a_value_apart() {
+    let main = r#"import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Issue { title: string; closed_at?: string | null }
+interface Day { name: string; date?: string | null }
+type State = { issues: Issue[]; days: Day[] };
+type Received = { title: string; closed_at?: string | null };
+const receive = handler<{ text: string }, State>(({ text }, s) => {
+    const issues: Received[] = JSON.parse(text);
+    for (const issue of issues) s.issues.push(issue);
+});
+const change = handler<{ title: string; to?: string | null }, State>(({ title, to }, s) => {
+    const issue = s.issues.find((i) => i.title === title);
+    if (issue !== undefined) issue.closed_at = to;
+});
+const byTitle = (a: Issue, b: Issue) => a.title < b.title ? -1 : 1;
+export const App = pattern((s: PatternState<State>) => {
+    const dates = [...new Set(s.issues.map((i) => i.closed_at))];
+    const titles = (rows: readonly Issue[]): string => rows.map((i) => i.title).join(" ");
+    return {
+        receive: receive(s),
+        change: change(s),
+        seen: {
+            absent: titles(s.issues.filter((i) => i.closed_at === undefined)),
+            empty: titles(s.issues.filter((i) => i.closed_at === null)),
+            dated: titles(s.issues.filter((i) => i.closed_at === "2026-01-02")),
+            open: titles(s.issues.filter((i) => i.closed_at !== "2026-01-02")),
+            distinct: dates.length,
+        },
+        issues: s.issues,
+        groups: dates.map((date) => ({
+            date: date === undefined ? "absent" : date === null ? "null" : date,
+            count: s.issues.filter((i) => i.closed_at === date).length,
+        })),
+        joined: s.issues.toSorted(byTitle).map((i) => ({
+            title: i.title,
+            day: s.days.find((d) => d.date === i.closed_at)?.name ?? "none",
+        })),
+        [UI]: <ul>{s.issues.map((i) => <li>{i.title}:{i.closed_at}</li>)}</ul>,
+    };
+});"#;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const stored = test("three values stay apart", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({
+        issues: [],
+        days: [{ name: "never" }, { name: "open", date: null }, { name: "Friday", date: "2026-01-02" }],
+    });
+    return [
+        ada.sends(app.receive, { text: '[{"title":"a"},{"title":"b","closed_at":null},{"title":"c","closed_at":"2026-01-02"},{"title":"d","closed_at":null}]' }),
+        ada.sees(app.seen, { absent: "a", empty: "b d", dated: "c", open: "a b d", distinct: 3 }),
+        ada.sees(app.issues, [
+            { title: "a", closed_at: undefined },
+            { title: "b", closed_at: null },
+            { title: "c", closed_at: "2026-01-02" },
+            { title: "d", closed_at: null },
+        ]),
+        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at === null).length === 2),
+        // The two guards leave a text in either order.
+        ada.sees(app.issues, (issues) => issues.map((i) => i.closed_at).filter((date) => date !== undefined && date !== null && date.length === 10).length === 1),
+        ada.sees(app.issues, (issues) => issues.map((i) => i.closed_at).filter((date) => date !== null && date !== undefined && date.length === 10).length === 1),
+        ada.sees(app.joined, [
+            { title: "a", day: "never" },
+            { title: "b", day: "open" },
+            { title: "c", day: "Friday" },
+            { title: "d", day: "open" },
+        ]),
+        ada.sees(app.groups, [{ date: "absent", count: 1 }, { date: "null", count: 2 }, { date: "2026-01-02", count: 1 }]),
+        ada.sends(app.change, { title: "a", to: null }),
+        ada.sees(app.seen, { absent: "", empty: "a b d", distinct: 2 }),
+        ada.sends(app.change, { title: "c" }),
+        ada.sees(app.seen, { absent: "c", empty: "a b d", dated: "", distinct: 2 }),
+        ada.sends(app.change, { title: "b", to: "2026-01-02" }),
+        ada.sees(app.seen, { absent: "c", empty: "a d", dated: "b", distinct: 3 }),
+    ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // An expectation tells the three apart too.
+    for (stated, stored, message) in [
+        ("undefined", "null", "stated undefined, read null"),
+        ("null", "undefined", "stated null, read undefined"),
+        (
+            "null",
+            r#""2026-01-02""#,
+            r#"stated null, read "2026-01-02""#,
+        ),
+    ] {
+        let tests = format!(
+            r##"import {{test}} from "@commonfabric/pattern-language/test";
+import {{App}} from "./main.tsx";
+export const wrong = test("a wrong expectation", (t) => {{
+    const ada = t.owner("Ada");
+    const app = App({{ issues: [{{ title: "a", closed_at: {stored} }}], days: [] }});
+    return [ada.sees(app.issues, [{{ title: "a", closed_at: {stated} }}])];
+}});"##
+        );
+        let report = list_test(main, &tests).to_string();
+        assert!(report.contains(message), "{report}");
+    }
 }
 
 #[test]
@@ -2138,4 +2488,35 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert_eq!(failure.step, send, "{report}");
         assert!(failure.detail.contains(expected), "{report}");
     }
+}
+
+/// An import stores each page as it arrives and converts it in the event of a
+/// rule.
+#[test]
+fn a_rule_converts_a_stored_page_through_its_handler() {
+    let source = r#"import {handler, htmlToMarkdown, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { pages: Default<{ html: string }[], []>; texts: Default<{ text: string }[], []> };
+const receive = handler<{ html: string }, State>(({ html }, s) => { s.pages.push({ html }); });
+const convert = handler<{ html: string }, State>(({ html }, s) => { s.texts.push({ text: htmlToMarkdown(html) }); });
+export default pattern((s: PatternState<State>) => {
+  const convertPage = convert(s);
+  return {
+    receive: receive(s), convertPage, texts: s.texts,
+    converted: s.pages.map(page => once(convertPage, { html: page.html })),
+  };
+});"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import Pages from "./main.tsx";
+export const pages = test("converts each page once", t => {
+  const ada = t.owner("Ada");
+  const app = Pages({});
+  return [
+    ada.sends(app.receive, { html: "<h1>Plan</h1><p>A <b>bold</b> step<script>x()</script>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }]),
+    ada.sends(app.receive, { html: "<ul><li>one<li>two</ul>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }, { text: "- one\n- two" }]),
+  ];
+});"##;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
