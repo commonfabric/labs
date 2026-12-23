@@ -15,7 +15,7 @@ mod fixture;
 mod socket;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader},
     net::SocketAddr,
@@ -499,16 +499,17 @@ async fn list_source(s: &mut Socket, n: u8, source: String) -> (Space, Space, De
     (space, app, desc, lock)
 }
 
-/// Creates an instance of the list, as the space's root if `root` is set.
+/// Creates an instance of the list, as the root of the space or beside it.
 async fn instantiate(s: &mut Socket, space: Space, n: u8, root: bool) -> Space {
-    let mut args = BTreeMap::from([
-        (1, Value::Bytes(vec![42; 32])),
-        (2, Value::Record(Default::default())),
-    ]);
-    if root {
-        args.insert(3, Value::Bool(true));
-    }
-    let args = arguments(&args).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(vec![42; 32])),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(root)),
+        ]
+        .into(),
+    )
+    .unwrap();
     let created = invoke(s, event(space, n, SpaceVerbId::Instantiate, args, None)).await;
     let Disposition::Committed {
         result: Shown::Value(Value::Bytes(instance)),

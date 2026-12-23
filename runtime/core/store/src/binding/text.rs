@@ -145,7 +145,7 @@ impl Writer<'_> {
         }
         let owned = match Layout::of(held.idx) {
             Layout::Root => "",
-            Layout::Directory => " WHERE partition=0",
+            Layout::Directory => " WHERE part=0",
         };
         let table = after.table(key);
         self.write_op(|db| {
