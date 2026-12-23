@@ -24,7 +24,7 @@ use commonfabric_core_abi::Core;
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
-    SourceBundle, emit::emit,
+    SourceBundle, VERSION, emit::emit,
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_server::{
@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     http::PlanAssets,
     protocol::*,
     queue::{Space, SpaceConfig, SpaceCore},
-    source::{NativeEmitter, PatternService, PlanEmitter, SaveError},
+    source::{NativeEmitter, PatternService, PlanEmitter, SaveError, other_compiler},
 };
 use commonfabric_core_store::{
     binding::{SourceBundleRecord, SourceFiles, SourcePlan, Store},
@@ -1108,6 +1108,95 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let request = compiler::request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title,greeting:"hello"}));"#,
+    );
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    let lineage = &saved.lock.lineage;
+
+    other_compiler::select(lineage, "other", |plan| {
+        let before = plan.clone();
+        for constant in &mut plan.constants {
+            if let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = constant
+                && *value == "hello".into()
+            {
+                *value = "good day".into();
+            }
+        }
+        assert_ne!(*plan, before);
+    });
+    let recompiled = service
+        .recompile_plan(owner, saved.source.plan_hash)
+        .await
+        .unwrap();
+    assert_eq!(recompiled.recompiled_from, Some(saved.source.plan_hash));
+    assert_ne!(recompiled.source.plan_hash, saved.source.plan_hash);
+    assert_eq!(recompiled.source.bundle_hash, saved.source.bundle_hash);
+    assert_eq!(recompiled.lock, saved.lock);
+
+    // The selection covers one lineage. A second pattern keeps its compiler.
+    let unaffected = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(unaffected.lock.lineage, *lineage);
+    other_compiler::clear(lineage);
+    space.shutdown().await.unwrap();
+
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let version = |hash| store.source_bundle(hash).unwrap().unwrap().compiler_version;
+    assert_eq!(version(recompiled.source.plan_hash), "other");
+    assert_eq!(version(unaffected.source.plan_hash), VERSION.to_string());
+}
+
+#[tokio::test]
+async fn recompiling_to_the_same_plan_replaces_the_version_in_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let request = compiler::request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#,
+    );
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let (hash, lineage) = (saved.source.plan_hash, &saved.lock.lineage);
+
+    // Compilers from before the list of changes all wrote this version.
+    let before = "0.0.0".to_string();
+    other_compiler::select(lineage, &before, |_| {});
+    for version in [before, VERSION.to_string()] {
+        let space = start(dir.path());
+        let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+        let recompiled = service.recompile_plan(owner, hash).await.unwrap();
+        assert_eq!(recompiled.source.plan_hash, hash);
+        space.shutdown().await.unwrap();
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let record = store.source_bundle(hash).unwrap().unwrap();
+        assert_eq!(record.compiler_version, version);
+        other_compiler::clear(lineage);
+    }
+}
+
+#[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);
@@ -1263,7 +1352,7 @@ async fn survey(survey: Survey) {
             .collect(),
         lock: saved.lock.to_json().unwrap().into_bytes(),
     };
-    let manifest = files.record(env!("CARGO_PKG_VERSION")).unwrap();
+    let manifest = files.record(VERSION.to_string()).unwrap();
     assert_eq!(stored.files.as_ref(), Some(&files));
     assert_eq!(stored.bytes, manifest.bytes);
     assert_eq!(stored.bundle_hash, manifest.bundle_hash);
@@ -1772,7 +1861,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     else {
         panic!("{mismatch:?}")
     };
-    assert_eq!(compiler_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(compiler_version, VERSION.to_string());
     let request = save(24, text, None);
     owner
         .send(Message::Binary(encode_source(&request).into()))
@@ -2090,7 +2179,7 @@ async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
         let bytes = encode_executable(plan).unwrap();
         let source = store.source_bundle(id).unwrap().unwrap();
         assert_eq!(replica.source_bundle(id).unwrap().as_ref(), Some(&source));
-        assert_eq!(source.compiler_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(source.compiler_version, VERSION.to_string());
         assert_eq!(source.bundle_hash, saved.source.bundle_hash);
         let (module, export, debug) = if id == hash {
             ("main.tsx", name, &compiled.debug_frame)

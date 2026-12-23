@@ -1048,6 +1048,99 @@ fn an_instance_is_found_at_any_depth_of_a_type() {
     assert!(!plan.holds_instance(ADDED, None));
 }
 
+// DATA-32. A creating handler can write only values that hold no reference.
+#[test]
+fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 7] = [
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |value| TypeDef::Optional { value },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(3)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        plan.types.extend([
+            TypeDef::String,
+            wrap(ADDED),
+            instance_type(1),
+            wrap(TypeId(14)),
+        ]);
+        assert!(plan.is_data(TypeId(13)), "{i}");
+        assert!(!plan.is_data(TypeId(15)), "{i}");
+    }
+
+    for (scalar, data) in [
+        (TypeDef::Decimal { scale: 2 }, true),
+        (TypeDef::Time, true),
+        (TypeDef::Date, true),
+        (TypeDef::Null, true),
+        (TypeDef::Blob, false),
+        (TypeDef::Opaque, false),
+    ] {
+        let mut plan = generated_plan(0).executable;
+        plan.types.push(scalar.clone());
+        assert_eq!(plan.is_data(ADDED), data, "{scalar:?}");
+    }
+
+    // A type can contain itself, and an unknown type is not data.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(plan.is_data(ADDED));
+    assert!(!plan.is_data(TypeId(99)));
+}
+
+// DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
+// other list as a reference to the rows of a collection.
+#[test]
+fn a_list_input_names_the_row_type_of_its_collection() {
+    let mut plan = generated_plan(0).executable;
+    let (rows, collection) = (TypeId(13), TypeId(14));
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Array { element: ADDED },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Array {
+            element: collection,
+        },
+    ]);
+    assert_eq!(plan.row_list(rows), Some(ROW));
+    assert_eq!(plan.row_list(collection), Some(ROW));
+    for other in [ADDED, TypeId(15), ROW, TypeId(99)] {
+        assert_eq!(plan.row_list(other), None, "{other:?}");
+    }
+
+    let input = *plan.inputs.keys().next().unwrap();
+    let mut list = |ty, default| {
+        let slot = plan.inputs.get_mut(&input).unwrap();
+        slot.ty = ty;
+        slot.default = default;
+        plan.list_input(input)
+    };
+    assert_eq!(list(rows, Some(ConstantId(0))), Some(ROW));
+    assert_eq!(list(rows, None), None);
+    assert_eq!(list(collection, None), Some(ROW));
+    assert_eq!(list(ROW, None), None);
+    assert_eq!(plan.list_input(InputId(99)), None);
+}
+
 /// A plan that reads one member of an instance only through a window.
 fn windowed() -> ExecutablePlan {
     let mut plan = generated_plan(0).executable;
@@ -1549,7 +1642,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
     }
 
     let mut bytes = encode_plan(&plan).unwrap();
-    bytes[72] = 24; // The retired null type tag inside the optional field type.
+    bytes[72] = 24; // A tag that no type has, inside the optional field type.
     assert_eq!(
         decode_plan(&bytes),
         Err(CodecError::UnknownTag(codec::detail(24)))
@@ -1557,166 +1650,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
 }
 
 #[test]
-fn rejects_function_local_null_in_stored_schemas() {
-    type SchemaCase = (&'static str, fn(&mut ExecutablePlan, TypeId));
-    let cases: [SchemaCase; 8] = [
-        ("row field", |plan, ty| {
-            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
-                panic!("expected a row type");
-            };
-            fields.get_mut(&FIELD).unwrap().ty = ty;
-        }),
-        ("stored field", |plan, ty| {
-            plan.relations
-                .get_mut(&RELATION)
-                .unwrap()
-                .fields
-                .get_mut(&FIELD)
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("relation default", |plan, ty| {
-            let Constant::Value {
-                ty: default_type, ..
-            } = &mut plan.constants[0]
-            else {
-                panic!("expected a default constant");
-            };
-            *default_type = ty;
-        }),
-        ("input", |plan, ty| {
-            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ty;
-        }),
-        ("query parameter", |plan, ty| {
-            plan.queries.get_mut(&QUERY).unwrap().parameters[0].ty = ty;
-        }),
-        ("output", |plan, ty| {
-            plan.interface
-                .outputs
-                .get_mut(&VIEW)
-                .unwrap()
-                .fields
-                .get_mut(&ExportFieldId(0))
-                .unwrap()
-                .ty
-                .ty = ty;
-        }),
-        ("event", |plan, ty| {
-            plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = ty;
-        }),
-        ("template event", |plan, ty| {
-            let TemplateNode::Element { events, .. } =
-                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
-            else {
-                panic!("expected an element with a binding");
-            };
-            events.values_mut().next().unwrap().argument_row_type = ty;
-        }),
-    ];
-
-    for (name, declare_type) in cases {
-        let mut plan = generated_plan(1);
-        let optional = TypeId(plan.executable.types.len() as u32);
-        let union = TypeId(optional.0 + 1);
-        let leaf = TypeId(1);
-        plan.executable.types.extend([
-            TypeDef::Optional { value: union },
-            TypeDef::Union {
-                cases: PlanTable::from([(0, TypeId(3)), (1, leaf)]),
-            },
-        ]);
-        declare_type(&mut plan.executable, optional);
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-#[test]
-fn rejects_function_local_null_on_internal_query_edges() {
-    let mut plan = generated_plan(1);
-    let leaf = TypeId(1);
-    let optional = TypeId(plan.executable.types.len() as u32);
-    let nested = TypeId(optional.0 + 1);
-    plan.executable.types.extend([
-        TypeDef::Optional { value: leaf },
-        TypeDef::Array { element: optional },
-    ]);
-    let invalid = QueryEdge {
-        row_type: nested,
-        ..edge(1)
-    };
-    let join = |left, right| Operator::Join {
-        left,
-        right,
-        on: vec![],
-        kind: JoinKind::Inner,
-        site: SITE,
-    };
-
-    for (name, operator) in [
-        (
-            "window input",
-            Operator::Window {
-                from: QueryEdge {
-                    row_type: optional,
-                    ..edge(1)
-                },
-                spec: window(),
-            },
-        ),
-        (
-            "join left input",
-            join(
-                QueryEdge {
-                    row_type: nested,
-                    ..edge(0)
-                },
-                edge(1),
-            ),
-        ),
-        ("join right input", join(edge(0), invalid.clone())),
-        (
-            "union second input",
-            Operator::Union {
-                sources: vec![edge(0), invalid.clone()],
-            },
-        ),
-        (
-            "apply second input",
-            Operator::Apply {
-                sources: vec![edge(0), invalid],
-                function: FunctionId(0),
-            },
-        ),
-    ] {
-        let mut plan = plan.clone();
-        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
-        assert_rejects_stored_null(plan, leaf, name);
-    }
-}
-
-/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
-fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
-    let mut bytes = encode_plan(&plan).unwrap();
-    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
-
-    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    };
-    let error = CodecError::FunctionLocalType(codec::detail(leaf));
-    assert_eq!(encode_plan(&plan), Err(error), "{name}");
-    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
-
-    // Replace the encoded Bool leaf with the function-local type.
-    assert_eq!(bytes[73], 1);
-    bytes.splice(73..74, [25, 0]);
-    executable_bytes.splice(73..74, [25, 0]);
-    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
-    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
-}
-
-#[test]
-fn function_local_null_and_undefined_round_trip_as_distinct_values() {
+fn null_and_undefined_round_trip_as_distinct_values() {
     let mut plan = empty_plan();
     let null = TypeId(0);
     let string = TypeId(1);
@@ -1724,9 +1658,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
     let nullable = TypeId(3);
     let signature = TypeId(4);
     plan.executable.types = vec![
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
+        TypeDef::Null,
         TypeDef::String,
         TypeDef::Optional { value: string },
         TypeDef::Union {
@@ -1765,7 +1697,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
 
     let bytes = encode_plan(&plan).unwrap();
     assert_eq!(decode_plan(&bytes).unwrap(), plan);
-    assert_eq!(&bytes[71..74], &[5, 25, 0]); // Function-local null type.
+    assert_eq!(&bytes[71..74], &[5, 25, 5]); // Five types, `null`, `string`.
     assert!(bytes.windows(6).any(|bytes| bytes == [1, 0, 94, 1, 2, 17]));
 }
 
@@ -2309,6 +2241,67 @@ fn json_keeps_the_place_of_an_absent_element() {
         json_refusal(&plan, shape, "[null]"),
         "JSON.parse at [0]: expected a number, found null"
     );
+}
+
+#[test]
+fn json_keeps_the_text_of_an_unknown_value() {
+    let record = |types: &[u32]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| typed(ty))).collect(),
+    };
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let (plan, page) = json_shapes(
+        vec![
+            TypeDef::Opaque,
+            TypeDef::String,
+            TypeDef::Array { element: TypeId(0) },
+            record(&[1, 0]),
+            record(&[2, 3]),
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (2, JsonShape::Array { element: shape(0) }),
+            (
+                3,
+                JsonShape::Tuple {
+                    elements: vec![shape(1), shape(0)],
+                },
+            ),
+            (
+                4,
+                JsonShape::Record {
+                    fields: vec![named("items", 2), named("pair", 3)],
+                },
+            ),
+        ],
+    );
+    let item = |text: &str| Bytes(text.as_bytes().to_vec());
+    let mut fuel = Fuel::new(1_000_000);
+    let source = r#"{"pair":["x",{"b":1.50,"a":[null]}],"other":1,"items":[7," y "]}"#;
+    let value = plan.parse_json(page, &source.into(), &mut fuel).unwrap();
+    assert_eq!(
+        plan.stringify_json(page, value.clone(), &mut fuel),
+        Ok(r#"{"items":[7," y "],"pair":["x",{"a":[null],"b":1.5}]}"#.into())
+    );
+    // An item is read again with the same rules.
+    assert_eq!(plan.decode_json(page, &item(source), &mut fuel), Ok(value));
+    let Err(JsonError::Refused(message)) = plan.decode_json(page, &item("[]"), &mut fuel) else {
+        panic!("expected a refusal")
+    };
+    let expected = "decode: expected an object, found an array";
+    assert_eq!(message, expected.into());
+    // No JSON text gave these values.
+    for text in [b"{".to_vec(), vec![0xff]] {
+        let value = Literal::Opaque { value: Bytes(text) };
+        assert_eq!(
+            plan.stringify_json(shape(0), value, &mut fuel),
+            Err(Error::InvalidOperands)
+        );
+    }
 }
 
 #[test]

@@ -30,6 +30,10 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
+/// What to write instead of an operation that does not take `unknown`.
+pub(crate) const UNKNOWN: &str =
+    "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -129,7 +133,7 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -137,6 +141,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {
@@ -221,7 +227,7 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
             _ => self.clone(),
@@ -269,11 +275,12 @@ impl Ty {
         let (Self::Map(key, _) | Self::Set(key)) = self else {
             return Ok(());
         };
-        let key = match key.as_ref() {
-            Self::Optional(inner) => inner.as_ref(),
-            key => key,
-        };
+        let mut key = key.as_ref();
+        while let Self::Optional(inner) | Self::Nullable(inner) = key {
+            key = inner;
+        }
         match key {
+            Self::Null => true,
             Self::Row(id, _) | Self::Ref(id) => linked(id),
             Self::Principal | Self::Blob | Self::Instance(_) => true,
             _ => key.printable(),
@@ -945,6 +952,18 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.present() == T::Opaque {
+                message = if b.present() == T::Opaque {
+                    "This value of type `unknown` can be absent. Compare it with `undefined` first."
+                } else {
+                    UNKNOWN
+                }
+                .into();
+            } else if b.present() == T::Opaque {
+                message = "Only a value from parsed JSON can have the type `unknown`, as in \
+                           `const page: { items: unknown[] } = JSON.parse(text)`. Write the type \
+                           of this value."
+                    .into();
             } else if a.admits_null() && !b.admits_null() {
                 message = match (a, b) {
                     (T::Null, T::Optional(_)) => {
@@ -966,8 +985,7 @@ impl<'a> Checker<'a, '_> {
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
             Ok(match (a, b) {
-                (_, T::Opaque)
-                | (T::Undefined, T::Void | T::Optional(_))
+                (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)

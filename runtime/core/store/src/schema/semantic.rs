@@ -21,6 +21,7 @@ pub(super) struct FieldTypeShape {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum SemanticType {
     Unit,
+    Null,
     Bool,
     Number,
     Int,
@@ -128,6 +129,7 @@ impl SemanticType {
         let mut child = |id| Self::resolve(plan, id, ancestors, remaining).map(Box::new);
         let ty = match def {
             TypeDef::Unit => Self::Unit,
+            TypeDef::Null => Self::Null,
             TypeDef::Bool => Self::Bool,
             TypeDef::Number => Self::Number,
             TypeDef::Int => Self::Int,
@@ -227,7 +229,6 @@ impl SemanticType {
             TypeDef::Map { key, value } => Self::Map(child(*key)?, child(*value)?),
             TypeDef::Set { element } => Self::Set(child(*element)?),
             TypeDef::Available { value } => Self::Available(child(*value)?),
-            TypeDef::FunctionLocal { .. } => return Err("A transient type cannot be stored"),
         };
         ancestors.pop();
         Ok(ty)
@@ -236,7 +237,7 @@ impl SemanticType {
     pub(super) fn kind(&self) -> Kind {
         match self {
             Self::Optional(value) => value.kind(),
-            Self::Unit => Kind::Unit,
+            Self::Unit | Self::Null => Kind::Unit,
             Self::Bool => Kind::Bool,
             Self::Number => Kind::Number,
             Self::Int | Self::Time | Self::Date => Kind::Int,
@@ -291,7 +292,7 @@ impl SemanticType {
             (Self::Blob, Some(Value::Blob(_))) => true,
             (Self::Vector(_), Some(Value::Vector(_))) => true,
             (Self::Decimal(expected), Some(Value::Decimal { scale, .. })) => expected == scale,
-            (Self::Unit, Some(Value::Unit))
+            (Self::Unit | Self::Null, Some(Value::Unit))
             | (Self::Bool, Some(Value::Bool(_)))
             | (Self::Number, Some(Value::Number(_)))
             | (Self::Int | Self::Time | Self::Date, Some(Value::Int(_)))
