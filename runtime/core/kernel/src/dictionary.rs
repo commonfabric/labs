@@ -235,6 +235,11 @@ impl LabelDictionary {
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
     }
 
+    /// Returns who may read a class: its label without the integrity.
+    pub fn readers(&self, id: LabelId) -> Result<FactoredLabel, KernelFault> {
+        Ok(self.get(id)?.0.without_integrity())
+    }
+
     /// RULING-PENDING(LABEL-104) Reads one distinct visible subject across
     /// the projected fields. The observation includes link and control labels.
     pub fn principal_of<'a>(

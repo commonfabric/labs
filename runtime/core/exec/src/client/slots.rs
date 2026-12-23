@@ -481,7 +481,7 @@ impl<'a> Library<'a> {
             {
                 continue;
             }
-            let membership = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+            let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
             let existence = labels
                 .join_ids(&membership, &row.existence)
                 .map_err(|_| Refusal::Refused)?;

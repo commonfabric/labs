@@ -8,9 +8,17 @@ use commonfabric_core_ir::{
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod reads;
+#[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use trigger::{Event, Failure, trigger};
+pub use reads::{Reads, markers, reads};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rows::RowSteps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;

@@ -71,6 +71,7 @@
     "npm:@viz-js/viz@3.26.0": "3.26.0",
     "npm:@xyflow/react@12.11.5": "12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5_react@19.2.8_react-dom@19.2.8",
     "npm:d3@7.9.0": "7.9.0",
+    "npm:entities@^8.1.0": "8.1.0",
     "npm:esbuild@~0.25.12": "0.25.12",
     "npm:esbuild@~0.25.5": "0.25.12",
     "npm:happy-dom@^20.14.6": "20.14.6",
@@ -1239,6 +1240,8 @@
       "tasks": {
         "dependencies": [
           "jsr:@std/yaml@^1.0.12",
+          "npm:entities@^8.1.0",
+          "npm:marked@^18.0.6",
           "npm:typescript@6.0.3"
         ]
       }
