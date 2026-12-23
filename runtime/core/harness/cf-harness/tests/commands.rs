@@ -5,8 +5,14 @@
 mod support;
 
 use std::{
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     process::{Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
     time::Duration,
 };
 
@@ -374,27 +380,88 @@ fn run_25_run_says_why_a_run_was_not_resumed_and_leaves_it_in_flight() {
 }
 
 #[test]
-fn run_25_an_interrupt_while_a_run_is_resumed_ends_the_command_at_once() {
-    let mut world = World::with_bakery(vec![held(says("Never sent."))]);
+fn run_25_run_says_that_a_log_cannot_be_read_and_the_session_is_marked_failed() {
+    let world = World::new(vec![held(says("Never sent."))], json!({}));
     let mut serving = world.serve();
     let session = serving.client.open(None).unwrap().session;
     serving.client.say(&session, "Say hello.").unwrap();
     assert!(world.gateway.wait_for_requests(1, LIMIT));
     serving.kill();
-    // What listens at the endpoint's address now never responds.
-    let endpoint = world.endpoint.take().unwrap();
-    let harness_kit::http::Address::Loopback(address) = *endpoint.address() else {
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let deleted = store
+        .execute("DELETE FROM event WHERE kind = 'turn-started'", [])
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let ended = resumed(&world, session.as_str());
+    assert_eq!(ended.status.code(), Some(2), "{}", text(&ended.stderr));
+    let failure = failure(&ended);
+    assert_eq!(failure["boundary"], "store");
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains("was not resumed"), "{message}");
+    let status: String = store
+        .query_row("SELECT status FROM session", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+/// Relays `front` to `address` until `silent` is set. Each connection after
+/// that is sent to the returned receiver, and nothing on it is answered.
+fn relay(front: TcpListener, address: SocketAddr, silent: Arc<AtomicBool>) -> Receiver<TcpStream> {
+    let (held, holds) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for near in front.incoming() {
+            let near = near.unwrap();
+            if silent.load(Ordering::Acquire) {
+                if held.send(near).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let far = TcpStream::connect(address).unwrap();
+            for (mut from, mut to) in [
+                (near.try_clone().unwrap(), far.try_clone().unwrap()),
+                (far, near),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    holds
+}
+
+#[test]
+fn run_25_an_interrupt_while_a_run_is_resumed_ends_the_command_at_once() {
+    let mut world = World::with_bakery(vec![held(says("Never sent."))]);
+    let harness_kit::http::Address::Loopback(address) = *world.endpoint.as_ref().unwrap().address()
+    else {
         unreachable!("the endpoint is on the loopback interface")
     };
-    drop(endpoint);
-    let silent = std::net::TcpListener::bind(address).unwrap();
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut profile = serde_json::to_value(&world.profile).unwrap();
+    profile["providers"][0]["source"]["tool_endpoint"]["connect"] =
+        json!({ "loopback": front.local_addr().unwrap().to_string() });
+    world.profile = serde_json::from_value(profile).unwrap();
+    world.write_profiles();
+    let silent = Arc::new(AtomicBool::new(false));
+    let holds = relay(front, address, silent.clone());
+
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    silent.store(true, Ordering::Release);
 
     let mut child = world
         .command("run")
         .args(["--session", session.as_str()])
         .spawn()
         .unwrap();
-    let _held = silent.accept().unwrap();
+    let _held = holds.recv_timeout(LIMIT).unwrap();
     let sent = std::process::Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()

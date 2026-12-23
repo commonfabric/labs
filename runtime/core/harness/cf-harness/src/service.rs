@@ -695,9 +695,12 @@ impl Service {
         self: &Arc<Self>,
         session: &SessionId,
     ) -> Refused<SessionState> {
-        let state = self.state(session)?;
-        if state.parent.is_some() {
-            return Ok(state);
+        let child = self.stored(session)?.snapshot.parent.is_some();
+        // The state of a log that cannot be read is an error. The restore
+        // still has to look at that log, and marks the session failed.
+        let state = self.state(session);
+        if child {
+            return state;
         }
         if let Err(refused) = self.resume_one(session).await {
             let stored = self.stored(session)?;
@@ -711,7 +714,7 @@ impl Service {
                 });
             }
         }
-        Ok(state)
+        state
     }
 
     async fn resume_one(self: &Arc<Self>, session: &SessionId) -> Refused<()> {

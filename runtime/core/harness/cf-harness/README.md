@@ -307,12 +307,16 @@ leaves it open, and so does `--session SESSION`, which resumes that session's
 run or starts its next turn. Without a prompt it prints how the resumed run
 ended, however soon that was, and a session with no run in flight is an error.
 Where the run cannot be resumed, for example because a required tool endpoint
-cannot be reached, the command says why and ends with the status 2. The run
-stays in flight, and a later command can resume it. The session of a child is
-refused, because its parent alone resumes its run. An interrupt of the terminal
-cancels the run and waits for its end, and a second one ends the wait. One that
-arrives while the session is being opened waits for at most ten seconds for the
-harness to open it, and closes it.
+cannot be reached, the command says why and ends with the status 2. A run whose
+provider cannot be reached stays in flight, and a later command can resume it. A
+session whose log cannot be read is marked failed, and its run is not resumed.
+The session of a child is refused, because its parent alone resumes its run.
+
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it. One that arrives
+while the run of `--session` is being resumed ends the command at once, and the
+run is not canceled.
 
 | Status | Means                                                                                                             |
 | ------ | ----------------------------------------------------------------------------------------------------------------- |
