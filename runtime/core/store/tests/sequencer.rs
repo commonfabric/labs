@@ -14,7 +14,8 @@ use commonfabric_core_store::{
     binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store},
     log::{
         BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, read_batch, rebuild_at_batch,
+        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
+        rebuild_at_batch,
     },
     schema::{Index, RelationKey, Value},
     sequencer::{
@@ -2579,6 +2580,34 @@ fn upgrade_checks_handler_plans_only_in_the_retained_window() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The time of the last commit survives the park of a space, for a server that
+/// has the log and for one that keeps the state of its sequencer (SERVER-16).
+#[test]
+fn the_time_of_the_last_commit_is_known_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("time");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    assert_eq!(store.read(last_time).unwrap(), 0);
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(1)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 7))),
+            BatchOptions {
+                coarse_time_ms: 9_000,
+                ..BatchOptions::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.read(last_time).unwrap(), 9_000);
+    let state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
+    assert_eq!(state.coarse_time_ms(), 9_000);
 }
 
 #[test]

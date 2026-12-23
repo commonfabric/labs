@@ -860,6 +860,13 @@ the server and in the browser.
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
   diagnostics, and error text.
+  - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
+    if it is a `PerUser` or `PerSession` text field, and their one edit handler
+    writes the text to that same field and does nothing else. Otherwise they
+    stay blank. The compiler refuses such a control if its `value` is a private
+    field of the pattern's state, with or without a literal for an empty one,
+    and none of its conditional handlers meets this rule. It accepts a value
+    that it cannot trace to one field.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.
@@ -1020,11 +1027,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
   set, it requires an explicit binding or endorsement of the plan by hash
-  (or a valid succession chain under LABEL-97). Empty lists admit none.
-  With the flag off (the temporary default), the plan may declare its own
-  reviewed bindings. This exception applies only to the verified template
-  and grants no trust in the plan for other purposes. An explicitly
-  configured binding constrains the inputs in both modes.
+  (or a recompilation under LABEL-126, or a valid succession chain under
+  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  default), the plan may declare its own reviewed bindings. This exception
+  applies only to the verified template and grants no trust in the plan
+  for other purposes. An explicitly configured binding constrains the
+  inputs in both modes.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit

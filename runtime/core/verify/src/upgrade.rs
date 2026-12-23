@@ -718,6 +718,7 @@ fn implies(proposed: &IntegrityExpr, required: &IntegrityExpr) -> bool {
     }
     match (proposed, required) {
         (_, None) => true,
+        (Atom { atom: proposed }, Atom { atom: required }) => proposed.implies(required),
         (_, All { terms }) => terms.iter().all(|term| implies(proposed, term)),
         (Any { terms }, _) => terms.iter().all(|term| implies(term, required)),
         // Descend one side at a time. Trying both decompositions at
@@ -827,33 +828,13 @@ fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
         }
     }
     for function in &plan.functions {
-        operations(&function.body, &mut |op| {
+        function.body.operations(&mut |op| {
             if let Operation::RowCreate { site, .. } = op {
                 sites.insert(*site);
             }
         });
     }
     sites
-}
-
-fn operations(block: &Block, visit: &mut impl FnMut(&Operation)) {
-    for instruction in &block.instructions {
-        visit(&instruction.operation);
-        match &instruction.operation {
-            Operation::Block { arm } => operations(&arm.body, visit),
-            Operation::If { yes, no, .. } => {
-                operations(&yes.body, visit);
-                operations(&no.body, visit);
-            }
-            Operation::Switch { arms, default, .. } => {
-                for arm in arms.values().chain(default.as_deref()) {
-                    operations(&arm.body, visit);
-                }
-            }
-            Operation::Loop { body, .. } => operations(body, visit),
-            _ => {}
-        }
-    }
 }
 
 impl MigrationFunction<'_> {
@@ -894,7 +875,7 @@ impl MigrationFunction<'_> {
                 return false;
             }
             let mut ambient = false;
-            operations(&f.body, &mut |op| {
+            f.body.operations(&mut |op| {
                 ambient |= matches!(
                     op,
                     Operation::Embedding { .. }

@@ -2073,6 +2073,7 @@ impl BrowserCore {
                         &sub,
                         &self.plans,
                         mounts,
+                        &snapshot.delivered,
                         &evaluator,
                         &mut roots,
                         &mut batch.children,

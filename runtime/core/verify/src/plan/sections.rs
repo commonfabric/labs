@@ -147,8 +147,19 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                let ty = self.ty(hole.ty)?;
+                let file = match ty {
+                    TypeDef::Optional { value } => self.ty(*value)?,
+                    ty => ty,
+                } == &TypeDef::Blob;
+                // An optional file can have another sink: a guest binding has
+                // its own, and the display check refuses a file as an address.
                 require(
-                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    if hole.sink == SinkClass::BlobSource {
+                        file
+                    } else {
+                        ty != &TypeDef::Blob
+                    },
                     InvalidTemplate,
                 )?;
                 match hole.sink {
@@ -1800,7 +1811,7 @@ impl Schema<'_> {
             TemplateNode::Hole { hole } => {
                 let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
-                    !matches!(self.ty(hole.ty)?, TypeDef::Principal)
+                    !matches!(self.ty(hole.ty)?, TypeDef::Principal | TypeDef::Opaque)
                         && matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
                 )?;
@@ -2388,15 +2399,18 @@ impl Schema<'_> {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
             let roles = [
-                (&policy.authorship, atom_kind::AUTHORED_BY),
+                (
+                    &policy.authorship,
+                    &[atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR][..],
+                ),
                 (
                     &policy.represented_principal,
-                    atom_kind::REPRESENTS_PRINCIPAL,
+                    &[atom_kind::REPRESENTS_PRINCIPAL],
                 ),
             ];
-            for (atom, kind) in roles {
+            for (atom, kinds) in roles {
                 require(
-                    atom.as_ref().is_none_or(|atom| atom.kind == kind),
+                    atom.as_ref().is_none_or(|atom| kinds.contains(&atom.kind)),
                     InvalidPolicy,
                 )?;
             }
@@ -2581,6 +2595,7 @@ impl Schema<'_> {
                     | atom_kind::HANDLER
                     | atom_kind::REVIEWED_HANDLER
                     | atom_kind::AUTHORED_BY
+                    | atom_kind::AUTHORED_FOR
                     | atom_kind::REPRESENTS_PRINCIPAL
                     | atom_kind::POLICY_CERTIFIED
             ),
@@ -2627,7 +2642,7 @@ impl Schema<'_> {
         }
         if matches!(
             atom.kind,
-            atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+            atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR | atom_kind::REPRESENTS_PRINCIPAL
         ) {
             require(
                 atom.evidence.is_empty()

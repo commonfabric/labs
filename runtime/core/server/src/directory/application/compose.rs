@@ -220,9 +220,13 @@ impl Worker {
         self.observed.take();
     }
 
-    /// Marks what this space evaluates next as shown to viewers alone.
-    pub(super) fn display(&self) -> Display<'_> {
-        self.remote.borrow_mut().display = true;
+    /// Marks what this space evaluates next as shown to `peer` alone.
+    pub(super) fn display(&self, peer: &Peer) -> Display<'_> {
+        if self.remote.borrow_mut().begin(peer, true) {
+            // Another viewer's images can be at other cuts of these spaces.
+            let mut observed = self.observed.borrow_mut();
+            observed.retain(|_, observation| observation.cut.image().is_none());
+        }
         Display(self)
     }
 
@@ -897,6 +901,13 @@ impl Live {
         }
     }
 
+    /// The spaces a read crosses before it leaves this server.
+    fn remote_path(&self) -> Vec<Space> {
+        let mut path = self.application.held.borrow().clone();
+        path.push(self.core.space_id());
+        path
+    }
+
     /// Returns the image that shows `peer` a remote instance an event names,
     /// or `None` while one can still arrive. A refusal and a mismatched
     /// interface look like an absent instance.
@@ -913,7 +924,8 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key = ImageKey::new(peer, target, reader.hash(), interface).ok_or(NotFound)?;
+        let key =
+            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -997,7 +1009,7 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(ProviderExpiry(None));
         }
-        let key = ImageKey::new(peer, address, reader.hash(), interface)?;
+        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
             .remote
             .borrow_mut()
@@ -2216,6 +2228,9 @@ pub struct Child {
     plan: ExecutablePlan,
     instance: Instance,
     bindings: BTreeMap<InputId, Binding>,
+    /// The first rows of the instance's own lists, by permanent column ID.
+    /// Every value in them is public.
+    rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
 }
 
 impl Effects {
@@ -2236,6 +2251,13 @@ impl Effects {
             && self.patterns == other.patterns
             && self.flags == other.flags
             && destination(self) == destination(other)
+    }
+
+    /// The instance that this event creates, with its plan.
+    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
+        let child = self.child.as_ref()?;
+        let id = *child.instance.id.as_bytes();
+        Some((id, (&child.plan, child.instance.plan)))
     }
 
     pub(super) fn commit(
@@ -2314,17 +2336,23 @@ pub(super) fn child(
         lock: &source.lock,
         name,
     };
-    Child::linked(&d, &provider, parent, entry, world, labels, classes).map(|(child, _)| child)
+    let identity = live.core.store().space_identity()?;
+    Child::linked(
+        &d, &provider, parent, entry, world, &identity, labels, classes,
+    )
+    .map(|(child, _)| child)
 }
 
 impl Child {
     /// Checks a static creation and builds its durable bindings and initial state.
+    #[allow(clippy::too_many_arguments)]
     pub fn linked(
         caller: &Declaration,
         provider: &Declaration,
         parent: [u8; 32],
         entry: &Staged,
         world: &World,
+        identity: &commonfabric_core_ir::identity::SpaceIdentity,
         labels: &LabelDictionary,
         classes: &LabelStore,
     ) -> HostResult<(Self, crate::exec_core::composition::State)> {
@@ -2366,9 +2394,35 @@ impl Child {
             values,
             labels,
         )?;
-        let child = state.instantiate(caller, provider, entry, labels)?;
+        let child = state.instantiate(caller, provider, entry, identity, labels)?;
+        let (bindings, lists) =
+            crate::exec_core::composition::first_rows(&provider.plan, bindings, labels)?;
+        let mut rows = BTreeMap::new();
+        for (relation, items) in lists {
+            let columns = &provider.plan.relations[&relation].fields;
+            let mut encoded = Vec::with_capacity(items.len());
+            for item in items {
+                let mut row = BTreeMap::new();
+                for (field, v) in &item {
+                    if !matches!(*v.value, Value::Undefined) {
+                        let stored = client::encode_field(&provider.plan, columns[field].ty.ty, v)
+                            .map_err(|_| "Invalid first row")?;
+                        row.insert(field.0, stored);
+                    }
+                }
+                encoded.push(row);
+            }
+            rows.insert(relation, encoded);
+        }
         let mut inputs = BTreeMap::new();
-        for (&input, v) in bindings {
+        for (&input, v) in &bindings {
+            if matches!(*v.value, Value::Undefined) {
+                // An absent value has no stored form that could keep a label.
+                if v.label != labels.public() {
+                    return Err("Protected creation requires a labeled instance".into());
+                }
+                continue;
+            }
             let ty = provider.plan.inputs[&input].ty;
             let label = classes
                 .find_class(labels.resolve(&v.label)?)
@@ -2411,6 +2465,7 @@ impl Child {
                 },
                 plan: provider.plan.executable().clone(),
                 bindings: inputs,
+                rows,
             },
             child,
         ))
@@ -2459,14 +2514,36 @@ impl Child {
         Ok(())
     }
 
-    /// Registers the child’s input labels before the sequencer opens its transaction.
-    pub fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
-        let mut inputs = inputs::Inputs::default();
-        inputs.bindings = self.bindings.clone();
-        inputs
+    /// Registers the child’s tables and input labels before the sequencer
+    /// opens its transaction. If the commit is then refused, the tables stay
+    /// behind empty, and a later creation uses them. A label class that stays
+    /// behind has no row, and the next equal label takes its number.
+    /// Returns the first rows of its lists for the creating event to write,
+    /// so that the event's limits, history and indexes cover them.
+    pub fn prepare(
+        &self,
+        store: &mut Store,
+        actor: PrincipalId,
+    ) -> binding::Result<Vec<(RelationKey, binding::Row)>> {
+        let lineage = self.instance.lineage;
+        let stored = store.read(|s| Ok(s.relations()))?;
+        if self
+            .rows
+            .keys()
+            .any(|&relation| !stored.contains(&RelationKey { lineage, relation }))
+        {
+            store.write(|writer| writer.install_child(&self.plan))?;
+        }
+        let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
+        let state = inputs
             .prepare(store, self.instance, &self.plan, actor)
             .map_err(|_| binding::Error::Format("Child labels"))?;
-        Ok(())
+        Ok(state.rows)
+    }
+
+    /// Whether the creation writes rows that the whole space can read.
+    pub(super) fn has_rows(&self) -> bool {
+        self.rows.values().any(|rows| !rows.is_empty())
     }
 }
 
@@ -2556,6 +2633,7 @@ pub(super) fn capture(
         plan: child.plan.executable().clone(),
         instance: captured.instance,
         bindings: captured.inputs,
+        rows: Default::default(),
     })
 }
 

@@ -459,7 +459,8 @@ impl SourceRead<'_> {
     }
 }
 
-fn export_name(name: &str) -> ExportName {
+/// A name as a reader requires it.
+pub(crate) fn export_name(name: &str) -> ExportName {
     ExportName {
         current: name.into(),
         former: Default::default(),

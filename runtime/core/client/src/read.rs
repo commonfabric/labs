@@ -871,6 +871,7 @@ fn edits(
                     };
                     let mut decoded = serde_json::Map::new();
                     let mut removed = Vec::new();
+                    let mut unavailable = serde_json::Map::new();
                     let mut seen = BTreeSet::new();
                     for (key, field) in fields {
                         let (name, ty) = names.column(schema, *key)?;
@@ -878,6 +879,10 @@ fn edits(
                             return Err("Ambiguous field name".into());
                         }
                         if let Some(field) = field {
+                            if let Some(reason) = field.reason {
+                                let reason = format!("{reason:?}").to_lowercase();
+                                unavailable.insert(name.clone(), json!(reason));
+                            }
                             let value = field
                                 .value
                                 .as_ref()
@@ -893,10 +898,11 @@ fn edits(
                             });
                         }
                     }
-                    (
-                        id,
-                        json!({"op":"update","fields":decoded,"removed":removed}),
-                    )
+                    let mut item = json!({"op":"update","fields":decoded,"removed":removed});
+                    if !unavailable.is_empty() {
+                        item["unavailable"] = unavailable.into();
+                    }
+                    (id, item)
                 }
             };
             item["address"] = json!(at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string());
@@ -943,7 +949,7 @@ fn delivery(
 mod tests {
     use super::*;
     use commonfabric_core_identity::MlDsa65Did;
-    use commonfabric_core_ir::plan::{RelationId, ViewId, WorkCounts};
+    use commonfabric_core_ir::plan::{RelationId, UnavailableReason, ViewId, WorkCounts};
     use commonfabric_core_protocol::{describe, outcome::Value, payload::id_from_bytes};
 
     const VIEW: u32 = 4;
@@ -983,6 +989,7 @@ mod tests {
     fn update(support: Option<RelationId>) -> Edit<Field> {
         let text = Field {
             wrapped: false,
+            reason: None,
             value: Some(Value::Text(b"Soup".to_vec())),
             labels: Default::default(),
             references: Default::default(),
@@ -1033,6 +1040,24 @@ mod tests {
 
         let repeated = export(["title", "title"]);
         assert!(sent(0, update(None), Some(&repeated)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_value_gives_its_reason_under_the_name_of_its_field() -> Result<()> {
+        let mut failed = update(None);
+        if let Edit::Update { fields, .. } = &mut failed {
+            let field = fields.get_mut(&7).unwrap().as_mut().unwrap();
+            (field.value, field.reason) = (None, Some(UnavailableReason::Error));
+        }
+        for (export, name) in [(Some(export(["title", "note"])), "title"), (None, "7")] {
+            let edit = sent(0, failed.clone(), export.as_ref())?;
+            assert_eq!(edit["fields"], json!({(name): null}));
+            assert_eq!(edit["unavailable"], json!({(name): "error"}));
+            // An absent field is only removed.
+            assert_eq!(edit["removed"].as_array().map(Vec::len), Some(1));
+        }
+        assert_eq!(sent(0, update(None), None)?.get("unavailable"), None);
         Ok(())
     }
 
