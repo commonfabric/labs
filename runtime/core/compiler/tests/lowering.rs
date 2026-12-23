@@ -313,8 +313,55 @@ export default pattern((s: PatternState<State>) => ({
         ("short(s.html)", 1),
         ("[s.html].map((html) => short(html)).join('')", 1),
         ("[s.html].map(short).join('')", 1),
+        (
+            "[s.html].toSorted((a, b) => short(a) < short(b) ? -1 : 1).join('')",
+            1,
+        ),
     ] {
         assert_eq!(confirmed(loaded), count, "{loaded}");
+    }
+    // The server discards the changes of session state that such a handler makes.
+    let session = |body: &str| {
+        let source = source
+            .replace("type Default}", "type Default,type PerSession}")
+            .replace(
+                "html: Default<string, \"\">;",
+                "html: Default<string, \"\">; draft: PerSession<Default<string, \"\">>; \
+                 drafts: PerSession<Default<{ text: string }[], []>>;",
+            )
+            .replace("s.text = LOADED;", body)
+            .replace("SHOWN", "s.text");
+        request(&source)
+    };
+    accepted(&session("s.text = htmlToMarkdown(s.html);"));
+    accepted(&session("s.text = s.html; s.draft = \"\";"));
+    for body in [
+        "s.draft = htmlToMarkdown(s.html);",
+        "s.text = htmlToMarkdown(s.html); s.draft = \"\";",
+        "s.drafts.push({ text: short(s.html) });",
+        "s.text = short(s.html); s.drafts = [];",
+    ] {
+        let message = "the server does not keep changes to `PerSession` state";
+        refused_with(&session(body), message, body);
+    }
+    // The browser computes the data that an inline function sends.
+    for sent in ["htmlToMarkdown(s.html)", "short(s.html)"] {
+        for tag in ["button", "cf-button"] {
+            let source = format!(
+                r#"
+import {{handler,htmlToMarkdown,pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ html: Default<string, "">; text: Default<string, ""> }};
+const short = (html: string): string => htmlToMarkdown(html);
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ s.text = text; }});
+export default pattern((s: PatternState<State>) => {{
+    const send = load(s);
+    return {{ [UI]: <{tag} onClick={{() => send({{ text: {sent} }})}}>Load</{tag}> }};
+}});"#
+            );
+            accepted(&request(&source.replace(sent, "s.html")));
+            let message = "The browser computes what this event sends";
+            refused_with(&request(&source), message, sent);
+        }
     }
     let helper = "cannot call a function that uses htmlToMarkdown";
     for (shown, message) in [

@@ -18,6 +18,8 @@ use super::{
 const DEPTH: usize = 256;
 /// Quotes and list items that indent a line.
 const INDENTS: usize = 16;
+/// Columns that a cell can take from the row that it stands in or a later one.
+const SPANS: usize = 64;
 
 /// Converts a document or a fragment. An unpaired surrogate becomes U+FFFD.
 /// One unit of fuel pays for each unit of the text, for each byte of the
@@ -27,7 +29,8 @@ pub fn from_html(html: &Text, fuel: &mut Fuel) -> Result<Text, Fault> {
     fuel.charge(units.len() as u64)?;
     let source = String::from_utf16_lossy(&units);
     drop(units);
-    let markdown = convert(&source, MAX_STRING_UNITS, fuel)?;
+    let html = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    let markdown = convert(html, MAX_STRING_UNITS, fuel)?;
     Ok(Text::from(markdown.as_str()))
 }
 
@@ -193,11 +196,29 @@ fn ends_drawing(name: &[u8]) -> bool {
     )
 }
 
+/// The elements of a drawing or a formula that hold HTML.
+fn holds_html(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"foreignobject"
+            | b"desc"
+            | b"title"
+            | b"annotation-xml"
+            | b"mi"
+            | b"mo"
+            | b"mn"
+            | b"ms"
+            | b"mtext"
+    )
+}
+
 struct Open {
     name: Vec<u8>,
     kind: Kind,
     /// Whether the element opened one of `Writer::indents`.
     indents: bool,
+    /// Whether an element in it belongs to a drawing or a formula.
+    foreign: bool,
 }
 
 /// What precedes each line of a block.
@@ -229,6 +250,14 @@ impl Mark {
     }
 }
 
+/// A mark that is open in the line.
+struct Opened {
+    mark: Mark,
+    /// Where `_` can stand in place of its `*`, which is after anything but a
+    /// letter.
+    place: Option<usize>,
+}
+
 const MARKS: [Mark; 4] = [Mark::Link, Mark::Bold, Mark::Italic, Mark::Strike];
 
 #[derive(Default)]
@@ -256,6 +285,9 @@ struct Table {
     /// The rows are written as a Markdown table, because the first cell is a
     /// header. Other tables are mostly page layout, and each cell is a block.
     grid: Option<bool>,
+    /// The cells of the first row, until the row ends. They become blocks if
+    /// the row turns out to be layout too.
+    first: Vec<String>,
     /// Finished lines.
     lines: String,
     /// The number of cells in the header, once it is written.
@@ -263,8 +295,30 @@ struct Table {
     /// The finished cells of the row, and their number.
     row: String,
     cells: usize,
+    /// For each column, the number of rows below that a cell above covers.
+    spans: Vec<u32>,
     /// Whether a cell has content.
     filled: bool,
+}
+
+impl Table {
+    /// Writes an empty cell.
+    fn skip(&mut self) {
+        self.cells += 1;
+        if self.columns.is_none_or(|columns| self.cells <= columns) {
+            self.row.push_str("|  ");
+        }
+    }
+
+    /// Writes an empty cell for each next column that a cell above covers.
+    fn cover(&mut self) {
+        while let Some(rows) = self.spans.get_mut(self.cells)
+            && *rows > 0
+        {
+            *rows -= 1;
+            self.skip();
+        }
+    }
 }
 
 struct Writer<'a> {
@@ -292,13 +346,19 @@ struct Writer<'a> {
     /// lists around it.
     ended: Option<(usize, List)>,
     tables: Vec<Table>,
+    /// Whether one of the tables is written as a Markdown table.
+    grid: bool,
+    /// The columns and rows of the open cell in that table.
+    span: (u32, u32),
+    /// The levels of the open headings.
+    headings: Vec<usize>,
     /// Each open link, with its destination until the first text uses it.
     links: Vec<(usize, Option<String>)>,
     link_count: usize,
 
     /// The current paragraph, with the marks that are open in it.
     line: String,
-    opened: Vec<Mark>,
+    opened: Vec<Opened>,
     /// Whether the line ends in an address that is not between `<` and `>`.
     /// Some readers take everything up to the next space as a part of it.
     bare: bool,
@@ -336,6 +396,9 @@ impl<'a> Writer<'a> {
             lists: Vec::new(),
             ended: None,
             tables: Vec::new(),
+            grid: false,
+            span: (1, 1),
+            headings: Vec::new(),
             links: Vec::new(),
             link_count: 0,
             line: String::new(),
@@ -357,34 +420,20 @@ impl<'a> Writer<'a> {
         self.marks.hidden > 0
     }
 
-    /// The innermost drawing or formula, unless an element that holds HTML is
-    /// open inside it.
-    fn drawing(&self) -> Option<usize> {
-        if self.marks.foreign == 0 {
-            return None;
+    /// Whether the next element belongs to a drawing or a formula.
+    fn foreign(&self) -> bool {
+        self.open.last().is_some_and(|open| open.foreign)
+    }
+
+    fn end_drawings(&mut self) {
+        while self.foreign() {
+            let drawing = |open: &Open| matches!(open.name.as_slice(), b"svg" | b"math");
+            self.close(self.open.iter().rposition(drawing).unwrap_or(0));
         }
-        self.open
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, open)| match open.name.as_slice() {
-                b"svg" | b"math" => Some(Some(at)),
-                b"foreignobject" | b"desc" | b"title" | b"annotation-xml" | b"mi" | b"mo"
-                | b"mn" | b"ms" | b"mtext" => Some(None),
-                _ => None,
-            })
-            .flatten()
     }
 
-    fn grid(&self) -> bool {
-        self.tables.iter().any(|t| t.grid == Some(true))
-    }
-
-    fn heading(&self) -> Option<usize> {
-        self.open.iter().rev().find_map(|open| match open.kind {
-            Kind::Heading(level) => Some(level),
-            _ => None,
-        })
+    fn is_open(&self, mark: Mark) -> bool {
+        self.opened.iter().any(|open| open.mark == mark)
     }
 
     // Elements
@@ -395,11 +444,9 @@ impl<'a> Writer<'a> {
         let attribute = |name: &str| tag.attribute(name);
         self.pre_begins = false;
         if ends_drawing(name) {
-            while let Some(at) = self.drawing() {
-                self.close(at);
-            }
+            self.end_drawings();
         }
-        let foreign = self.drawing().is_some();
+        let foreign = self.foreign();
         if tag.closed && (foreign || matches!(name, b"svg" | b"math")) {
             return foreign;
         }
@@ -407,7 +454,7 @@ impl<'a> Writer<'a> {
             || attribute("style").is_some_and(|style| concealed(&style))
             || (name == b"dialog" && attribute("open").is_none());
         if void(name) {
-            if name == b"hr" && !self.hidden() {
+            if name == b"hr" {
                 self.end_paragraph();
             }
             if !concealed && !self.hidden() {
@@ -419,7 +466,9 @@ impl<'a> Writer<'a> {
         if concealed {
             kind = Kind::Hidden;
         }
-        self.implied_ends(name);
+        if !foreign {
+            self.implied_ends(name);
+        }
         if kind != Kind::Hidden {
             if self.hidden() {
                 kind = Kind::Inline;
@@ -448,7 +497,14 @@ impl<'a> Writer<'a> {
             name: name.to_vec(),
             kind,
             indents: false,
+            foreign: matches!(name, b"svg" | b"math") || foreign && !holds_html(name),
         };
+        if matches!(
+            kind,
+            Kind::Table | Kind::Heading(_) | Kind::List | Kind::Item | Kind::Quote | Kind::Pre
+        ) {
+            self.lay_out();
+        }
         match kind {
             Kind::Inline | Kind::Bold | Kind::Italic | Kind::Strike | Kind::Code | Kind::Hidden => {
             }
@@ -466,24 +522,31 @@ impl<'a> Writer<'a> {
                 self.boundary();
                 self.tables.push(Table {
                     grid: None,
+                    first: Vec::new(),
                     lines: String::new(),
                     columns: None,
                     row: String::new(),
                     cells: 0,
+                    spans: Vec::new(),
                     filled: false,
                 });
             }
             Kind::Cell => {
                 self.boundary();
-                let nested = self.tables.len() > 1 && self.grid();
-                if let Some(table) = self.tables.last_mut() {
-                    table.grid.get_or_insert(name == b"th" && !nested);
+                if let Some(table) = self.tables.last_mut()
+                    && table.grid.is_none()
+                {
+                    let grid = name == b"th" && !self.grid;
+                    table.grid = Some(grid);
+                    self.grid |= grid;
                 }
+                let span = |name| attribute(name).and_then(number).unwrap_or(1);
+                self.span = (span("colspan"), span("rowspan"));
             }
             _ => self.boundary(),
         }
         self.count(kind, 1);
-        if !self.grid() {
+        if !self.grid {
             let indent = match kind {
                 Kind::Quote => Some(Indent::Quote),
                 Kind::Item => Some(Indent::Item {
@@ -504,6 +567,9 @@ impl<'a> Writer<'a> {
                 around == self.lists.len() && list.next.is_some() == next.is_some() && !list.other
             });
             self.lists.push(List { next, other });
+        }
+        if let Kind::Heading(level) = kind {
+            self.headings.push(level);
         }
         self.paragraphs += usize::from(name == b"p");
         self.marks.foreign += usize::from(matches!(name, b"svg" | b"math"));
@@ -549,6 +615,7 @@ impl<'a> Writer<'a> {
                 &[b"table"],
             ),
             b"a" => (&[b"a"], &[]),
+            b"select" => (&[b"select"], &[]),
             b"option" => (&[b"option"], &[b"select", b"datalist"]),
             b"optgroup" => (&[b"optgroup", b"option"], &[b"select", b"datalist"]),
             b"rp" | b"rt" => (&[b"rp", b"rt"], &[b"ruby"]),
@@ -574,7 +641,8 @@ impl<'a> Writer<'a> {
     }
 
     /// The nearest open element with one of the names. The search ends at a
-    /// name of `until`, and at a table unless it looks for a part of one.
+    /// name of `until`, at a table unless it looks for a part of one, and at an
+    /// element whose content cannot end what is around it.
     fn find(&mut self, names: &[&[u8]], until: &[&[u8]]) -> Option<usize> {
         let first = *names.first()?;
         let part = matches!(kind(first), Kind::Table | Kind::Row | Kind::Cell)
@@ -588,6 +656,7 @@ impl<'a> Writer<'a> {
             if names.contains(&name) {
                 // Of nested parts of one table, the outermost one ends.
                 if part && names.len() > 1 {
+                    self.steps += at as u64;
                     let start = self.open[..at]
                         .iter()
                         .rposition(|open| until.contains(&open.name.as_slice()))
@@ -599,10 +668,13 @@ impl<'a> Writer<'a> {
                 }
                 return Some(at);
             }
-            if until.contains(&name)
-                || (!part && matches!(name, b"td" | b"th" | b"table" | b"caption"))
-                || (part && name == b"table")
-            {
+            let ends = match name {
+                b"template" | b"noscript" => true,
+                b"td" | b"th" | b"caption" | b"select" | b"object" => !part,
+                b"table" => true,
+                _ => false,
+            };
+            if ends || until.contains(&name) {
                 return None;
             }
         }
@@ -612,9 +684,7 @@ impl<'a> Writer<'a> {
     fn end(&mut self, name: &[u8]) {
         self.pre_begins = false;
         if matches!(name, b"br" | b"p") {
-            while let Some(at) = self.drawing() {
-                self.close(at);
-            }
+            self.end_drawings();
         }
         if name == b"br" && !self.hidden() {
             self.void(name, |_| None);
@@ -634,25 +704,45 @@ impl<'a> Writer<'a> {
         } else {
             &[name]
         };
-        let Some(at) = self.find(names, &[]) else {
+        let found = if matches!(name, b"template" | b"noscript" | b"select") {
+            // Whatever is open inside ends too, also the parts of a table.
+            self.steps += self.open.len() as u64;
+            let ends = |open: &Open| open.name == name || open.name == b"template";
+            let at = self.open.iter().rposition(ends);
+            at.filter(|at| self.open[*at].name == name)
+        } else {
+            self.find(names, &[])
+        };
+        let Some(at) = found else {
             if name == b"p" && !self.hidden() {
                 self.boundary();
             }
             return;
         };
-        // The end of formatting leaves the blocks inside it open.
-        if self.open[at].kind != Kind::Hidden {
-            if kind(name).inline() {
-                self.remove(at);
-            } else {
-                self.close(at);
-            }
+        let shown = self.open[at].kind != Kind::Hidden;
+        if shown && !kind(name).inline() {
+            self.close(at);
             return;
         }
-        // A `span` does not end while a block inside it is open.
-        self.steps += (self.open.len() - at) as u64;
-        let block = |open: &Open| !kind(&open.name).inline();
-        if kind(name) != Kind::Inline || !self.open[at + 1..].iter().any(block) {
+        let mut blocks = false;
+        if self.hidden() {
+            self.steps += (self.open.len() - at) as u64;
+            let mut inside = self.open[at + 1..].iter();
+            blocks = inside.any(|open| !kind(&open.name).inline());
+        }
+        if shown {
+            // The end of formatting leaves the blocks inside it open. Without
+            // one, it ends an element such as a hidden `span` inside it.
+            if self.hidden() && !blocks {
+                for inner in (at + 1..self.open.len()).rev() {
+                    if kind(&self.open[inner].name) == Kind::Inline {
+                        self.remove(inner);
+                    }
+                }
+            }
+            self.remove(at);
+        } else if kind(name) != Kind::Inline || !blocks {
+            // A `span` does not end while a block inside it is open.
             self.close(at);
         }
     }
@@ -681,15 +771,26 @@ impl<'a> Writer<'a> {
             Kind::Table => {
                 self.boundary();
                 self.end_row();
-                if let Some(table) = self.tables.pop().filter(|table| table.filled) {
-                    self.block(&table.lines);
+                if let Some(table) = self.tables.pop()
+                    && table.grid == Some(true)
+                {
+                    self.grid = false;
+                    if table.filled {
+                        self.block(&table.lines);
+                    }
+                }
+                // Text between the cells follows the table.
+                if !self.grid {
+                    self.flush();
                 }
             }
             _ => self.boundary(),
         }
         self.count(kind, -1);
-        if kind == Kind::List {
-            self.ended = self.lists.pop().map(|list| (self.lists.len(), list));
+        match kind {
+            Kind::List => self.ended = self.lists.pop().map(|list| (self.lists.len(), list)),
+            Kind::Heading(_) => drop(self.headings.pop()),
+            _ => {}
         }
         let open = self.open.remove(at);
         self.paragraphs -= usize::from(open.name == b"p");
@@ -716,7 +817,7 @@ impl<'a> Writer<'a> {
             b"hr" if self.marks.pre > 0 => self.pre_line(),
             b"hr" => {
                 self.boundary();
-                if !self.grid() {
+                if !self.grid {
                     // `* ***` is one rule, not a rule in an item.
                     let star = self.indents.iter().any(|indent| {
                         matches!(indent, Indent::Item { marker, written: false } if marker == "* ")
@@ -746,7 +847,7 @@ impl<'a> Writer<'a> {
                     }
                     escape(&mut text, word, false, true, true);
                 }
-                if self.opened.contains(&Mark::Link) {
+                if self.is_open(Mark::Link) {
                     // Some readers drop the `\` before a bracket in a link.
                     text = text.replace("\\[", "&#91;").replace("\\]", "&#93;");
                 }
@@ -790,7 +891,7 @@ impl<'a> Writer<'a> {
             if self.marks.code == 0 {
                 // A link cannot hold another one.
                 let linked = self.links.last().is_some_and(|(id, url)| {
-                    url.is_some() || (*id == self.linked && self.opened.contains(&Mark::Link))
+                    url.is_some() || (*id == self.linked && self.is_open(Mark::Link))
                 });
                 let addresses = if linked { vec![] } else { addresses(word) };
                 self.sync(match addresses.first() {
@@ -820,7 +921,7 @@ impl<'a> Writer<'a> {
     /// follow without a space.
     fn word(&mut self, word: &str, addresses: &[Range<usize>], joined: bool) {
         let mut first = self.line.is_empty() || self.line.ends_with('\n');
-        let linked = self.opened.contains(&Mark::Link);
+        let linked = self.is_open(Mark::Link);
         // An address can begin in the word before.
         let mut known = self.line.char_indices().nth_back(2).map_or(0, |(at, _)| at);
         let mut from = 0;
@@ -828,7 +929,7 @@ impl<'a> Writer<'a> {
             escape(&mut self.line, &word[from..place.start], first, true, false);
             (first, from) = (false, place.end);
             let address = &word[place.clone()];
-            if address.contains("://") {
+            if !address[..4].eq_ignore_ascii_case("www.") {
                 write!(self.line, "<{address}>").unwrap();
             } else {
                 // Only an address with a scheme can stand between `<` and `>`.
@@ -866,7 +967,7 @@ impl<'a> Writer<'a> {
     fn kept_marks(&self) -> usize {
         self.opened
             .iter()
-            .position(|mark| !self.wants(*mark))
+            .position(|open| !self.wants(open.mark))
             .unwrap_or(self.opened.len())
     }
 
@@ -875,25 +976,27 @@ impl<'a> Writer<'a> {
         let kept = &self.opened[..self.kept_marks()];
         MARKS.into_iter().filter(move |mark| match mark {
             Mark::Link => self.links.last().is_some_and(|(_, url)| url.is_some()),
-            _ => self.wants(*mark) && !kept.contains(mark),
+            _ => self.wants(*mark) && !kept.iter().any(|open| open.mark == *mark),
         })
     }
 
     /// Writes what stands between the text so far and a word that begins with
     /// `next`: the end of marks, a space or line break, and new marks.
     fn sync(&mut self, next: char) {
-        if self.breaks > 1 && !self.grid() {
+        if self.breaks > 1 && !self.grid {
             self.flush();
         }
         self.end_code();
         let before = self.line.chars().next_back();
         let start = self.line.len();
-        self.end_marks(self.kept_marks());
         let new: Vec<_> = self.new_marks().collect();
         let open: String = new.iter().map(|mark| mark.text()).collect();
+        let spaced = self.space || self.breaks > 0;
+        let after = open.chars().next().unwrap_or(next);
+        self.end_marks(self.kept_marks(), if spaced { ' ' } else { after });
         if let Some(before) = before {
             let marks = self.line.len() > start || !open.is_empty() || matches!(next, '`' | '[');
-            if self.breaks > 0 && !self.grid() && self.heading().is_none() {
+            if self.breaks > 0 && !self.grid && self.headings.is_empty() {
                 // Some readers take a `\` for a part of the address before it.
                 self.line.push_str(if self.bare { " \\\n" } else { "\\\n" });
                 self.bare = false;
@@ -911,6 +1014,8 @@ impl<'a> Writer<'a> {
         if open.starts_with('[') {
             self.escape_exclamation();
         }
+        let before = self.line.chars().next_back();
+        let place = (!before.is_some_and(letter)).then_some(self.line.len());
         self.line.push_str(&open);
         if new.contains(&Mark::Link)
             && let Some((id, Some(url))) = self.links.last_mut().map(|(id, url)| (*id, url.take()))
@@ -918,17 +1023,34 @@ impl<'a> Writer<'a> {
             self.linked = id;
             self.destination = url;
         }
-        self.opened.extend(new);
+        let mut from = 0;
+        for mark in new {
+            let place = place.map(|start| start + from);
+            self.opened.push(Opened { mark, place });
+            from += mark.text().len();
+        }
     }
 
-    fn end_marks(&mut self, keep: usize) {
-        for mark in self.opened.drain(keep..).rev() {
-            if mark == Mark::Link {
-                self.line.push_str("](");
-                self.line.push_str(&std::mem::take(&mut self.destination));
-                self.line.push(')');
-            } else {
-                self.line.push_str(mark.text());
+    /// Ends all but the first marks, before the character `after`.
+    fn end_marks(&mut self, keep: usize, after: char) {
+        while self.opened.len() > keep
+            && let Some(Opened { mark, place }) = self.opened.pop()
+        {
+            match (mark, place) {
+                (Mark::Link, _) => {
+                    self.line.push_str("](");
+                    self.line.push_str(&std::mem::take(&mut self.destination));
+                    self.line.push(')');
+                }
+                // Some readers of `***a* b *c***` pair the wrong marks.
+                (Mark::Italic, Some(at))
+                    if !letter(after)
+                        && (self.is_open(Mark::Bold) || self.line[at..].contains("**")) =>
+                {
+                    self.line.replace_range(at..=at, "_");
+                    self.line.push('_');
+                }
+                _ => self.line.push_str(mark.text()),
             }
         }
     }
@@ -940,7 +1062,7 @@ impl<'a> Writer<'a> {
         }
         // Some readers do not see where such code ends, and look for marks and
         // links in it. In a link they drop the `\` before a bracket.
-        let linked = self.opened.contains(&Mark::Link);
+        let linked = self.is_open(Mark::Link);
         let dropped = linked && (code.contains("\\[") || code.contains("\\]"));
         let marked = !self.opened.is_empty() || code.contains(['*', '_', '~', '[']);
         if dropped
@@ -968,11 +1090,28 @@ impl<'a> Writer<'a> {
 
     // Blocks
 
+    /// A first row that holds more than text is layout, and so is its table.
+    /// Its cells so far become blocks.
+    fn lay_out(&mut self) {
+        let grid = |table: &&mut Table| table.grid == Some(true);
+        let Some(table) = self.tables.iter_mut().rev().find(grid) else {
+            return;
+        };
+        if table.columns.is_some() {
+            return;
+        }
+        table.grid = Some(false);
+        self.grid = false;
+        for cell in std::mem::take(&mut table.first) {
+            self.block(&cell);
+        }
+    }
+
     /// The end of a paragraph, or a space where only one line is possible.
     fn boundary(&mut self) {
         if self.marks.pre > 0 {
             self.pre_line();
-        } else if self.grid() {
+        } else if self.grid {
             self.end_code();
             self.space = true;
         } else {
@@ -982,7 +1121,7 @@ impl<'a> Writer<'a> {
 
     fn flush(&mut self) {
         self.end_code();
-        self.end_marks(0);
+        self.end_marks(0, ' ');
         self.space = false;
         self.breaks = 0;
         self.bare = false;
@@ -990,7 +1129,7 @@ impl<'a> Writer<'a> {
         if line.is_empty() {
             return;
         }
-        if let Some(level) = self.heading() {
+        if let Some(&level) = self.headings.last() {
             // A trailing `#` would be read as part of the heading's form.
             let at = line.trim_end_matches('#').len();
             if at < line.len() && line[..at].ends_with(' ') {
@@ -1014,7 +1153,7 @@ impl<'a> Writer<'a> {
         if text.is_empty() {
             return;
         }
-        if self.grid() {
+        if self.grid {
             // A cell has one line.
             let pre = std::mem::take(&mut self.marks.pre);
             self.text(text);
@@ -1035,7 +1174,7 @@ impl<'a> Writer<'a> {
             self.boundary();
             return;
         }
-        self.end_marks(0);
+        self.end_marks(0, ' ');
         self.space = false;
         self.breaks = 0;
         self.bare = false;
@@ -1044,6 +1183,11 @@ impl<'a> Writer<'a> {
             return;
         };
         table.filled |= !line.is_empty();
+        table.cover();
+        if table.columns.is_none() {
+            table.first.push(line.clone());
+        }
+        let column = table.cells;
         table.cells += 1;
         // A reader ignores the cells beyond the header, so the last one holds
         // the rest.
@@ -1059,13 +1203,41 @@ impl<'a> Writer<'a> {
             table.row.push(c);
         }
         table.row.push(' ');
+        let (columns, rows) = self.span;
+        let end = SPANS.min(column.saturating_add(columns.max(1) as usize));
+        for column in column..end {
+            if column >= table.cells {
+                table.skip();
+            }
+            if table.spans.len() <= column {
+                table.spans.resize(column + 1, 0);
+            }
+            // No rows mean all rows to the end.
+            table.spans[column] = rows.wrapping_sub(1);
+        }
     }
 
     fn end_row(&mut self) {
         let Some(table) = self.tables.last_mut() else {
             return;
         };
-        if table.cells == 0 {
+        if table.grid != Some(true) {
+            return;
+        }
+        if table.cells == 1 && table.columns.is_none() {
+            // One column says no more than its cells.
+            self.lay_out();
+            return;
+        }
+        let empty = table.cells == 0;
+        if !empty {
+            table.cover();
+        }
+        for rows in table.spans.iter_mut().skip(table.cells) {
+            *rows = rows.saturating_sub(1);
+        }
+        self.steps += table.spans.len() as u64;
+        if empty {
             return;
         }
         if !table.lines.is_empty() {
@@ -1075,6 +1247,7 @@ impl<'a> Writer<'a> {
         table.lines.push('|');
         if table.columns.is_none() {
             table.columns = Some(table.cells);
+            table.first.clear();
             table.lines.push('\n');
             for _ in 0..table.cells {
                 table.lines.push_str("| --- ");
@@ -1524,6 +1697,13 @@ mod tests {
             "<table><tr><th>x",
             "<table><tr><th>x</table>",
             "<th>x<tr>",
+            "<th colspan=99 rowspan=0>x",
+            "<th colspan=99 rowspan=0>x<tr>",
+            "<table><th colspan=99>x<th>y<tr></table>",
+            "<svg><title>",
+            "<select>",
+            "<template><td>x",
+            "<noframes>x</noframes>",
             "<h1>#",
             "<pre>`",
             "<pre>`</pre>",
@@ -1557,11 +1737,11 @@ mod tests {
     }
 
     /// A megabyte of each, which is the longest text that a handler can read.
-    /// Work that grows with the square of the length would take hours.
+    /// Work that grows with the square of the length would take hours, so this
+    /// test would not end.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_byte_of_a_megabyte_of_hostile_markup_costs_no_more_than_in_half_of_it() {
-        let start = std::time::Instant::now();
         let nested = |size: usize| {
             let depth = size / 11;
             format!("{}x{}", "<div>".repeat(depth), "</div>".repeat(depth))
@@ -1570,12 +1750,18 @@ mod tests {
             let names: String = (0..size / 8).map(|i| format!(" a{i:x}=b")).collect();
             format!("<p{names}>x")
         };
-        let cases: [(&str, &dyn Fn(usize) -> String); 8] = [
+        let cases: [(&str, &dyn Fn(usize) -> String); 11] = [
             ("nested elements", &nested),
             ("open b", &|size| "<b>".repeat(size / 3)),
             ("open b and i", &|size| "<b><i></b>".repeat(size / 10)),
             ("open lists", &|size| "<ul><li>x".repeat(size / 9)),
             ("open tables", &|size| "<table><tr><td>".repeat(size / 15)),
+            ("open headings", &|size| "<h1>x".repeat(size / 5)),
+            ("open drawings", &|size| "<svg><title>".repeat(size / 12)),
+            ("wide cells", &|size| {
+                let cell = "<tr><th colspan=64 rowspan=0>x<th>y";
+                format!("<table>{}", cell.repeat(size / cell.len()))
+            }),
             ("a long attribute", &|size| {
                 format!("<a href='/{}'>x</a>", "u".repeat(size))
             }),
@@ -1600,7 +1786,6 @@ mod tests {
                 "{name}: {half} for {half_length}, then {whole} for {length}"
             );
         }
-        assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
     }
 
     /// Whatever stays open inside a hidden element, its own end shows the text

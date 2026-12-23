@@ -1,6 +1,7 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
-import { Lexer, type Token } from "marked";
+import { Window } from "happy-dom";
+import { Lexer, marked, type Token } from "marked";
 
 import vectors from "../../../../../core/oplib/vectors/html.json" with {
   type: "json",
@@ -33,8 +34,33 @@ function attributes(html: string): string[] {
   );
 }
 
+const window = new Window();
+/** What happy-dom reads in another way than a browser does. */
+const UNLIKE_A_BROWSER =
+  /^\ufeff|<(?:img|math|script|svg)|hidden|style=|&#|&lt;</;
+
+/** The text that a page shows, without its spaces. */
+function visible(html: string): string {
+  const page = new window.DOMParser().parseFromString(html, "text/html");
+  const hidden = "head, noframes, noscript, object, rp, select, template, " +
+    "textarea, dialog:not([open]), audio, video, canvas, iframe, datalist";
+  for (const element of page.querySelectorAll(hidden)) element.remove();
+  return page.documentElement.textContent.replace(/[\s\u0085\u200b]+/g, "");
+}
+
 describe("the Markdown of htmlToMarkdown", () => {
   for (const { inputs: [html], output } of vectors.cases) {
+    if (!UNLIKE_A_BROWSER.test(html)) {
+      it(`shows the text of ${JSON.stringify(html.slice(0, 60))}`, () => {
+        const rendered = marked.parse(output, {
+          async: false,
+          breaks: true,
+          gfm: true,
+        });
+        expect(visible(rendered)).toBe(visible(html));
+      });
+    }
+
     it(
       `has no markup or address of its own for ${
         JSON.stringify(html.slice(0, 60))

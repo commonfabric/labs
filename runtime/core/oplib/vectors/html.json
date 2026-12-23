@@ -21,7 +21,7 @@
       "inputs": [
         "<!DOCTYPE html><html><head><title>Page</title><style>p{color:red}</style></head><body><h1>Title</h1><p>Hello <b>big </b>world, <i>it<b>em</b></i>.<p>Next &amp; last &copy; AT&T &amp;copy;</body></html>"
       ],
-      "output": "# Title\n\nHello **big** world, *it**em***.\n\nNext & last © AT&T \\&copy;"
+      "output": "# Title\n\nHello **big** world, _it**em**_.\n\nNext & last © AT&T \\&copy;"
     },
     {
       "operation": "htmlToMarkdown",
@@ -582,6 +582,223 @@
         "https://z.example/a<br>www.z.example<br>b"
       ],
       "output": "https://z.example/a \\\nwww.z.example \\\nb"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>Hello <template><div>secret</div></template> world</p>"
+      ],
+      "output": "Hello world"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<ul><li>a<template><li>secret</template><li>b</ul>"
+      ],
+      "output": "- a\n- b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><td>Hello<template><tr><td>secret</template></table>after"
+      ],
+      "output": "Hello\n\nafter"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<template><tr><td>{{name}}</template><h1>Visible</h1><p>after"
+      ],
+      "output": "# Visible\n\nafter"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>See <object data=a.pdf><p>No PDF viewer</p></object> below</p>after"
+      ],
+      "output": "See below\n\nafter"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>a <noscript><div>Turn on</div></noscript> b</p>c"
+      ],
+      "output": "a b\n\nc"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<select><option>a<optgroup></select>b<select>c<select>d"
+      ],
+      "output": "b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<noframes><p>a</noframes>b"
+      ],
+      "output": "b"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>Name<th>Qty<th>Price</tr><tr><td rowspan=2>Widget<td>1<td>$5</tr><tr><td>2<td>$9</tr></table>"
+      ],
+      "output": "| Name | Qty | Price |\n| --- | --- | --- |\n| Widget | 1 | $5 |\n|  | 2 | $9 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th colspan=3>Order</tr><tr><td>A<td>2<td>$5</table>"
+      ],
+      "output": "| Order |  |  |\n| --- | --- | --- |\n| A | 2 | $5 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th rowspan=2>Name<th colspan=2>Size</tr><tr><th>W<th>H</tr><tr><td>x<td>1<td>2</table>"
+      ],
+      "output": "| Name | Size |  |\n| --- | --- | --- |\n|  | W | H |\n| x | 1 | 2 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>A<th>B</tr><tr><td colspan=9>all<td>more</tr><tr><td>1<td>2</table>"
+      ],
+      "output": "| A | B |\n| --- | --- |\n| all |  more |\n| 1 | 2 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th rowspan=0>A<th>B</tr><tr><td>1<tr><td>2</table>"
+      ],
+      "output": "| A | B |\n| --- | --- |\n|  | 1 |\n|  | 2 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>A<th>B</tr><tr><td rowspan=3>1<td>2</tr><tr></tr><tr><td>3</tr><tr><td>4<td>5</table>"
+      ],
+      "output": "| A | B |\n| --- | --- |\n| 1 | 2 |\n|  | 3 |\n| 4 | 5 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>Only</tr><tr><td>one<tr><td>two</table>"
+      ],
+      "output": "Only\n\none\n\ntwo"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table class=row><tr><th class=columns><h1>Hi, Susan</h1><p>Your order <b>shipped</b>.</p><p>Total: $5</p><ul><li>One<li>Two</ul></th><th class=expander></th></tr></table>"
+      ],
+      "output": "# Hi, Susan\n\nYour order **shipped**.\n\nTotal: $5\n\n- One\n- Two"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>left<th>x<h2>Title</h2>y<th>z</tr></table>"
+      ],
+      "output": "left\n\nx\n\n## Title\n\ny\n\nz"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th><p>Name</p><th><p>Qty</p></tr><tr><td><p>a</p><p>b</p><td><ul><li>1<li>2</ul></table>"
+      ],
+      "output": "| Name | Qty |\n| --- | --- |\n| a b | 1 2 |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th><table><tr><td>in</table><th>out</table>"
+      ],
+      "output": "in\n\nout"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>A<th>B</tr><tr><td>1<td>2</tr>stray</table>after"
+      ],
+      "output": "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nstray\n\nafter"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "www.example.com/login?next=https://example.com/~ada"
+      ],
+      "output": "[www.example.com/login?next=https://example.com/\\~ada](http://www.example.com/login?next=https://example.com/~ada)"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "﻿<!doctype html><title>x</title><h1>Hi"
+      ],
+      "output": "# Hi"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p style=\"display:none\">pre<hr>Body text"
+      ],
+      "output": "***\n\nBody text"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b>Sale<span hidden>x</b> today<p>Second"
+      ],
+      "output": "**Sale** today\n\nSecond"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<b><i>Note:</i> read <i>this</i></b>"
+      ],
+      "output": "**_Note:_ read _this_**"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<i><b>Note:</b> read <b>this</b></i>"
+      ],
+      "output": "**_Note:_** _read **this**_"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>x<b><i>y</i></b>z <b>a<i>b</i></b>"
+      ],
+      "output": "x***y***z **a*b***"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p>a <b><i>x</i></b> <i><b>y</b></i>, <i>z</i>"
+      ],
+      "output": "a **_x y_**, *z*"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<p><svg><title><b>t</title><rect></svg>after"
+      ],
+      "output": "after"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<svg><td><ul></svg>after"
+      ],
+      "output": "after"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<ruby>漢<rp>(<rt>kan<rp>)</ruby>x"
+      ],
+      "output": "漢kanx"
     }
   ]
 }

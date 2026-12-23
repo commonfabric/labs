@@ -16,6 +16,8 @@ text = []
 
 [dependencies]
 zmij = "=1.0.23"
+# Pinned because its reading of a text is part of an operation's result, which
+# is the same on every server.
 html5gum = { version = "=0.9.2", default-features = false, optional = true }
 libm = { version = "=0.2.15", default-features = false, features = ["force-soft-floats"] }
 unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }

@@ -105,11 +105,17 @@ impl Iterator for Tokens<'_> {
                     text.push_str(&String::from_utf8_lossy(&value));
                     continue;
                 }
-                Piece::StartTag(tag) => Token::Start(Tag {
-                    name: tag.name.0,
-                    attributes: tag.attributes,
-                    closed: tag.self_closing,
-                }),
+                Piece::StartTag(tag) => {
+                    // `html5gum` knows the other elements of raw text.
+                    if tag.name.0 == b"noframes" {
+                        self.pieces.set_state(State::RawText);
+                    }
+                    Token::Start(Tag {
+                        name: tag.name.0,
+                        attributes: tag.attributes,
+                        closed: tag.self_closing,
+                    })
+                }
                 Piece::EndTag(tag) => Token::End(tag.name.0),
                 Piece::Error(_) => continue,
                 _ if text.is_empty() => continue,
@@ -129,11 +135,11 @@ impl Iterator for Tokens<'_> {
 mod tests {
     use super::*;
 
-    /// Work that grows with the square of the length would take minutes.
+    /// Work that grows with the square of the length would take hours, so this
+    /// test would not end.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_megabyte_of_unfinished_markup_takes_linear_time() {
-        let start = std::time::Instant::now();
         for (before, piece) in [
             ("", "<"),
             ("", "</"),
@@ -156,7 +162,17 @@ mod tests {
             let other = |token| matches!(token, Token::Start(tag) if tag.attribute("c").is_some());
             assert!(!tokens.into_iter().any(other), "{piece}");
         }
-        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn raw_text_ends_with_the_end_tag_of_its_element() {
+        for name in ["noembed", "noframes", "noscript", "script", "style", "xmp"] {
+            let html = format!("<{name}><a></b></{name}x></{name}><i>");
+            let tokens: Vec<_> = Tokens::new(&html).skip(1).collect();
+            let text = Token::Text(format!("<a></b></{name}x>"));
+            assert_eq!(tokens[..2], [text, Token::End(name.into())], "{name}");
+            assert!(matches!(&tokens[2], Token::Start(tag) if tag.name == b"i"));
+        }
     }
 
     /// A drawing changes how its elements and `<![CDATA[` are read.

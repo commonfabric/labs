@@ -233,22 +233,35 @@ impl<'a> Lower<'a, '_> {
 
     /// Reports whether a function, or one that it calls, uses an operation
     /// that the browser build leaves out.
-    fn server_only(&self, function: FunctionId) -> bool {
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
         while let Some(id) = pending.pop() {
             if seen.insert(id) {
-                self.plan.functions[id.0 as usize]
-                    .body
-                    .operations(&mut |op| match op {
-                        Operation::Call { function, .. } => pending.push(*function),
-                        Operation::Library { op, .. } => found |= Op::server_only(op.0),
-                        _ => {}
-                    });
+                let function = &self.plan.functions[id.0 as usize];
+                pending.extend(&function.calls);
+                function.body.operations(&mut |op| {
+                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                });
             }
         }
         found
+    }
+
+    /// Reports whether a handler changes state of the session. Only the
+    /// browser applies such a change (CLIENT-54).
+    pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
+        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        let effects = &h.effects;
+        effects.creates.iter().chain(&effects.removes).any(session)
+            || effects.writes.iter().any(|field| session(&field.relation))
+            || effects.writes_through_parameters.keys().any(|param| {
+                let input = h.state.get(param).copied();
+                self.state
+                    .values()
+                    .any(|slot| slot.writable == input && session(&slot.relation))
+            })
     }
 
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {

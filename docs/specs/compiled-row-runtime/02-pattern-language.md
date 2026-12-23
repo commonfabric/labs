@@ -1704,7 +1704,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - It reads the tags as the HTML standard's tokenizer does, and keeps text,
     bold, italic, struck and code text, links, images, headings, paragraphs,
     line breaks, rules, quotes, lists and preformatted text. Text that
-    Markdown would read as formatting is escaped.
+    Markdown would read as formatting is escaped. Markdown has no raised or
+    lowered text, so `10<sup>3</sup>` becomes `103`.
   - It leaves out scripts, styles, comments, templates, `noscript`, form
     fields, drawings, media and embedded frames, elements with the `hidden`
     attribute, a `dialog` that is not `open`, and elements whose own `style`
@@ -1712,18 +1713,21 @@ declarations. Compiling a pattern requires no TypeScript type check.
     sheet, so content that a page hides in another way is kept. It does not
     find the main content of a page, and it is not a filter for text that
     tries to mislead a reader or a model.
-  - A table becomes a Markdown table when its first cell is a `th`. The cells
-    of another table are paragraphs, because mail and older pages use tables
-    for layout. Markdown has only text in a table's cells, so lists,
-    paragraphs and rules in them become text.
+  - A table becomes a Markdown table when its first cell is a `th`, and its
+    first row has several cells that hold only text. The cells of another
+    table are paragraphs, because mail and older pages use tables for layout.
+    Markdown has only text in a table's cells, so lists, paragraphs and rules
+    in the rows below the first become text. Where a cell takes several columns
+    or rows, empty cells keep the others in their places, for the first 64
+    columns.
   - A space is added beside bold, italic, struck or code text where Markdown
     would otherwise not see the end of it. Code text that a reader of Markdown
     could take for a link becomes ordinary text. A link around several blocks
     stays on the first one.
   - A link or image keeps its address if that is relative or has the scheme
     `http`, `https`, `mailto`, `tel` or `cid`. Otherwise only its text is
-    kept. A relative address stays relative. An image one pixel wide or high
-    is left out.
+    kept. A relative address stays relative. An image at most one pixel wide
+    or high is left out.
   - The work and the memory follow the length of the text. Elements nested
     deeper than 256 levels keep their text and lose their formatting, and a
     line is indented by at most 16 quotes and list items. A result longer than
@@ -1731,10 +1735,12 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - An event pays for reading the text that it carries (CORE-111). The fuel of
     the handler's base pays for the result, once to write it and once to store
     it, which is enough for about 450,000 bytes of Markdown.
-  - The browser build leaves the function out, because it would take about 33 KB
+  - The browser build leaves the function out, because it would take about 58 KB
     of the size limit (CORE-17). So only a handler can call it, and a call in a
-    view or a derived value is a compile error. The server alone runs such a
-    handler, and the browser shows the result when that arrives.
+    view, a derived value or an event that a view sends is a compile error. The
+    server alone runs such a handler, and the browser shows the result when that
+    arrives. The server keeps no `PerSession` state, so it is also a compile
+    error if such a handler changes any.
 
 ### The standard library
 
