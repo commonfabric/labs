@@ -219,7 +219,9 @@ pub(super) fn execute(
             0,
             false,
         ),
-        Entry::Query(id) => machine.query(id, arguments, &Cardinality::Many, 0),
+        Entry::Query(id) => machine
+            .query_rows(id, arguments, 0)
+            .map(|(rows, label)| Datum::new(Value::Array(rows), label)),
     }
     .and_then(|result| {
         let result = machine.freeze(result, 0)?;

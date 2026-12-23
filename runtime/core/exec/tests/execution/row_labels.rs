@@ -1,0 +1,586 @@
+//! Checks what one row of a list reveals about another (LABEL-118).
+use super::*;
+use commonfabric_core_exec::{
+    Reference,
+    eval::{DerivationCounters, QueryOutput},
+    issues::{Failure, trigger},
+};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
+use std::fmt::Write;
+
+const PUBLIC: Label = Label {
+    confidentiality: vec![],
+    integrity: vec![],
+};
+
+fn row_id(id: u16) -> Id {
+    let mut bytes = [0; 32];
+    bytes[..2].copy_from_slice(&id.to_be_bytes());
+    Id::from_bytes(bytes)
+}
+
+/// The first list of a pattern, evaluated for the user `alice`.
+struct Tasks {
+    plan: ExecutablePlan,
+    lock: commonfabric_core_compiler::PlanLock,
+    world: World,
+    labels: LabelDictionary,
+}
+
+impl Tasks {
+    fn source(list: &str) -> String {
+        format!(
+            r#"
+import {{handler, once, pattern, type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ text: string; rank: number; parent?: Task }}
+interface State {{ tasks: Task[]; saved: {{ note: string }}[] }}
+const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
+export const Work = pattern((s: PatternState<State>) => {{ const send = save(s); return {list}; }});
+"#
+        )
+    }
+
+    /// Compiles `list`, an expression over the state `s` and the verb `send`.
+    fn new(list: &str) -> Self {
+        let compiled = compile_pattern(&Self::source(list));
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let labels = LabelDictionary::new();
+        let mut world = World::default();
+        for (&relation, definition) in &plan.relations {
+            world.existence.insert(relation, labels.public());
+            for &field in definition.fields.keys() {
+                let field = (relation, field);
+                world.field_labels.insert(field, labels.public());
+            }
+        }
+        Self {
+            plan,
+            lock: compiled.updated_lock,
+            world,
+            labels,
+        }
+    }
+
+    fn relation(&self) -> RelationId {
+        RelationId(self.lock.relations.active["entry#Work.tasks"])
+    }
+
+    /// Adds a task whose text has `label`. Its other fields are public.
+    fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
+        let relation = self.relation();
+        let public = self.labels.public();
+        let label = self.labels.intern(label).unwrap();
+        let names = &self.lock.fields[&relation.0].active;
+        let key = |id| RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let mut fields = vec![
+            ("text", Datum::new(Value::Text(text.into()), label)),
+            (
+                "rank",
+                Datum::new(Value::Number(Number::new(id.into())), public.clone()),
+            ),
+        ];
+        if let Some(parent) = parent {
+            let parent = Value::Reference(Reference::Row(key(parent)));
+            fields.push(("parent", Datum::new(parent, public.clone())));
+        }
+        let row = Row {
+            existence: public.clone(),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (FieldId(names[name]), value))
+                .collect(),
+        };
+        self.world.partitions.insert(key(id), vec![1]);
+        self.world.row_order.insert(key(id), (id.into(), public));
+        self.world.rows.insert(key(id), row);
+    }
+
+    /// Makes it private that the task `id` exists.
+    fn hide(&mut self, id: u16) {
+        let label = self.labels.intern(private()).unwrap();
+        let mut rows = self.world.rows.keys().cloned();
+        let key = rows.find(|key| key.id == row_id(id)).unwrap();
+        drop(rows);
+        self.world.rows.get_mut(&key).unwrap().existence = label;
+    }
+
+    /// Evaluates the list by the shortcuts, by plain interpretation, and by the
+    /// reference interpreter, which have to agree.
+    fn list(&mut self) -> Result<QueryOutput, Refusal> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let query = self.plan.views.values().next().unwrap().query;
+        let mut run = |evaluator: &Evaluator<'_>| {
+            let mut counts = EvalCounters::default();
+            evaluator.query(query, &[], &mut self.labels, 1_000_000, &mut counts)
+        };
+        let direct = run(&evaluator);
+        let measured = DerivationCounters::default();
+        evaluator.derivations = Some(&measured);
+        let plain = run(&evaluator);
+        let parts = |output: &QueryOutput| {
+            let rows = output.rows.iter().map(|row| (row.id, row.record.clone()));
+            (output.existence.clone(), rows.collect::<Vec<_>>())
+        };
+        assert_eq!(direct.as_ref().map(parts), plain.as_ref().map(parts));
+        let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
+        match (&direct, expected) {
+            (Ok(output), Ok(expected)) => {
+                let records = output.rows.iter().map(|row| row.record.clone()).collect();
+                let list =
+                    oracle_value(&Datum::new(Value::Array(records), output.existence.clone()));
+                self.assert_covers(&list, &expected);
+                let items = |list: &oracle::Datum| match &*list.value {
+                    oracle::Value::Array(items) => items.clone(),
+                    value => panic!("{value:?}"),
+                };
+                for (row, expected_row) in items(&list).iter().zip(&items(&expected)) {
+                    self.assert_covers(row, expected_row);
+                    self.assert_covers(&list, row);
+                    self.assert_covers(&expected, expected_row);
+                }
+                assert_eq!(self.fold(&list), self.fold(&expected));
+            }
+            (Err(_), Err(_)) => {}
+            (direct, expected) => panic!("{:?} {:?}", direct.as_ref().err(), expected.err()),
+        }
+        direct
+    }
+
+    /// Checks that `value` has every label that `expected` has.
+    fn assert_covers(&mut self, value: &oracle::Datum, expected: &oracle::Datum) {
+        let joined = self.labels.join_ids(&value.label, &expected.label);
+        assert_eq!(joined.unwrap(), value.label);
+    }
+
+    /// Adds the labels inside each value to the label of the value. Where a
+    /// function only copies a field, the evaluator also gives the row the
+    /// label of the field, and the reference interpreter does not.
+    fn fold(&mut self, datum: &oracle::Datum) -> oracle::Datum {
+        let mut label = datum.label.clone();
+        let mut child = |datum: &oracle::Datum| {
+            let datum = self.fold(datum);
+            label = self.labels.join_ids(&label, &datum.label).unwrap();
+            datum
+        };
+        let value = match &*datum.value {
+            oracle::Value::Array(items) => {
+                oracle::Value::Array(items.iter().map(&mut child).collect())
+            }
+            oracle::Value::Record(fields) => {
+                let fields = fields.iter().map(|(id, field)| (*id, child(field)));
+                oracle::Value::Record(fields.collect())
+            }
+            oracle::Value::Some(value) => oracle::Value::Some(child(value)),
+            value => value.clone(),
+        };
+        oracle::Datum::new(value, label)
+    }
+
+    /// Lists what a reader of public data learns from the rows. A value that
+    /// the reader may not read is shown as `#`.
+    fn seen(&mut self) -> Vec<String> {
+        let output = self.list().unwrap();
+        let public = self.labels.public();
+        let mut seen: Vec<_> = output
+            .rows
+            .iter()
+            .filter(|row| row.record.label == public)
+            .map(|row| {
+                let mut text = String::new();
+                show(&row.record, &public, &mut text);
+                text
+            })
+            .collect();
+        if output.existence == public {
+            seen.push(format!("{} rows", output.rows.len()));
+        }
+        seen
+    }
+}
+
+/// The label of each event that the pattern's rule sends.
+fn events(tasks: &mut Tasks) -> Result<Vec<TimedLabel>, Failure> {
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let rule = *tasks.plan.rules.keys().next().unwrap();
+    let world = &mut tasks.world;
+    let events = trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)?;
+    Ok(events.into_iter().map(|event| event.value.label).collect())
+}
+
+fn show(datum: &Datum, public: &TimedLabel, out: &mut String) {
+    if datum.label != *public {
+        out.push('#');
+        return;
+    }
+    match &*datum.value {
+        Value::Record(fields) => {
+            for (id, value) in fields {
+                write!(out, "{id}:").unwrap();
+                show(value, public, out);
+                out.push(' ');
+            }
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for item in items {
+                show(item, public, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        Value::Some(value) => show(value, public, out),
+        value => write!(out, "{value:?}").unwrap(),
+    }
+}
+
+fn private() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        ..PUBLIC
+    }
+}
+
+fn written_by(author: &str) -> Label {
+    Label {
+        integrity: vec![IntegrityAtom::AuthoredBy {
+            sender: author.into(),
+            message_id: None,
+        }],
+        ..PUBLIC
+    }
+}
+
+/// Four tasks. The text of the second is private.
+fn with_secret(list: &str, secret: &str) -> Tasks {
+    let mut tasks = Tasks::new(list);
+    tasks.insert(1, PUBLIC, "b", None);
+    tasks.insert(2, private(), secret, Some(1));
+    tasks.insert(3, PUBLIC, "c", Some(2));
+    tasks.insert(4, PUBLIC, "b", Some(1));
+    tasks
+}
+
+#[test]
+fn a_private_row_leaves_the_other_rows_of_a_list_public() {
+    for (list, public_rows) in [
+        ("{ list: s.tasks.map((t) => ({ v: `${t.text}!` })) }", 3),
+        ("{ list: s.tasks.map((t) => t.text) }", 3),
+        ("{ list: s.tasks.map((t) => `${t.text}!`) }", 3),
+        (
+            "{ list: s.tasks.filter((t) => t.text !== \"z\").map((t) => ({ v: t.text })) }",
+            3,
+        ),
+        // The rank decides which rows are here, and it is public.
+        (
+            "{ list: s.tasks.filter((t) => t.rank > 1).map((t) => ({ v: `${t.text}!` })) }",
+            2,
+        ),
+        (
+            "{ list: s.tasks.toSorted((a, b) => b.rank - a.rank).map((t) => ({ v: t.text })) }",
+            3,
+        ),
+        (
+            "{ list: s.tasks.map((t) => ({ v: s.tasks.filter((o) => o.rank < t.rank).length })) }",
+            4,
+        ),
+        // The third task reads the private text through its parent.
+        (
+            "{ list: s.tasks.map((t) => ({ v: t.parent?.text === \"b\" })) }",
+            3,
+        ),
+        // The first and the last task find the first task and read no further.
+        (
+            "{ list: s.tasks.map((t) => ({ v: s.tasks.some((o) => o.text === t.text) })) }",
+            2,
+        ),
+        (
+            "{ list: s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1).map((t) => ({ v: t.rank })) }",
+            0,
+        ),
+        (
+            "{ list: s.tasks.filter((t) => t.text !== \"z\").slice(0, 3).map((t) => ({ v: t.rank })) }",
+            0,
+        ),
+    ] {
+        let mut tasks = with_secret(list, "a");
+        let public = tasks.labels.public();
+        let output = tasks.list().unwrap();
+        let rows = output.rows.iter().filter(|r| r.record.label == public);
+        assert_eq!(rows.count(), public_rows, "{list}");
+        assert_eq!(output.existence == public, public_rows == 4, "{list}");
+    }
+}
+
+#[test]
+fn a_row_that_reads_the_number_of_rows_covers_the_existence_of_each() {
+    for (list, public_rows) in [
+        ("{ list: s.tasks.map((t) => ({ v: t.rank })) }", 3),
+        ("{ list: s.tasks.map((t) => ({ v: s.tasks.length })) }", 0),
+        (
+            "{ list: s.tasks.toSorted((a, b) => a.rank - b.rank).map((t) => ({ v: t.rank })) }",
+            0,
+        ),
+    ] {
+        let mut tasks = with_secret(list, "a");
+        tasks.hide(2);
+        assert_eq!(tasks.seen().len(), public_rows, "{list}");
+    }
+}
+
+#[test]
+fn a_row_shows_nothing_of_a_private_row_it_does_not_cover() {
+    for list in [
+        "{ list: s.tasks }",
+        "{ list: s.tasks.map((t) => ({ v: `${t.text}!` })) }",
+        "{ list: Array.from(s.tasks).map((t, i) => ({ v: t.text, i })) }",
+        "{ list: s.tasks.map((t) => ({ v: s.tasks.length })) }",
+        "{ list: s.tasks.map((t) => ({ v: s.tasks.some((o) => o.text === \"b\" && o.rank > 1) })) }",
+        "{ list: s.tasks.map((t) => ({ v: s.tasks.filter((o) => o.text === t.text).length })) }",
+        "{ list: s.tasks.map((t) => ({ v: t.parent?.text === \"b\" })) }",
+        "{ list: s.tasks.filter((t) => t.text !== \"b\") }",
+        "{ list: s.tasks.filter((t) => t.text !== \"b\").map((t) => ({ v: t.rank })) }",
+        "{ list: s.tasks.filter((t) => t.text !== \"b\").map((t) => ({ v: 1 })) }",
+        "{ list: s.tasks.map((t) => ({ v: s.tasks.filter((o) => o.text !== \"b\").length + t.rank })) }",
+        "{ list: s.tasks.filter((t) => t.text !== \"b\").slice(0, 1).map((t) => ({ v: t.rank })) }",
+        "{ list: s.tasks.filter((t) => t.text !== \"b\").slice(-1).map((t) => ({ v: t.rank })) }",
+        "{ list: s.tasks.filter((t) => t.parent?.text !== \"b\").map((t) => ({ v: t.rank })) }",
+        "{ first: s.tasks.find((t) => t.text !== \"b\") }",
+        "{ first: s.tasks.find((t) => t.text !== \"b\")?.rank }",
+        "{ list: s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1).map((t) => ({ v: t.rank })) }",
+        "{ list: s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1).slice(0, 2) }",
+        "{ list: s.tasks.toReversed().map((t) => ({ v: t.text })) }",
+        "{ list: [...new Set(s.tasks.map((t) => t.text))] }",
+        "{ list: s.tasks.flatMap((t) => t.text === \"b\" ? [t.rank, 0] : [t.rank]) }",
+        "{ list: s.tasks.flatMap((t) => s.tasks.filter((o) => o.text === t.text).map((o) => o.rank)) }",
+        "{ list: [...s.tasks.filter((t) => t.text === \"b\"), ...s.tasks].map((t) => ({ v: t.rank })) }",
+        "{ n: s.tasks.reduce((n, t) => n + (t.text === \"b\" ? 1 : 0), 0) }",
+    ] {
+        let first = with_secret(list, "a").seen();
+        for secret in ["b", "c", "zz", ""] {
+            assert_eq!(
+                with_secret(list, secret).seen(),
+                first,
+                "{list} with {secret:?}"
+            );
+        }
+    }
+}
+
+/// A view can show a part of its query's rows. Which rows those are depends on
+/// the rows before them.
+#[test]
+fn a_row_that_a_window_of_a_view_shows_covers_the_whole_list() {
+    let mut tasks = with_secret("{ list: s.tasks.filter((t) => t.text !== \"z\") }", "a");
+    let count = ConstantId(tasks.plan.constants.len() as u32);
+    let ty = plan_type(&mut tasks.plan, TypeDef::Int);
+    tasks.plan.constants.push(Constant::Value {
+        ty,
+        value: Literal::Int { value: 2 },
+    });
+    let output = tasks.list().unwrap();
+    let window = Window {
+        order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+            .into_iter()
+            .map(|column| OrderKey {
+                column,
+                direction: Direction::Ascending,
+            })
+            .collect(),
+        anchor: WindowAnchor::Slice,
+        direction: Direction::Ascending,
+        offset: None,
+        count: QueryArgument::Constant { id: count },
+    };
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let (bindings, authority) = Default::default();
+    let world = &tasks.world;
+    let evaluator = Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
+    let query = tasks.plan.views.values().next().unwrap().query;
+    let (labels, counts) = (&mut tasks.labels, &mut EvalCounters::default());
+    let shown = evaluator
+        .template_window(query, &window, &[], &output, labels, 1_000_000, counts)
+        .unwrap();
+    assert_eq!(shown.rows.len(), 2);
+    for row in &shown.rows {
+        assert_eq!(row.record.label, shown.existence);
+        assert_ne!(row.record.label, labels.public());
+    }
+}
+
+#[test]
+fn a_row_keeps_its_own_author_and_gains_no_other() {
+    for (list, kept) in [
+        ("{ list: s.tasks.map((t) => ({ v: t.text })) }", true),
+        (
+            "{ list: s.tasks.filter((t) => t.text !== \"z\").map((t) => ({ v: t.text })) }",
+            true,
+        ),
+        ("{ list: s.tasks.map((t) => ({ v: `${t.text}!` })) }", false),
+    ] {
+        let mut tasks = Tasks::new(list);
+        let authors = ["alice", "bob", "carol"];
+        for (id, author) in (1..).zip(authors) {
+            tasks.insert(id, written_by(author), author, None);
+        }
+        let output = tasks.list().unwrap();
+        assert_eq!(output.rows.len(), 3);
+        for (row, author) in output.rows.iter().zip(authors) {
+            let record = |datum: &Datum| match &*datum.value {
+                Value::Record(fields) => fields.values().next().unwrap().clone(),
+                _ => panic!("expected a record"),
+            };
+            let expected = if kept { written_by(author) } else { PUBLIC };
+            let value = record(&record(&row.record));
+            let label = tasks.labels.resolve(&value.label).unwrap();
+            assert_eq!(label.integrity(), expected.integrity, "{list}");
+            let row = tasks.labels.resolve(&row.record.label).unwrap();
+            assert!(row.integrity().is_empty(), "{list}");
+        }
+    }
+}
+
+#[test]
+fn a_fault_in_one_row_refuses_the_list() {
+    let list = r#"{ list: s.tasks.map((t) => ({ v: "x".repeat(t.text === "a" ? -1 : 1) })) }"#;
+    assert!(with_secret(list, "a").list().is_err());
+    assert_eq!(with_secret(list, "z").seen().len(), 3);
+}
+
+#[test]
+fn a_fault_has_the_label_of_every_row_read() {
+    for list in [
+        "{ list: s.tasks.filter((t) => t.text !== \"z\").map((t) => ({ v: t.rank })) }",
+        "{ list: s.tasks.map((t) => ({ v: `${t.text}!` })) }",
+    ] {
+        let mut tasks = with_secret(list, "a");
+        let query = tasks.plan.views.values().next().unwrap().query;
+        let function = query_reader(&mut tasks.plan, query);
+        let verified = verify_plan(&tasks.plan).unwrap();
+        let alice = session(&tasks.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &tasks.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let world = oracle_world(&tasks.world);
+        let library = oracle_library();
+        let environment = Environment {
+            origin: Default::default(),
+            world: &world,
+            clearance: alice.clearance(),
+            reader: None,
+            library: &library,
+            identity: &identity,
+            ingress: 0,
+        };
+        // With each unit of fuel the evaluation gets further. Once it has read
+        // the private text, every fault that follows is private.
+        let public = tasks.labels.public();
+        let mut private = [false; 2];
+        for fuel in 0.. {
+            let run = evaluator.function(function, vec![], &mut tasks.labels, fuel);
+            let labels = &mut tasks.labels;
+            let expected = interpret(&tasks.plan, function, vec![], &environment, labels, fuel);
+            let faults = [
+                run.unwrap().result.err().map(|error| error.label),
+                expected.unwrap().result.err().map(|error| error.label),
+            ];
+            if faults == [None, None] {
+                break;
+            }
+            for (label, private) in faults.iter().zip(&mut private) {
+                let Some(label) = label else { continue };
+                assert!(!*private || *label != public, "{list} {fuel}");
+                *private |= *label != public;
+            }
+        }
+        assert_eq!(private, [true; 2]);
+    }
+}
+
+#[test]
+fn an_event_has_the_label_of_the_whole_list() {
+    // A fault in one row stops the events of all rows, so an event of a public
+    // row says something about the private one.
+    let list = r#"{ send, list: s.tasks.map((t) => ({ v: once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending })) }"#;
+    let mut tasks = with_secret(list, "a");
+    let public = tasks.labels.public();
+    let labels = events(&mut tasks).unwrap();
+    assert_eq!(labels.len(), 4);
+    assert!(labels.iter().all(|label| *label != public));
+    assert!(events(&mut with_secret(list, "z")).is_err());
+}
+
+/// A row that a `skip` shows has its own label. The label of the whole result
+/// is the join of the rows it shows (LABEL-41).
+#[test]
+fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
+    let mut tasks = Tasks::new("{ list: s.tasks.map((t) => ({ v: t.text })) }");
+    let bob = Label {
+        confidentiality: vec![vec![Atom::User("bob".into())]],
+        ..PUBLIC
+    };
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, private(), "b", None);
+    tasks.insert(3, bob, "c", None);
+    let relation = tasks.relation();
+    let query = tasks.plan.views.values().next().unwrap().query;
+    tasks.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
+    tasks.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let (bindings, authority) = Default::default();
+    let skipped = std::cell::RefCell::new(vec![]);
+    let audit = |row: &RowKey| {
+        skipped.borrow_mut().push(row.id);
+        Ok(())
+    };
+    let mut evaluator = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &identity,
+        &bindings,
+        &authority,
+    );
+    evaluator.audit = Some(&audit);
+    let output = evaluator
+        .query(
+            query,
+            &[],
+            &mut tasks.labels,
+            65536,
+            &mut Default::default(),
+        )
+        .unwrap();
+    let own = tasks.labels.intern(private()).unwrap();
+    let labels: Vec<_> = output.rows.iter().map(|row| &row.record.label).collect();
+    assert_eq!(labels, [&tasks.labels.public(), &own]);
+    assert_eq!(output.existence, own);
+    assert_eq!(skipped.into_inner(), [row_id(3)]);
+}
