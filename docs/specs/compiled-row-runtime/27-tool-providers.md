@@ -232,7 +232,8 @@ engine's protocol, and a _server outcome_ is the outcome of
   ([EFFECT-45](10-effects-and-agents.md#tools)), the provider records the
   call as a proposal and returns `pending` on a person. It follows the
   proposal, and the call's outcome is what the person's event did, or
-  `refused` with the class `declined`. A refusal with the class `evidence`
+  `refused` with the class `declined` where the proposal is `rejected`,
+  `expired` or `canceled`. A refusal with the class `evidence`
   for a verb not so described is `refused`. How a description says this,
   and where a proposal is kept, are not stated by the engine's modules.
   This provider is built on the proposal of

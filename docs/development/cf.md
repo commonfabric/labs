@@ -55,8 +55,9 @@ cf home setup patterns/system/home/main.tsx --lock home.lock
 creates the personal space, saves the source and installs the root with its
 owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
-reuses both instances. In the personal space the shell shows pending agent
-proposals and asks for a signed decision on the selected proposal.
+reuses both instances. In the personal space the shell shows each pending agent
+proposal with the target's own description of the action, and asks for a signed
+decision. An approval can be canceled there for 24 hours.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 

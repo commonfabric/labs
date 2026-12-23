@@ -1051,7 +1051,7 @@ fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostR
         verb: proposals.verb(verb),
         ..surface(kind, 2, "0")
     };
-    for verb in ["approve", "reject", "expire"] {
+    for verb in ["approve", "reject", "expire", "cancel"] {
         let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
         assert_eq!(refused.to_string(), "Invalid reviewed action");
     }

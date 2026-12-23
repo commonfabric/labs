@@ -58,7 +58,7 @@ fn decision(
                     Some("approved") => Ok(Some(Decision::Approved(client::fixed(
                         text("settlement").ok_or("Missing settlement")?,
                     )?))),
-                    Some("rejected" | "expired") => Ok(Some(Decision::Declined)),
+                    Some("rejected" | "expired" | "canceled") => Ok(Some(Decision::Declined)),
                     Some("pending") => Ok(None),
                     _ => Err("Unknown proposal status".into()),
                 };

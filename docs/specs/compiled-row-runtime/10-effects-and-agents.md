@@ -535,23 +535,39 @@ declared input and result types.
   verb, arguments, summary, the delegate's signing principal and a status.
   It starts `pending`. Only the owner's direct session with a fresh
   [trusted action](09-client-and-rendering.md#trusted-actions) can mark
-  it `approved`, `rejected` or `expired`. The decision stores its
-  settlement reference and reaches subscribers through the same view.
+  it `approved`, `rejected` or `expired`, or `cancel` an approval, which
+  makes it `canceled`. The decision stores its settlement reference and the
+  server's time and reaches subscribers through the same view. An approval
+  also stores the hash of the target's plan that the person was shown.
   Approval records the decision. The target verb still checks its own
   authority and evidence. The shell finds the instance by its lineage and
   offers a decision only where the server's description says that it supplies
   the plan ([READ-4](19-interface-and-reads.md#describing)). The evidence
   names the plan and the instance that the person was shown. These verbs have
   no template. The verb's number is the action node of the evidence, the
-  proposal ID and the settlement reference are its inputs, and it discloses
-  no binding. The server accepts it only from a delivery of the `proposals`
-  view. Every verb except `propose` is such a decision. These rules hold for
-  each release of the pattern that the deployment had published when the
-  server started, since a Home can run an earlier one. The newest release can
-  differ from the plan in the server's code as well, because its lock reserves
-  the numbers of all earlier releases. Where the deployment has lost the plan
-  or the lock of a release, the server starts, logs this, and refuses every
-  verb of that release.
+  proposal ID and the settlement reference are its inputs, with the target's
+  plan for an approval, and it discloses no binding. The server accepts it
+  only from a delivery of the `proposals` view. Every verb except `propose` is
+  such a decision. These rules hold for each release of the pattern that the
+  deployment had published when the server started, since a Home can run an
+  earlier one. The newest release can differ from the plan in the server's code
+  as well, because its lock reserves the numbers of all earlier releases.
+  Where the deployment has lost the plan or the lock of a release, the server
+  starts, logs this, and refuses every verb of that release.
+
+  For each open proposal the shell reads the target's description in the
+  person's session. It shows the space, the verb with its description, and
+  each argument under the name of the field that takes it. The agent's
+  principal and summary follow, marked as the agent's own. Text that others
+  wrote is quoted, with control and format characters escaped. The shell
+  offers an approval only where the target is on this server, the person can
+  open it, it has the verb, the person's role allows the verb, and the
+  arguments have the names that the verb takes. Otherwise it says which of
+  these is missing and offers a rejection. The plan in an approval is the one
+  in that description. The shell reads the description again when the person
+  chooses to approve, and shows the proposal again if the text or the plan
+  differs. The shell offers to cancel an approval within the retry window
+  ([STORE-17](06-store-and-commit.md#events)).
 
 ### The agent harness
 
@@ -865,8 +881,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
-  them. An unsigned owner decision fails. Signed approval, rejection and
-  expiration by ID each reach the agent's open subscription. The shell signs
+  them. An unsigned owner decision fails. Signed approval, rejection,
+  expiration and cancellation by ID each reach the agent's open subscription.
+  An approval without a plan fails, and so does a cancellation of a proposal
+  that is not approved or has another settlement. The shell signs
   each decision together with its event. Evidence for another proposal, for
   another verb, or from another view is refused. So is a decision by an
   agent whose scope admits the verb, and a second use of the same evidence,

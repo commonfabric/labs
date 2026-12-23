@@ -12,6 +12,7 @@ import type {
 import { interaction } from "@commonfabric/client";
 import {
   decodeRows,
+  type InterfaceExport,
   type InterfaceField,
   type Positions,
   type ResultValue,
@@ -22,38 +23,78 @@ import {
 import { RowUnavailable } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";
+import {
+  type ProposalText,
+  reviewTarget,
+  type TargetReview,
+} from "./proposal-target.ts";
 
 const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
 const subscription = 0x7fff_fff0;
 
-/** Reads each pending proposal by the names of its fields. */
-function pending({ type }: InterfaceField, value?: ResultValue) {
+/** The server accepts no event that is older than this many seconds. */
+const retryWindow = 24 * 60 * 60;
+
+/** The decisions that the panel offers, with the labels of their buttons. */
+const labels = {
+  approve: "Approve",
+  reject: "Reject",
+  cancel: "Cancel approval",
+} as const;
+
+type VerbExport = Extract<InterfaceExport, { kind: "verb" }>;
+
+interface Proposal extends ProposalText {
+  readonly proposalId: string;
+  readonly settlement: string;
+  readonly status: string;
+
+  /** Seconds, or 0 while pending. Absent in a release without the field. */
+  readonly decidedAt?: number;
+}
+
+/** Reads each proposal by the names of its fields. */
+function readProposals({ type }: InterfaceField, value?: ResultValue) {
   if (
     value?.kind !== "array" || type.kind !== "array" ||
     type.element.kind !== "record"
   ) throw new Error("Incomplete proposal list");
   const numbers = new Map(type.element.fields.map((f) => [f.name, f.id]));
-  return value.items.map((item) => {
-    function text(name: string) {
+  return value.items.map((item): Proposal => {
+    const field = (name: string) => {
       const id = numbers.get(name);
-      const field = item?.kind === "record" && id !== undefined &&
-        item.fields.get(id);
-      if (!field || field.kind !== "text") {
-        throw new Error("Missing proposal field");
-      }
-      return field.value;
+      return item?.kind === "record" && id !== undefined
+        ? item.fields.get(id)
+        : undefined;
+    };
+    function text(name: string) {
+      const found = field(name);
+      if (found?.kind !== "text") throw new Error("Missing proposal field");
+      return found.value;
     }
+    const decidedAt = field("decidedAt");
     return {
       args: text("args"),
       delegate: text("delegate"),
       proposalId: text("proposalId"),
+      settlement: text("settlement"),
       status: text("status"),
       summary: text("summary"),
       target: text("target"),
       verb: text("verb"),
+      ...(decidedAt?.kind === "number" && { decidedAt: decidedAt.value }),
     };
-  }).filter((row) => row.status === "pending");
+  });
+}
+
+/** The decisions that a person can still make about a proposal. */
+function open({ status, decidedAt }: Proposal): (keyof typeof labels)[] {
+  if (status === "pending") return ["approve", "reject"];
+  return status === "approved" && decidedAt !== undefined &&
+      Date.now() / 1000 - decidedAt < retryWindow
+    ? ["cancel"]
+    : [];
 }
 
 /** Prefers the instance whose plan the server supplies. */
@@ -81,26 +122,44 @@ async function inbox({ driver }: DeviceConnection) {
   return found;
 }
 
+/** What a decision sends, and the text that the person confirms. */
+export interface Decision {
+  readonly title: string;
+  readonly details: string;
+  readonly proposalId: string;
+
+  /** Names the decision. A cancellation names the approval that it ends. */
+  readonly settlement: string;
+
+  /** The ID of the event, where it is not the settlement. */
+  readonly event?: string;
+
+  /** The plan of the target that the person was shown. */
+  readonly plan?: string;
+}
+
 /**
- * Pairs the number of each argument of a decision with its value, or returns
- * nothing where a release takes other arguments than exactly these texts.
+ * Pairs each argument of a decision with its value, or returns nothing where a
+ * release takes other arguments than exactly these texts. Not every decision
+ * records the plan.
  */
-function decisionArguments(
+function decisionInputs(
   event: StructuralType,
-  known: { proposalId: string; settlement: string },
+  { proposalId, settlement, plan }: Omit<Decision, "title" | "details">,
 ) {
   if (event.kind !== "record") return;
-  const values = new Map(Object.entries(known));
-  const args = new Map<number, ResultValue>();
+  const values = new Map(Object.entries({ proposalId, settlement, plan }));
+  const inputs: { id: number; name: string; value: string }[] = [];
   for (const { id, name, type } of event.fields) {
     const value = values.get(name);
     if (
       value === undefined || type.kind !== "scalar" || type.name !== "string"
     ) return;
     values.delete(name);
-    args.set(id, { kind: "text", value });
+    inputs.push({ id, name, value });
   }
-  return values.size ? undefined : args;
+  values.delete("plan");
+  return values.size ? undefined : inputs;
 }
 
 /** Binds the Home decision to the verb and delivery the person reviewed. */
@@ -109,14 +168,13 @@ export async function proposalEvent(
   driver: DeviceConnection["driver"],
   verb: { id: number; name: string; event: StructuralType },
   { instance, planHash }: { instance: string; planHash: string },
-  proposal: ReturnType<typeof pending>[number],
-  settlement: string,
+  decision: Decision,
   fresh: { seq: bigint; subId: number; positions: Positions },
   view: number,
 ) {
-  const { proposalId } = proposal;
-  const numbered = decisionArguments(verb.event, { proposalId, settlement });
-  if (!numbered) throw new Error("Unknown decision");
+  const { title, details, settlement, event } = decision;
+  const inputs = decisionInputs(verb.event, decision);
+  if (!inputs) throw new Error("Unknown decision");
   const proof = await device.reviewPattern(() =>
     Promise.resolve({
       plan_hash: planHash,
@@ -130,23 +188,29 @@ export async function proposalEvent(
           { user: Number(fresh.positions.user) }),
       },
       disclosed_bindings: {},
-      inputs: ["proposalId", "settlement"],
+      inputs: inputs.map(({ name }) => name),
       nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
       decision: {
-        title: verb.name + " proposal",
-        values: { proposalId, settlement },
-        proposal,
+        title,
+        details,
+        values: Object.fromEntries(
+          inputs.map(({ name, value }) => [name, value]),
+        ),
       },
     })
   );
-  const args = spaceArguments(numbered);
+  const args = spaceArguments(
+    new Map<number, ResultValue>(
+      inputs.map(({ id, value }) => [id, { kind: "text", value }]),
+    ),
+  );
   const evidence = interaction.templateEvidence(
     { seq: fresh.seq, bindings: [] },
     { subId: fresh.subId, view },
     fresh.positions,
     proof.payload,
   );
-  return driver.event(verb.id, args, settlement, {
+  return driver.event(verb.id, args, event ?? settlement, {
     instance,
     planHash,
     evidence,
@@ -161,8 +225,12 @@ export async function proposalsPanel(
 ) {
   const panel = element("section");
   const { driver } = connection;
-  const unavailable = () =>
+  let renders = 0;
+  let latest: ResultValue | undefined;
+  const unavailable = () => {
+    renders++;
     panel.replaceChildren(element("p", "Proposals unavailable"));
+  };
   parent.append(panel);
   try {
     const found = await inbox(connection);
@@ -179,82 +247,132 @@ export async function proposalsPanel(
     }
     const column = view.rows.fields[0];
     const options = { instance, view: view.id };
-    const render = (value?: ResultValue) => {
-      const rows = pending(column, value);
-      panel.replaceChildren();
-      if (rows.length) panel.append(element("h2", "Pending proposals"));
-      for (const proposal of rows) {
-        const item = element("article");
-        const details = element("pre", JSON.stringify(proposal, null, 2));
-        details.style.whiteSpace = "pre-wrap";
-        item.append(element("strong", proposal.summary), details);
-        for (const name of ["approve", "reject", "expire"]) {
-          const verb = api.exports.find((v) =>
-            v.kind === "verb" && v.name === name
-          );
-          if (
-            verb?.kind !== "verb" || !verb.needsPerson ||
-            verb.callable === "doesNotMeet" ||
-            !decisionArguments(verb.event, {
-              proposalId: proposal.proposalId,
-              settlement: "",
-            })
-          ) continue;
-          action(item, name[0].toUpperCase() + name.slice(1), async () => {
-            const settlement = crypto.getRandomValues(new Uint8Array(32))
-              .toHex();
-            const sub = subscription + 1;
-            const fresh = await driver.subscribe(sub, undefined, {
-              ...options,
-              once: true,
-            });
-            if (
-              fresh.kind !== "first" ||
-              !Number.isSafeInteger(Number(fresh.positions.space))
-            ) throw new Error("Review unavailable");
-            const current = decodeRows(fresh, sub, api);
-            const edit = current.edits.find((e) => e.kind === "update");
-            if (
-              current.instance !== instance || current.view !== view.id ||
-              !pending(column, edit?.fields.get(column.id)?.value).some((row) =>
-                JSON.stringify(row) === JSON.stringify(proposal)
-              )
-            ) throw new Error("Proposal changed");
-            const event = await proposalEvent(
-              device,
-              driver,
-              verb,
-              { instance, planHash: api.planHash },
-              proposal,
-              settlement,
-              fresh,
-              view.id,
-            );
-            committed(await driver.invoke(event));
-          });
-        }
-        panel.append(item);
-      }
+
+    /** Finds the row as the server has it now, or fails if it differs. */
+    const current = async (proposal: Proposal) => {
+      const sub = subscription + 1;
+      const fresh = await driver.subscribe(sub, undefined, {
+        ...options,
+        once: true,
+      });
+      if (
+        fresh.kind !== "first" ||
+        !Number.isSafeInteger(Number(fresh.positions.space))
+      ) throw new Error("Review unavailable");
+      const rows = decodeRows(fresh, sub, api);
+      const edit = rows.edits.find((e) => e.kind === "update");
+      if (
+        rows.instance !== instance || rows.view !== view!.id ||
+        !readProposals(column, edit?.fields.get(column.id)?.value).some((row) =>
+          JSON.stringify(row) === JSON.stringify(proposal)
+        )
+      ) throw new Error("Proposal changed");
+      return fresh;
     };
-    const apply = (rows: ReturnType<typeof decodeRows>) => {
+
+    const decide = async (
+      verb: VerbExport,
+      proposal: Proposal,
+      review: TargetReview,
+    ) => {
+      // The approval holds for the plan that the target has now.
+      if (verb.name === "approve") {
+        const { details, plan } = await reviewTarget(connection, proposal);
+        if (details !== review.details || plan !== review.plan) {
+          await render(latest);
+          panel.append(
+            element("p", "The target changed. Review the proposal again."),
+          );
+          return;
+        }
+      }
+      const fresh = await current(proposal);
+      // The server does not run an event again that has the ID of an earlier one.
+      const id = crypto.getRandomValues(new Uint8Array(32)).toHex();
+      const event = await proposalEvent(
+        device,
+        driver,
+        verb,
+        { instance, planHash: api.planHash },
+        {
+          title: labels[verb.name as keyof typeof labels] + ": " +
+            review.title,
+          details: review.details,
+          proposalId: proposal.proposalId,
+          settlement: verb.name === "cancel" ? proposal.settlement : id,
+          event: id,
+          plan: review.plan,
+        },
+        fresh,
+        view!.id,
+      );
+      committed(await driver.invoke(event));
+    };
+
+    const card = (proposal: Proposal, review: TargetReview) => {
+      const item = element("article");
+      const details = element("pre", review.details);
+      details.style.whiteSpace = "pre-wrap";
+      item.append(element("strong", review.title), details);
+      if (proposal.status === "approved") {
+        const time = new Date(proposal.decidedAt! * 1000).toLocaleString();
+        item.append(element("p", "Approved " + time));
+      }
+      for (const name of open(proposal)) {
+        const verb = api.exports.find((v) =>
+          v.kind === "verb" && v.name === name
+        );
+        if (
+          verb?.kind !== "verb" || !verb.needsPerson ||
+          verb.callable === "doesNotMeet" ||
+          name === "approve" && review.plan === undefined ||
+          !decisionInputs(verb.event, { ...proposal, plan: review.plan })
+        ) continue;
+        action(item, labels[name], () => decide(verb, proposal, review));
+      }
+      return item;
+    };
+
+    const render = async (value?: ResultValue) => {
+      latest = value;
+      const turn = ++renders;
+      const rows = readProposals(column, value).filter((row) =>
+        open(row).length
+      );
+      const cards = await Promise.all(
+        rows.map(async (row) => card(row, await reviewTarget(connection, row))),
+      );
+      // A later delivery replaces what this one read about the targets.
+      if (turn !== renders) return;
+      panel.replaceChildren(
+        ...(cards.length
+          ? [element("h2", "Proposals of your agents"), ...cards]
+          : []),
+      );
+    };
+    const apply = async (rows: ReturnType<typeof decodeRows>) => {
       if (rows.instance !== instance || rows.view !== view.id || rows.hasMore) {
         return unavailable();
       }
       for (const edit of rows.edits) {
-        if (edit.kind === "remove") panel.replaceChildren();
-        if (edit.kind === "update") render(edit.fields.get(column.id)?.value);
+        if (edit.kind === "remove") {
+          renders++;
+          panel.replaceChildren();
+        }
+        if (edit.kind === "update") {
+          await render(edit.fields.get(column.id)?.value);
+        }
       }
     };
     const first = await driver.subscribe(subscription, undefined, options);
     if (first.kind !== "first") return unavailable();
-    apply(decodeRows(first, subscription, api));
+    // The rest of Home does not wait until every target has answered.
+    const show = async (...frame: Parameters<typeof decodeRows>) =>
+      await apply(decodeRows(...frame));
+    show(first, subscription, api).catch(unavailable);
     const release = driver.onFrame((frame) => {
       if (!frame.deltas.some((d) => d.subId === subscription)) return;
-      try {
-        apply(decodeRows(frame, subscription, api));
-      } catch {
-        unavailable();
-      }
+      show(frame, subscription, api).catch(unavailable);
     });
     connection.socket.addEventListener("close", release, { once: true });
   } catch {

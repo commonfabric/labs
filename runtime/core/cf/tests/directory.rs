@@ -4889,7 +4889,7 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         let description = s.ok(&["describe", &inbox]);
         assert_eq!(description["plan_hash"], earlier["plan_hash"]);
         for export in description["exports"].as_array().unwrap() {
-            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decision = ["approve", "reject", "expire", "cancel"].map(Value::from);
             let decides = n == 0 && decision.contains(&export["name"]);
             assert_eq!(export["needs_person"], decides, "{n}");
         }
@@ -4923,7 +4923,7 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         } else {
             assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
         }
-        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        let decision = json!({"proposalId":"order-1","settlement":"receipt","plan":"shown"});
         assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
         // The owner's own call has no gesture.
         let approve = [&format!("{inbox}/approve"), &decision.to_string()];

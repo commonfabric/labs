@@ -279,7 +279,7 @@ async fn startup_recognizes_every_release_of_the_proposals() {
         assert!(!policy.reviews(hash, VerbId(pattern.verb("propose"))));
         let arguments = pattern.compiled.updated_lock.verb_fields();
         assert_eq!(release.delegate, Some(delegate));
-        for name in ["approve", "reject", "expire"] {
+        for name in ["approve", "reject", "expire", "cancel"] {
             assert!(policy.reviews(hash, VerbId(pattern.verb(name))), "{name}");
             let verb = pattern.verb(name);
             let decision = release.decisions.iter().find(|s| s.verb == verb).unwrap();
@@ -386,7 +386,7 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
         let propose = complete.then(|| pattern.verb("propose"));
         assert_eq!(release.propose, propose);
         assert_eq!(release.missing().is_none(), complete);
-        for name in ["approve", "reject", "expire"] {
+        for name in ["approve", "reject", "expire", "cancel"] {
             let verb = VerbId(pattern.verb(name));
             assert_eq!(policy.reviews(pattern.hash(), verb), complete, "{name}");
         }
