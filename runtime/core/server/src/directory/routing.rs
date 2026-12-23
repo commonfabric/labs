@@ -13783,9 +13783,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
-            use commonfabric_core_compiler::{
-                CompileRequest, CompileResponse, LockMode, compile_in_process,
-            };
             Self::install_bound(directory, peer, code, None, edit).await
         }
 
@@ -13798,6 +13795,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             provider: Option<&RuleSpace>,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
+            use commonfabric_core_compiler::{
+                CompileRequest, CompileResponse, LockMode, compile_in_process,
+            };
             use commonfabric_core_exec::space_instance::admin::{
                 Creation, InitialState, instance_interface,
             };
