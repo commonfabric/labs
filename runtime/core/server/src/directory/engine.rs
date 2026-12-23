@@ -3312,6 +3312,15 @@ mod recovery {
         }
         store.park()?;
         let shared = &directory.shared;
+        if matches!(case, Case::Linked) {
+            // The home runs the copies that its space keeps.
+            shared.load_home(id)?;
+            let home = shared.homes.get(id).unwrap();
+            let turn = shared.available(id).unwrap();
+            let plans = &turn.slot.live.as_ref().unwrap().application.plans;
+            let kept = plans.verified(hash, &home.plan().bytes);
+            assert!(Arc::ptr_eq(home.plan(), &kept.unwrap()));
+        }
         if matches!(case, Case::Edits) {
             let mut writer = shared.available(id).unwrap();
             writer.slot.wake(shared, id)?;

@@ -15,6 +15,10 @@ fn server(idle: usize) -> Arc<VerifiedPlans> {
     Arc::new(VerifiedPlans::with_limit(idle * size))
 }
 
+fn plan(space: &SpacePlans, store: &Store, hash: PlanHash, bytes: &[u8]) -> Option<Arc<PlanAsset>> {
+    space.plan(store, hash, bytes).unwrap()
+}
+
 fn kept(server: &VerifiedPlans) -> usize {
     server.plans.lock().unwrap().len()
 }
@@ -25,7 +29,7 @@ fn the_plan_used_least_recently_is_removed_first() {
     let server = server(2);
     let space = SpacePlans::new(server.clone());
     let plans = [1, 2, 3, 4].map(stored);
-    let load = |n: usize| space.plan(&store, plans[n].0, &plans[n].1).unwrap();
+    let load = |n: usize| plan(&space, &store, plans[n].0, &plans[n].1).unwrap();
     let held = |n: usize| space.verified(plans[n].0, &plans[n].1).is_some();
     load(0);
     load(1);
@@ -48,14 +52,14 @@ fn a_plan_in_use_stays_and_does_not_count_against_the_limit() {
     let server = server(0);
     let space = SpacePlans::new(server.clone());
     let (hash, bytes) = stored(1);
-    let session = space.plan(&store, hash, &bytes).unwrap();
+    let session = plan(&space, &store, hash, &bytes).unwrap();
     let (other, code) = stored(2);
-    space.plan(&store, other, &code).unwrap();
+    plan(&space, &store, other, &code).unwrap();
     server.sweep();
     assert_eq!(kept(&server), 1);
     assert!(Arc::ptr_eq(
         &session,
-        &space.plan(&store, hash, &bytes).unwrap()
+        &plan(&space, &store, hash, &bytes).unwrap()
     ));
 
     drop(session);
@@ -65,22 +69,34 @@ fn a_plan_in_use_stays_and_does_not_count_against_the_limit() {
 }
 
 #[test]
-fn spaces_share_a_copy_that_each_has_verified() {
+fn each_space_keeps_its_own_copy() {
     let store = Store::open_in_memory().unwrap();
-    let server = server(8);
+    let server = server(0);
     let [first, second] = [(); 2].map(|_| SpacePlans::new(server.clone()));
     let (hash, bytes) = stored(1);
-    let plan = first.plan(&store, hash, &bytes).unwrap();
+    let session = plan(&first, &store, hash, &bytes).unwrap();
     assert!(second.verified(hash, &bytes).is_none());
-    assert!(Arc::ptr_eq(
-        &plan,
-        &second.plan(&store, hash, &bytes).unwrap()
-    ));
-    assert!(second.verified(hash, &bytes).is_some());
+    let other = plan(&second, &store, hash, &bytes).unwrap();
+    assert!(!Arc::ptr_eq(&session, &other));
+    assert_eq!(kept(&server), 2);
 
-    // Nothing remembers the plan once both spaces have closed.
-    drop((plan, first, second));
+    // The session of the first space does not hold the copy of the second.
+    drop(other);
+    server.sweep();
+    assert!(second.verified(hash, &bytes).is_none());
+    assert!(first.verified(hash, &bytes).is_some());
+}
+
+#[test]
+fn the_plans_of_a_closed_space_are_removed() {
+    let store = Store::open_in_memory().unwrap();
+    let server = server(8);
+    let space = SpacePlans::new(server.clone());
+    let (hash, bytes) = stored(1);
+    plan(&space, &store, hash, &bytes).unwrap();
+    server.sweep();
     assert_eq!(kept(&server), 1);
+    drop(space);
     server.sweep();
     assert_eq!(kept(&server), 0);
 }
@@ -90,14 +106,14 @@ fn other_code_under_a_known_hash_is_refused() {
     let store = Store::open_in_memory().unwrap();
     let space = SpacePlans::default();
     let (hash, bytes) = stored(1);
-    let plan = space.plan(&store, hash, &bytes).unwrap();
+    let first = plan(&space, &store, hash, &bytes).unwrap();
     let (_, other) = stored(2);
     assert!(space.verified(hash, &other).is_none());
-    assert!(space.plan(&store, hash, &other).is_none());
+    assert!(plan(&space, &store, hash, &other).is_none());
     assert!(space.declared(&store, hash, &other).is_none());
     assert!(Arc::ptr_eq(
-        &plan,
-        &space.plan(&store, hash, &bytes).unwrap()
+        &first,
+        &plan(&space, &store, hash, &bytes).unwrap()
     ));
 }
 
@@ -109,8 +125,8 @@ fn a_plan_that_fails_the_checks_still_has_declarations() {
     plan.views.clear();
     let bytes = encode_executable(&plan).unwrap();
     let hash = executable_hash(&plan).unwrap();
-    assert!(space.plan(&store, hash, &bytes).is_none());
     for _ in 0..2 {
+        assert!(space.plan(&store, hash, &bytes).unwrap().is_none());
         for declared in [
             space.declared(&store, hash, &bytes),
             space.declared_in_snapshot(hash, &bytes),

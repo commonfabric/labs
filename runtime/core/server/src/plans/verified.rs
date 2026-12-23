@@ -1,9 +1,9 @@
 //! Keeps verified plans in memory for the spaces that run them.
 //!
 //! A space decodes and verifies a plan before its first use of it. It then
-//! runs the same copy for as long as the server keeps it. Spaces that hold
-//! equal plans share one copy. Each of them still verifies the plan itself,
-//! so the time of a first use does not show whether another space runs it.
+//! runs the same copy for as long as the server keeps it. Each space has its
+//! own copies. One limit for the whole server applies to the copies that
+//! nothing uses at the moment.
 
 use crate::{HostResult, exec_core::cursor, http::PlanAssets};
 use axum::body::Bytes;
@@ -107,8 +107,12 @@ impl Deref for Declared {
 pub(crate) struct VerifiedPlans {
     limit: usize,
     clock: AtomicU64,
-    plans: Mutex<BTreeMap<PlanHash, Arc<PlanAsset>>>,
+    spaces: AtomicU64,
+    plans: Mutex<Copies>,
 }
+
+/// The copies of each space, by the number that the space got when it opened.
+type Copies = BTreeMap<(u64, PlanHash), Arc<PlanAsset>>;
 
 impl Default for VerifiedPlans {
     fn default() -> Self {
@@ -121,6 +125,7 @@ impl VerifiedPlans {
         Self {
             limit,
             clock: Default::default(),
+            spaces: Default::default(),
             plans: Default::default(),
         }
     }
@@ -130,27 +135,18 @@ impl VerifiedPlans {
         plan.used.store(now, Ordering::Relaxed);
     }
 
-    /// Returns the copy that the server already has of an equal plan.
-    fn share(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
+    fn keep(&self, space: u64, hash: PlanHash, plan: Arc<PlanAsset>) {
+        self.touch(&plan);
         let mut plans = self.plans.lock().expect("verified plans");
-        let shared = match plans.get(&hash) {
-            Some(known) if known.bytes == plan.bytes => known.clone(),
-            _ => {
-                let plan = Arc::new(plan);
-                plans.insert(hash, plan.clone());
-                plan
-            }
-        };
-        self.touch(&shared);
+        let replaced = plans.insert((space, hash), plan);
         let removed = self.trim(&mut plans);
         // Freeing a large plan takes time that other spaces need not wait for.
         drop(plans);
-        drop(removed);
-        shared
+        drop((replaced, removed));
     }
 
     /// Applies the limit to plans whose sessions have ended, and removes the
-    /// plans that no open space has used.
+    /// plans of spaces that have closed.
     pub(crate) fn sweep(&self) {
         let mut plans = self.plans.lock().expect("verified plans");
         let mut removed: Vec<_> = plans
@@ -163,19 +159,19 @@ impl VerifiedPlans {
         drop(plans);
     }
 
-    fn trim(&self, plans: &mut BTreeMap<PlanHash, Arc<PlanAsset>>) -> Vec<Arc<PlanAsset>> {
+    fn trim(&self, plans: &mut Copies) -> Vec<Arc<PlanAsset>> {
         let mut idle: Vec<_> = plans
             .iter()
             .filter(|(_, plan)| Arc::strong_count(plan) == 1)
-            .map(|(&hash, plan)| (plan.used.load(Ordering::Relaxed), hash, plan.cost()))
+            .map(|(&key, plan)| (plan.used.load(Ordering::Relaxed), key, plan.cost()))
             .collect();
         let mut held: usize = idle.iter().map(|(_, _, cost)| cost).sum();
         idle.sort_unstable();
         idle.into_iter()
-            .map_while(|(_, hash, cost)| {
+            .map_while(|(_, key, cost)| {
                 (held > self.limit).then(|| {
                     held -= cost;
-                    plans.remove(&hash)
+                    plans.remove(&key)
                 })
             })
             .flatten()
@@ -208,9 +204,10 @@ struct Imports {
 #[derive(Default)]
 pub(crate) struct SpacePlans {
     server: Arc<VerifiedPlans>,
+    space: u64,
     used: RefCell<BTreeMap<PlanHash, Weak<PlanAsset>>>,
-    /// Plans that link no other one and did not pass the checks. The hash of
-    /// a plan fixes that.
+    /// Plans that did not pass the checks. The hash of a plan fixes that,
+    /// because it covers the hashes of the imports.
     refused: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
 }
@@ -218,6 +215,7 @@ pub(crate) struct SpacePlans {
 impl SpacePlans {
     pub(crate) fn new(server: Arc<VerifiedPlans>) -> Self {
         Self {
+            space: server.spaces.fetch_add(1, Ordering::Relaxed),
             server,
             ..Default::default()
         }
@@ -244,11 +242,20 @@ impl SpacePlans {
     }
 
     pub(crate) fn keep(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
-        let plan = self.server.share(hash, plan);
+        let plan = Arc::new(plan);
+        self.server.keep(self.space, hash, plan.clone());
         let mut used = self.used.borrow_mut();
         used.retain(|_, plan| plan.strong_count() > 0);
         used.insert(hash, Arc::downgrade(&plan));
         plan
+    }
+
+    fn refuse(&self, hash: PlanHash, reason: &PlanRejection) {
+        crate::auth::log_error(
+            &format!("Plan {} refused", crate::auth::hex(&hash.0)),
+            reason,
+        );
+        self.refused.borrow_mut().insert(hash);
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
@@ -270,37 +277,48 @@ impl SpacePlans {
                 Some(Declared::Verified(self.keep(hash, plan)))
             }
             Err(PlanRejection::HashMismatch) => None,
-            Err(_) => {
-                self.refused.borrow_mut().insert(hash);
+            Err(reason) => {
+                self.refuse(hash, &reason);
                 None
             }
         }
     }
 
     /// Verifies the plan in `bytes` against its hash. A plan that links others
-    /// needs the imports of its installation in `store`.
+    /// needs their code from `store`. Returns nothing for other code than the
+    /// hash names, and for a plan that does not pass the checks. A read that
+    /// fails is an error, because a later one can succeed.
     pub(crate) fn plan(
         &self,
         store: &Store,
         hash: PlanHash,
         bytes: &[u8],
-    ) -> Option<Arc<PlanAsset>> {
-        match self.single(hash, bytes)? {
-            Declared::Verified(plan) => return Some(plan),
-            Declared::Decoded(_) => {}
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
+        match self.single(hash, bytes) {
+            Some(Declared::Verified(plan)) => return Ok(Some(plan)),
+            Some(Declared::Decoded(_)) => {}
+            None => return Ok(None),
         }
-        let assets = self.imports(store, hash).ok()?;
-        assets
-            .entries
-            .get(&hash)
-            .filter(|plan| plan.bytes == bytes)
-            .cloned()
+        let providers = BTreeSet::new();
+        match PlanAssets::linked(store, hash, providers, self, &mut BTreeSet::new()) {
+            Ok(assets) => {
+                let plan = assets.entries.get(&hash);
+                Ok(plan.filter(|plan| plan.bytes == bytes).cloned())
+            }
+            Err(error) => match error.downcast_ref::<PlanRejection>() {
+                None | Some(PlanRejection::HashMismatch) => Err(error),
+                Some(reason) => {
+                    self.refuse(hash, reason);
+                    Ok(None)
+                }
+            },
+        }
     }
 
     /// Reads a plan for its declarations. A plan that does not pass the checks
     /// of this server, such as an old version, still has them.
     pub(crate) fn declared(&self, store: &Store, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
-        if let Some(plan) = self.plan(store, hash, bytes) {
+        if let Ok(Some(plan)) = self.plan(store, hash, bytes) {
             return Some(Declared::Verified(plan));
         }
         declared(hash, bytes)

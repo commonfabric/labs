@@ -544,7 +544,8 @@ impl Live {
             decoded = self
                 .application
                 .plans
-                .plan(self.core.store(), row.plan, &bytes)?;
+                .plan(self.core.store(), row.plan, &bytes)
+                .ok()??;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -600,7 +601,8 @@ impl Live {
         } else {
             self.application
                 .plans
-                .plan(self.core.store(), hash, &bytes)?
+                .plan(self.core.store(), hash, &bytes)
+                .ok()??
         };
         if plan.header.lineage != row.lineage {
             return None;

@@ -3824,9 +3824,8 @@ fn installation(
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
-    let Some(plan) = plans.plan(store, hash, &bytes) else {
-        // Nothing can run from an intact plan that does not pass the checks,
-        // for example because an import is missing.
+    let Some(plan) = plans.plan(store, hash, &bytes)? else {
+        // Nothing can run from an intact plan that does not pass the checks.
         declared(hash, &bytes).ok_or("Invalid application plan")?;
         return Ok(None);
     };

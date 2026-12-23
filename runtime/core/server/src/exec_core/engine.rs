@@ -581,7 +581,7 @@ impl ExecSpaceCore {
         let assets = if descriptor.is_some() {
             PlanAssets::directory(core, Some(root), plans)
         } else {
-            PlanAssets::from_store(store, root.plan)
+            plans.imports(store, root.plan)
         };
         let assets = match assets {
             Ok(assets) => assets,

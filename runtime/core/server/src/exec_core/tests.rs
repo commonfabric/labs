@@ -1001,7 +1001,16 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     plans.forget_roots();
     assert!(plans.imports(&missing, root).is_err());
     let bytes = encode_executable(&parent).unwrap();
-    assert!(SpacePlans::default().plan(&missing, root, &bytes).is_none());
+    assert!(SpacePlans::default().plan(&missing, root, &bytes).is_err());
+
+    // The next use notices a change through another connection.
+    let path = dir.path().join("with-child");
+    assert!(plans.imports(&store, root).is_ok());
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM plans WHERE hash = ?", [child_hash.0])
+        .unwrap();
+    assert!(plans.imports(&store, root).is_err());
 }
 
 #[test]

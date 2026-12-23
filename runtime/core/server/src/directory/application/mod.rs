@@ -2166,7 +2166,7 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let hash = executable_hash(&plan).unwrap();
     let bytes = encode_executable(&plan).unwrap();
     let installed = InstancePlan {
-        plan: worker.plans.plan(&store, hash, &bytes).unwrap(),
+        plan: worker.plans.plan(&store, hash, &bytes).unwrap().unwrap(),
         hash,
         ui: None,
         branch: None,
@@ -2176,10 +2176,11 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let checked = installed.checked().unwrap();
     plan.views.clear();
     let replacement = encode_executable(&plan).unwrap();
-    assert!(worker.plans.plan(&store, hash, &replacement).is_none());
+    let verified = |hash| worker.plans.plan(&store, hash, &replacement).unwrap();
+    assert!(verified(hash).is_none());
     let replaced = executable_hash(&plan).unwrap();
-    assert!(worker.plans.plan(&store, replaced, &replacement).is_none());
-    let again = worker.plans.plan(&store, hash, &bytes).unwrap();
+    assert!(verified(replaced).is_none());
+    let again = worker.plans.plan(&store, hash, &bytes).unwrap().unwrap();
     assert!(Arc::ptr_eq(&installed.plan, &again));
     assert!(Arc::ptr_eq(&checked, &again));
 }
