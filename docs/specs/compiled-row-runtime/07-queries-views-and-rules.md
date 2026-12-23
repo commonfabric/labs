@@ -731,22 +731,34 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   refusal is recorded. Whether a rule is halted is the result of this check
   and is not a stored status that can disagree with it.
 - **VIEW-90.** A rule states the principal it runs as in one of two ways: a
-  principal, or _its writer_. A firing of a rule that runs as its writer has
-  the acting principal of the event whose commit caused it. Where that event
-  was itself a firing or a response, the firing has the principal that event
-  had. The record that fixes the principal (LABEL-99) is the causing event's
-  own record, beside which the firing is written (VIEW-65), so no party
-  chooses it afterwards. A firing of a user-scope issue
+  principal, or that of an _issue_ (LANG-136), which only the rule of an issue
+  has (PLAN-105). An event of a space-scope `once` call belongs to no person.
+  It runs as the creator of the instance (LIFE-84), whoever made the commit
+  that caused it, a sender included. The server reads for it in a session of
+  its own, which has the rights of the creator acting with no delegation,
+  belongs to no connection, and serves only this. The event's record then
+  holds no signer and no delegate. An event of a user-scope call
   ([EFFECT-61](10-effects-and-agents.md)) has the principal of the user it
   fires for: the one whose commit caused it, or the one whose session's read
   caused it, in which case the firing is recorded with that session's
-  principal as an event of that session is. The check of VIEW-67 is made for
-  that principal when the firing runs: a writer whose access ended between the
-  write and the firing causes a refusal, which is recorded. Where the causing
-  event came from a session with an `acts-for` link, the firing is bound by
-  that chain as the event was (IDENT-14) and records the same delegate
-  (IDENT-16). A rule runs as its writer only where the plan marks it as the
-  rule of an issue (PLAN-105).
+  principal as an event of that session is. An event of an `agent` call
+  (LANG-137) has the acting principal of the event whose commit caused it,
+  because a run works for one person. Where that event was itself a firing or
+  a response, the firing has the principal that event had. The record that
+  fixes the principal (LABEL-99) is the record of the instance's creation, or
+  the causing event's own record, beside which the firing is written
+  (VIEW-65), so no party chooses it afterwards. The check of VIEW-67 is made
+  for that principal when the firing runs. A person whose access ended between
+  the write and the firing causes a refusal, which is recorded. Where the
+  instance's creator may no longer write to the space, an event that would run
+  as the creator is refused at the next commit of a person for whom the
+  trigger has it. The call then reads as the error `creator-lost-access`,
+  labeled with the trigger and with the space's member list (SPACE-16). As
+  after every refusal, that key sends nothing more, and events under other
+  keys are sent once the creator has access. Where the causing event of a
+  person's firing came from a session with an `acts-for` link, the firing is
+  bound by that chain as the event was (IDENT-14) and records the same
+  delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -764,13 +776,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. A held firing is recorded and is visible to
   whoever installed the rule.
-- **VIEW-95.** Where the trigger query of a rule that runs as its writer
-  (VIEW-90) is refused, or its rows cannot be loaded, the rule fires nothing.
+- **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
+  rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
   the cause: the bound of CALL-29 that the query passed, the kind of refusal,
   or that the rows could not be loaded. While the space is loaded this is
-  reported once for each rule and writer, until the query succeeds or the plan
-  or the cause changes. Work that runs for the writer without a session that
+  reported once for each rule and principal, until the query succeeds or the
+  plan or the cause changes. Work that runs for a person without a session that
   can load every input is reported on its own. Where a commit of the same space
   asked for the evaluation, the record of that request says that it failed.
   An input that is pending or syncing (VIEW-80), or a wish without a match, is
@@ -779,7 +791,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
   naming the row, and the record of the request says that the rule ran. A row
-  that passes a bound is reported for one writer only, where the rule does not
+  that passes a bound is reported for one principal only, where the rule does not
   run again for another one because nothing that it reads has changed.
 - **VIEW-110.** A trigger query that sends an event for each row of a stored
   collection is evaluated one row at a time, where the event of one row cannot
@@ -787,9 +799,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   `map` or a `filter` over the collection or over a `filter` of it, where these
   callbacks read only their own row, single rows found from it, and single
   values, and where the call belongs to the row, so that no two rows can send
-  under one key (LANG-136). A row that the writer may not read, that faults, or
-  that reaches a bound sends nothing. This is the same where the page leaves out
-  such a row (LABEL-40). Every other row sends its event all the same, in a
+  under one key (LANG-136). A row that the principal of the rule may not read,
+  that faults, or that reaches a bound sends nothing. This is the same where the
+  page leaves out such a row (LABEL-40). Every other row sends its event all the same, in a
   first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
   fuel of eight, so that one evaluation takes less than the second after which
@@ -1070,23 +1082,30 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   when strict and drops the row under `skip`, and over a pending field is
   pending. A pending result writes nothing to the store. A reason whose
   label the viewer may not read arrives as refused with no message.
-- **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
-  once for each row of a list, and the verb writes a field of the user scope.
-  Two people each add a row, with no subscription open: each event has its
-  writer as its acting principal, and each person's partition holds one value.
-  Fifty rows added in one event send fifty events, and one batch of fifty
-  events does the same. A crash between a commit and its firing, and a replay
-  of the log, each leave one event for each row. A change of the event under
-  the same key sends nothing, a change of the key sends one, and a row removed
-  and brought back by an undo sends none. A person whose role is revoked after
-  their write and before the firing causes a refusal that is recorded and no
-  write. A row added through a session with an `acts-for` link gives an event
-  that records the delegate and is refused a verb the delegation does not
-  cover. A firing carries no evidence of a gesture, and a verb that requires
-  it refuses the event. A user-scope issue sends nothing for a person who has
-  neither written nor read. It sends one event for a person on their first
-  read, as that person, and none on their second read or on another person's
-  read or write. Each person's marker is in that person's partition.
+- **T-VIEW-27. The principal of an issue.** A pattern issues an event once for
+  each row of a list in the space scope. Its creator, another writer and a
+  sender each add a row, with no subscription open: each event has the creator
+  as its acting principal and no signer. A row that only its writer may read
+  sends nothing, and one that only the creator may read sends an event whose
+  result no other member reads. The creator's role is revoked: the next row
+  gives a refusal that is recorded, and its call reads as
+  `creator-lost-access` for every reader. The role is granted again: the row
+  after that sends its event. Fifty rows added in one event send fifty events,
+  and one batch of fifty events does the same. A crash between a commit and
+  its firing, and a replay of the log, each leave one event for each row. A
+  change of the event under the same key sends nothing, a change of the key
+  sends one, and a row removed and brought back by an undo sends none. With
+  the call in the user scope, two people who each add a row each have one
+  event, with that person as its acting principal, and each person's partition
+  holds one value. A person whose role is revoked after their write and before
+  the firing causes a refusal that is recorded and no write. A row added
+  through a session with an `acts-for` link gives a user-scope event that
+  records the delegate and is refused a verb the delegation does not cover. A
+  firing carries no evidence of a gesture, and a verb that requires it refuses
+  the event. A user-scope issue sends nothing for a person who has neither
+  written nor read. It sends one event for a person on their first read, as
+  that person, and none on their second read or on another person's read or
+  write. Each person's marker is in that person's partition.
 - **T-VIEW-25. Concatenation.** `older.concat(latest)` and
   `[...older, ...latest]`, where the two inputs are a window of the first
   replies of a thread and a window of its last 100, give under the engine

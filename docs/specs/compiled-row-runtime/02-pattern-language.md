@@ -1290,8 +1290,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
-  nothing. The event runs as the principal whose act caused it, which is the
-  writer in the space scope and that user in the user scope
+  nothing. In the space scope the event runs as the creator of the instance,
+  whoever's change made it due, and it reads what the creator may read. An
+  author who wants the event to run as a person puts the call into the user
+  scope, where it runs as that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
@@ -1299,32 +1301,24 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   result carries that of what the verb returned. A row of a list that cannot
   be evaluated does not hold back the events of the other rows where each
   callback reads only its own row
-  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
-  event that reads a session-scope or a presence field is a compile error
-  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
-  calling it (LANG-41). The spelling is a placeholder.
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
+  session-scope or a presence field is a compile error (CLIENT-56). So is
+  `once` in a handler, which sends a verb an event by calling it (LANG-41).
+  The spelling is a placeholder.
 - **LANG-145.** `once(verb, event, { at })` sends the event no earlier than
-  the time `at`, in milliseconds since the start of 1970 in UTC. The time is an
-  expression, as the event is, and while it is `undefined` nothing is sent. A
-  time that has passed when the call first has it sends the event at once. Until
-  the event is sent, a change of `at` replaces the time, and what is sent is the
-  event the call has when it is sent. A call whose event, time, or row is gone
-  by then sends nothing. After the event is sent, another time under the same
-  key sends nothing, so an author who wants an event for each new time makes
-  the time the key as well. The call's value reads as pending until the event is
-  sent. Nobody has to be connected at that time, and the space need not be
-  loaded. An event whose time passed while no server ran is sent once, when one
-  runs. The event runs as the person who last changed its time or the event
-  itself ([VIEW-96](07-queries-views-and-rules.md#rules)). A reference in an
-  event is the same reference whatever the row it names holds, so a change of
-  that row is not a change of the event. In
-  `once(addMember, { task }, { at: task.due })`, where Ada set the time and Ben
-  then changes `task.assignee`, the event still runs as Ada, and a handler that
-  adds `task.assignee` adds the person Ben chose. An author prevents this in
-  one of three ways: by limiting who may write the field, by putting the value
-  in the event, as `{ who: task.assignee }`, so that Ben's change makes it
-  Ben's event, or by requiring in the handler the integrity the value must have
-  (LABEL-93).
+  the time `at`, in milliseconds since the start of 1970 in UTC. The time is
+  an expression, as the event is, and while it is `undefined` nothing is sent.
+  A time that has passed when the call first has it sends the event at once.
+  Until the event is sent, a change of `at` replaces the time, and what is
+  sent is the event the call has when it is sent. A call whose event, time, or
+  row is gone by then sends nothing. After the event is sent, another time
+  under the same key sends nothing, so an author who wants an event for each
+  new time makes the time the key as well. The call's value reads as pending
+  until the event is sent. Nobody has to be connected at that time, and the
+  space need not be loaded. An event whose time passed while no server ran is
+  sent once, when one runs. The event runs as an event of the call without a
+  time does: as the creator of the instance, or in the user scope as its user,
+  whoever set the time ([VIEW-90](07-queries-views-and-rules.md#rules)).
 
   An invented example:
 
@@ -1343,7 +1337,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   each later one at a multiple of the period from that time. Where several came
   due while none could be sent, one is sent. An event that is `undefined` at
   the time is not sent, and the next time is unchanged. The event runs as the
-  person who created the instance (VIEW-96). The call's value holds the
+  creator of the instance (VIEW-90). The call's value holds the
   `result` or the `error` of the latest event, and is pending until the first
   has settled. `every` is written in the body of a pattern and not inside a
   `map`. A date that a calendar decides, such as the first of a month, is a
@@ -2066,20 +2060,19 @@ implementation plan sets out.
   contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
   `once` with a verb that stamps the task, and `agent` with the task's text.
-  Adding three tasks sends three events and starts three
-  runs, with no view read. Changing a task's text sends nothing and starts
-  nothing. Changing a task's key sends one more. A task whose event is
-  `undefined` sends nothing until a write makes it a value. The value of each
-  call reads pending and then the result, and a refused event reads as an
-  error and is not sent again. Each of these fails to compile: `once` in a
-  handler, an event that reads a session-scope field, an event that reads a
-  presence field, a verb argument that is not a verb reference, and a key that
-  holds a collection. The plan of the pattern holds, for each call, a derived
-  value, a marker relation, and a rule that runs as its writer, and holds no
-  request to a non-repeatable sink in a derived value. A space-scope call
-  whose event reads a field of the user scope fails to compile, and the same
-  call with `PerUser` around its result type compiles to an issue in the user
-  scope.
+  Adding three tasks sends three events and starts three runs, with no view
+  read. Changing a task's text sends nothing and starts nothing. Changing a
+  task's key sends one more. A task whose event is `undefined` sends nothing
+  until a write makes it a value. The value of each call reads pending and
+  then the result, and a refused event reads as an error and is not sent
+  again. Each of these fails to compile: `once` in a handler, an event that
+  reads a session-scope field, an event that reads a presence field, a verb
+  argument that is not a verb reference, and a key that holds a collection.
+  The plan of the pattern holds, for each call, a derived value, a marker
+  relation, and a rule that has the issue's principal, and holds no request to
+  a non-repeatable sink in a derived value. A space-scope call whose event
+  reads a field of the user scope fails to compile, and the same call with
+  `PerUser` around its result type compiles to an issue in the user scope.
 - **T-LANG-31. Links, opening, and the title.** A pattern lists rooms, each as
   an `a` whose `href` is the room's row, shows a bookmark as an `a` whose
   `href` is the bookmark's string, exports a verb that returns `open` of a
