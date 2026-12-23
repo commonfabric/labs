@@ -66,7 +66,8 @@ author's private data keeps the label it got from that data.
 This needs a server that compiled the source itself. The plan of a followed
 release comes from the publisher. Until our server has compiled that source with
 the same result, an update of a followed pattern relaxes nothing, and
-endorsements do not carry over.
+endorsements do not carry over. The server does that by itself after it installs
+a release, where the follow keeps the source.
 
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
@@ -202,6 +203,7 @@ a browser gets the new build when it reloads.
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
+| Checking that a followed release's source compiles to its plan | Works where the follow keeps the source. The plan's source record names a compiler version once the server got the same plan (LIFE-97). Nothing uses the result yet |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |

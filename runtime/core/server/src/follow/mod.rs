@@ -2,6 +2,7 @@
 //! reads one source snapshot and stages outside every destination writer.
 
 mod carry;
+mod compare;
 mod event;
 mod exchange;
 mod stage;
@@ -61,6 +62,7 @@ pub(crate) struct Service {
     mirrors: Mutex<BTreeMap<Key, Weak<Mirror>>>,
     proofs: Mutex<Proofs>,
     plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
+    compared: compare::Compared,
 }
 
 /// A parked destination keeps its follows. Pin proofs by the active
@@ -169,6 +171,7 @@ struct Runtime {
     handle: tokio::runtime::Handle,
     config: exchange::Config,
     workers: Arc<Semaphore>,
+    compiler: compare::Pool,
 }
 
 struct Mirror {
@@ -177,12 +180,15 @@ struct Mirror {
     changed: Notify,
     requested: std::sync::atomic::AtomicU64,
     completed: watch::Sender<u64>,
+    /// The revision last given to a comparison of its source, by space.
+    compared: Mutex<BTreeMap<SpaceId, u64>>,
 }
 
 pub(super) struct Subscription(Arc<Mirror>, SpaceId);
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        self.0.compared.lock().unwrap().remove(&self.1);
         let mut spaces = self.0.spaces.lock().unwrap();
         spaces.remove(&self.1);
         if spaces.is_empty() {
@@ -192,7 +198,14 @@ impl Drop for Subscription {
 }
 
 impl Service {
-    pub(crate) fn start(&self, shared: &Arc<Shared>, key: Arc<SigningKey>) -> HostResult<()> {
+    /// Without a compiler, releases are installed and never compared with
+    /// their source.
+    pub(crate) fn start(
+        &self,
+        shared: &Arc<Shared>,
+        key: Arc<SigningKey>,
+        compiler: compare::Pool,
+    ) -> HostResult<()> {
         let config = exchange::Config::open(shared, key.clone())?;
         let runtime = Runtime {
             key,
@@ -200,6 +213,7 @@ impl Service {
             handle: tokio::runtime::Handle::current(),
             workers: Arc::new(Semaphore::new(config.workers)),
             config,
+            compiler,
         };
         self.runtime
             .set(runtime)
@@ -253,6 +267,7 @@ impl Service {
                     changed: Notify::new(),
                     requested: Default::default(),
                     completed: watch::channel(0).0,
+                    compared: Default::default(),
                 });
                 *entry = Arc::downgrade(&m);
                 if !directory.stop.is_cancelled() {
@@ -322,19 +337,28 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
         };
         let ticket = mirror.requested.load(std::sync::atomic::Ordering::Acquire);
         let m = mirror.clone();
+        let dir = directory.clone();
         (delay, gated) = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            stage::refresh(&directory, &m)
+            stage::refresh(&dir, &m)
         })
         .await
         {
-            Ok(Ok(again)) => (again.delay, again.gated.into_iter().collect()),
+            Ok(Ok(again)) => {
+                for release in again.uncompared {
+                    directory
+                        .tasks
+                        .spawn(compare::run(directory.clone(), mirror.clone(), release));
+                }
+                (again.delay, again.gated.into_iter().collect())
+            }
             error => {
                 let error = error.map(|result| result.err());
                 crate::auth::log_error("Release refresh failed", format!("{error:?}"));
                 (Duration::from_secs(2), FuturesUnordered::new())
             }
         };
+        drop(directory);
         mirror.completed.send_replace(ticket);
     }
 }

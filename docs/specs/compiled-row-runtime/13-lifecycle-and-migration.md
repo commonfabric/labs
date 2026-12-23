@@ -210,6 +210,22 @@ source with the plan.
     install that result under this requirement and LIFE-91. A change that
     only the compiler made is then no reason to refuse the new source.
 
+- **LIFE-97.** A release brings its plan and its bundle separately, so its
+  statement does not show that one came from the other. Where a space keeps
+  the bundle of a release it installed (FOLLOW-26), the server compiles
+  that bundle with its stored lock and compares the result with the
+  release's plan. Where the two hashes are equal, the server writes the
+  version of its compiler into the plan's source record (PLAN-96), and the
+  plan is then known to come from the bundle (LIFE-90). Until then, the
+  record names no version.
+
+  The install does not wait for this. It happens afterwards, outside the
+  space's turn, and also for a release that was installed earlier or
+  restored from the log. A difference refuses nothing and is no evidence
+  against the publisher, whose compiler may be older or newer. A later
+  build of the server compares again. The server compiles each pair of plan
+  and bundle once in a process, for all spaces that run it, one at a time
+  and with its own share of the compile pool (SERVER-53).
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
   that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
@@ -241,7 +257,7 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  them is built. LIFE-90 also needs a change in how an upgrade tightens a
+  them is built, apart from the comparison of LIFE-97. LIFE-90 also needs a change in how an upgrade tightens a
   label. It joins the new clauses into the labels that each row stores, and
   a later correction cannot tell them there from labels of other data. The
   upgrade has to keep the two apart, or a correction does not reach the rows
@@ -946,6 +962,13 @@ an outcome, a retry key, and a place in the batch log
   names and literals give the same report. With the setting off no report
   is made. One report covers all spaces of the deployment, and a second
   run of the same build makes none.
+- **T-LIFE-28. The source of a release.** A space follows a lineage, keeps
+  its source, and installs a release. A server whose compiler gives another
+  plan for the release's bundle installs the release all the same, and the
+  plan's source record names no version. After a restart with a compiler
+  that gives the release's plan, the record names that compiler. The same
+  plan installed again with a later release is compared again. A release
+  whose bundle the space does not keep is not compared.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

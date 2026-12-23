@@ -395,6 +395,32 @@ pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileReque
     })
 }
 
+/// Compiles a stored bundle again and returns the version of the compiler if
+/// the entry pattern's plan is `expected`, and `None` if it is another plan or
+/// the bundle does not compile. An error says only that the compile did not
+/// finish.
+pub(crate) async fn compiled_plan(
+    pool: &CompilePool,
+    principal: PrincipalId,
+    stored: &StoredSourceBundle,
+    expected: PlanHash,
+) -> Result<Option<String>, CompileError> {
+    let Some(frame) = stored_request(stored)
+        .ok()
+        .and_then(|request| request.encode().ok())
+    else {
+        return Ok(None);
+    };
+    let compiled = pool.submit_with(principal, &frame, false, move |request, response| {
+        let offer = Offer::verify(request, response, &NativeEmitter, None);
+        Ok(offer
+            .ok()
+            .filter(|offer| offer.saved.source.plan_hash == expected)
+            .map(|offer| offer.source.compiler_version))
+    })?;
+    compiled.await.map_err(|_| CompileError::CompilerFailed)?
+}
+
 /// Decodes both the compiler's canonical bundle and the store's file manifest.
 pub(crate) fn decode_bundle(stored: &StoredSourceBundle) -> Result<SourceBundle, SaveError> {
     if let Some(files) = &stored.files {
