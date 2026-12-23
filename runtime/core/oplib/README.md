@@ -41,6 +41,7 @@ The default feature set replays these suites directly in the Rust library tests.
 | Boolean, array, collection | Typed truthiness and selection, dense reads and edits, callback traversal and stable sorting, detached ordered row edits                 |
 | Record, Map, Set, JSON     | Own-field order, typed patches, insertion order, SameValueZero for scalar keys, parsing into a declared boundary type and serialization  |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
+| Time zone                  | Names in any case and links, offsets around changes of the clocks, local times that occur twice or not at all                            |
 | Search                     | Shared tokenizer and UTF-16 offsets, text scores and spans, vector conversion, cosine and Euclidean distance                             |
 
 String comparison and the binary index key both use the canonical storage bytes.
@@ -79,5 +80,10 @@ roots use the pinned software implementation.
   declared type.
 - Persistent collection admission, embedding requests, and language lowering
   belong to the surrounding runtime. Local Map and Set keys use scalar identity.
-  Literal and regexp replacement each take a template or a pure callback. Date
-  arithmetic and grapheme segmentation require further specification.
+  Literal and regexp replacement each take a template or a pure callback.
+  Grapheme segmentation requires further specification.
+- `time_zone` finds the canonical name of a time zone, its offset at an instant,
+  and the instant of a local time. `generate-time-zones.py` builds
+  `time-zones.bin` from release 2026f of the IANA database, which is in the
+  public domain. It covers every name and the whole recorded history, and needs
+  `zic` on the path. The compiler's `utc.ts` holds the arithmetic of dates.

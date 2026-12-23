@@ -5,6 +5,7 @@ use crate::{
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
+    time_zone,
     value::ScalarValue,
 };
 
@@ -354,6 +355,18 @@ profile! {
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
         Execute::Direct(|args, fuel| entries(ProfileCollection::Record("Object.entries"), args, fuel));
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record("Object.assign"));
+    108 => TimeZoneName [String] [] None, OPTIONAL_STRING, None,
+        Execute::Direct(|args, fuel| Ok(time_zone::identifier(&text(&args, 0)?, fuel)?
+            .map_or(collections::UNDEFINED, |name| Data::text(&name))));
+    109 => TimeZoneOffset [String, Number] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| Ok(time_zone::offset(&text(&args, 0)?, number(&args, 1)?, fuel)?
+            .map_or(collections::UNDEFINED, |seconds| Data::number(seconds as f64))));
+    110 => TimeZoneInstant [String, Number, Bool] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| {
+            let start = *scalar(&args, 2)? == ScalarValue::Bool(true);
+            Ok(time_zone::instant(&text(&args, 0)?, number(&args, 1)?, start, fuel)?
+                .map_or(collections::UNDEFINED, Data::number))
+        });
 }
 
 /// Looks up an operation by its portable profile ID.

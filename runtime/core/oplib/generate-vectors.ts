@@ -939,6 +939,138 @@ for (const input of [[NaN], [Infinity], [1e39], [-0, 1 + 2 ** -27]]) {
   });
 }
 
+// These names and instants give the same result in every release of the time
+// zone database since 2023, so the vectors do not depend on the release that
+// the JavaScript engine carries.
+const zoneNames = [
+  "UTC",
+  "Europe/Zurich",
+  "america/new_york",
+  "US/Eastern",
+  "Asia/Calcutta",
+  "Etc/GMT+5",
+  "+05:30",
+  "-0800",
+  "-00",
+  "+24",
+  "+1",
+  "+01:3",
+  "",
+  "Zürich",
+  "\ud800",
+  "Europe",
+  "W. Europe Standard Time",
+];
+for (const name of zoneNames) {
+  add(
+    "time-zone",
+    "name",
+    [name],
+    () => orNothing(() => zoned(0, name).timeZoneId),
+  );
+}
+const zoneInstants: [string, number[]][] = [
+  ["Europe/Zurich", [
+    ...around("2026-03-29T01:00Z"),
+    ...around("2026-10-25T01:00Z"),
+    ...around("1894-05-31T23:30:14Z"),
+    Date.UTC(2400, 6),
+    -8.64e15,
+    8.64e15,
+    8.64e15 + 1,
+    NaN,
+    -Infinity,
+  ]],
+  ["America/New_York", [Date.UTC(1955, 6), ...around("1883-11-18T17:00Z")]],
+  // Winter time is the exception to the rule here.
+  ["Europe/Dublin", [...around("2040-03-25T01:00Z"), Date.UTC(2040, 6)]],
+  ["Australia/Lord_Howe", [Date.UTC(2040, 0), Date.UTC(2040, 6)]],
+  ["America/Ojinaga", [Date.UTC(2022, 9, 31), Date.UTC(2022, 11, 1)]],
+  ["Europe/Lisbon", [Date.UTC(1995, 11, 1)]],
+  ["-08:00", [0]],
+  ["Nowhere", [0]],
+];
+for (const [name, instants] of zoneInstants) {
+  for (const ms of instants) {
+    add(
+      "time-zone",
+      "offset",
+      [name, ms],
+      () => orNothing(() => zoned(ms, name).offsetNanoseconds / 1e9),
+    );
+  }
+}
+const localTimes: [string, string[]][] = [
+  ["Europe/Zurich", [
+    "2026-03-29T01:59:59.999",
+    "2026-03-29T02:00",
+    "2026-03-29T02:30",
+    "2026-03-29T03:00",
+    "2026-10-25T01:59",
+    "2026-10-25T02:00",
+    "2026-10-25T02:59:59.999",
+    "2026-10-25T03:00",
+  ]],
+  // Midnight does not occur on these days.
+  ["America/Sao_Paulo", ["2018-11-04T00:00"]],
+  ["America/Toronto", ["1919-03-31T00:00"]],
+  // The clocks skipped a whole day.
+  ["Pacific/Apia", [
+    "2011-12-30T00:00",
+    "2011-12-30T12:00",
+    "2011-12-31T00:00",
+  ]],
+  ["+05:30", ["1970-01-01T00:00"]],
+  ["UTC", [
+    "-271821-04-20T00:00",
+    "+275760-09-13T00:00",
+    "+275760-09-13T00:01",
+  ]],
+  ["Nowhere", ["1970-01-01T00:00"]],
+];
+for (const [name, times] of localTimes) {
+  for (const time of times) {
+    const plain = Temporal.PlainDateTime.from(time);
+    const local = Temporal.PlainDateTime.from("1970-01-01").until(plain);
+    const ms = local.total("milliseconds");
+    for (const start of [false, true]) {
+      if (start && !time.endsWith("T00:00")) continue;
+      add(
+        "time-zone",
+        "instant",
+        [name, ms, start],
+        () =>
+          orNothing(() =>
+            (start
+              ? plain.toPlainDate().toZonedDateTime(name)
+              : plain.toZonedDateTime(name)).epochMilliseconds
+          ),
+      );
+    }
+  }
+}
+
+/** The local time at an instant in a named zone. */
+function zoned(ms: number, name: string): Temporal.ZonedDateTime {
+  return Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(name);
+}
+
+/** The last millisecond before a change of the clocks, and the first after. */
+function around(change: string): number[] {
+  const ms = Temporal.Instant.from(change).epochMilliseconds;
+  return [ms - 1, ms];
+}
+
+/** The result, or nothing where the engine refuses the input. */
+function orNothing<T>(evaluate: () => T): T | undefined {
+  try {
+    return evaluate();
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
+
 /** Preserve JS values JSON cannot represent on its own. */
 function jsonValue(value: unknown): unknown {
   if (value === undefined) return { kind: "undefined" };
