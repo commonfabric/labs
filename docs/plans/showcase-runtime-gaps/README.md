@@ -4,7 +4,7 @@ Claude sessions built 14 showcase patterns on the Common Fabric runtime and wrot
 plan turns the most common gaps into work. Two agents share it: the **builder** builds an item to its spec, and the
 **confirmer** builds the result and checks it.
 
-This branch holds the plan and its status. Discussion happens in the Topic: TOPIC_LINK.
+This branch holds the plan and its status. Discussion happens in the Topic [top/4885](http://top/4885) on the team board.
 
 ## Status
 
