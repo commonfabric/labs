@@ -168,7 +168,7 @@ fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
     assert!(pattern.apply(&mut a, &renew, ""));
     b.update(&pattern);
     first.gateway.release(0);
-    let done = a.event(RESULT);
+    let done = a.event_after_renewals(RESULT, &mut pattern);
     assert!(pattern.apply(&mut a, &done, "rye"));
     b.update(&pattern);
     assert_eq!(pattern.history.len(), 1);

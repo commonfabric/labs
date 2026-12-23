@@ -706,6 +706,25 @@ impl Worker {
     }
 
     pub fn event(&mut self, handler: u32) -> EventMessage {
+        let e = self.any_event();
+        assert_eq!(e.handler, handler);
+        e
+    }
+
+    /// Reads an event of `handler` and accepts every renewal before it. A
+    /// slow machine can take longer than a short lease leaves between two.
+    pub fn event_after_renewals(&mut self, handler: u32, pattern: &mut Pattern) -> EventMessage {
+        loop {
+            let e = self.any_event();
+            if e.handler == handler {
+                return e;
+            }
+            assert_eq!(e.handler, RENEW);
+            assert!(pattern.apply(self, &e, ""));
+        }
+    }
+
+    fn any_event(&mut self) -> EventMessage {
         let e = loop {
             match self.next() {
                 ClientMessage::Event(e) => break e,
@@ -717,7 +736,6 @@ impl Worker {
                 _ => panic!("Expected event"),
             }
         };
-        assert_eq!(e.handler, handler);
         assert_eq!(e.instance, INSTANCE);
         assert_eq!(e.plan, Some(PLAN.0));
         e
