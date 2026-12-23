@@ -193,10 +193,6 @@ pub(super) struct Providers {
 }
 
 impl Providers {
-    pub fn is_forwarded(&self, input: InputId) -> bool {
-        self.fields.contains_key(&input)
-    }
-
     pub fn forward(&mut self, input: InputId, slot: &Slot) -> Result<()> {
         let field = slot
             .field
