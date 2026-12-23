@@ -1279,7 +1279,9 @@ fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<O
 }
 
 /// Pin a marker before checking the interval budget. Later scans may
-/// observe the same key but cannot substitute their own authority.
+/// observe the same key but cannot substitute their own authority. The one
+/// exception is an event of the creator that an older server pinned to the
+/// person who caused it: it becomes the creator's.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
@@ -1346,12 +1348,14 @@ pub(super) fn record_causes(
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person))
+    write_causes(store, &new, Some(person), false)
 }
 
-/// As `record_causes`, for `requests` that have not been made. What an earlier
-/// attempt recorded under the same names is removed, because its commit failed.
-/// `person` is None where only a view reads the request.
+/// As `record_causes`, for `requests` that have no stored response and so have
+/// not been made. What earlier attempts recorded under the same names is removed,
+/// because their commits failed. A person whose chain still wants the answer
+/// evaluates it again and is then recorded. `person` is None where only a view
+/// reads the request.
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
@@ -1363,32 +1367,30 @@ pub(super) fn replace_causes(
             stale.push(request);
         }
     }
-    if !stale.is_empty() {
-        let mut connection = space_writer(store.path())?;
-        let tx = connection.transaction()?;
-        for request in &stale {
-            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
-        }
-        tx.commit()?;
-    }
-    write_causes(store, &stale, person)
+    write_causes(store, &stale, person, true)
 }
 
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
     person: Option<PrincipalId>,
+    replace: bool,
 ) -> HostResult<()> {
-    let Some(person) = person.filter(|_| !requests.is_empty()) else {
+    if requests.is_empty() {
         return Ok(());
-    };
+    }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
     for request in requests {
-        tx.execute(
-            "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
-            params![request, person.0],
-        )?;
+        if replace {
+            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        }
+        if let Some(person) = person {
+            tx.execute(
+                "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
+                params![request, person.0],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(())
