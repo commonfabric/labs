@@ -261,6 +261,88 @@ describe("what a lane must run whatever the score says", () => {
     expect(of(["runtime/bakery/src/oven.ts"])).toBeUndefined();
   });
 
+  it("runs only the tests of a touched unit written in a file the change edits, where its suite says which those are", () => {
+    // A Rust target is one unit whose tests are written in its modules'
+    // files.
+    const lib = "core/sums/src/lib.rs";
+    const extra = "core/sums/src/extra.rs";
+    const rust = suite({
+      id: "cargo",
+      units: [lib],
+      sourcesOf: () => [lib, extra],
+      filesOfTest: (_unit, test) =>
+        test.n.startsWith(`${lib}::extra::`) ? [extra] : [lib],
+    });
+    const named = (n: string) => ({ k: "unit", s: "bakery", n });
+    const manifest = manifestOf([
+      { test: named(`${lib}::tests::adds`), suite: "cargo", unit: lib },
+      { test: named(`${lib}::extra::tests::adds`), suite: "cargo", unit: lib },
+    ]);
+    const mandatory = (changed: string[]) => [
+      ...census(
+        [rust],
+        manifest,
+        new Set(changed),
+        new Set(),
+        TEST_DIALS,
+        NONE,
+      ).mandatory.keys(),
+    ];
+    expect(mandatory([extra])).toEqual([
+      testIdentityKey(named(`${lib}::extra::tests::adds`)),
+    ]);
+    expect(mandatory([lib])).toEqual([
+      testIdentityKey(named(`${lib}::tests::adds`)),
+    ]);
+    expect(mandatory(["core/sums/src/other.rs"])).toEqual([]);
+  });
+
+  it("runs the cheapest test of a touched unit where a changed file holds tests none of its recorded tests is written in", () => {
+    // Running any test of the unit runs the tests no record names, which
+    // the new file may hold.
+
+    const lib = "core/sums/src/lib.rs";
+    const added = "core/sums/src/added.rs";
+    const plain = "core/sums/src/plain.rs";
+    const rust = suite({
+      id: "cargo",
+      units: [lib],
+      sourcesOf: () => [lib, added, plain],
+      filesOfTest: () => [lib],
+      filesHoldingTests: () => [lib, added],
+    });
+    const named = (n: string) => ({ k: "unit", s: "bakery", n });
+    const manifest = manifestOf([
+      {
+        test: named(`${lib}::tests::slow`),
+        suite: "cargo",
+        unit: lib,
+        cost: 9,
+      },
+      {
+        test: named(`${lib}::tests::quick`),
+        suite: "cargo",
+        unit: lib,
+        cost: 2,
+      },
+    ]);
+    const mandatory = (changed: string[]) => [
+      ...census(
+        [rust],
+        manifest,
+        new Set(changed),
+        new Set(),
+        TEST_DIALS,
+        NONE,
+      ).mandatory.keys(),
+    ];
+    expect(mandatory([added])).toEqual([
+      testIdentityKey(named(`${lib}::tests::quick`)),
+    ]);
+    expect(mandatory([plain])).toEqual([]);
+    expect(mandatory([added, lib])).toHaveLength(2);
+  });
+
   it("leaves a gate the corpus already knows to the score", () => {
     // A gate is a test of the tree like any other: what it is worth is
     // what decides, so a gate that has no new real test failures stops
