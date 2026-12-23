@@ -152,13 +152,18 @@ Topic on the team board when a comparison on `main` finds an action slower than
 the accepted version. The comparison fails and uploads an artifact named
 `benchmark-finding`, which holds one file, `finding.json`. `findingSchema` in
 `tasks/benchmark-topic.ts` defines its format. To report another comparison, add
-the name of its workflow to the `workflow_run` trigger.
+the name of its workflow to the `workflow_run` trigger, and its path to the
+condition of the `read` job.
 
 Each action has one Topic for each accepted version. While the action stays
-slow, later runs add a comment only when it has become slower again by more than
-its limit. Keep the Topic's title and its table of timings when you edit it,
-because the workflow finds the Topic by its whole title and reads the last timing
-from the table. The text is also in the summary of the workflow's run.
+slow, later runs add a comment only when a measure exceeds its limit for the first
+time, or has grown by more than its limit again. They compare growth over the
+accepted version and not timings, because each night runs on its own machine. Keep
+the Topic's title and its table when you edit it, because the workflow finds the
+Topic by its whole title and reads the reported growth from the table. The text
+is also in the summary of the workflow's run. If a post fails, the public log
+names the action and the kind of error, and withholds the error's text, which can
+quote the board.
 
 The posting job runs in the GitHub environment `team-board`, which only `main`
 can use. It needs the secret `BOARD_SIGNING_SEED`, the 64 hex digits of a signing

@@ -30,12 +30,6 @@ on:
 permissions:
   contents: read
 
-# One run at a time for each benchmark, because two runs could each miss the
-# Topic that the other is filing.
-concurrency:
-  group: benchmark-topic-${{ github.event.workflow_run.name || 'trial' }}
-  cancel-in-progress: false
-
 jobs:
   read:
     name: Read the finding
@@ -45,7 +39,8 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.event != 'pull_request' ))
+      github.event.workflow_run.path == '.github/workflows/topics-timing.yml' &&
+      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) ))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -70,8 +65,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          TESTED: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          # A tag can also be named main.
+          position=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$TESTED" --jq .status)
+          [[ "$position" == identical || "$position" == behind ]] || { echo "::error::$TESTED is not on main"; exit 1; }
           count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=benchmark-finding" --jq .total_count)
           if [[ "$count" == 0 ]]; then
             echo "::notice::Run $RUN_ID failed without finding a slowdown"
@@ -92,8 +91,17 @@ jobs:
           if [[ "$SOURCE" == sample ]]; then
             echo "finding=sample" >> "$GITHUB_OUTPUT"
           else
-            echo "finding=$(jq -c . "$SOURCE")" >> "$GITHUB_OUTPUT"
+            echo "finding=file" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: 📤 Hand the finding to the posting job
+        if: steps.finding.outputs.finding == 'file'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: checked-finding
+          path: ${{ runner.temp }}/finding/finding.json
+          retention-days: 7
+          overwrite: true # A repeated attempt uploads it again.
 
   post:
     name: Post the Topic
@@ -102,6 +110,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: team-board
+    # One post at a time for each benchmark, because two could each miss the
+    # Topic that the other is filing.
+    concurrency:
+      group: benchmark-topic-${{ github.event.workflow_run.path || 'trial' }}
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -117,6 +130,13 @@ jobs:
         uses: ./.github/actions/deno-setup
         with:
           cache: false
+
+      - name: 📥 Take the finding
+        if: needs.read.outputs.finding == 'file'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: checked-finding
+          path: ${{ runner.temp }}/finding
 
       # Watershed installs the newest successful build of main. bin/cf runs a
       # program at this path that is newer than the checkout's sources.
@@ -149,13 +169,13 @@ jobs:
           # DEFAULT_TOPICS_DEPLOYMENT in tasks/topics/board.ts.
           CF_DEPLOYMENT: did:peer:3zQmYMJzM1B5uaqe4yVm6pPebWpzMoopFjd82yphzgadYQLC
           TOPICS_BOARD: ${{ inputs.board }}
-          FINDING: ${{ needs.read.outputs.finding }}
+          SOURCE: ${{ needs.read.outputs.finding == 'sample' && 'sample' || format('{0}/finding/finding.json', runner.temp) }}
         run: |
           set -euo pipefail
-          source=sample
-          if [[ "$FINDING" != sample ]]; then
-            source="$RUNNER_TEMP/finding.json"
-            printf '%s' "$FINDING" > "$source"
-          fi
+          # Standard error can quote the board, so only its size is printed.
+          errors="$RUNNER_TEMP/errors.txt"
           deno run --frozen --allow-read --allow-write --allow-env --allow-run=./bin/cf \
-            tasks/benchmark-topic.ts post "$source"
+            tasks/benchmark-topic.ts post "$SOURCE" 2> "$errors" || {
+            echo "::error::Not everything was posted. $(wc -c < "$errors") bytes of error text are withheld, because they can quote the board."
+            exit 1
+          }

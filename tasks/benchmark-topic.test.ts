@@ -56,13 +56,12 @@ class FakeBoard implements TopicBoard {
   read(address: string) {
     return Promise.resolve({
       ...this.topics[Number(address)],
-      number: address,
     });
   }
 
   file(title: string, body: string) {
     this.topics.push({ title, body, comments: [] });
-    return Promise.resolve({ number: String(this.topics.length - 1) });
+    return Promise.resolve();
   }
 
   comment(address: string, body: string) {
@@ -100,6 +99,39 @@ describe("benchmark-topic", () => {
         .toBe("Search");
     });
 
+    it("makes a commit's title and author one short line", () => {
+      const finding = found(120);
+      const clean = (title: string) =>
+        findingSchema.parse({
+          ...finding,
+          slowdowns: [{
+            ...finding.slowdowns[0],
+            cause: {
+              after: accepted,
+              commits: [{ sha: tested, author: "Ada\tL", title }],
+            },
+          }],
+        }).slowdowns[0].cause!.commits[0];
+      expect(clean("Sort\trows\u202e").title).toBe("Sort rows");
+      expect(clean("Sort").author).toBe("Ada L");
+      expect(clean("\u202e").title).toBe("(none)");
+      expect([...clean("😀".repeat(201)).title]).toHaveLength(200);
+    });
+
+    it("rejects two measures or two slowdowns with one name", () => {
+      const twice = found(120);
+      twice.slowdowns[0].measures.push(twice.slowdowns[0].measures[0]);
+      expect(findingSchema.safeParse(twice).success).toBe(false);
+      const actions = found(120, ["Search", "Search"]);
+      expect(findingSchema.safeParse(actions).success).toBe(false);
+    });
+
+    it("rejects a limit too small for the growth that a Topic gives", () => {
+      const finding = found(120);
+      finding.slowdowns[0].measures[0].limitPercent = 0.5;
+      expect(findingSchema.safeParse(finding).success).toBe(false);
+    });
+
     it("rejects an action with no measure over its limit", () => {
       expect(findingSchema.safeParse(found(120)).success).toBe(true);
       expect(findingSchema.safeParse(found(110)).success).toBe(false);
@@ -130,7 +162,9 @@ describe("benchmark-topic", () => {
     it("gives the timings, the versions and the run", () => {
       const finding = found(120);
       const text = textOf(finding, finding.slowdowns[0]);
-      expect(text).toContain("| time | 100 ms | 120 ms | +20.0% | 10% |");
+      expect(text).toContain(
+        "| time | 100 ms | 120 ms | +20.0% (over the limit) | 10% |",
+      );
       expect(text).toContain("/commit/" + accepted);
       expect(text).toContain("/commit/" + tested);
       expect(text).toContain("actions/runs/7");
@@ -170,35 +204,75 @@ describe("benchmark-topic", () => {
         after: accepted,
         commits: [commit("c", "[x](http://e) @ada")],
       });
-      expect(text).toContain("\\[x\\]\\(http://e\\) \\@ada");
+      expect(text).toContain("\\[x\\]\\(http:\\/\\/e\\) \\@ada");
     });
   });
 
   describe("isWorse()", () => {
-    const [{ measures }] = found(130).slowdowns;
-    const row = (after: number) =>
-      `| time | 100 ms | ${after} ms | +1% | 10% |`;
+    /** A finding with a time limit of 15% and a byte limit of 2%. */
+    function night(
+      [from, to]: number[],
+      [fromBytes, toBytes]: number[] = [1000, 1000],
+    ) {
+      const finding = found(130);
+      finding.slowdowns[0].measures = [
+        { name: "time", unit: "ms", before: from, after: to, limitPercent: 15 },
+        {
+          name: "socket bytes",
+          unit: "B",
+          before: fromBytes,
+          after: toBytes,
+          limitPercent: 2,
+        },
+      ];
+      return finding;
+    }
 
-    it("compares with the highest value reported", () => {
-      expect(isWorse(measures, [row(120)])).toBe(false);
-      expect(isWorse(measures, [row(117)])).toBe(true);
-      expect(isWorse(measures, [row(117), row(125)])).toBe(false);
+    /** Whether `next` needs a comment after the `earlier` nights' texts. */
+    function worse(next: Finding, ...earlier: Finding[]) {
+      return isWorse(
+        next.slowdowns[0].measures,
+        earlier.map((finding) => textOf(finding, finding.slowdowns[0])),
+      );
+    }
+
+    it("compares growth, whatever the speed of the night's machine", () => {
+      expect(worse(night([200, 260]), night([100, 130]))).toBe(false);
+      expect(worse(night([100, 200]), night([200, 260]))).toBe(true);
     });
 
-    it("returns true for a measure that no text reports", () => {
-      expect(isWorse(measures, ["edited"])).toBe(true);
+    it("compares with the highest growth reported", () => {
+      const nights = [night([100, 150]), night([100, 120])];
+      expect(worse(night([100, 170]), ...nights)).toBe(false);
+      expect(worse(night([100, 173]), ...nights)).toBe(true);
     });
 
-    it("ignores a measure within its limit", () => {
-      const [{ measures }] = found(105).slowdowns;
-      expect(isWorse(measures, ["edited"])).toBe(false);
+    it("returns true when a measure first exceeds its limit", () => {
+      const first = night([100, 130], [1000, 1019]);
+      expect(worse(night([100, 130], [1000, 1030]), first)).toBe(true);
+      expect(worse(night([100, 130], [1000, 1020]), first)).toBe(false);
+    });
+
+    it("returns false for the same finding at any scale or growth", () => {
+      for (const scale of [0.001, 0.37, 1, 12345.678, 1e9]) {
+        for (const growth of [1.1500001, 1.1504, 1.1505, 2.3456, 1e5]) {
+          const same = night([scale, scale * growth]);
+          expect(findingSchema.safeParse(same).success).toBe(true);
+          expect(worse(same, same)).toBe(false);
+        }
+      }
+    });
+
+    it("returns true when no text reports the measure", () => {
+      expect(isWorse(night([100, 130]).slowdowns[0].measures, ["edited"]))
+        .toBe(true);
     });
   });
 
   describe("post()", () => {
     it("files one Topic for each action", async () => {
       const board = new FakeBoard();
-      await post(board, found(120, ["Search", "Open"]), quiet);
+      await post(board, found(120, ["Search", "Open"]), quiet, quiet);
       expect(board.topics.map((t) => t.title.split(": ")[1])).toEqual([
         "Search",
         "Open",
@@ -207,7 +281,9 @@ describe("benchmark-topic", () => {
 
     it("leaves the Topic alone while the action stays as slow", async () => {
       const board = new FakeBoard();
-      for (const ms of [120, 131, 110]) await post(board, found(ms), quiet);
+      for (const ms of [120, 131, 110]) {
+        await post(board, found(ms), quiet, quiet);
+      }
       expect(board.topics).toHaveLength(1);
       expect(board.topics[0].comments).toEqual([]);
     });
@@ -215,7 +291,7 @@ describe("benchmark-topic", () => {
     it("comments once each time the action slows past its limit again", async () => {
       const board = new FakeBoard();
       for (const ms of [120, 140, 145, 160]) {
-        await post(board, found(ms), quiet);
+        await post(board, found(ms), quiet, quiet);
       }
       expect(board.topics).toHaveLength(1);
       expect(board.topics[0].comments).toHaveLength(2);
@@ -223,16 +299,20 @@ describe("benchmark-topic", () => {
 
     it("files a Topic when only part of a title matches", async () => {
       const board = new FakeBoard();
-      await post(board, found(120, ["Search again"]), quiet);
-      await post(board, found(120), quiet);
+      await post(board, found(120, ["Search again"]), quiet, quiet);
+      await post(board, found(120), quiet, quiet);
       expect(board.topics).toHaveLength(2);
     });
 
     it("ignores values in comments by other authors", async () => {
       const board = new FakeBoard();
-      await post(board, found(120), quiet);
-      board.say("0", "Ada", "| time | 100 ms | 900 ms | +800% | 10% |");
-      await post(board, found(140), quiet);
+      await post(board, found(120), quiet, quiet);
+      board.say(
+        "0",
+        "Ada",
+        "| time | 100 ms | 900 ms | +800.0% (over the limit) | 10% |",
+      );
+      await post(board, found(140), quiet, quiet);
       expect(board.topics[0].comments).toHaveLength(2);
     });
 
@@ -245,9 +325,20 @@ describe("benchmark-topic", () => {
         }
       }
       const board = new Failing();
-      await expect(post(board, found(120, ["Search", "Open"]), quiet))
-        .rejects.toThrow('Could not post "Search": refused');
+      const said: string[] = [];
+      await expect(
+        post(
+          board,
+          found(120, ["Search", "Open"]),
+          (message) => said.push(message),
+          quiet,
+        ),
+      ).rejects.toThrow("Could not post 1 of 2 slowdowns");
       expect(board.topics).toHaveLength(1);
+      expect(said).toEqual([
+        'Could not post "Search" (Error).',
+        'Filed a Topic for "Open".',
+      ]);
     });
   });
 

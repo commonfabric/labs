@@ -1921,6 +1921,8 @@ test("only a job on main in the team-board environment can post a benchmark Topi
       "github.ref == 'refs/heads/main'",
       "github.event.workflow_run.head_branch == 'main'",
       "head_repository.full_name == github.repository",
+      "github.event.workflow_run.path == '.github/workflows/topics-timing.yml'",
+      `contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event)`,
     ]
   ) assertStringIncludes(read.if!, guard);
   assertEquals(read.environment, undefined);

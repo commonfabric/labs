@@ -9,7 +9,12 @@
  * them on the board that `TOPICS_BOARD` names, or on the team board, and signs
  * with the key that `deno task topics` uses. An action has one Topic for each
  * accepted version. While the action stays slow, `post` adds a comment only
- * when it has become slower again by more than its limit.
+ * when it has become slower again by more than its limit. Nights run on
+ * different machines, so it compares how much slower than the accepted version
+ * the action was, not its timings.
+ *
+ * Standard output never holds what was read from the board. Errors can, and
+ * they go to standard error.
  *
  * `sample` in place of the file's name stands for a made-up finding, which
  * `post` refuses to file on the team board.
@@ -25,7 +30,7 @@ import {
   DEFAULT_TOPICS_BOARD,
   messageOf,
 } from "./topics/board.ts";
-import { Session } from "./topics/session.ts";
+import { CfFailure, Session } from "./topics/session.ts";
 import type { Topic } from "./topics/topic.ts";
 import { discussion, search } from "./topics/views.ts";
 import { write } from "./topics/write.ts";
@@ -41,27 +46,47 @@ const commit = z.string().regex(/^[0-9a-f]{40}$/);
  * titles, so a title is found again only when its parts are trimmed too.
  */
 const line = z.string().trim().min(1).max(200).regex(
-  /^[^\p{Cc}\u2028\u2029]+$/u,
+  /^[^\p{Cc}\p{Bidi_Control}\u2028\u2029]+$/u,
 );
+
+/** Text from a commit, which can hold anything, made into one short line. */
+const commitText = z.string().transform((text) => {
+  const clean = [
+    ...text.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]+/gu, " ").trim(),
+  ];
+  return clean.length > 200
+    ? clean.slice(0, 199).join("") + "…"
+    : clean.join("") || "(none)";
+});
 
 const measureSchema = z.object({
   /** What was measured, such as `time`. */
   name: z.string().regex(/^[a-z][a-z ]{0,40}$/),
   unit: z.string().regex(/^[A-Za-zµ]{1,10}$/),
-  before: z.number().positive(),
-  after: z.number().positive(),
-  /** The growth, in percent, that the comparison allows. */
-  limitPercent: z.number().positive(),
+  // Growth between these bounds prints without an exponent.
+  before: z.number().min(0.001).max(1e15),
+  after: z.number().min(0).max(1e15),
+  /**
+   * The growth, in percent, that the comparison allows. A Topic gives growth to
+   * a tenth of a percent, which must stay well below the limit.
+   */
+  limitPercent: z.number().min(1),
 });
 
 const causeSchema = z.object({
   /** The newest commit known to be fast enough. */
   after: commit,
   /** The commits that can hold the cause, oldest first. */
-  commits: z.array(z.object({ sha: commit, author: line, title: line })).min(1),
+  commits: z.array(
+    z.object({ sha: commit, author: commitText, title: commitText }),
+  ).min(1),
   /** Why the range could not be narrowed, when it could not. */
   unresolved: line.optional(),
 });
+
+function areUnique(values: string[]) {
+  return new Set(values).size === values.length;
+}
 
 /** What a comparison writes when an action exceeds a limit. */
 export const findingSchema = z.object({
@@ -77,9 +102,15 @@ export const findingSchema = z.object({
     measures: z.array(measureSchema).refine(
       (measures) => measures.some(isOver),
       "No measure exceeds its limit",
+    ).refine(
+      (measures) => areUnique(measures.map((m) => m.name)),
+      "Two measures have one name",
     ),
     cause: causeSchema.optional(),
-  })).min(1),
+  })).min(1).refine(
+    (slowdowns) => areUnique(slowdowns.map((s) => s.action)),
+    "Two slowdowns have one action",
+  ),
 });
 
 /** The result of a comparison in which at least one action got slower. */
@@ -91,8 +122,8 @@ type Measure = z.infer<typeof measureSchema>;
 export interface TopicBoard {
   /** Returns the addresses and titles of the Topics that match `title`. */
   find(title: string): Promise<{ address: string; title: string }[]>;
-  read(address: string): Promise<Pick<Topic, "body" | "comments" | "number">>;
-  file(title: string, body: string): Promise<{ number: string }>;
+  read(address: string): Promise<Pick<Topic, "body" | "comments">>;
+  file(title: string, body: string): Promise<unknown>;
   comment(address: string, text: string): Promise<unknown>;
 }
 
@@ -109,9 +140,13 @@ function amount(value: number) {
   return String(value >= 1000 ? Math.round(value) : +value.toPrecision(4));
 }
 
-/** Makes `text` literal in Markdown, and keeps it from naming a person. */
+/**
+ * Makes `text` literal in Markdown, and keeps it from naming a person or
+ * becoming a link.
+ */
 function literal(text: string) {
-  return text.replace(/[\\`*_{}[\]<>()#|~!&@]/g, "\\$&");
+  return text.replace(/[\\`*_{}[\]<>()#|~!&@]/g, "\\$&")
+    .replace(/:\/\//g, ":\\/\\/").replace(/\b(www)\./gi, "$1\\.");
 }
 
 function link(sha: string) {
@@ -127,6 +162,9 @@ export function titleOf(
     `${accepted.slice(0, 12)}: ${action}`;
 }
 
+/** Marks a change over its limit, for the reader and for `reported()`. */
+const OVER = " (over the limit)";
+
 function table(measures: Measure[]) {
   return [
     "| Measure | Accepted version | This version | Change | Limit |",
@@ -134,7 +172,8 @@ function table(measures: Measure[]) {
     ...measures.map((m) =>
       `| ${m.name} | ${amount(m.before)} ${m.unit} ` +
       `| ${amount(m.after)} ${m.unit} ` +
-      `| ${growth(m) < 0 ? "" : "+"}${growth(m).toFixed(1)}% ` +
+      `| ${growth(m) < 0 ? "" : "+"}${growth(m).toFixed(1)}%` +
+      `${isOver(m) ? OVER : ""} ` +
       `| ${m.limitPercent}% |`
     ),
   ].join("\n");
@@ -177,47 +216,65 @@ export function textOf(finding: Finding, slowdown: Slowdown) {
   ].join("\n\n");
 }
 
-/** Returns the highest value that `texts` report for a measure. */
+/**
+ * Returns the highest growth, in percent, that `texts` report over the limit
+ * for a measure, or nothing when none does.
+ */
 function reported(texts: string[], { name, unit }: Measure) {
   const row = new RegExp(
-    `^\\| ${name} \\| [\\d.]+ ${unit} \\| ([\\d.]+) ${unit} \\|`,
+    `^\\| ${name} \\| [^|]* ${unit} \\| [^|]* ${unit} \\| ` +
+      `\\+([\\d.]+)% \\(over the limit\\) \\|`,
     "gm",
   );
-  return maxOf([
-    0,
-    ...texts.flatMap((text) =>
-      [...text.matchAll(row)].map((match) => Number(match[1]))
-    ),
-  ]);
+  const found = texts.flatMap((text) =>
+    [...text.matchAll(row)].map((match) => Number(match[1]))
+  );
+  return found.length ? maxOf(found) : undefined;
 }
 
 /**
- * Whether a measure over its limit has grown past that limit again since
- * `texts` were written, or was not over its limit then.
+ * Whether a measure over its limit is so for the first time in `texts`, or has
+ * grown by more than the limit since they reported it. Growth is relative to
+ * the accepted version, which each night times on its own machine.
  */
 export function isWorse(measures: Measure[], texts: string[]) {
-  return measures.some((m) =>
-    isOver(m) &&
-    m.after > Math.max(m.before, reported(texts, m)) *
-        (1 + m.limitPercent / 100)
-  );
+  return measures.some((m) => {
+    if (!isOver(m)) return false;
+    const last = reported(texts, m);
+    return last === undefined ||
+      100 + growth(m) > (100 + last) * (1 + m.limitPercent / 100);
+  });
 }
 
-/** Files or updates the Topic of each slowdown and says what it did. */
+/** The kind of an error, without its text, which can quote the board. */
+function kindOf(error: unknown) {
+  const status = error instanceof CfFailure ? error.reply.status : "";
+  return /^[a-z-]{1,40}$/.test(status)
+    ? "cf reported " + status
+    : error instanceof Error
+    ? error.name
+    : "unknown error";
+}
+
+/**
+ * Files or updates the Topic of each slowdown. `report` receives what it did,
+ * and nothing that it read from the board. `detail` receives the text of errors.
+ */
 export async function post(
   board: TopicBoard,
   finding: Finding,
   report: (message: string) => void,
+  detail: (message: string) => void,
 ) {
-  const failures: string[] = [];
+  let failures = 0;
   for (const slowdown of finding.slowdowns) {
     const title = titleOf(finding, slowdown);
     const text = textOf(finding, slowdown);
     try {
       const known = (await board.find(title)).find((t) => t.title === title);
       if (!known) {
-        const { number } = await board.file(title, text);
-        report(`Filed top/${number} for "${slowdown.action}".`);
+        await board.file(title, text);
+        report(`Filed a Topic for "${slowdown.action}".`);
         continue;
       }
       const topic = await board.read(known.address);
@@ -228,16 +285,20 @@ export async function post(
       ];
       if (isWorse(slowdown.measures, texts)) {
         await board.comment(known.address, text);
-        report(`Added a comment to top/${topic.number}.`);
+        report(`Added a comment for "${slowdown.action}".`);
       } else {
-        report(`top/${topic.number} already reports "${slowdown.action}".`);
+        report(`A Topic already reports "${slowdown.action}".`);
       }
     } catch (error) {
-      failures.push(`"${slowdown.action}": ${messageOf(error)}`);
+      failures++;
+      report(`Could not post "${slowdown.action}" (${kindOf(error)}).`);
+      detail(messageOf(error));
     }
   }
-  if (failures.length) {
-    throw new Error("Could not post " + failures.join("; "));
+  if (failures) {
+    throw new Error(
+      `Could not post ${failures} of ${finding.slowdowns.length} slowdowns`,
+    );
   }
 }
 
@@ -308,10 +369,17 @@ async function main([command, source, ...rest]: string[]) {
     }
     return;
   }
-  const board = await boardFor();
-  checkBoard(source, board);
+  let board;
+  try {
+    board = await boardFor();
+    checkBoard(source, board);
+  } catch (error) {
+    // Nothing has been read from the board yet, so the text is safe to print.
+    console.log(messageOf(error));
+    throw error;
+  }
   await using session = new Session(board);
-  await post(topicBoard(session), finding, console.log);
+  await post(topicBoard(session), finding, console.log, console.error);
 }
 
 if (import.meta.main) {
