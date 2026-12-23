@@ -3,6 +3,7 @@
 use super::*;
 use crate::exec_core::diagnostics;
 use commonfabric_core_exec::availability::Reason;
+use commonfabric_core_exec::eval::member::failure_label;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_verify::MemberResult;
@@ -423,7 +424,7 @@ impl Frame {
                         || optional_inner
                             .is_some_and(|inner| reader.accepts_export(inner, provider, c.ty.ty))
                 });
-                if let Some(shape) = reader.array_result(required, provider) {
+                if let Some(shape) = reader.field_result(required, provider) {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     lookup(&name, &required.ty, Some(&shape), labels)?
                 } else if let Some(column) = matched
@@ -577,7 +578,22 @@ impl Frame {
         }
     }
 
-    /// Resolve both representations of an array in the provider's dictionary.
+    /// Returns the reason that stands for an export with too many values. Its
+    /// size decided that, so the reason has the label of everything that was
+    /// counted.
+    fn over_limit(
+        column: Option<FieldId>,
+        output: &QueryOutput,
+        floor: Option<&TimedLabel>,
+        contents: bool,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Datum> {
+        let label = checked(failure_label(column, output, floor, contents, labels))?;
+        Ok(Datum::new(Value::Reason(UnavailableReason::Error), label))
+    }
+
+    /// Resolve both representations of an array in the provider's dictionary,
+    /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
     /// A failed translation must abort the read before anything can be cached.
     fn compute_member(
@@ -598,7 +614,7 @@ impl Frame {
             return Err("Plan changed".into());
         }
         counters.take_failure_or_bound();
-        let output = match Evaluator::new(
+        let mut output = match Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -630,18 +646,32 @@ impl Frame {
                 return self.projection(view, datum, labels);
             }
         };
+        let floor = match decl.plan.views[&view].label {
+            LabelExpr::Declared { policy } => Some(
+                self.world
+                    .policies
+                    .get(&policy)
+                    .ok_or("Missing export policy")?,
+            ),
+            _ => None,
+        };
+        match commonfabric_core_exec::eval::member::bare_fields(
+            decl.plan.executable(),
+            decl.plan.views[&view].query,
+            &mut output,
+            labels,
+            &mut 16_777_216,
+        ) {
+            Err(commonfabric_core_exec::Refusal::Limit) => {
+                report_export(decl, view, true);
+                let datum = Self::over_limit(None, &output, floor, true, labels)?;
+                return self.projection(view, datum, labels);
+            }
+            value => checked(value)?,
+        }
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
-            let floor = match decl.plan.views[&view].label {
-                LabelExpr::Declared { policy } => Some(
-                    self.world
-                        .policies
-                        .get(&policy)
-                        .ok_or("Missing export policy")?,
-                ),
-                _ => None,
-            };
             let datum = match commonfabric_core_exec::eval::member::result(
                 shape,
                 &output,
@@ -649,13 +679,12 @@ impl Frame {
                 labels,
                 &mut 16_777_216,
             ) {
-                // The size of the list decided this.
+                // Too many rows end the count before it reaches their contents.
                 Err(commonfabric_core_exec::Refusal::Limit) => {
                     report_export(decl, view, true);
-                    let label = commonfabric_core_exec::eval::member::failure_label(
-                        shape, &output, floor, true, labels,
-                    )?;
-                    Datum::new(Value::Reason(UnavailableReason::Error), label)
+                    let contents =
+                        output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
+                    Self::over_limit(shape.column, &output, floor, contents, labels)?
                 }
                 value => checked(value)?,
             };
@@ -680,12 +709,7 @@ impl Frame {
                 datum.label = labels.join_ids(&datum.label, shape)?;
             }
         }
-        if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
-            let floor = self
-                .world
-                .policies
-                .get(&policy)
-                .ok_or("Missing export policy")?;
+        if let Some(floor) = floor {
             datum.label = labels.join_ids(&datum.label, floor)?;
         }
         // A direct singleton copy carries the original field's evidence. Comparing
@@ -1006,7 +1030,7 @@ fn contract(
         .ok_or("Missing member contract")?;
     if reader
         .plan
-        .array_result(expected, &provider.plan)
+        .field_result(expected, &provider.plan)
         .is_some_and(|shape| shape.view == view)
     {
         return Ok((interface, field));

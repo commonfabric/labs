@@ -197,8 +197,25 @@ board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
 
-Match record fields by name. A provider can export more fields than the
-reader uses. To publish records from a stored collection, select their
+Match record fields by name. A provider can export more fields than the reader
+uses in a record, also inside a list, an optional value, a value that can be
+`null` or the values of a map. It can add a field later without a change to its
+readers. A reader stops working when the provider removes or renames a field the
+reader declares, or changes its type. The lock has an entry for the exported
+value and none for the fields inside it, so `--rename` cannot name such a field.
+`cf check` and `cf save` refuse such an update when a reader in the same space
+was bound with `instantiate` or `cf bind`. They do not see a reader in another
+space, or one whose reference a handler stored. A read there returns `not-found`
+once the field is gone, or `undefined` when the reader declares the exported
+value as optional. Tuples and the members of a tagged union are matched whole,
+so adding a field to one member stops its readers in the same way. A wish also
+matches whole records. Keep the order and the tags of a union's members when you
+change it: a reader tells the members apart by their order. No check finds a new
+tag, or a swap of members whose fields have the same types. When a field of an
+exported record cannot be computed, a reader on the same server still gets the
+other fields. A reader on another server gets no part of the record.
+
+To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
 A raw stored row reference and a record containing its title have different
 types. Recompile the provider to publish names and keyed result shapes.
@@ -348,6 +365,60 @@ one event for each.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Convert bytes and text
+
+Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
+convert that to text if it holds text.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { note: Default<string, "">; size: Default<number, 0> };
+
+const receive = handler<{ body: string }, State>(({ body }, state) => {
+  const bytes = Uint8Array.fromBase64(body, { alphabet: "base64url" });
+  state.note = new TextDecoder().decode(bytes);
+  state.size = bytes.length;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  note: state.note,
+  size: state.size,
+  receive: receive(state),
+}));
+```
+
+`Uint8Array.fromHex`, `bytes.toBase64()`, `bytes.toHex()` and
+`new TextEncoder().encode(text)` are the other conversions. Write the options in
+the call, as constants. `TextDecoder` reads UTF-8 only.
+
+`sha256(bytes)` gives the SHA-256 hash of a `Uint8Array` as another
+`Uint8Array`. Import it from `@commonfabric/pattern-language`. For the hash of a
+text as hexadecimal, write `sha256(new TextEncoder().encode(text)).toHex()`.
+
+Text that is not base64 or not hexadecimal refuses the event, as text that is
+not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
+and refuses the event instead with `{ fatal: true }`.
+
+One text holds at most 1,048,576 UTF-16 code units, which its `length` counts.
+That is 786,432 bytes as base64 and 524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
+the field receives all of its bytes. For a file that a person picks, use
+`BlobRef`.
+
+A handler can decode the longest text that an event carries. It can do less with
+the bytes afterwards: reading them as text and storing that text, as above, fits
+for roughly 400,000 characters of base64, and `sha256` for roughly 490,000
+bytes. For more, send several events.
+
+To compare two `Uint8Array` values or put one into `JSON.stringify`, convert
+them with `toHex()` or `toBase64()` first.
 
 ## Convert HTML to Markdown
 

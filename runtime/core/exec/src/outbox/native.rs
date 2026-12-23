@@ -290,7 +290,7 @@ impl Request {
             call_site: site.call_site,
             digest: request_digest(sink, &[], &self.bytes),
             label_class: class,
-            freshness_bucket: site.freshness_interval_ms.map_or(0, |i| time / i.get()),
+            freshness_bucket: site.freshness_bucket(time),
         }
     }
 

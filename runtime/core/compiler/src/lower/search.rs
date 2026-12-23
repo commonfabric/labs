@@ -33,14 +33,20 @@ pub(super) fn options<'a>(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// A tuple has no field names, so it does not share the type of a record
+    /// that has some.
     pub(super) fn layout(&mut self, fields: &[TypeId]) -> TypeId {
-        self.ty(TypeDef::Record {
-            fields: fields
-                .iter()
-                .enumerate()
-                .map(|(i, &ty)| (i as u32, field_type(ty)))
-                .collect(),
-        })
+        let fields = (0..).zip(fields.iter().map(|&ty| field_type(ty))).collect();
+        let layout = TypeDef::Record { fields };
+        let types = (0..).map(TypeId).zip(&self.plan.types);
+        for (id, ty) in types {
+            if *ty == layout && !self.names.contains_key(&id) {
+                return id;
+            }
+        }
+        let id = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(layout);
+        id
     }
 
     pub(super) fn value_record(&self, f: &mut Frame, ty: TypeId, values: &[Value]) -> Value {
@@ -647,6 +653,10 @@ impl<'a> Lower<'a, '_> {
                 value.trace,
             ));
         }
+        if name == "sha256" {
+            let bytes = self.method_operand(f, args[0])?;
+            return Ok(self.library(f, Op::BytesSha256, TypeDef::Bytes, vec![bytes]));
+        }
         if name == "htmlToMarkdown" {
             let html = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::HtmlToMarkdown, TypeDef::String, vec![html]));
@@ -677,23 +687,7 @@ impl<'a> Lower<'a, '_> {
             let sink = std::str::from_utf8(crate::frontend::literal(s).index_key())
                 .map_err(|_| f.fail("invalid embedding sink"))?
                 .to_owned();
-            let interval = match opts.get("freshness_interval_ms") {
-                None => 0,
-                Some(Expression::NumericLiteral(n))
-                    if n.value.fract() == 0.0
-                        && (1.0..=9_007_199_254_740_991.0).contains(&n.value) =>
-                {
-                    n.value as i64
-                }
-                _ => {
-                    return Err(self.graph.error(
-                        &f.file,
-                        c.span,
-                        "EFFECT-27",
-                        "Use a positive integer freshness interval in milliseconds",
-                    ));
-                }
-            };
+            let interval = self.freshness_interval(f, &opts)?;
             self.derived_request(
                 f,
                 c.span,
