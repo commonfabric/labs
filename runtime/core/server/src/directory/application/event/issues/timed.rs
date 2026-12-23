@@ -97,25 +97,37 @@ impl Live {
         let set_targets = set.iter().map(|(due, _)| due.target);
         restore::unpin_issues(path, &Vec::from_iter(set_targets.chain(gone.clone())))?;
         let next = set.iter().map(|(due, _)| due.at).min();
-        let mut store = self.core.into_store()?;
-        let mut classes = LabelStore::open(&store)?;
-        let set = classes.write(&mut store, |tx| {
-            set.into_iter()
-                .map(|(due, shape)| {
-                    let class = tx.intern_class_shape(&shape)?;
-                    Ok(DueEvent { class, ..due })
-                })
-                .collect::<commonfabric_core_store::labels::Result<Vec<_>>>()
+        self = self.record_due_times(settings, |store| {
+            let mut classes = LabelStore::open(store)?;
+            let set = classes.write(store, |tx| {
+                set.into_iter()
+                    .map(|(due, shape)| {
+                        let class = tx.intern_class_shape(&shape)?;
+                        Ok(DueEvent { class, ..due })
+                    })
+                    .collect::<commonfabric_core_store::labels::Result<Vec<_>>>()
+            })?;
+            Ok(store.set_due_events(&set, &gone)?)
         })?;
-        store.set_due_events(&set, &gone)?;
-        self.core = SpaceInstance::open(store, settings.sender_role)?;
-        settings.configure(&mut self.core);
         if let Some(at) = next
             && let Some(directory) = self.application.directory.upgrade()
         {
             directory.wake_by(self.core.space_id(), at)?;
         }
         Ok((self, send))
+    }
+
+    /// Opens the space again after `write` changed the due times.
+    fn record_due_times(
+        mut self,
+        settings: &CreationPolicy,
+        write: impl FnOnce(&mut Store) -> HostResult<()>,
+    ) -> HostResult<Self> {
+        let mut store = self.core.into_store()?;
+        write(&mut store)?;
+        self.core = SpaceInstance::open(store, settings.sender_role)?;
+        settings.configure(&mut self.core);
+        Ok(self)
     }
 
     /// Sends the events whose time has come by `time`. Returns the time at
@@ -136,18 +148,40 @@ impl Live {
             let id = Id::from_bytes(instance);
             let user = user.map(PrincipalId);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
-            let installed = match (row, user.or(self.core.instance_creator(id))) {
-                (Some(row), Some(actor)) => {
-                    installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
+            let installed = match row {
+                Some(row) => installed_plan(&mut self.reader.borrow_mut(), id, row.plan)?,
+                None => None,
+            };
+            // An upgrade can leave out a call, and an instance can be removed.
+            let (due, gone): (Vec<_>, Vec<_>) = due.into_iter().partition(|due| {
+                let plan = installed.as_ref().map(|installed| &installed.plan);
+                plan.and_then(|plan| plan.rules.get(&RuleId(due.rule)))
+                    .is_some_and(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+            });
+            let gone = Vec::from_iter(gone.into_iter().map(|due| due.target));
+            if !gone.is_empty() {
+                self = self.record_due_times(settings, |store| {
+                    Ok(store.set_due_events(&[], &gone)?)
+                })?;
+            }
+            let Some(installed) = installed.filter(|_| !due.is_empty()) else {
+                continue;
+            };
+            // The next commit evaluates the rules of the events that this run
+            // does not send.
+            let rules = BTreeSet::from_iter(due.iter().map(|due| due.rule));
+            (self.application.settled_rules)
+                .retain(|key, _| key.0 != instance || !rules.contains(&key.1.0));
+            let person = match user {
+                Some(user)
+                    if self.core.role(user).is_some_and(Role::can_write)
+                        && reads_instance(&mut self.reader.borrow_mut(), id, user)? =>
+                {
+                    Some(Peer::detached(user)?)
                 }
                 _ => None,
             };
-            let Some(installed) = installed else {
-                continue;
-            };
-            let writes = |user: &PrincipalId| self.core.role(*user).is_some_and(Role::can_write);
-            let session = user.filter(writes).map(Peer::detached).transpose()?;
-            let person = session.as_deref().map(|p| (p.session.principal, Some(p)));
+            let person = person.as_deref().map(|p| (p.session.principal, Some(p)));
             let mut scan = LocalScan {
                 batch: None,
                 retained: Some(DeferredScan {

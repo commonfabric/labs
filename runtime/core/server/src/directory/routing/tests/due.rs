@@ -143,7 +143,10 @@ impl Reminders {
                 let Value::Bytes(actor) = &row.fields[&7] else {
                     panic!("{row:?}")
                 };
-                (actor.to_vec(), row.fields[&11] == Value::Null)
+                let Value::Record(output) = &row.fields[&11] else {
+                    panic!("{row:?}")
+                };
+                (actor.to_vec(), output.contains_key(&0))
             })
             .collect())
     }
@@ -226,6 +229,36 @@ async fn a_creator_who_lost_access_sends_nothing() -> HostResult<()> {
     r.wake(AT)?;
     assert!(r.told()?.is_empty());
     assert_eq!(r.sent_by()?, []);
+    // The next commit refuses the event, so its time is not kept.
+    r.call(&r.second, "past").await?;
+    assert!(r.told()?.is_empty());
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.sent_by()?, [(first.clone(), true), (first, true)]);
+    let store = Store::open(r.path())?;
+    assert_eq!(store.next_due_event(i64::MIN)?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_time_of_a_call_that_the_pattern_no_longer_has_is_removed() -> HostResult<()> {
+    let r = Reminders::new().await?;
+    r.call(&r.first, "add").await?;
+    let mut store = Store::open(r.path())?;
+    let rule = r.space.plan.rules.keys().next().unwrap().0;
+    let [known] = &store.due_events(r.space.instance, rule)?[..] else {
+        panic!("one event waits")
+    };
+    let mut removed = known.clone();
+    removed.target.owning_row = Some([7; 32]);
+    removed.rule = rule + 1_000;
+    let mut elsewhere = known.clone();
+    elsewhere.target.instance = [7; 32];
+    store.set_due_events(&[removed, elsewhere], &[])?;
+    store.park()?;
+    r.wake(AT)?;
+    assert_eq!(r.told()?, ["home a"]);
+    let store = Store::open(r.path())?;
+    assert_eq!(store.next_due_event(i64::MIN)?, None);
     Ok(())
 }
 

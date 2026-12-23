@@ -199,6 +199,7 @@ mod tests {
             event: ValueId(0),
             key: ValueId(0),
             owner: owner.map(ValueId),
+            at: None,
         }
     }
 
@@ -258,6 +259,7 @@ mod tests {
             event: ValueId(0),
             key: ValueId(0),
             owner: None,
+            at: None,
         };
         assert!(belongs(other));
     }
