@@ -134,6 +134,68 @@ export const Board = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn unions_reach_text_attributes_and_reviews_as_the_characters_they_name() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Color = "green" | "yellow";
+type State = {
+  on: Default<boolean, false>;
+  count: Default<number, 3>;
+  color: Default<Color, "green">;
+  spare?: Color;
+  limit?: number | string;
+  saved: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Card">;
+};
+const toggle = handler<void, State>((_, s) => {
+  s.on = !s.on;
+  s.color = "yellow";
+  s.spare = "green";
+  s.limit = s.on ? 1.5 : "few";
+});
+const save = handler<void, State>((_, s) => { s.saved = "saved"; });
+export const Card = pattern((s: PatternState<State>) => {
+  const shown = s.on ? s.count : "none";
+  return {
+    saved: s.saved,
+    [UI]: <div>
+      <p>{shown}</p>
+      <i title={s.color}>{s.color}</i>
+      <b title={s.spare}>{s.spare}</b>
+      <em>{s.limit}</em>
+      <input value={s.color} />
+      <button onClick={toggle(s)}>Toggle</button>
+      <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+        <button data-ui-action="Save" discloses={[shown, s.color]} onClick={save(s)}>Save</button>
+      </section>
+    </div>,
+  };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let check = |view: &View, shown: &str, color: &str, spare: Option<&str>, limit: &str| {
+        assert_eq!(view.one("p").text, shown);
+        assert_eq!(view.one("i").text, color);
+        assert_eq!(view.one("i").attributes["title"], color);
+        assert_eq!(view.one("input").value, color);
+        assert_eq!(view.one("b").text, spare.unwrap_or_default());
+        let title = view.one("b").attributes.get("title");
+        assert_eq!(title.map(String::as_str), spare);
+        assert_eq!(view.one("em").text, limit);
+    };
+    check(app.view(0), "none", "green", None, "");
+    let result = app.fire(0, click("Toggle")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    check(app.view(0), "3", "yellow", Some("green"), "1.5");
+
+    app.submit(0, click("Save"));
+    let (review, ..) = app.review(0).expect("a mounted review");
+    let disclosed: Vec<_> = review["disclosed"].as_object().unwrap().values().collect();
+    assert_eq!(disclosed, ["3", "yellow"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn ui_only_shared_click_reaches_server() {
     let (before, after) = COUNTER.split_once("return { bump,").unwrap();
     check_counter(&format!("{before}return {{{after}"), false).await;
