@@ -23,7 +23,7 @@ use commonfabric_core_exec::outbox::{
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
-    outbox::{Egress, Outbox, Request},
+    outbox::{Egress, Outbox, Request, largest_response},
 };
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
@@ -125,6 +125,16 @@ impl Registry {
         let id = spec.sink_id;
         if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
             return Err("Invalid or duplicate connector".into());
+        }
+        let largest = largest_response();
+        if spec.max_response_bytes > largest {
+            return Err(format!(
+                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
+                 bytes can be delivered",
+                crate::auth::hex(&id),
+                spec.max_response_bytes
+            )
+            .into());
         }
         let mut sites = self
             .bindings
