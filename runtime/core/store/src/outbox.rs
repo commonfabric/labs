@@ -500,7 +500,8 @@ impl Outbox {
     }
 
     fn apply_reservation(&mut self, request: &Request, attempt: u32, bytes: &[u8]) -> Result<()> {
-        self.store_mut().write(|w| {
+        // The row holds the payload, and a longer attempt number moves it.
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 if db.execute(
                     "UPDATE outbox SET state=1, attempt=? WHERE idempotency_key=? AND state=0 AND attempt=?",
@@ -709,20 +710,40 @@ fn reopening_an_installed_outbox_needs_no_writer_transaction() -> Result<()> {
 }
 
 #[test]
-fn the_largest_response_fills_a_batch() -> Result<()> {
-    let limit = BatchLimits::default().max_bytes;
-    for (size, bytes) in [(0, limit), (1, limit + 1)] {
-        let argument = LoggedArgument {
-            value: encode(&OutboxResponse::Ok(vec![0; largest_response() + size]))?,
-            label: 0,
-        };
+fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
+    use crate::{
+        log::EventOutcome,
+        sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+    for (size, fits) in [(0, true), (1, false)] {
+        let mut store = Store::open_in_memory()?;
         let target = EventTarget {
             instance: [1; 32],
             handler: 1,
             owning_row: Some([2; 32]),
         };
-        let event = queued_len(target.encode().len(), None, None, &[argument]);
-        assert_eq!(event, bytes);
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [3; 32],
+            target: target.encode(),
+            retry_key: None,
+            plan_hash: [4; 32],
+            arguments: vec![LoggedArgument {
+                value: encode(&OutboxResponse::Ok(vec![0; largest_response() + size]))?,
+                label: 0,
+            }],
+            evidence: None,
+            admitted_at_ms: 1000,
+            random_seed: [5; 32],
+        };
+        let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions::default(),
+        );
+        assert_eq!(result.is_ok(), fits, "{:?}", result.err());
     }
     Ok(())
 }

@@ -129,8 +129,9 @@ impl Registry {
         let largest = largest_response();
         if spec.max_response_bytes > largest {
             return Err(format!(
-                "`max_response_bytes` is {}, but no response above {largest} bytes can be \
-                 delivered",
+                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
+                 bytes can be delivered",
+                crate::auth::hex(&id),
                 spec.max_response_bytes
             )
             .into());

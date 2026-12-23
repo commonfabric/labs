@@ -1257,7 +1257,11 @@ async fn a_response_of_any_size_holds_back_no_other() {
         let path = root.join("server.json");
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        config["sinks"][0]["max_response_bytes"] = json!(largest_response());
+        let config_sink = &mut config["sinks"][0];
+        config_sink["max_response_bytes"] = json!(largest_response());
+        // All requests are sent before the first response arrives.
+        config_sink["timeout_ms"] = json!(600_000);
+        config_sink["bindings"][0]["lifetime_ms"] = json!(600_000);
         fs::write(path, config.to_string()).unwrap();
         let (child, addr) = binary(root).await;
         let (space, entity) = create_root(addr, 10).await;

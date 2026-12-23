@@ -48,6 +48,7 @@ A sink's declaration holds:
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
 | Budget class and deadline | What a request is charged to, and when it is abandoned |
+| Largest response | The number of bytes above which a response fails its request |
 
 - **EFFECT-1.** A plan declares each sink it uses by name and types. Which
   concrete sink a name is bound to in a space is a binding that the
@@ -59,8 +60,8 @@ A sink's declaration holds:
 - **EFFECT-4.** A response is decoded against the sink's response type where
   it enters. A response that does not decode is a response of kind `error`.
   No value of the declared type exists for it. The same holds for a response
-  above the sink's limit, and no sink has a limit above what the event of a
-  response can carry.
+  above the sink's largest one, and no sink allows more than what the event
+  of a response can carry.
 - **EFFECT-5.** A check at a sink that cannot parse what it checks refuses.
 - **EFFECT-6.** The only way a function reaches a sink is an effect node the
   plan declares. The compiler infers each function's effects through the
