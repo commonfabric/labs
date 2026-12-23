@@ -347,6 +347,17 @@ impl<'a> Lower<'a, '_> {
             })?;
             return self.convert_value(f, converted, ty);
         }
+        // A union that can be absent takes a value of one of its types.
+        if source != payload
+            && payload != ty
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Union { .. })
+            && !self.variants.contains_key(&payload)
+        {
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_value(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {

@@ -6431,6 +6431,9 @@ mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/null.rs"]
 mod null;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]

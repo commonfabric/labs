@@ -253,6 +253,51 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
 }
 
 #[test]
+fn a_union_that_can_be_absent_takes_a_value_of_one_of_its_types() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Color = "green" | "yellow";
+type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string }};
+function pick(flag: boolean): number | string | undefined {{ if (flag) return 1.5; return "few"; }}
+function maybe(flag: boolean): number | undefined {{ if (flag) return 2; return undefined; }}
+const run = handler<{{ given?: number }}, State>(({{ given }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ limit: s.limit, run: run(s) }}));"#
+        ))
+    };
+    for value in [
+        "1.5",
+        "s.count",
+        "s.maybe",
+        "given",
+        "s.color",
+        "s.spare",
+        "s.on ? 1.5 : 'few'",
+        "s.on ? 1.5 : 2",
+        "s.on ? 1.5 : undefined",
+        "s.on ? undefined : 'few'",
+        "s.on ? s.maybe : s.color",
+        "s.maybe && 3",
+        "s.maybe ?? s.limit",
+        "maybe(s.on)",
+        "pick(s.on)",
+    ] {
+        accepted(&source(&format!("s.limit = {value};")));
+        accepted(&source(&format!(
+            "let value: number | string | undefined = undefined; value = {value}; s.limit = value;"
+        )));
+        accepted(&source(&format!(
+            "const held: {{ value?: number | string }} = {{ value: {value} }}; s.limit = held.value;"
+        )));
+    }
+    // A union with more types takes one with fewer.
+    accepted(&source("s.mixed = s.limit;"));
+    accepted(&source("s.mixed = s.on;"));
+    let refused = refused(&source("s.limit = s.on;"), "Type error");
+    assert!(refused.message.contains("not assignable"), "{refused:?}");
+}
+
+#[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {
         let error = refused(
