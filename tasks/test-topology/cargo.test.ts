@@ -90,6 +90,7 @@ describe("cargo", () => {
           "runtime/core/rust-toolchain.toml",
           "deno.jsonc",
           "deno.lock",
+          "runtime/client/deno.jsonc",
           "runtime/client/integration/browser.ts",
           "runtime/client/src/address/mod.ts",
         ]

@@ -307,6 +307,7 @@ function cargoChecks(built: Built): Check[] {
         "patterns/system/profile/",
         // Everything but the client's tests, because the script reaches most
         // of the client through its imports.
+        "runtime/client/deno.jsonc",
         "runtime/client/bench/",
         "runtime/client/demo/",
         "runtime/client/integration/",
