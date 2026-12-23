@@ -5,7 +5,7 @@ use harness_loop::{Call, Fault, Observation, include_inputs};
 use harness_records::{Class, Content, Digest, Disposition, Label, ModelView, Span, ToolOutcome};
 use serde_json::json;
 
-use crate::{Session, policy::Policy, refused};
+use crate::{Browsing, refused};
 
 const LIMIT: usize = 500;
 
@@ -34,23 +34,6 @@ fn shown<'a>(text: &'a str, wanted: &'a str) -> Option<&'a str> {
     })
 }
 
-/// A reference is opaque, including to an agent that knows a call ID.
-fn reference() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    let id = format!("{:032x}", u128::from_be_bytes(bytes));
-    Some(format!(
-        "passage-{}-{}-{}-{}-{}",
-        &id[..8],
-        &id[8..12],
-        &id[12..16],
-        &id[16..20],
-        &id[20..]
-    ))
-}
-
 pub(super) fn names_passage(text: &str) -> bool {
     let compact: String = text
         .chars()
@@ -65,36 +48,39 @@ pub(super) fn names_passage(text: &str) -> bool {
 }
 
 fn mint(
-    policy: &Policy,
+    b: &Browsing,
     call: Call<'_>,
     label: &mut Label,
     read: Observation<'_>,
     wanted: &str,
 ) -> Option<ToolOutcome> {
-    if read.tool != "browser_observe"
-        || !matches!(read.raw["result"]["kind"].as_str(), Some("text" | "dom"))
-    {
+    if !matches!(read.tool, "browse" | "page") || !harness_records::address::shows_page(read.raw) {
         return None;
     }
-    let result = &read.raw["result"];
-    let page = result[result["kind"].as_str()?].as_str()?;
     let content = match &read.shown.cut {
         // The view's fields follow the page's text and are no part of it.
         Some(cut) => {
-            let end = page.len().min(cut.shown_bytes as usize);
-            read.shown.text.get(..end)?
+            let page = read.raw["text_bytes"].as_u64()? as usize;
+            read.shown.text.get(..page.min(cut.shown_bytes as usize))?
         }
         None => &read.shown.text,
     };
     let text = shown(content, wanted)
         .or_else(|| shown(read.shown.fields.as_ref()?.get("title")?.as_str()?, wanted))?;
+    let site = read.raw["site"].as_str()?;
+    // The text is that site's only where the page held no frame of another
+    // site, nor one with no site, while the read was made.
+    let sites = read.raw["sites"].as_array()?;
+    if sites.is_empty() || !sites.iter().all(|s| s.as_str() == Some(site)) {
+        return None;
+    }
     include_inputs(label, read.label);
-    let person = policy.person.as_ref()?;
-    let site = &policy.site;
+    let person = &b.person;
     let written = read.raw["written"].as_bool()?;
     let credentialed = read.raw["credentialed"].as_bool()?;
-    let token = reference()?;
-    let mut passage = json!({"ref":token,"site":site,"text":text,"confidentiality":label.0.confidentiality,
+    let token = crate::token("passage")?;
+    let mut passage = json!({"ref":token,"site":site,"text":text,"session":read.raw["session"],
+        "confidentiality":label.0.confidentiality,
         "label_assumed":call.observations?.label_assumed()});
     if !written {
         let mut atom = json!({
@@ -110,7 +96,7 @@ fn mint(
     }
     if let Some(url) = read.raw["url"]
         .as_str()
-        .filter(|url| *url != site && policy.allows(url))
+        .and_then(harness_records::address::passage_address)
     {
         let mut confidentiality = passage["confidentiality"].as_array()?.clone();
         confidentiality.push(json!({"type":"https://commonfabric.org/cfc/atom/Resource",
@@ -122,6 +108,12 @@ fn mint(
         text: vec![Span::Text(format!("[[{token}]]"))],
         ..Default::default()
     });
+    // A passage a reading run's value may quote is kept with its scope, and
+    // a provider with no scope cites none.
+    // The scope is the read's session's, whichever agent selected it.
+    let (scope, _) = crate::parse_session(read.raw["session"].as_str()?)?;
+    b.readings
+        .passage(scope, &token, text, label, passage.clone());
     outcome.raw = Some(Content::Inline(passage));
     let mut confidentiality = Label::default();
     include_inputs(&mut confidentiality, label);
@@ -129,11 +121,7 @@ fn mint(
     Some(outcome)
 }
 
-pub(super) fn select(
-    policy: &Policy,
-    session: &Session,
-    call: Call<'_>,
-) -> Result<ToolOutcome, Fault> {
+pub(super) fn select(b: &Browsing, call: Call<'_>) -> Result<ToolOutcome, Fault> {
     let invalid = || refused(Class::invalid());
     let Some(run) = call.observations else {
         return Ok(invalid());
@@ -151,14 +139,9 @@ pub(super) fn select(
         return Ok(invalid());
     }
     let mut label = call.context.conversation.clone();
-    if let Some(prompt) = &session.prompt {
-        let mut declared = Label::default();
-        declared.0.confidentiality.clone_from(&prompt.0);
-        include_inputs(&mut label, &declared);
-    }
     let mut result = None;
     run.visit(&mut |read| {
-        result = mint(policy, call, &mut label, read, &wanted);
+        result = mint(b, call, &mut label, read, &wanted);
         result.is_some()
     })?;
     Ok(result.unwrap_or_else(invalid))

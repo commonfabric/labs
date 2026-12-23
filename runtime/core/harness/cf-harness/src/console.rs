@@ -154,8 +154,8 @@ async fn client(stream: TcpStream, host: String, service: Arc<Service>, access: 
     }
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
-        .max_message_size(Some(LINE_BYTES))
-        .max_frame_size(Some(LINE_BYTES));
+        .max_message_size(Some(LINE_BYTES.max(connection::FILE_BYTES)))
+        .max_frame_size(Some(LINE_BYTES.max(connection::FILE_BYTES)));
     let (reader, writer) = parts.io.into_inner().into_split();
     let mut socket = WebSocketStream::from_partially_read(
         tokio::io::join(reader.take((2 * FIRST_LINE_BYTES) as u64), writer),
@@ -188,6 +188,20 @@ impl<S: Stream<Item = Result<Message, Error>> + Unpin> connection::Input for Fra
             Some(first) => first,
             None => message(&mut self.frames, bound).await,
         })
+    }
+
+    /// A file's bytes are the next binary message, which holds exactly them.
+    async fn payload(&mut self, bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+        while let Some(Ok(frame)) = self.frames.next().await {
+            match frame {
+                Message::Binary(payload) if payload.len() == bytes => {
+                    return Ok(Some(payload.into()));
+                }
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => break,
+            }
+        }
+        Ok(None)
     }
 }
 

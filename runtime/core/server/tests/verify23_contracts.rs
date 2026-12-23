@@ -1048,6 +1048,7 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
                 spaces: Covered::Only(vec![key(1).did().clone()]),
                 role: Ceiling::Reader,
                 further: false,
+                browse: false,
                 verbs: Covered::Only(vec![]),
                 reads: None,
             },

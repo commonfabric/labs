@@ -7,6 +7,7 @@ pub mod argument;
 pub use commonfabric_core_cose as cose;
 pub mod interaction;
 pub mod payload;
+pub mod upload;
 pub mod wire;
 pub use payload::outcome;
 #[cfg(feature = "tooling")]
@@ -22,6 +23,8 @@ pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
 
 #[cfg(feature = "tooling")]
 pub mod administration;
+#[cfg(feature = "tooling")]
+pub mod browser;
 #[cfg(feature = "tooling")]
 pub mod collaborative;
 #[cfg(feature = "tooling")]

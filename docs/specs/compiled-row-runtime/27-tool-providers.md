@@ -51,14 +51,18 @@ trait Provider {
     async fn outcome(&self, call: &CallContext, tool: &str, input: &Value) -> Option<Outcome>;
 
     async fn cancel(&self, call: CallId);
+    async fn end(&self);
     async fn close(&mut self);
 }
 ```
 
 - **TOOL-1.** A provider is opened for a session, with its entry of the
-  session's configuration, and is closed when the session closes. A session with
-  no run in flight for the profile's idle time has its providers closed, and
-  they are opened again for its next turn from the same snapshot. A provider
+  session's configuration, and is closed when the session closes, after `end`,
+  which says the session will not open again: what the provider holds for the
+  session beyond the process, such as a host's browsing scope, ends then. A
+  session with no run in flight for the profile's idle time has its providers
+  closed without `end`, and they are opened again for its next turn from the
+  same snapshot. A provider
   that then describes other tools than the snapshot holds refuses the turn. A
   provider holds its own state. It reads no other provider's state, no
   transcript, and nothing of the store, and it calls no other provider.
@@ -293,8 +297,23 @@ tools. It is a mediator for what a process in the container read.
   and connects to an address it classified. A redirect is checked the same way.
   The response's type and size are bounded before any of it is shown (AH-OBS-2).
   The address a fetch names leaves the deployment for the open internet, so the
-  call is under AGENT-56.
-- **TOOL-28.** The provider is labeled by origin (TOOL-8).
+  call is under AGENT-56. The tool `web_save_picture` asks for a picture: a
+  successful reply's bytes, not the type it declares, must be PNG, JPEG, GIF or
+  WebP, and the picture is saved as a file of the session (AGENT-48), shown to
+  the model as an attachment, and listed as a file handle. A reply that is not a
+  success fails with its status, and its body is not saved. The outcome states
+  the fetch's origin with the digest of the saved bytes, which is the host's
+  record of CFC §18.3.4. Saving writes a file, so the tool's effect class is
+  `change`; `web_fetch` only reads.
+- **TOOL-28.** The provider is labeled by origin (TOOL-8). A fetch is
+  anonymous (CFC §5.6.1): no cookie, credential, body or signature, to public
+  addresses alone, and the origin it states says so and holds the target of
+  each redirect it followed. Each value it returns, an error's included,
+  carries both of a web page's caveats, prompt-injection risk and prompt
+  influence, for each distinct origin among the address asked for, those
+  targets and the address that answered, each sourced by the web page at that
+  origin. A fetch that is not anonymous, such as a signed request to a
+  configured index, carries no such caveats.
 - **TOOL-29.** A search that a model service runs itself is not a tool of
   this provider. It is a feature of the gateway adapter (AGENT-20), a
   profile turns it on, and its requests are under AGENT-56.
@@ -331,14 +350,16 @@ tools. It is a mediator for what a process in the container read.
 ### The browsing provider
 
 - **TOOL-35.** The provider reaches a browser through one interface, the
-  _browser host_: operations on a page that is bound to a site, each with a
-  typed result. The address of a browser host is configuration. The
-  harness relays no browser's stream through its own protocol.
+  _browser host_: operations on the sessions of a browsing scope, each with
+  a typed result, on channels that the row server relays between the
+  harness and the person's Weaver ([agent browsing](../agent-browsing-sessions.md#the-link)).
+  The harness relays no browser's stream through its own protocol.
 - **TOOL-36.** A browsing task is a child profile that a parent starts with
   `delegate`, and the roles within it are child profiles of that one
   (AGENT-44). Each has the tools of its role and a ceiling, and returns a
-  typed result. The provider supplies the browser's tools and starts no
-  run.
+  typed result. The provider supplies the browser's tools, and starts the
+  roles that code picks, such as checkers, as children it asks the loop for
+  (AGENT-57); it runs no model itself.
 - **TOOL-37.** What may be typed into a site, and what a role may be
   shown of a page, are decided by the kernel's test of a flow on the labels
   of the value and of the site. A value behind a handle is sent to a site
@@ -361,8 +382,8 @@ holds no name of either.
   connect, a secret, a trust kind, the tools allowed from it, the spaces
   whose addresses it may be sent, and a `caller` object of the caller's
   own that is sent with every request and never read.
-- **TOOL-40.** The protocol is HTTP with JSON bodies, over a Unix socket or
-  a loopback address:
+- **TOOL-40.** The protocol is HTTP with JSON bodies, apart from an
+  attachment's bytes, over a Unix socket or a loopback address:
 
   | Request | Returns |
   | --- | --- |
@@ -370,10 +391,17 @@ holds no name of either.
   | `GET /health` | Whether the endpoint can serve calls |
   | `POST /calls` with the call's context, a tool's name, and the input | A tool outcome (TOOL-6), which may be `pending` |
   | `GET /calls/{id}` | The outcome of a call, waiting while it is `pending` |
+  | `GET /calls/{id}/attachments/{digest}` | The bytes of an attachment the call's settled outcome names, as they are |
   | `DELETE /calls/{id}` | Cancels a call |
 
-  Every body is a type of the records crate
-  ([RUN-17](28-harness-runs-and-records.md#records)).
+  Every JSON body is a type of the records crate
+  ([RUN-17](28-harness-runs-and-records.md#records)). The provider fetches
+  each attachment's bytes and checks their size and digest against the
+  outcome before it stores any of them. A request for an attachment that
+  fails, or bytes that differ, fails the call with the reason, and the
+  request is not sent again. Together an outcome's attachments
+  are held to the bound of one response's body, and an outcome that is
+  `pending` has no attachments.
 - **TOOL-41.** Every request carries the endpoint's secret in an
   `Authorization` header of the `Bearer` scheme, and an endpoint refuses a
   request without it. An endpoint that is not on a Unix socket or

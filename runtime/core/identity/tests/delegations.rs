@@ -165,8 +165,12 @@ impl Vectors {
         assert_eq!(
             authority.scope,
             scope
-                .or_else(|| chain.last().map(|l| l.scope.clone()))
-                .unwrap_or(Scope::ALL)
+                .or_else(|| chain.last().map(|l| if l.is_control() {
+                    Scope::EVERYTHING
+                } else {
+                    l.scope.clone()
+                }))
+                .unwrap_or(Scope::EVERYTHING)
         );
         assert_eq!(authority.expires, chain.last().and_then(|l| l.expires));
         Ok(authority.principal)
@@ -544,4 +548,79 @@ fn reads_for_requires_a_reader_scope_and_expiry() {
     let owner = Scope::ALL.encode().unwrap();
     bytes[scope..scope + owner.len()].copy_from_slice(&owner);
     assert!(ReadDelegation::decode(&bytes).is_err());
+}
+
+#[test]
+fn a_scope_that_grants_browsing_adds_one_byte_and_nothing_else_decodes() {
+    let plain = Scope::ALL.encode().unwrap();
+    let browsing = Scope::EVERYTHING.encode().unwrap();
+    assert_eq!(browsing[..plain.len()], plain[..]);
+    assert_eq!(browsing[plain.len()..], [1]);
+    assert_eq!(Scope::decode(&browsing).unwrap(), Scope::EVERYTHING);
+    assert_eq!(Scope::decode(&plain).unwrap(), Scope::ALL);
+    for trailing in [0, 2] {
+        let mut bytes = plain.clone();
+        bytes.push(trailing);
+        assert!(Scope::decode(&bytes).is_err(), "trailing {trailing}");
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn browsing_is_conveyed_only_by_links_that_each_grant_it() {
+    let person = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let agent = SigningKey::from_seed(&[3; 32]);
+    let link = |key: &SigningKey, to: &SigningKey, kind, scope| {
+        Delegation::issue(
+            key,
+            to.did().clone(),
+            Some(server()),
+            kind,
+            scope,
+            0,
+            Some(10),
+        )
+        .unwrap()
+    };
+    let direct = [link(&person, &agent, Kind::ActsFor, Scope::EVERYTHING)];
+    let authority = verify_chain(&direct, agent.did(), None, 1, |_| false).unwrap();
+    assert!(authority.acts_for && authority.scope.browse);
+
+    let ungranted = [link(&person, &agent, Kind::ActsFor, Scope::ALL)];
+    let authority = verify_chain(&ungranted, agent.did(), None, 1, |_| false).unwrap();
+    assert!(!authority.scope.browse);
+
+    let through_device = [
+        link(&person, &device, Kind::Represents, Scope::ALL),
+        link(&device, &agent, Kind::ActsFor, Scope::EVERYTHING),
+    ];
+    assert!(verify_chain(&through_device, agent.did(), None, 1, |_| false).is_err());
+
+    let through_browsing_device = [
+        link(&person, &device, Kind::Represents, Scope::EVERYTHING),
+        link(&device, &agent, Kind::ActsFor, Scope::EVERYTHING),
+    ];
+    let authority =
+        verify_chain(&through_browsing_device, agent.did(), None, 1, |_| false).unwrap();
+    assert!(authority.scope.browse);
+
+    let profile = SigningKey::from_seed(&[4; 32]);
+    let control = Delegation::issue(
+        &profile,
+        person.did().clone(),
+        None,
+        Kind::Represents,
+        Scope::ALL,
+        0,
+        None,
+    )
+    .unwrap();
+    assert!(control.is_control());
+    let through_profile = [
+        control,
+        link(&person, &agent, Kind::ActsFor, Scope::EVERYTHING),
+    ];
+    let authority = verify_chain(&through_profile, agent.did(), None, 1, |_| false).unwrap();
+    assert!(authority.scope.browse && authority.issuer == *profile.did());
 }

@@ -584,38 +584,38 @@
   {
     "id": "AH-CFC-4",
     "part": "Browser observations and skill text.",
-    "check": "T-AGENT-7 checks the external ingest receipt and the gate with and without direct command evidence in harness-binary/tests/browsing.rs. tests/providers.rs checks skill text.",
+    "check": "harness-browsing/tests/provider.rs checks that a page's read carries the caveats of its sites and that a blind action needs a direct command's consent. tests/providers.rs checks skill text.",
     "package": "H.11"
   },
   {
     "id": "AH-CFC-13",
     "part": "A child role's observations of its own page.",
-    "check": "T-AGENT-10 checks separate connections and records, a withheld page, a typed return and the parent's subsequent destination refusal in harness-binary/tests/browsing.rs.",
+    "check": "harness-loop/tests/child.rs checks a child a provider asks for, its prompt and typed return, and a child above its ceiling; harness-browsing/tests/provider.rs checks a subagent's labeled reads.",
     "package": "H.11"
   },
   {
     "id": "TOOL-29",
-    "check": "T-TOOL-11 checks the gateway request with native search enabled and disabled and its absence from function tools in harness-binary/tests/browsing.rs.",
+    "check": "T-TOOL-29 in harness-binary/tests/gateway.rs checks the gateway request with native search enabled and disabled and its absence from function tools.",
     "package": "H.11"
   },
   {
     "id": "TOOL-35",
-    "check": "T-TOOL-11 inspects the kit host's site-bound operations in harness-binary/tests/browsing.rs. harness-browsing/tests/browsing.rs checks typed results, bounds and connection cleanup.",
+    "check": "harness-browsing/tests/channel.rs checks a scope's sessions and kept record on channels to the stand-in host; commonfabric-core-server/tests/browser_host.rs checks the row server's relay.",
     "package": "H.11"
   },
   {
     "id": "TOOL-36",
-    "check": "T-AGENT-10 and T-TOOL-11 exercise a delegated browsing task and reader with separate tools, records and typed results in harness-binary/tests/browsing.rs.",
+    "check": "harness-browsing/tests/provider.rs exercises the main agent's sessions, the consent checker, the checkers and a research agent's typed answer.",
     "package": "H.11"
   },
   {
     "id": "TOOL-37",
-    "check": "T-TOOL-11 compares host requests for an allowed and refused held value. T-AGENT-10 checks the reader's ceiling in harness-binary/tests/browsing.rs.",
+    "check": "harness-browsing/tests/provider.rs checks that account data in the main agent's context keeps it from another site and that a password field is refused; the labels unit tests check the release to a site.",
     "package": "H.11"
   },
   {
     "id": "TOOL-38",
-    "check": "T-TOOL-11 varies the site's configured release label for the same held value and checks the exact bytes disclosed in harness-binary/tests/browsing.rs.",
+    "check": "The labels unit tests of harness-browsing check which labels go to which site, and the provider lists account data only for a site it opened a locked-down session at.",
     "package": "H.11"
   },
   {
@@ -634,5 +634,30 @@
     "part": "An owner and retirement condition for every deviation.",
     "check": "The conformance statement table is checked by harness-kit coverage::tests::htest_11_this_checkout_passes.",
     "package": "H.15"
+  },
+  {
+    "id": "AGENT-57",
+    "check": "harness-loop/tests/child.rs: t_agent_57 tests check a child a provider asks for, its stated prompt and typed return, a child above its ceiling started only with a listed atom, and the command words and named referents a mediator gives a child.",
+    "package": "H.11"
+  },
+  {
+    "id": "AGENT-58",
+    "check": "harness-loop/tests/turn.rs: agent_58 checks that a direct command's words gain the task alternative and a context part does not.",
+    "package": "H.11"
+  },
+  {
+    "id": "AGENT-59",
+    "check": "harness-loop/tests/child.rs: t_agent_59 checks that a card number in a direct command reaches a mediator alone and no model's request holds it; harness-binary/tests/audit.rs checks that the export holds only the masked words with the binding minted for them, and that the audit refuses a forged binding.",
+    "package": "H.11"
+  },
+  {
+    "id": "AGENT-61",
+    "check": "harness-loop/tests/turn.rs: agent_61 checks that a part the loop accepted as a direct command gains its run's fetch release and a context part does not, and agent_56 checks that a run holding the person's direct command fetches, that one holding the person's other data does not even where the open internet's configured label admits it, and that the influence caveat's discharge is recorded on the request that left.",
+    "package": "H.11"
+  },
+  {
+    "id": "AGENT-60",
+    "check": "harness-loop/tests/child.rs: t_agent_60 checks that a mediator's listed atom admits an outcome its ceiling did not, and nothing is admitted without it.",
+    "package": "H.11"
   }
 ]

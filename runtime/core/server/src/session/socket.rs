@@ -246,6 +246,7 @@ fn authenticate(
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
             (lease.release_session, session::RELEASE_SESSION),
+            (!lease.display_caveats.is_empty(), session::DISCLOSURE),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -256,6 +257,11 @@ fn authenticate(
         && let Control::Welcome { offers, .. } = &mut welcome
     {
         offers.push(commonfabric_core_protocol::presence::FEATURE.into());
+    }
+    if lease.browser.is_some()
+        && let Control::Welcome { offers, .. } = &mut welcome
+    {
+        offers.push(commonfabric_core_protocol::browser::FEATURE.into());
     }
     let verified = lease.verified().ok_or_else(invalid)?;
     let acts_for = verified.acts_for();
@@ -996,6 +1002,7 @@ pub(crate) fn register(
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
+    verified.display_caveats.clone_from(&lease.display_caveats);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
     if let Some(welcome) = &lease.interaction.welcome {
@@ -1434,6 +1441,7 @@ async fn run(
     let mut ended = lease.ended.clone();
     let mut waiting = None;
     let relay = routing.peer.presence.get().cloned();
+    let mut browser = lease.browser.take();
     let mut flush = tokio::time::interval(std::time::Duration::from_millis(
         lease
             .presence
@@ -1512,6 +1520,16 @@ async fn run(
                     }
                     bytes
                 }
+                queued = async {
+                    match &mut browser {
+                        Some(joined) => joined.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    lease.live()?;
+                    let Some(queued) = queued else { continue };
+                    queued.take()
+                }
                 msg=async {
                     if let Some(lookup) = &mut pending {
                         let mut lookup = std::pin::Pin::new(lookup);
@@ -1545,6 +1563,16 @@ async fn run(
                         lease.live()?;
                         if let Some(relay) = &relay {
                             relay.publish(lease.public_id, &bytes);
+                        }
+                        continue;
+                    }
+                    if commonfabric_core_protocol::browser::is_kind(bytes[5]) {
+                        lease.live()?;
+                        if let Some(reply) = browser.as_ref().and_then(|b| b.receive(&bytes)) {
+                            outgoing
+                                .send(Packet { number, bytes: reply, end: None })
+                                .await
+                                .map_err(|_| Closing::Restart)?;
                         }
                         continue;
                     }
@@ -1913,6 +1941,13 @@ async fn multiplex(
                 && !matches!(kind,39..=42)
                 && kind != commonfabric_core_abi::collaborative::ROOM
                 && kind != commonfabric_core_protocol::presence::PRESENT
+                && !matches!(
+                    kind,
+                    commonfabric_core_protocol::browser::HOST
+                        | commonfabric_core_protocol::browser::REACH
+                        | commonfabric_core_protocol::browser::RELAY
+                        | commonfabric_core_protocol::browser::UNRELAY
+                )
             {
                 continue;
             }

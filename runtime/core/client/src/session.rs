@@ -48,12 +48,17 @@ pub(crate) use routes::{Inbox, Key};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Network deadlines and additional PEM certificates trusted by both transports.
+/// Network deadlines and additional PEM certificates trusted by both
+/// transports, and whether the caller is the person's display.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub ca_roots: Vec<Vec<u8>>,
+    /// The caller shows each value whose label carries a web page's caveats
+    /// beside the page's site, saying that a web page supplied it, so the
+    /// session lists `web-disclosure` and its display admits those caveats.
+    pub discloses: bool,
 }
 
 impl Default for ClientConfig {
@@ -62,6 +67,7 @@ impl Default for ClientConfig {
             connect_timeout: TIMEOUT,
             request_timeout: TIMEOUT,
             ca_roots: Vec::new(),
+            discloses: false,
         }
     }
 }
@@ -239,7 +245,14 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
 }
 
 /// The features this client lists as understood in every `open`.
-const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+const UNDERSTANDS: [&str; 6] = [
+    "base",
+    "d52",
+    D52_COMPACT,
+    WRITE_BOUND,
+    LOCK_EDITS,
+    commonfabric_core_protocol::browser::FEATURE,
+];
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
     Failure(json!({
@@ -538,6 +551,7 @@ impl Client {
             destination.deployment.clone(),
             credentials.clone(),
             reads_for.clone(),
+            destination.config.discloses,
         );
         Ok(Self::from_welcome(
             ready.await??,
@@ -628,7 +642,12 @@ impl Client {
         // The server waits for an `open` once it is asked for a session, so a
         // delegation it would refuse is found before asking.
         for_server(&credentials, reads_for.as_ref(), &self.deployment)?;
-        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
+        let (opening, ready) = Opening::new(
+            credentials.clone(),
+            reads_for.clone(),
+            true,
+            self.config.discloses,
+        );
         let ready = timeout(self.config.request_timeout, async {
             self.commands
                 .send(Command::Further(Box::new(opening)))
@@ -725,6 +744,7 @@ struct Opening {
     credentials: Arc<Credentials>,
     reads_for: Option<ReadDelegation>,
     further: bool,
+    discloses: bool,
     reply: oneshot::Sender<Result<Ready>>,
     proof: Option<Proof>,
 }
@@ -747,6 +767,7 @@ impl Opening {
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
         further: bool,
+        discloses: bool,
     ) -> (Self, oneshot::Receiver<Result<Ready>>) {
         let (reply, ready) = oneshot::channel();
         (
@@ -754,6 +775,7 @@ impl Opening {
                 credentials,
                 reads_for,
                 further,
+                discloses,
                 reply,
                 proof: None,
             },
@@ -807,9 +829,13 @@ impl Opening {
         };
         let client_nonce = random()?;
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
+        let mut understands: Vec<String> = UNDERSTANDS.map(String::from).into();
+        if self.discloses {
+            understands.push(commonfabric_core_protocol::session::DISCLOSURE.into());
+        }
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: UNDERSTANDS.map(String::from).into(),
+            understands,
             requires: if requires_write_bound {
                 vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
@@ -915,8 +941,9 @@ impl Connection {
         deployment: MlDsa65Did,
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
+        discloses: bool,
     ) -> (mpsc::Sender<Command>, oneshot::Receiver<Result<Ready>>) {
-        let (opening, ready) = Opening::new(credentials, reads_for, false);
+        let (opening, ready) = Opening::new(credentials, reads_for, false, discloses);
         let (tx, rx) = mpsc::channel(16);
         let mut connection = Self {
             request_timeout,
@@ -1037,6 +1064,17 @@ impl Connection {
                 && let Some(routes) = lease.routes.upgrade()
             {
                 routes.dispatch(bytes.into(), &mut lease.sequence)?;
+            }
+            return Ok(());
+        }
+        if commonfabric_core_protocol::browser::is_kind(kind) {
+            let route = Routing::decode(&bytes).ok_or("Invalid session route")?;
+            let message = commonfabric_core_protocol::browser::Message::decode(&bytes)
+                .ok_or("Invalid browser message")?;
+            if let Some(lease) = self.leases.get(&route.session)
+                && let Some(routes) = lease.routes.upgrade()
+            {
+                routes.browser(message);
             }
             return Ok(());
         }

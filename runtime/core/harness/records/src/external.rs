@@ -7,6 +7,7 @@
 //! | `GET /health` | none | `Health` |
 //! | `POST /calls` | `CallRequest` | `ToolOutcome` |
 //! | `GET /calls/{id}` | none | `ToolOutcome` |
+//! | `GET /calls/{id}/attachments/{digest}` | none | the attachment's bytes |
 //! | `DELETE /calls/{id}` | none | none |
 //!
 //! An endpoint that refuses a request returns an `EndpointError`. The
@@ -37,12 +38,13 @@ pub const ENDPOINT_SECRET_SCHEME: &str = "Bearer";
 pub struct EndpointRequest {
     /// The HTTP method.
     pub method: &'static str,
-    /// The path, where `{id}` is a call's identifier.
+    /// The path, where `{id}` is a call's identifier and `{digest}` the
+    /// digest of an attachment of its outcome.
     pub path: &'static str,
     /// The schema of the request's body, where it has one.
     pub body: Option<&'static str>,
     /// The schema of the body of a response that does not refuse, where it
-    /// has one.
+    /// has one. An attachment's bytes have none.
     pub returns: Option<&'static str>,
 }
 
@@ -71,6 +73,12 @@ pub const ENDPOINT_REQUESTS: &[EndpointRequest] = &[
         path: "/calls/{id}",
         body: None,
         returns: Some("ToolOutcome"),
+    },
+    EndpointRequest {
+        method: "GET",
+        path: "/calls/{id}/attachments/{digest}",
+        body: None,
+        returns: None,
     },
     EndpointRequest {
         method: "DELETE",

@@ -57,6 +57,12 @@ struct Config {
     valid_for_ms: Option<u64>,
     events_per_second: Option<u32>,
     presence: Option<commonfabric_core_protocol::presence::PresenceLimits>,
+    /// The bounds of the browser relay. A deployment that sets them offers
+    /// `browser-host`.
+    browser_host: Option<crate::browser::Limits>,
+    /// The caveat kinds the person's own display admits where it lists
+    /// `web-disclosure`: some or all of a web page's two, both by default.
+    display_caveats: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
     server: Option<String>,
     max_sessions: Option<u32>,
@@ -120,7 +126,6 @@ impl Config {
         override_json!("FEATURES", config.features);
         override_json!("OFFERS", config.features.offers);
         override_json!("REQUIRES", config.features.requires);
-        config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
         override_json!("HOST_ORIGINS", config.host_origins);
         if env::var_os("CF_CREATION_FILE").is_some() {
@@ -128,6 +133,14 @@ impl Config {
         }
         override_json!("CREATION", config.creation);
         override_json!("PRESENCE", config.presence);
+        override_json!("BROWSER_HOST", config.browser_host);
+        // A deployment that relays browsing offers it, on a reload as well.
+        let browsing = commonfabric_core_protocol::browser::FEATURE;
+        if config.browser_host.is_some() && !config.features.offers.iter().any(|f| f == browsing) {
+            config.features.offers.push(browsing.into());
+        }
+        config.features.validate()?;
+        override_json!("DISPLAY_CAVEATS", config.display_caveats);
         override_json!("MAX_SESSIONS", config.max_sessions);
         override_json!("LIFETIME_MS", config.lifetime_ms);
         override_json!("VALID_FOR_MS", config.valid_for_ms);
@@ -217,6 +230,7 @@ pub async fn serve(
         authority: config.authority,
         features: config.features,
         presence: config.presence,
+        browser_host: config.browser_host,
         ..Default::default()
     };
     settings.valid_for_ms = config.valid_for_ms.unwrap_or(settings.valid_for_ms);
@@ -225,6 +239,9 @@ pub async fn serve(
         .unwrap_or(settings.events_per_second);
     settings.max_sessions = config.max_sessions.unwrap_or(settings.max_sessions);
     settings.lifetime_ms = config.lifetime_ms.unwrap_or(settings.lifetime_ms);
+    if let Some(kinds) = config.display_caveats {
+        settings.display_caveats = kinds;
+    }
     if let Some(policy) = &mut settings.delegations {
         policy.represents_ms = config.represents_ms.unwrap_or(policy.represents_ms);
         policy.acts_for_ms = config.acts_for_ms.unwrap_or(policy.acts_for_ms);
@@ -365,4 +382,30 @@ fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
     for count in [0, 129, usize::MAX] {
         assert!(worker_count(Some(16), Some(count)).is_err());
     }
+}
+
+#[test]
+fn a_deployment_that_relays_browsing_offers_it_each_time_its_configuration_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let browsing = commonfabric_core_protocol::browser::FEATURE;
+    fs::write(
+        &path,
+        format!(
+            r#"{{"browser_host":{{"max_unsent_bytes":1024,"max_channels":2}},
+               "features":{{"offers":["base"],"requires":["base","{browsing}"]}}}}"#
+        ),
+    )
+    .unwrap();
+    // A reload reads it again in the same way.
+    for _ in 0..2 {
+        let config = Config::read(&path).unwrap();
+        assert_eq!(config.features.offers, ["base", browsing]);
+    }
+    fs::write(
+        &path,
+        r#"{"features":{"offers":["base"],"requires":["base"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(Config::read(&path).unwrap().features.offers, ["base"]);
 }

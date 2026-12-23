@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
-    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Fetched, Journal,
+    Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
+    space,
 };
 use commonfabric_core_ir::bundle::content_hash;
 use serde_json::{Value as Json, json};
@@ -428,6 +429,113 @@ async fn stalled_discovery_obeys_the_connect_timeout() {
     )
     .await;
     assert!(matches!(result, Err(ClientError::Timeout)));
+}
+
+#[tokio::test]
+async fn an_upload_from_memory_states_a_well_formed_fetch_whose_picture_only_a_display_sees() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let space = space(&app).unwrap();
+    let fetched = [Fetched {
+        received_at: "2026-12-20T10:00:00Z".into(),
+        url: "https://a.example/go".into(),
+        redirects: vec!["https://c.example/hop".into()],
+        final_url: "https://b.example/pic.png".into(),
+    }];
+    let data = b"\x89PNG\r\n\x1a\npicture".to_vec();
+    let receipt = client
+        .upload_bytes(space, data.clone(), "image/png", &fetched)
+        .await
+        .unwrap();
+    assert_eq!(receipt.hash, hex::encode(content_hash(&data)));
+    assert_eq!(receipt.size, data.len() as u64);
+    // The stored picture carries the web pages' caveats: a client that is not
+    // the person's display stores it without seeing what storing it did.
+    let attach = async |client: &mut Client, receipt: &serde_json::Value, id: u8| {
+        client
+            .call(
+                &export(&app, "attach"),
+                json!({"file":receipt}),
+                [id; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap()
+    };
+    let receipt = serde_json::to_value(&receipt).unwrap();
+    let hidden = attach(&mut client, &receipt, 6).await;
+    assert_eq!(hidden["status"], "undisclosed", "{hidden}");
+    // A client that is the person's display (`web-disclosure`).
+    let config = ClientConfig {
+        discloses: true,
+        ..Default::default()
+    };
+    let mut display = server
+        .connect_with(Journal(dir.path().join("display")), 1, config)
+        .await;
+    let again = client
+        .upload_bytes(
+            space,
+            b"\x89PNG\r\n\x1a\nanother".to_vec(),
+            "image/png",
+            &fetched,
+        )
+        .await
+        .unwrap();
+    let reply = attach(&mut display, &serde_json::to_value(&again).unwrap(), 7).await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let Some(Entity::Row(instance)) = app.entity() else {
+        panic!()
+    };
+    let files = display
+        .read_typed(&export(&app, "files"), Read::default())
+        .await
+        .unwrap();
+    let view = files.changes.first_key_value().unwrap().0.0;
+    let row = update(&files);
+    let column = row.fields[0].field_id;
+    let shown = dir.path().join("shown.png");
+    display
+        .fetch_to_file(space, *instance, view, row.id, column, &shown)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(&shown).unwrap(),
+        data,
+        "the display shows the picture the other client stored"
+    );
+    assert!(
+        client
+            .fetch_to_file(
+                space,
+                *instance,
+                view,
+                row.id,
+                column,
+                &dir.path().join("hidden.png")
+            )
+            .await
+            .is_err(),
+        "a client that is not the person's display does not"
+    );
+    let plain = client
+        .upload_bytes(space, b"plain".to_vec(), "text/plain", &[])
+        .await
+        .unwrap();
+    assert_eq!(plain.media_type, "text/plain");
+    let malformed = [Fetched {
+        url: "ftp://a.example/go".into(),
+        ..fetched[0].clone()
+    }];
+    assert!(
+        client
+            .upload_bytes(space, data, "image/png", &malformed)
+            .await
+            .is_err()
+    );
+    server.stop().await;
 }
 
 #[tokio::test]

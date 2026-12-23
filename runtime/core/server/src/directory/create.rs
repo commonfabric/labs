@@ -61,6 +61,12 @@ pub struct CreationPolicy {
     pub upload_lifetime_ms: u64,
     #[serde(default)]
     pub file_retention_ms: u64,
+    /// The keys, by DID, trusted to state the web fetch an upload's bytes
+    /// came from: those of the hosts that fetch for agents. The server mints
+    /// that fetch's evidence on the file only for an upload in a session one
+    /// of these keys signed, whoever the session acts for.
+    #[serde(default)]
+    pub trusted_fetchers: BTreeSet<String>,
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]

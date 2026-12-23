@@ -7,6 +7,8 @@ use crate::{
     session::{http, response_json},
 };
 use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_protocol::upload::FETCHED_HEADER;
+pub use commonfabric_core_protocol::upload::Fetched;
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::{
@@ -61,8 +63,30 @@ impl Client {
         .map_err(ClientError::classify)
     }
 
+    /// Uploads bytes the caller holds, stating the web fetches they came
+    /// from, and checks the receipt against the bytes.
+    pub async fn upload_bytes(
+        &self,
+        space: Id,
+        bytes: impl Into<Bytes>,
+        media_type: &str,
+        fetched: &[Fetched],
+    ) -> ClientResult<UploadReceipt> {
+        let bytes = bytes.into();
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+        timeout(
+            self.config.request_timeout,
+            self.send(space, media_type, size, fetched, Full::new(bytes), async {
+                Ok(hash)
+            }),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(ClientError::classify)
+    }
+
     async fn upload(&self, space: Id, path: &Path, media_type: &str) -> Result<UploadReceipt> {
-        let (host, tls) = self.blob_endpoint()?;
         let file = File::open(path).await?;
         let size = file.metadata().await?.len();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -88,7 +112,34 @@ impl Client {
                 )))
             },
         );
-        let request = Request::post("/api/upload")
+        let hash = async move {
+            Ok(if size == 0 {
+                hex::encode(Sha256::digest([]))
+            } else {
+                rx.await?
+            })
+        };
+        self.send(space, media_type, size, &[], StreamBody::new(chunks), hash)
+            .await
+    }
+
+    /// Posts `body` as an upload and checks the receipt against its size, its
+    /// media type and the digest `hash` gives once the body is sent.
+    async fn send<B>(
+        &self,
+        space: Id,
+        media_type: &str,
+        size: u64,
+        fetched: &[Fetched],
+        body: B,
+        hash: impl Future<Output = Result<String>>,
+    ) -> Result<UploadReceipt>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (host, tls) = self.blob_endpoint()?;
+        let mut request = Request::post("/api/upload")
             .header("host", &host)
             .header(
                 "authorization",
@@ -96,15 +147,16 @@ impl Client {
             )
             .header("x-cf-space", hex::encode(space))
             .header("content-type", media_type)
-            .header("content-length", size)
-            .body(StreamBody::new(chunks))?;
-        let response = http(&host, tls, &self.config, request).await?;
+            .header("content-length", size);
+        for fetch in fetched {
+            request = request.header(
+                FETCHED_HEADER,
+                fetch.header().ok_or("A fetch's fields cannot be stated")?,
+            );
+        }
+        let response = http(&host, tls, &self.config, request.body(body)?).await?;
         let receipt: UploadReceipt = serde_json::from_value(response_json(response).await?)?;
-        let hash = if size == 0 {
-            hex::encode(Sha256::digest([]))
-        } else {
-            rx.await?
-        };
+        let hash = hash.await?;
         if receipt.size != size
             || receipt.hash != hash
             || receipt.media_type != media_type

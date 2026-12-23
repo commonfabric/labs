@@ -1193,6 +1193,7 @@ async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted
             spaces: Covered::Only(vec![key(space).did().clone()]),
             role: Ceiling::Reader,
             further: false,
+            browse: false,
             verbs: Covered::Only(vec![]),
             reads: restricted.then(Vec::new),
         },

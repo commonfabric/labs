@@ -33,6 +33,16 @@ impl Further {
     }
 }
 
+/// A client that lists it is the trusted renderer of a display the person
+/// alone reads, which the CFC specification marks `BoundaryContext{ key=
+/// "reader", value="person" }` (WF7, §18.4.4): no agent can observe what it
+/// shows. Beside each value that carries a web page's caveats it renders
+/// that page's disclosure: the page's site, and that the value came from it
+/// where `ExternalIngest` or `BrowserObserved` vouches for that, or else that
+/// an agent made it after reading the page. Only a session whose chain has
+/// no acts-for link takes it.
+pub const DISCLOSURE: &str = "web-disclosure";
+
 /// Ends only the routed session on a shared connection.
 pub const RELEASE: u8 = 44;
 pub const RELEASE_SESSION: &str = "release-session";

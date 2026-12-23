@@ -284,7 +284,7 @@ describe("check-cfc-correspondence", () => {
   it("checks Rust decision headers, citations and pending markers over the governed sources", async () => {
     const decision = "runtime/core/kernel/src/decisions/mod.rs";
     const harness = "runtime/core/harness/loop/src/labels.rs";
-    const browsing = "runtime/agent-browsing/src/browsing/actions.ts";
+    const browsing = "runtime/client/src/labels.ts";
     const caller = "runtime/core/exec/src/lib.rs";
     const gathered = await gatherInput(
       [decision, harness, caller, browsing, "README.md"],

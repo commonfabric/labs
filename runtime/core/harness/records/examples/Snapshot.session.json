@@ -2,7 +2,7 @@
   "prompt_from_request": true,
   "schema": {
     "name": "Snapshot",
-    "revision": 6
+    "revision": 7
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
@@ -179,6 +179,7 @@
       "max_bytes": 5242880
     },
     "idle_ms": 600000,
+    "task": "browser-task",
     "pending_ms": 86400000
   },
   "model": {

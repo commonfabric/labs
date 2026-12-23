@@ -835,6 +835,49 @@ fn invitation_previews_display_the_issuers_claims() {
 }
 
 #[test]
+fn t_ident_6_a_delegation_conveys_browsing_only_where_its_scope_says_so() {
+    use commonfabric_core_identity::Delegation;
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let expires = (now() + 3_600_000).to_string();
+    for (scope, browses) in [
+        (r#"{"further":false}"#, false),
+        (r#"{"browse":true}"#, true),
+    ] {
+        let out = format!("agent-{browses}.link");
+        s.ok(&[
+            "delegation",
+            "issue",
+            home,
+            &did(2),
+            "--out",
+            &out,
+            "--expires",
+            &expires,
+            "--grant-scope",
+            scope,
+        ]);
+        let link = Delegation::decode(&fs::read(s.dir.path().join(&out)).unwrap()).unwrap();
+        assert_eq!(link.scope.browse, browses, "{scope}");
+    }
+    let refused = s
+        .command(
+            1,
+            &["delegation", "issue", home, &did(2), "--out", "x.link"],
+        )
+        .args([
+            "--expires",
+            &expires,
+            "--grant-scope",
+            r#"{"browse":"yes"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+}
+
+#[test]
 fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
     use commonfabric_core_identity::Delegation;
     let s = Server::start();

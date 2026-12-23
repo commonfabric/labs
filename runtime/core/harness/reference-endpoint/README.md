@@ -52,18 +52,19 @@ The runner uses a mediator entry with `{"shop":"north"}` in `caller`. The first
 five tools take `{}`. The last two declare `/item` as a reference position in an
 object with a required string field `item`.
 
-| Tool            | Effect | Expected behavior                                                                                                                        |
-| --------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_flavors`  | read   | Return the text `rye, spelt`.                                                                                                            |
-| `place_order`   | change | Write a file and name a `receipt` resource with locator, retention and removal.                                                          |
-| `show_sample`   | read   | Return a small PNG as an [inline attachment](../records/examples/ToolOutcome.attachment.json), at most 1 MiB decoded.                    |
-| `confirm_order` | change | Return `pending` on `person`. Wait on GET, accept cancellation by DELETE, and return `ok` with the text `confirmed` upon approval.       |
-| `find_order`    | read   | Return the spans `"order "`, referent 0, `" found"`. The referent has kind `order`, identity `of:order-1`, and space `did:key:z6MkShop`. |
-| `read_order`    | read   | Accept an `order` at `/item` in the admitted space and return `ok`.                                                                      |
-| `read_recipe`   | read   | Require a `recipe` at `/item`. The harness must refuse an order before sending it.                                                       |
+| Tool            | Effect | Expected behavior                                                                                                                                  |
+| --------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_flavors`  | read   | Return the text `rye, spelt`.                                                                                                                      |
+| `place_order`   | change | Write a file and name a `receipt` resource with locator, retention and removal.                                                                    |
+| `show_sample`   | read   | Return a small PNG as an [attachment](../records/examples/ToolOutcome.attachment.json), whose bytes `GET /calls/{id}/attachments/{digest}` serves. |
+| `confirm_order` | change | Return `pending` on `person`. Wait on GET, accept cancellation by DELETE, and return `ok` with the text `confirmed` upon approval.                 |
+| `find_order`    | read   | Return the spans `"order "`, referent 0, `" found"`. The referent has kind `order`, identity `of:order-1`, and space `did:key:z6MkShop`.           |
+| `read_order`    | read   | Accept an `order` at `/item` in the admitted space and return `ok`.                                                                                |
+| `read_recipe`   | read   | Require a `recipe` at `/item`. The harness must refuse an order before sending it.                                                                 |
 
 The runner checks the secret and snapshot against the supplied address. For the
 pending and handle checks it observes HTTP requests through a private Unix
 socket that forwards them to the same address. This lets it check the call ID
 across a restart, the cancellation request and the absence of refused calls. The
-supplied endpoint needs only the five routes of the external tools protocol.
+supplied endpoint needs only the routes of the external tools protocol, which
+`schemas/index.json` lists as `endpoint_requests`.

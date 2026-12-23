@@ -5016,6 +5016,10 @@ fn check_delivery(
     let policy = BrowserPolicy {
         time: now,
         position: labels.position(),
+        access: commonfabric_core_exec::cfc::Access {
+            display_caveats: authority.display_caveats.clone(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (_, viewer) = checked(policy.session(

@@ -14,6 +14,8 @@
 use schemars::{SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
 
+pub mod address;
+pub mod cards;
 pub mod control;
 pub mod event;
 pub mod export;
@@ -37,7 +39,7 @@ pub use event::*;
 pub use export::*;
 pub use external::*;
 pub use ids::*;
-pub use label::{Confidentiality, Label, PromptInfluence, Sink, WriteLabel};
+pub use label::{Confidentiality, Label, Listed, PromptInfluence, Sink, WriteLabel};
 pub use loop_tools::*;
 pub use profile::*;
 pub use prompt::*;
@@ -121,54 +123,56 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 7,
-    Request = 7,
+    Message = 8,
+    Request = 8,
     Response = 2,
-    EventFrame = 5,
+    EventFrame = 6,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
-    DescribeParams = 6,
+    DescribeParams = 7,
     CapabilityDescription = 3,
-    SessionOpenParams = 6,
-    SessionParams = 3,
+    SessionOpenParams = 7,
+    SessionParams = 4,
     SessionListParams = 1,
-    SessionResult = 2,
+    SessionResult = 3,
     SessionListResult = 1,
-    TurnStartParams = 5,
-    TurnMessageParams = 5,
+    TurnStartParams = 6,
+    TurnMessageParams = 6,
     TurnResult = 1,
-    EventsReadParams = 1,
-    EventsReadResult = 5,
-    EventsFollowParams = 1,
+    EventsReadParams = 2,
+    EventsReadResult = 6,
+    EventsFollowParams = 2,
     EventsFollowResult = 1,
     EventsStopParams = 1,
     EventsStopResult = 1,
     ExportParams = 1,
     ExportResult = 1,
+    FilePutParams = 1,
+    FilePutResult = 1,
     // Events and notices.
-    Event = 6,
-    SentEvent = 5,
+    Event = 9,
+    SentEvent = 6,
     Notice = 1,
     // The records of a session.
-    Snapshot = 6,
+    Snapshot = 7,
     TerminalReport = 2,
     Failure = 2,
-    HandleTable = 2,
+    HandleTable = 4,
     UsageLedger = 2,
     TranscriptEntry = 2,
     SessionRemoval = 1,
     ExportSeal = 2,
     // Profiles.
-    Profile = 5,
-    ProfileSet = 5,
+    Profile = 6,
+    ProfileSet = 6,
     // Tools and the external tools protocol.
     ToolDescriptor = 2,
-    CallContext = 1,
-    ToolOutcome = 5,
+    CallContext = 2,
+    ToolOutcome = 6,
     Health = 1,
-    ToolList = 4,
-    CallRequest = 4,
+    ToolList = 5,
+    CallRequest = 5,
     EndpointError = 1,
     // The loop's tools and its classes.
     FinishInput = 1,

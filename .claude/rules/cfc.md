@@ -1,7 +1,6 @@
 ---
 paths:
   - "runtime/core/**/*.rs"
-  - "runtime/agent-browsing/src/**"
   - "runtime/client/src/**"
   - "base/pattern-language/test/**"
   - "docs/specs/cfc-*.md"

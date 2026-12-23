@@ -36,8 +36,8 @@ use crate::{
     gateway::{Attachments, ModelRequest, ModelResponse, OfferedTool, Parts, Purpose},
     handles::Handles,
     labels,
-    provider::{Fault, Files},
-    session::{Flight, Harness, Live, enforcing, evidence_of, lock},
+    provider::{Command, Fault, Files},
+    session::{Flight, Harness, Live, commands_of, enforcing, evidence_of, lock},
     signal::BoxFuture,
     usage,
 };
@@ -62,6 +62,8 @@ pub(crate) struct Grant {
     pub(crate) active_deadline: u64,
     /// The parent's released prompt bindings.
     pub(crate) bindings: Vec<PromptEvidence>,
+    /// The words of the parent's direct commands.
+    pub(crate) commands: Vec<Command>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
     /// The effect class the `delegate` call passed the gate as: the widest
@@ -100,6 +102,11 @@ pub(crate) struct RunState {
     pub(crate) started: Option<Timestamp>,
     /// The turn's released prompt bindings (AGENT-54).
     pub(crate) bindings: Vec<PromptEvidence>,
+    /// The words of the turn's direct commands, each with its label.
+    pub(crate) commands: Vec<Command>,
+    /// The words of the commands a caller added that no response has
+    /// followed yet, each with the position of its event.
+    pub(crate) arrived_commands: Vec<(u64, Command)>,
     /// The evidence of the parts a caller added that no response of the
     /// model has followed yet, each with the position of its event. A
     /// command authorizes the calls of a response to a request that held
@@ -182,12 +189,16 @@ impl RunState {
             EventBody::TurnStarted(started) => {
                 self.started = Some(event.time);
                 self.bindings.extend(evidence_of(&started.parts));
+                self.commands.extend(commands_of(&started.parts));
             }
             EventBody::TurnMessage(message) => match message.source {
                 MessageSource::Caller => {
                     self.last_message = Some(event.position);
                     self.arrived.extend(
                         evidence_of(&message.parts).map(|evidence| (event.position, evidence)),
+                    );
+                    self.arrived_commands.extend(
+                        commands_of(&message.parts).map(|command| (event.position, command)),
                     );
                 }
                 MessageSource::Loop => {
@@ -252,6 +263,16 @@ impl RunState {
                         .count();
                     self.bindings
                         .extend(self.arrived.drain(..held).map(|(_, evidence)| evidence));
+                    let words = self
+                        .arrived_commands
+                        .iter()
+                        .take_while(|(position, _)| *position < through)
+                        .count();
+                    self.commands.extend(
+                        self.arrived_commands
+                            .drain(..words)
+                            .map(|(_, command)| command),
+                    );
                 }
                 self.step += 1;
                 self.failed_attempts = 0;
@@ -317,7 +338,7 @@ impl RunState {
                 if !self
                     .children
                     .iter()
-                    .any(|child| child.call == started.child.call)
+                    .any(|child| child.session == started.child.session)
                 {
                     self.children.push(started.child.clone());
                 }
@@ -326,7 +347,7 @@ impl RunState {
                 match self
                     .children
                     .iter_mut()
-                    .find(|child| child.call == completed.child.call)
+                    .find(|child| child.session == completed.child.session)
                 {
                     Some(child) => *child = completed.child.clone(),
                     None => self.children.push(completed.child.clone()),
@@ -367,6 +388,80 @@ fn file_fault(error: harness_store::StoreError) -> Fault {
         class: LoopClass::Store.into(),
         message: "A file of the session could not be read or written.".into(),
         detail: Some(error.to_string()),
+    }
+}
+
+impl SessionFiles {
+    /// Each web fetch whose bytes the host's web fetcher kept as a file of the
+    /// session in `run` (§18.3.4). The outcome the store recorded for the
+    /// fetch is the host's record of it: the fetcher observed where the bytes
+    /// came from, and no sandbox of the run can write the store.
+    pub(crate) fn fetches(
+        &self,
+        run: &harness_records::RunId,
+        fetcher: impl Fn(&harness_records::ProviderName) -> bool,
+    ) -> Result<Vec<(harness_records::Digest, crate::provider::Fetch)>, harness_store::StoreError>
+    {
+        let mut fetches = Vec::new();
+        self.run_outcomes(run, &mut |out| {
+            if out.record.provider.as_ref().is_some_and(&fetcher)
+                && let Some(ToolCallRaw {
+                    outcome: Some(returned),
+                    ..
+                }) = out.raw
+                && let (Some(origin), Some(Content::File(file))) = (returned.origin, returned.raw)
+                && let harness_records::IngestSource::UrlFetch {
+                    url,
+                    redirects,
+                    anonymous: true,
+                    final_url,
+                } = origin.origin
+                && file.digest == origin.value_digest
+            {
+                fetches.push((
+                    file.digest,
+                    crate::provider::Fetch {
+                        received_at: origin.received_at,
+                        url,
+                        redirects,
+                        final_url,
+                    },
+                ));
+            }
+            Ok(false)
+        })?;
+        Ok(fetches)
+    }
+
+    /// Visits the successful outcomes the store recorded for the tool calls
+    /// of `run`, newest first, until `visitor` returns true.
+    fn run_outcomes(
+        &self,
+        run: &harness_records::RunId,
+        visitor: &mut dyn FnMut(ToolCallOutcome) -> Result<bool, harness_store::StoreError>,
+    ) -> Result<(), harness_store::StoreError> {
+        let SessionFiles { store, session } = self;
+        let mut end = store.session(session)?.map_or(0, |s| s.next_position);
+        while end > 0 {
+            let from = end.saturating_sub(32);
+            let events = store.events(session, from, end - from)?;
+            end = from;
+            for event in events.into_iter().rev() {
+                let Some(event_run) = &event.run else {
+                    continue;
+                };
+                if event_run != run {
+                    return Ok(());
+                }
+                if let EventBody::ToolCallOutcome(out) = event.body
+                    && out.record.outcome.disposition == Disposition::Ok
+                    && visitor(*out)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -428,70 +523,48 @@ impl crate::Observations for CallFiles<'_> {
             return Ok(());
         }
         let SessionFiles { store, session } = self.files;
-        let mut end = store
-            .session(session)
-            .map_err(file_fault)?
-            .map_or(0, |s| s.next_position);
-        while end > 0 {
-            let from = end.saturating_sub(32);
-            let events = store
-                .events(session, from, end - from)
-                .map_err(file_fault)?;
-            end = from;
-            for event in events.into_iter().rev() {
-                let Some(run) = &event.run else {
-                    continue;
-                };
-                if run != self.run {
-                    return Ok(());
+        self.files
+            .run_outcomes(self.run, &mut |out| {
+                if out.record.provider.as_ref() != Some(self.provider) {
+                    return Ok(false);
                 }
-                let EventBody::ToolCallOutcome(out) = event.body else {
-                    continue;
-                };
-                if out.record.provider.as_ref() != Some(self.provider)
-                    || out.record.outcome.disposition != Disposition::Ok
-                {
-                    continue;
-                }
-                let Some(view) = out.record.outcome.view else {
-                    continue;
-                };
-                let Some(ToolCallRaw {
-                    label: Some(label),
-                    outcome: Some(returned),
-                    ..
-                }) = out.raw
+                let (
+                    Some(view),
+                    Some(ToolCallRaw {
+                        label: Some(label),
+                        outcome: Some(returned),
+                        ..
+                    }),
+                ) = (out.record.outcome.view, out.raw)
                 else {
-                    continue;
+                    return Ok(false);
                 };
                 let (Some(origin), Some(raw)) = (returned.origin, returned.raw) else {
-                    continue;
+                    return Ok(false);
                 };
                 let value = match raw {
                     Content::Inline(value) => value,
                     Content::File(file) => {
                         if file.media_type.as_deref() != Some("application/json") {
-                            continue;
+                            return Ok(false);
                         }
-                        let bytes = store.read_file(session, &file.digest).map_err(file_fault)?;
-                        let Ok(value) = serde_json::from_slice(&bytes) else {
-                            continue;
+                        let Ok(value) =
+                            serde_json::from_slice(&store.read_file(session, &file.digest)?)
+                        else {
+                            return Ok(false);
                         };
                         value
                     }
                 };
-                if visitor(crate::Observation {
+                Ok(visitor(crate::Observation {
                     tool: &out.record.tool,
                     shown: &view,
                     label: &label,
                     origin: &origin,
                     raw: &value,
-                }) {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+                }))
+            })
+            .map_err(file_fault)
     }
 }
 
@@ -761,6 +834,29 @@ impl Run {
         }
     }
 
+    /// The turn's direct commands, or the parent's in a child (AGENT-57),
+    /// each with the digits of its card numbers where the turn holds them
+    /// (AGENT-59).
+    pub(crate) fn commands(&self) -> Vec<Command> {
+        let commands = match &self.grant {
+            Some(grant) => &grant.commands,
+            None => &self.state.commands,
+        };
+        let held = lock(&self.flight.cards);
+        commands
+            .iter()
+            .map(|command| {
+                let mut command = command.clone();
+                if command.cards.is_empty()
+                    && let Some(digits) = held.get(&command.capture)
+                {
+                    command.cards.clone_from(digits);
+                }
+                command
+            })
+            .collect()
+    }
+
     /// Only verified direct commands authorize calls (AGENT-30, AGENT-55).
     pub(crate) fn evidence(&self) -> Vec<PromptEvidence> {
         self.bindings()
@@ -778,11 +874,7 @@ impl Run {
             turn: Some(self.flight.turn.clone()),
             run: Some(self.flight.run.clone()),
             body,
-            labels: Some(EventLabels {
-                label_assumed: self.live.assumed(),
-                event: label,
-                conversation: self.conversation(),
-            }),
+            labels: Some(self.live.labels(label, self.conversation())),
         });
     }
 
@@ -1288,7 +1380,8 @@ impl Run {
         let conversation = self.conversation();
         let support = &self.live.support;
         let native = &self.live.profile().model.native_tools;
-        let blocked = std::iter::once(&support.service)
+        let service = self.live.service();
+        let blocked = std::iter::once(&service)
             .chain(
                 support
                     .native_tools
@@ -1329,6 +1422,7 @@ impl Run {
                             },
                         ],
                         evidence: Vec::new(),
+                        assessed: Vec::new(),
                     }),
                 }),
                 None,

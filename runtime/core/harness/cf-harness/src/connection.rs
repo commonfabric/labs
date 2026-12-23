@@ -5,6 +5,9 @@
 //!
 //! - a line is at most [`LINE_BYTES`], and at most [`FIRST_LINE_BYTES`]
 //!   until the connection has presented the secret;
+//! - the bytes of a file that follow a `file.put` request are at most
+//!   [`FILE_BYTES`], and a request holds them until the file is stored, so at
+//!   most [`REQUESTS`] of them and the one being read are held at a time;
 //! - at most [`REQUESTS`] of its requests are handled at a time, and the
 //!   next line is not read while that many are;
 //! - at most [`FOLLOWS`] of its follows go on at a time;
@@ -42,8 +45,11 @@ use crate::{
     unread,
 };
 
-/// The greatest size of a line: a request whose prompt parts carry images.
+/// The greatest size of a line.
 pub const LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The greatest size of the bytes that follow a `file.put` request.
+pub const FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The greatest size of the first line of a connection that has to present
 /// the secret.
@@ -374,7 +380,7 @@ impl Connection {
     }
 
     /// Handles a request that neither starts nor stops a follow.
-    async fn handle(&self, id: RequestId, call: Call) {
+    async fn handle(&self, id: RequestId, call: Call, payload: Option<Vec<u8>>) {
         let out = &self.outbound;
         let grant = &self.grant();
         let state = |session: &SessionId| {
@@ -451,6 +457,16 @@ impl Connection {
                     Err(refused) => Err(refused),
                 };
                 out.respond(id, added).await;
+            }
+            Call::FilePut(params) => {
+                let put = match (self.drives(&params.session), payload) {
+                    (Ok(()), Some(bytes)) => self.service.put_file(params, bytes).await,
+                    (Err(refused), _) => Err(refused),
+                    (Ok(()), None) => {
+                        Err(caller(Class::invalid(), "The file's bytes are missing."))
+                    }
+                };
+                out.respond(id, put).await;
             }
             Call::TurnCancel(params) => {
                 let canceled = match self.drives(&params.session) {
@@ -597,6 +613,29 @@ impl Following {
     }
 }
 
+/// Whether a string of `line` may be `file.put`, whatever else it holds and
+/// however the string is escaped; a string that does not decode, or that
+/// the line cuts off, may be. The bytes that follow such a line are a
+/// file's, so a line the harness cannot use ends the connection rather than
+/// have them read as requests.
+fn names_file_put(line: &[u8]) -> bool {
+    let mut rest = line;
+    while let Some(start) = rest.iter().position(|&b| b == b'"') {
+        let mut end = start + 1;
+        while end < rest.len() && rest[end] != b'"' {
+            end += if rest[end] == b'\\' { 2 } else { 1 };
+        }
+        let Some(string) = rest.get(start..=end) else {
+            return true;
+        };
+        if serde_json::from_slice::<String>(string).map_or(true, |s| s == "file.put") {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
+}
+
 /// The session a request acts on, by which requests are ordered.
 fn acts_on(call: &Call) -> Option<&SessionId> {
     match call {
@@ -607,6 +646,7 @@ fn acts_on(call: &Call) -> Option<&SessionId> {
         Call::TurnMessage(params) => Some(&params.session),
         Call::EventsRead(params) => Some(&params.session),
         Call::Export(params) => Some(&params.session),
+        Call::FilePut(params) => Some(&params.session),
         _ => None,
     }
 }
@@ -627,11 +667,36 @@ pub async fn serve(
 /// Reads exactly one message under the current bound.
 pub(crate) trait Input {
     async fn read(&mut self, bound: usize) -> std::io::Result<Line>;
+
+    /// Reads the `bytes` bytes that follow a `file.put` request, or `None`
+    /// where what follows is not that many bytes.
+    async fn payload(&mut self, bytes: usize) -> std::io::Result<Option<Vec<u8>>>;
 }
 
 impl<R: AsyncRead + Unpin> Input for BufReader<R> {
     async fn read(&mut self, bound: usize) -> std::io::Result<Line> {
         line(self, bound).await
+    }
+
+    async fn payload(&mut self, bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        // The buffer grows with the bytes that have arrived, to at most twice
+        // them, and to exactly `bytes` at the end.
+        let mut payload = Vec::new();
+        while payload.len() < bytes {
+            let left = bytes - payload.len();
+            payload.reserve_exact(left.min(payload.len().max(64 * 1024)));
+            let room = payload.capacity() - payload.len();
+            if (&mut *self)
+                .take(room.min(left) as u64)
+                .read_buf(&mut payload)
+                .await?
+                == 0
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(payload))
     }
 }
 
@@ -712,11 +777,11 @@ async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
     let mut last: HashMap<SessionId, oneshot::Receiver<()>> = HashMap::new();
     loop {
         // The writer closes the room when the peer is gone.
-        let read = tokio::select! {
-            read = read.read(LINE_BYTES) => read,
+        let next = tokio::select! {
+            next = read.read(LINE_BYTES) => next,
             () = out.queue.closed() => break,
         };
-        let line = match read {
+        let line = match next {
             Ok(Line::Read(line)) => line,
             Ok(Line::Ended) | Err(_) => break,
             Ok(Line::TooLong) => {
@@ -737,6 +802,9 @@ async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
                 let message = format!("The line is not a request: {}.", unread::said(&error));
                 out.respond::<()>(RequestId::from(""), Err(caller(Class::invalid(), message)))
                     .await;
+                if names_file_put(&line) {
+                    break;
+                }
                 continue;
             }
         };
@@ -764,6 +832,11 @@ async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
                     ..caller(class, message)
                 };
                 out.respond::<()>(id, Err(refused)).await;
+                // What follows a `file.put` the harness cannot read is bytes
+                // of unknown length, never requests.
+                if request.method == "file.put" {
+                    break;
+                }
                 continue;
             }
         };
@@ -814,6 +887,30 @@ async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
                 out.respond(id, stopped).await;
             }
             call => {
+                // A file's bytes follow its request, and are read before the
+                // next request is.
+                let payload = match &call {
+                    Call::FilePut(params) => {
+                        let Some(bytes) = usize::try_from(params.bytes)
+                            .ok()
+                            .filter(|bytes| *bytes <= FILE_BYTES)
+                        else {
+                            let message = "The file is larger than the bound on a file.";
+                            out.respond::<()>(id, Err(caller(Class::invalid(), message)))
+                                .await;
+                            break;
+                        };
+                        let payload = tokio::select! {
+                            payload = read.payload(bytes) => payload,
+                            () = out.queue.closed() => break,
+                        };
+                        match payload {
+                            Ok(Some(payload)) => Some(payload),
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    _ => None,
+                };
                 let Ok(slot) = handled.clone().acquire_owned().await else {
                     break;
                 };
@@ -831,7 +928,7 @@ async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
                     if let Some(before) = before {
                         let _ = before.await;
                     }
-                    connection.handle(id, call).await;
+                    connection.handle(id, call, payload).await;
                     drop(done);
                     drop(slot);
                 });

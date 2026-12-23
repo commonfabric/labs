@@ -27,12 +27,12 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   also holds identity, byte and text encodings, hashing, logging, UI handles,
   test support and CI infrastructure.
 - `runtime/core/` holds the Rust engine, server, compiler, native client, CLI
-  and agent harness. `runtime/agent-browsing/` supplies session policy and tools
-  for Weaver browsing jobs. The browser shell in `runtime/shell/` uses
-  `runtime/lib-shell/` and `runtime/ui/`. Its
-  [location builder](runtime/shell/src/row/location.ts) uses `rowPath()` from
-  `@commonfabric/client/address`. The shell and `runtime/fuse/` share the row
-  client in `runtime/client/`. `runtime/state-inspector/` and
+  and agent harness, whose browsing provider (`runtime/core/harness/browsing/`)
+  holds the harness's side of agents browsing on the person's browser host. The
+  browser shell in `runtime/shell/` uses `runtime/lib-shell/` and `runtime/ui/`.
+  Its [location builder](runtime/shell/src/row/location.ts) uses `rowPath()`
+  from `@commonfabric/client/address`. The shell and `runtime/fuse/` share the
+  row client in `runtime/client/`. `runtime/state-inspector/` and
   `runtime/harness-console/` provide inspection tools. `runtime/integration/`
   and `runtime/deno-web-test/` support testing.
 - `dashboard/` is one package: the dashboard that reports on the state of

@@ -584,13 +584,26 @@ to them.
   _receipt_: a keyed token (CLIENT-64) over the space, the principal,
   the hash, the media type, the size, and a time at which it lapses. The
   response is the same in bytes and in what it does whether or not the
-  store already held those bytes.
+  store already held those bytes. An upload may state the anonymous web
+  fetches (CFC §5.6.1) the bytes came from: for each, the time they were
+  received, the address asked for, the target of each redirect followed,
+  and the address that answered. The server keeps the statements
+  with the receipt only for a session signed by a key the deployment
+  trusts to fetch for agents, and refuses an upload that states a fetch
+  from any other session or states one malformed. This is the host
+  arrangement for storing a picture that CFC §18.3.4 leaves to the host:
+  the harness matches the stored bytes' digest against its run's fetches,
+  and the server takes the result only from a harness it trusts.
 - **EFFECT-58.** An event's argument of type `BlobRef` that a client
   supplies carries a receipt. Admission verifies the receipt's code, and
   that it names this space and the acting principal and has not lapsed.
   An argument with no receipt that holds is refused as an argument of the
   wrong type. A client therefore cannot turn a hash it learned into a
-  reference that a row holds. A blob reference that a handler read from
+  reference that a row holds. For each fetch its upload stated, admission
+  adds to the reference's integrity the evidence of §18.3.4's
+  `pictureRecord`: a URL-fetch `ExternalIngest` bound to the bytes'
+  digest and the `NetworkProvenance` of the address that answered. A blob
+  reference that a handler read from
   a row of the space needs no receipt: copying it to another field is a
   flow of a value, checked as any flow is.
 - **EFFECT-59.** A client fetches bytes by naming where it was sent the

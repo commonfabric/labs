@@ -57,9 +57,10 @@ pub use gateway::{
 pub use handles::without_addresses;
 pub use labels::{include_inputs, same_prompt};
 pub use provider::{
-    Call, Fault, Files, Observation, Observations, Opening, Progress, Provider, Providers,
-    Reference,
+    Beyond, Call, ChildRequest, ChildReturn, Command, Consulted, Fault, Fetch, Files, Observation,
+    Observations, Opening, Progress, Provider, Providers, Reference,
 };
+pub use schema_check::unsupported;
 pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};
 pub use usage::run as run_usage;

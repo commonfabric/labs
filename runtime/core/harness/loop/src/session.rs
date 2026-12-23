@@ -12,13 +12,13 @@ use std::{
 use harness_records::{
     Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
     DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
-    IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
-    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
-    PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
-    ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed, SessionId,
-    SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport,
-    ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict,
-    run::ComparedLabel,
+    IdempotencyKey, Label, LabelRole, Listed, LoopClass, LoopTool, MaskedWords, MessageSource,
+    ModelSnapshot, NetworkPosture, ParentRef, PartContent, Profile, ProfileChoice, ProfileName,
+    ProfileOwed, PromptEvidence, PromptPart, PromptRole, ProviderName, ProviderSnapshot,
+    ProviderState, RecordedPart, RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest,
+    SecretValue, SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile,
+    Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
+    TurnStarted, Verdict, cards, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -29,7 +29,7 @@ use crate::{
         Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, OfferedTool, Parts,
     },
     labels,
-    provider::{Opening, Provider},
+    provider::{Command, Opening, Provider},
     run::{Grant, Run},
     schema_check,
     signal::{BoxFuture, Canceled},
@@ -178,6 +178,9 @@ struct AcceptedPrompt {
     parts: Vec<RecordedPart>,
     label: Option<Label>,
     decisions: Vec<Decision>,
+    /// The digits of the card numbers of each direct command, by its
+    /// capture, which the turn holds in memory alone (AGENT-59).
+    cards: Vec<(String, Vec<String>)>,
 }
 
 /// The run of a session that has no terminal state.
@@ -194,7 +197,14 @@ pub(crate) struct Flight {
     /// Each is recorded before it is put here, and the lock is held from
     /// the one to the other (RUN-7).
     pub(crate) inbox: Mutex<Vec<Event>>,
+    /// Notified each time parts arrive in the inbox.
+    pub(crate) arrived: tokio::sync::Notify,
     pub(crate) view: Mutex<RunView>,
+    /// The digits of each card number of the turn's direct commands, by
+    /// the capture of the command whose words held it. The loop holds them
+    /// from when it accepts the part until the turn ends, however it ends,
+    /// and no record holds them (AGENT-59).
+    pub(crate) cards: Mutex<BTreeMap<String, Vec<String>>>,
     /// Whether a task is carrying the run forward.
     driving: AtomicBool,
 }
@@ -213,6 +223,8 @@ impl Flight {
             canceled,
             active_deadline,
             inbox: Mutex::new(Vec::new()),
+            arrived: tokio::sync::Notify::new(),
+            cards: Mutex::default(),
             driving: AtomicBool::new(false),
         })
     }
@@ -237,9 +249,40 @@ pub(crate) struct Live {
     /// whose digests are the snapshot's, and of the others those that hold
     /// no secret.
     pub(crate) child_profiles: BTreeMap<ProfileName, Profile>,
+    /// The atoms mediators listed in the session's ceiling, which only grow
+    /// (AGENT-60).
+    pub(crate) listed: Mutex<BTreeSet<commonfabric_core_kernel::Atom>>,
 }
 
 impl Live {
+    /// The session's ceiling: its profile's, with every atom listed in it
+    /// as a clause of its own (AGENT-60).
+    pub(crate) fn ceiling(&self) -> Label {
+        labels::listed(&self.snapshot.profile.ceiling, lock(&self.listed).iter())
+    }
+
+    /// The label of the model service, with what the session's ceiling
+    /// lists: what the session may read, its model may be shown (AGENT-60).
+    pub(crate) fn service(&self) -> Label {
+        labels::listed(&self.support.service, lock(&self.listed).iter())
+    }
+
+    /// Lists `atoms` in the session's ceiling (AGENT-60).
+    pub(crate) fn list(&self, atoms: impl IntoIterator<Item = commonfabric_core_kernel::Atom>) {
+        lock(&self.listed).extend(atoms);
+    }
+
+    /// The labels of an event the session records now, whose own label is
+    /// `event`: they hold what its ceiling lists (AGENT-60).
+    pub(crate) fn labels(&self, event: Option<Label>, conversation: Label) -> EventLabels {
+        EventLabels {
+            label_assumed: self.assumed(),
+            event,
+            conversation,
+            listed: lock(&self.listed).iter().cloned().map(Listed).collect(),
+        }
+    }
+
     pub(crate) fn assumed(&self) -> bool {
         self.label_assumed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -626,6 +669,7 @@ impl Harness {
                         label_assumed: false,
                         event: None,
                         conversation: conversation.clone(),
+                        listed: Vec::new(),
                     }),
                 },
                 salt: request.salt,
@@ -643,6 +687,7 @@ impl Harness {
             label_assumed: false.into(),
             flight: Mutex::new(None),
             child_profiles: request.child_profiles,
+            listed: Mutex::default(),
         };
         let stored = match created {
             Ok(Created::New(_)) => setup.store.session(&live.id),
@@ -678,12 +723,16 @@ impl Harness {
         if let Ok(live) = self.live(session) {
             let mut flight = lock(&live.flight);
             if let Some(held) = flight.as_ref() {
-                *flight = Some(Flight::new(
+                let next = Flight::new(
                     held.turn.clone(),
                     held.run.clone(),
                     canceled,
                     held.active_deadline,
-                ));
+                );
+                // The digits stay until the turn ends (AGENT-59). The inbox
+                // need not: its events are in the log the run is read from.
+                *lock(&next.cards) = std::mem::take(&mut *lock(&held.cards));
+                *flight = Some(next);
             }
         }
     }
@@ -998,8 +1047,7 @@ impl Harness {
         if requested {
             return Ok(());
         }
-        let (conversation, label_assumed) =
-            self.stored_conversation(&stored).map_err(failure::store)?;
+        let labels = self.stored_labels(&stored).map_err(failure::store)?;
         store
             .record_in_flight(
                 session,
@@ -1009,11 +1057,7 @@ impl Harness {
                     turn: Some(turn.clone()),
                     run: Some(run),
                     body: EventBody::CancelRequested(CancelRequested {}),
-                    labels: Some(EventLabels {
-                        label_assumed,
-                        event: None,
-                        conversation,
-                    }),
+                    labels: Some(labels),
                 }],
             )
             .map_err(failure::store)?;
@@ -1117,7 +1161,7 @@ impl Harness {
         given: &BTreeMap<ProfileName, Profile>,
     ) -> Result<Live, harness_store::StoreError> {
         let store = &self.setup().store;
-        let (conversation, label_assumed) = self.stored_conversation(&stored)?;
+        let last = self.stored_labels(&stored)?;
         let snapshot = stored.snapshot;
         let mut tools = Vec::new();
         for (place, opened) in assembled.providers.iter().enumerate() {
@@ -1214,6 +1258,7 @@ impl Harness {
             .collect();
         Ok(Live {
             child_profiles,
+            listed: Mutex::new(last.listed.into_iter().map(|atom| atom.0).collect()),
             id: stored.id,
             snapshot,
             salt: stored.salt,
@@ -1221,8 +1266,8 @@ impl Harness {
             support: assembled.support,
             providers: assembled.providers,
             tools: Mutex::new(tools),
-            conversation: Mutex::new(conversation),
-            label_assumed: label_assumed.into(),
+            conversation: Mutex::new(last.conversation),
+            label_assumed: last.label_assumed.into(),
             flight: Mutex::new(flight),
         })
     }
@@ -1289,7 +1334,7 @@ impl Harness {
             if held != Some(image.bytes) {
                 return Err(caller(
                     Class::invalid(),
-                    "The session holds no file of an image of the prompt.",
+                    "The session holds no file of an image of the prompt. Put it with `file.put` first.",
                 ));
             }
         }
@@ -1309,7 +1354,7 @@ impl Harness {
         used: &[String],
     ) -> Result<AcceptedPrompt, Vec<Decision>> {
         let mode = live.mode();
-        let ceiling = &live.profile().ceiling;
+        let ceiling = &live.ceiling();
         let mut accepted = Vec::with_capacity(parts.len());
         let mut decisions = Vec::new();
         let mut refused = false;
@@ -1339,6 +1384,7 @@ impl Harness {
                             },
                         ],
                         evidence: Vec::new(),
+                        assessed: Vec::new(),
                     }),
                 });
             }
@@ -1352,6 +1398,16 @@ impl Harness {
             check(Subject::Prompt, label);
         }
         let mut combined: Option<Label> = None;
+        let mut cards = Vec::new();
+        // Whether the run has an anonymous fetch among its tools, which
+        // R-fetch-prompt is for.
+        let fetches = lock(&live.tools).iter().any(|tool| match tool.source {
+            Source::Provider(place) => live.providers[place]
+                .provider
+                .anonymous_fetch(&tool.descriptor.name, &serde_json::Value::Null)
+                .is_some(),
+            Source::Loop(_) => false,
+        });
         for (index, part) in parts.into_iter().enumerate() {
             let mut label = match &part.label {
                 Some(stated) => labels::join(stated, default),
@@ -1361,10 +1417,6 @@ impl Harness {
             if let Some(prompt) = &prompt {
                 labels::include_inputs(&mut label, prompt);
             }
-            combined = Some(match combined {
-                Some(prior) => labels::join(&prior, &label),
-                None => label.clone(),
-            });
             // A slot binding must come from a configured surface, cover the
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
@@ -1388,14 +1440,49 @@ impl Harness {
                             )
                         })
                 });
+            // Only a direct command's evidence lets its words go further.
+            let commands = part.role == PromptRole::DirectCommand;
+            // The words of a direct command may go to the sites of a
+            // browsing task the session starts (AGENT-58).
+            if commands && let (Some(evidence), Some(class)) = (&evidence, &live.profile().task) {
+                label = labels::with_task(
+                    &label,
+                    class,
+                    &evidence.influence.0.subject,
+                    live.id.as_str(),
+                );
+            }
+            let (content, evidence, masked) = mask(part.content, evidence, &mut cards);
+            // And in the requests of the run's anonymous fetches, once their
+            // card numbers are masked, where the run has a fetch: guarded by
+            // the evidence minted for the masked words (R-fetch-prompt, CFC
+            // §18.3.4).
+            if fetches
+                && commands
+                && let Some(evidence) = &evidence
+                && let Some(capture) = evidence.capture()
+            {
+                label = labels::with_fetch_task(
+                    &label,
+                    &evidence.influence.0.subject,
+                    live.id.as_str(),
+                    content.digest().as_str(),
+                    capture,
+                );
+            }
+            combined = Some(match combined {
+                Some(prior) => labels::join(&prior, &label),
+                None => label.clone(),
+            });
             accepted.push(RecordedPart {
                 role: labels::role(part.role, evidence.is_some()),
-                content: part.content,
+                content,
                 raw: Some(RecordedPartRaw {
                     stated_role: part.role,
                     stated_label: part.label,
                     label,
                     evidence,
+                    masked,
                 }),
             });
         }
@@ -1406,6 +1493,7 @@ impl Harness {
                 parts: accepted,
                 label: combined.or(prompt),
                 decisions,
+                cards,
             })
         }
     }
@@ -1426,11 +1514,7 @@ impl Harness {
                 turn: None,
                 run: None,
                 body: EventBody::Decision(decision),
-                labels: Some(EventLabels {
-                    label_assumed: live.assumed(),
-                    event: None,
-                    conversation: conversation.clone(),
-                }),
+                labels: Some(live.labels(None, conversation.clone())),
             })
             .collect();
         store.record(&live.id, events).map_err(failure::store)?;
@@ -1483,6 +1567,7 @@ impl Harness {
                 parts,
                 label,
                 decisions,
+                cards,
             } = match self.evaluate(&live, turn.parts.clone(), &turn.default_label, &used) {
                 Err(decisions) => break Err(decisions),
                 Ok(evaluated) => evaluated,
@@ -1516,11 +1601,7 @@ impl Harness {
                         run: ids.1.clone(),
                         parts,
                     }),
-                    labels: Some(EventLabels {
-                        label_assumed: live.assumed(),
-                        event: label,
-                        conversation: raised.clone(),
-                    }),
+                    labels: Some(live.labels(label, raised.clone())),
                 },
                 turn.idempotency_key.as_ref(),
                 &captures,
@@ -1540,12 +1621,9 @@ impl Harness {
                 .active_ms()
                 .saturating_add(live.profile().limits.elapsed_ms);
             lock(&self.shared.active_deadlines).insert(ids.1.clone(), active_deadline);
-            *flight = Some(Flight::new(
-                ids.0.clone(),
-                ids.1.clone(),
-                canceled,
-                active_deadline,
-            ));
+            let started = Flight::new(ids.0.clone(), ids.1.clone(), canceled, active_deadline);
+            lock(&started.cards).extend(cards);
+            *flight = Some(started);
             break Ok((ids, decisions));
         };
         match started {
@@ -1632,6 +1710,7 @@ impl Harness {
                 parts,
                 label,
                 decisions,
+                cards,
             } = match self.evaluate(&live, parts.clone(), default_label, &used) {
                 Ok(evaluated) => evaluated,
                 Err(decisions) => {
@@ -1643,6 +1722,7 @@ impl Harness {
                 }
             };
             let captures = captures_of(&parts);
+            lock(&flight.cards).extend(cards);
             // The run takes the event from the inbox, whose lock is held
             // from before the event has its position, so the inbox holds
             // the events in the order of the log.
@@ -1663,11 +1743,7 @@ impl Harness {
                         source: MessageSource::Caller,
                         parts,
                     }),
-                    labels: Some(EventLabels {
-                        label_assumed: live.assumed(),
-                        event: label,
-                        conversation: raised.clone(),
-                    }),
+                    labels: Some(live.labels(label, raised.clone())),
                 }],
                 &captures,
             );
@@ -1683,6 +1759,7 @@ impl Harness {
                 Err(error) => return Err(failure::store(error)),
             }
         };
+        flight.arrived.notify_waiters();
         self.record_decisions(&live, decisions).await?;
         store.sync().await.map_err(failure::store)
     }
@@ -1715,11 +1792,7 @@ impl Harness {
                         turn: Some(flight.turn.clone()),
                         run: Some(flight.run.clone()),
                         body: EventBody::CancelRequested(CancelRequested {}),
-                        labels: Some(EventLabels {
-                            label_assumed: live.assumed(),
-                            event: None,
-                            conversation: lock(&live.conversation).clone(),
-                        }),
+                        labels: Some(live.labels(None, lock(&live.conversation).clone())),
                     }],
                 );
                 match requested {
@@ -1758,12 +1831,13 @@ impl Harness {
                 "The session's run is in flight. Cancel it and wait for its terminal state.",
             ));
         }
-        let conversation = lock(&live.conversation).clone();
-        self.record_close(session, (conversation, live.assumed()))
-            .await
+        let labels = live.labels(None, lock(&live.conversation).clone());
+        self.record_close(session, labels).await
     }
 
-    fn stored_conversation(&self, stored: &StoredSession) -> Result<(Label, bool), StoreError> {
+    /// The labels the session's last event recorded, which a session that
+    /// recorded none holds as assumed.
+    fn stored_labels(&self, stored: &StoredSession) -> Result<EventLabels, StoreError> {
         let last =
             self.setup()
                 .store
@@ -1772,11 +1846,23 @@ impl Harness {
             .into_iter()
             .next()
             .and_then(|event| event.labels)
-            .map(|labels| (labels.conversation, labels.label_assumed))
-            .unwrap_or((Label::default(), true)))
+            .map_or_else(
+                || EventLabels {
+                    label_assumed: true,
+                    event: None,
+                    conversation: Label::default(),
+                    listed: Vec::new(),
+                },
+                |labels| EventLabels {
+                    event: None,
+                    ..labels
+                },
+            ))
     }
 
-    /// Closes a terminal request from its verified log without restoring providers.
+    /// Closes a terminal request from its verified log without restoring
+    /// the session. A provider that holds something for it beyond the
+    /// process is opened again only to end that (TOOL-1); no other is.
     pub async fn close_stored(&self, session: &SessionId) -> Result<(), Failure> {
         let store = &self.setup().store;
         let stored = store
@@ -1790,15 +1876,59 @@ impl Harness {
             ));
         }
         store.verify(session).map_err(failure::store)?;
-        let conversation = self.stored_conversation(&stored).map_err(failure::store)?;
-        self.record_close(session, conversation).await
+        let labels = self.stored_labels(&stored).map_err(failure::store)?;
+        self.end_stored(&stored).await;
+        self.record_close(session, labels).await
     }
 
-    async fn record_close(
-        &self,
-        session: &SessionId,
-        (conversation, label_assumed): (Label, bool),
-    ) -> Result<(), Failure> {
+    /// Opens each provider of the stored session `stored` from its snapshot
+    /// and ends it. An entry that holds a secret, of which the snapshot holds
+    /// only the digest, is the configuration's, where the profile the session
+    /// was opened from still has the same entries. A provider that does not
+    /// open is passed over, and the session closes anyway.
+    async fn end_stored(&self, stored: &StoredSession) {
+        let setup = self.setup();
+        let snapshot = &stored.snapshot;
+        let configured = snapshot
+            .profile_name
+            .as_ref()
+            .and_then(|name| setup.profiles.profile(name))
+            .filter(|profile| digests(profile).providers == snapshot.profile.providers);
+        for (index, held) in snapshot.profile.providers.iter().enumerate() {
+            let entry = match &configured {
+                Some(profile) => Ok(profile.providers[index].clone()),
+                None => held.clone().try_map_secret(|_| Err(())),
+            };
+            let Some(provider) = entry
+                .ok()
+                .and_then(|entry| setup.providers.provider(&entry).ok())
+                .filter(|provider| provider.holds_beyond_process())
+            else {
+                continue;
+            };
+            let opening = Opening {
+                session: &stored.id,
+                profile: &snapshot.profile,
+                entry: held,
+                workspace: &snapshot.workspace,
+                parent: snapshot.parent.as_ref(),
+            };
+            if provider.open(opening).await.is_ok() {
+                provider.end().await;
+            }
+            provider.close().await;
+        }
+    }
+
+    /// Records the close of `session`, once its providers in this process
+    /// have ended what they hold for it, and drops it from this process.
+    async fn record_close(&self, session: &SessionId, labels: EventLabels) -> Result<(), Failure> {
+        let live = lock(&self.shared.sessions).get(session).cloned();
+        if let Some(live) = live {
+            for opened in &live.providers {
+                opened.provider.end().await;
+            }
+        }
         let store = &self.setup().store;
         store
             .record(
@@ -1808,11 +1938,7 @@ impl Harness {
                     turn: None,
                     run: None,
                     body: EventBody::SessionClosed(SessionClosed {}),
-                    labels: Some(EventLabels {
-                        label_assumed,
-                        event: None,
-                        conversation,
-                    }),
+                    labels: Some(labels),
                 }],
             )
             .map_err(failure::store)?;
@@ -2199,6 +2325,44 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
     Ok((tools, conversation))
 }
 
+/// A prompt part with each payment card number in its words replaced by
+/// words that show only its last four digits (AGENT-59, contract E), once
+/// its evidence has been accepted over the words as given. A direct
+/// command's numbers are kept in `cards` under its capture, and its evidence
+/// is minted again over the masked words, with the binding that names the
+/// evidence it came from (CFC §8.10.5). A part with no evidence keeps no
+/// number.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+fn mask(
+    content: PartContent,
+    evidence: Option<PromptEvidence>,
+    cards: &mut Vec<(String, Vec<String>)>,
+) -> (PartContent, Option<PromptEvidence>, Option<MaskedWords>) {
+    let numbers = content.as_text().map(cards::numbers_in).unwrap_or_default();
+    let Some(text) = content.as_text().filter(|_| !numbers.is_empty()) else {
+        return (content, evidence, None);
+    };
+    let masked = PartContent::Text(cards::replaced(text, cards::described));
+    let Some(mut evidence) = evidence else {
+        return (masked, None, None);
+    };
+    let Some(capture) = evidence.capture().map(str::to_owned) else {
+        return (masked, None, None);
+    };
+    let digest = masked.digest();
+    evidence.influence.0.value_digest = digest.to_bytes();
+    cards.push((
+        capture.clone(),
+        numbers.into_iter().map(|n| n.digits).collect(),
+    ));
+    let binding = MaskedWords {
+        numbers: cards.last().map_or(0, |(_, d)| d.len() as u32),
+        capture,
+        value_digest: digest,
+    };
+    (masked, Some(evidence), Some(binding))
+}
+
 /// The captures of the accepted prompt bindings (AGENT-50).
 fn captures_of(parts: &[RecordedPart]) -> Vec<String> {
     parts
@@ -2206,6 +2370,25 @@ fn captures_of(parts: &[RecordedPart]) -> Vec<String> {
         .filter_map(|part| part.raw.as_ref()?.evidence.as_ref()?.capture())
         .map(str::to_owned)
         .collect()
+}
+
+/// The parts the loop accepted as direct commands, each with its label, its
+/// evidence's subject and its capture (AGENT-57).
+pub(crate) fn commands_of(parts: &[RecordedPart]) -> impl Iterator<Item = Command> + '_ {
+    parts.iter().filter_map(|part| {
+        if part.role != PromptRole::DirectCommand {
+            return None;
+        }
+        let raw = part.raw.as_ref()?;
+        let evidence = raw.evidence.as_ref()?;
+        Some(Command {
+            words: part.content.as_text()?.to_owned(),
+            label: raw.label.clone(),
+            subject: evidence.influence.0.subject.clone(),
+            capture: evidence.capture()?.to_owned(),
+            cards: Vec::new(),
+        })
+    })
 }
 
 /// All accepted prompt bindings, including non-authorizing influences.
@@ -2356,6 +2539,7 @@ mod tests {
             attachments: None,
             idle_ms: None,
             pending_ms: None,
+            task: None,
         };
         let opened = harness
             .open(OpenRequest {
@@ -2381,7 +2565,6 @@ mod tests {
                         content: "go".into(),
                         label: None,
                         evidence: None,
-                        data: None,
                     }],
                     ..TurnStart::default()
                 },

@@ -14,7 +14,10 @@ use crate::{
 };
 use commonfabric_core_exec::{Datum, Value, space_instance::PrincipalId};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
+use commonfabric_core_kernel::{
+    Clause, IngestOrigin, IngestStamp, IntegrityAtom, Label, LabelDictionary,
+    external_ingest_label, picture_record,
+};
 use commonfabric_core_store::{
     binding::Store,
     schema::{BlobRef, Upload},
@@ -30,6 +33,8 @@ pub(crate) struct Delivery {
     pub controls: super::application::Controls,
 }
 
+pub(crate) use commonfabric_core_protocol::upload::Fetched;
+
 pub(crate) struct Location {
     pub instance: SpaceId,
     pub view: u32,
@@ -44,7 +49,10 @@ fn connector(store: &Store) -> HostResult<Connection> {
         CREATE TABLE IF NOT EXISTS pending(id BLOB PRIMARY KEY, principal BLOB NOT NULL,
         hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS pending_actor ON pending(principal);
-        CREATE INDEX IF NOT EXISTS pending_hash ON pending(hash);")?;
+        CREATE INDEX IF NOT EXISTS pending_hash ON pending(hash);
+        CREATE TABLE IF NOT EXISTS fetched(id BLOB NOT NULL, received_at TEXT NOT NULL,
+        url TEXT NOT NULL, redirects TEXT NOT NULL, final_url TEXT NOT NULL,
+        PRIMARY KEY(id, received_at, url, redirects, final_url)) WITHOUT ROWID;")?;
     Ok(db)
 }
 
@@ -66,6 +74,7 @@ fn store_file(
     actor: PrincipalId,
     file: &BlobRef,
     bytes: &[u8],
+    fetched: &[Fetched],
     time: u64,
 ) -> HostResult<Option<Vec<u8>>> {
     if policy.max_file_bytes == 0
@@ -109,6 +118,18 @@ fn store_file(
         "INSERT OR IGNORE INTO pending VALUES(?,?,?,?,?)",
         params![id, actor.0, file.hash, file.size, expires],
     )?;
+    for fetch in fetched {
+        tx.execute(
+            "INSERT OR IGNORE INTO fetched VALUES(?,?,?,?,?)",
+            params![
+                id,
+                fetch.received_at,
+                fetch.url,
+                fetch.redirects.join(" "),
+                fetch.final_url
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(Some(code))
 }
@@ -144,6 +165,80 @@ fn verify(
     Some(Upload { id, received_at })
 }
 
+/// The evidence of each fetch the upload behind `file` stated, as the host
+/// that received the bytes minted it (§18.3.4), and the caveats of each web
+/// page the fetches read from, redirects included, as an anonymous fetch's
+/// values carry them (§5.6.1).
+fn fetch_evidence(store: &Store, file: &BlobRef) -> Option<(Vec<IntegrityAtom>, Vec<Clause>)> {
+    let upload = file.upload.as_ref()?;
+    let db = connector(store).ok()?;
+    let mut query = db
+        .prepare("SELECT received_at,url,redirects,final_url FROM fetched WHERE id=?")
+        .ok()?;
+    let rows = query
+        .query_map([upload.id], |r| {
+            Ok(Fetched {
+                received_at: r.get(0)?,
+                url: r.get(1)?,
+                redirects: r
+                    .get::<_, String>(2)?
+                    .split(' ')
+                    .filter(|r| !r.is_empty())
+                    .map(Into::into)
+                    .collect(),
+                final_url: r.get(3)?,
+            })
+        })
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let digest = format!("sha256:{}", hex(&file.hash));
+    let run = hex(&upload.id);
+    let mut evidence = Vec::new();
+    let mut caveats = Vec::new();
+    for fetch in &rows {
+        evidence.extend(
+            picture_record(
+                &run,
+                &fetch.url,
+                &fetch.final_url,
+                &fetch.received_at,
+                &digest,
+                None,
+            )?
+            .evidence,
+        );
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+        caveats.extend(fetched_label(fetch, file.hash)?.confidentiality);
+    }
+    Some((evidence, caveats))
+}
+
+/// Whether `fetch` is a well-formed statement of an anonymous fetch that
+/// received the bytes with digest `hash`. A trusted fetcher states only the
+/// fetches of the host's web fetcher, which are anonymous (TOOL-28).
+fn valid_fetch(fetch: &Fetched, hash: [u8; 32]) -> bool {
+    fetched_label(fetch, hash).is_some()
+}
+
+/// The label of what an anonymous fetch received: a web page's caveats for
+/// each origin it read from.
+fn fetched_label(fetch: &Fetched, hash: [u8; 32]) -> Option<Label> {
+    let origin = IngestOrigin::UrlFetch {
+        url: fetch.url.clone(),
+        redirects: fetch.redirects.clone(),
+        anonymous: true,
+        final_url: fetch.final_url.clone(),
+    };
+    let stamp = IngestStamp {
+        authenticated_origin: None,
+        received_at: fetch.received_at.clone(),
+        value_digest: hash,
+        confidentiality: vec![],
+    };
+    external_ingest_label(&origin, &stamp)
+}
+
 /// Only this transition turns untrusted event data into a storable file.
 /// RULING-PENDING(LABEL-105) The name keeps its ordinary argument label.
 pub(crate) fn admit(
@@ -163,13 +258,15 @@ pub(crate) fn admit(
         Value::Some(d) | Value::Union { payload: d, .. } => admit(d, actor, store, labels),
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
-            file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
+            let store = store?;
+            file.upload = Some(Box::new(verify(store, actor, &file, &code, now())?));
+            let (fetched, caveats) = fetch_evidence(store, &file)?;
             let mut label = Label {
-                confidentiality: labels
-                    .resolve(&datum.label)
-                    .ok()?
-                    .confidentiality()
-                    .to_vec(),
+                confidentiality: [
+                    labels.resolve(&datum.label).ok()?.confidentiality(),
+                    &caveats[..],
+                ]
+                .concat(),
                 integrity: vec![
                     IntegrityAtom::AuthoredBy {
                         sender: did(&actor.0),
@@ -178,7 +275,9 @@ pub(crate) fn admit(
                     commonfabric_core_exec::runtime::file_evidence(&file)?,
                 ],
             };
+            label.integrity.extend(fetched);
             label.integrity.sort();
+            label.integrity.dedup();
             *datum = Datum::new(Value::Blob(Box::new(file)), labels.intern(label).ok()?);
             Some(())
         }
@@ -194,6 +293,7 @@ impl Shared {
         peer: &Peer,
         media_type: String,
         bytes: &[u8],
+        fetched: &[Fetched],
     ) -> Result<Option<Result<serde_json::Value, ()>>, crate::interconnect::GateRefusal> {
         let Some(()) = turn.slot.wake(self, turn.id).ok() else {
             return Ok(None);
@@ -213,6 +313,15 @@ impl Shared {
             media_type,
             upload: None,
         };
+        if !fetched.is_empty()
+            && (!self
+                .policy
+                .trusted_fetchers
+                .contains(&did(&peer.session.session_signing_key))
+                || !fetched.iter().all(|fetch| valid_fetch(fetch, file.hash)))
+        {
+            return Ok(None);
+        }
         let jobs = self.root.join("file-jobs");
         if std::fs::create_dir_all(&jobs).is_err() {
             return Ok(None);
@@ -234,6 +343,7 @@ impl Shared {
             peer.session.principal,
             &file,
             bytes,
+            fetched,
             staged,
         ) else {
             return Ok(None);
@@ -390,6 +500,10 @@ fn collect(store: &Store, retention: u64, time: u64) -> HostResult<u64> {
         }
     }
     tx.execute("DELETE FROM pending WHERE expires<=?", [cutoff])?;
+    tx.execute(
+        "DELETE FROM fetched WHERE NOT EXISTS (SELECT 1 FROM pending WHERE pending.id=fetched.id)",
+        [],
+    )?;
     let mut next = tx
         .query_row("SELECT MIN(expires) FROM pending", [], |r| {
             r.get::<_, Option<u64>>(0)
@@ -428,6 +542,175 @@ mod tests {
     };
 
     #[test]
+    fn an_admitted_file_carries_the_evidence_of_each_fetch_its_upload_stated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store.prepare_instances().unwrap();
+        let alice = PrincipalId([1; 32]);
+        let space = [3; 32];
+        store
+            .initialize_space(Genesis {
+                space_id: space,
+                first_owner: alice,
+                root_lineage: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let policy = CreationPolicy {
+            max_file_bytes: 10,
+            max_pending_file_bytes: 100,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let time = now();
+        let file = |bytes: &[u8]| BlobRef {
+            space,
+            hash: content_hash(bytes),
+            size: bytes.len() as u64,
+            media_type: "image/png".into(),
+            upload: None,
+        };
+        let fetched = [
+            Fetched {
+                received_at: "2026-12-20T10:00:00Z".into(),
+                url: "http://a.example/go".into(),
+                redirects: vec!["https://d.example/hop".into()],
+                final_url: "https://b.example:8443/pic.png".into(),
+            },
+            Fetched {
+                received_at: "2026-12-20T10:00:01Z".into(),
+                url: "https://c.example/pic.png".into(),
+                redirects: Vec::new(),
+                final_url: "https://c.example/pic.png".into(),
+            },
+        ];
+        let admitted = |bytes: &[u8], fetched: &[Fetched]| {
+            let code = store_file(&store, &policy, alice, &file(bytes), bytes, fetched, time)
+                .unwrap()
+                .unwrap();
+            let mut labels = LabelDictionary::new();
+            let mut datum = Datum::new(
+                Value::Upload(Box::new((file(bytes), code))),
+                labels.intern(Label::default()).unwrap(),
+            );
+            admit(&mut datum, alice, Some(&store), &mut labels).unwrap();
+            assert!(matches!(datum.value.as_ref(), Value::Blob(_)));
+            let label = labels.resolve(&datum.label).unwrap();
+            (label.integrity().to_vec(), label.confidentiality().to_vec())
+        };
+        let digest = format!("sha256:{}", hex(&content_hash(b"fetched")));
+        let (integrity, confidentiality) = admitted(b"fetched", &fetched);
+        // Each page it was fetched from, redirects included, gives both caveats.
+        let caveat = |kind: &str, origin: &str| {
+            vec![commonfabric_core_kernel::Atom::Caveat {
+                kind: kind.into(),
+                source: commonfabric_core_kernel::CaveatSource::WebPage(origin.into()),
+            }]
+        };
+        for origin in [
+            "http://a.example",
+            "https://d.example",
+            "https://b.example:8443",
+            "https://c.example",
+        ] {
+            for kind in [
+                commonfabric_core_kernel::PROMPT_INJECTION,
+                commonfabric_core_kernel::PROMPT_INFLUENCE,
+            ] {
+                assert!(
+                    confidentiality.contains(&caveat(kind, origin)),
+                    "{kind} of {origin}"
+                );
+            }
+        }
+        assert_eq!(confidentiality.len(), 8, "{confidentiality:?}");
+        for fetch in &fetched {
+            assert!(integrity.contains(&IntegrityAtom::ExternalIngest(
+                commonfabric_core_kernel::ExternalIngest::UrlFetch {
+                    url: fetch.url.clone(),
+                    final_url: fetch.final_url.clone(),
+                    received_at: fetch.received_at.clone(),
+                    value_digest: digest.clone(),
+                }
+            )));
+        }
+        for host in ["b.example:8443", "c.example"] {
+            assert!(integrity.contains(&IntegrityAtom::NetworkProvenance {
+                host: host.into(),
+                tls: true,
+                code_hash: None,
+            }));
+        }
+        let (plain, unfetched) = admitted(b"plain", &[]);
+        assert!(
+            unfetched.is_empty(),
+            "an upload no fetch stated has no caveat"
+        );
+        assert!(!plain.iter().any(|atom| matches!(
+            atom,
+            IntegrityAtom::NetworkProvenance { .. }
+                | IntegrityAtom::ExternalIngest(
+                    commonfabric_core_kernel::ExternalIngest::UrlFetch { .. }
+                )
+        )));
+        assert!(
+            plain
+                .iter()
+                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+        );
+        let db = connector(&store).unwrap();
+        let rows = || {
+            db.query_row("SELECT count(*) FROM fetched", [], |r| r.get::<_, usize>(0))
+                .unwrap()
+        };
+        assert_eq!(rows(), 2);
+        collect(&store, 0, time + 60_000).unwrap();
+        assert_eq!(rows(), 0);
+    }
+
+    #[test]
+    fn a_fetch_statement_is_valid_only_for_web_addresses_and_a_utc_time() {
+        let hash = content_hash(b"bytes");
+        let fetch = |received_at: &str, url: &str| Fetched {
+            received_at: received_at.into(),
+            url: url.into(),
+            redirects: Vec::new(),
+            final_url: "https://b.example/pic.png".into(),
+        };
+        assert!(!valid_fetch(
+            &Fetched {
+                redirects: vec!["ftp://a.example/".into()],
+                ..fetch("2026-12-20T10:00:00Z", "https://a.example/")
+            },
+            hash
+        ));
+        assert!(valid_fetch(
+            &fetch("2026-12-20T10:00:00Z", "https://a.example/"),
+            hash
+        ));
+        assert!(!valid_fetch(
+            &fetch("2026-12-20T10:00:00+01:00", "https://a.example/"),
+            hash
+        ));
+        assert!(!valid_fetch(
+            &fetch("yesterday", "https://a.example/"),
+            hash
+        ));
+        assert!(!valid_fetch(
+            &fetch("2026-12-20T10:00:00Z", "ftp://a.example/"),
+            hash
+        ));
+        assert!(!valid_fetch(
+            &fetch("2026-12-20T10:00:00Z", "https://u@a.example/"),
+            hash
+        ));
+        assert!(!valid_fetch(
+            &fetch("2026-12-20T10:00:00Z", "https://a.example/"),
+            [0; 32]
+        ));
+    }
+
+    #[test]
     fn t_effect_20_receipts_pending_budget_and_collection() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
@@ -456,7 +739,7 @@ mod tests {
             media_type: "image/png".into(),
             upload: None,
         };
-        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", at).unwrap();
+        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", &[], at).unwrap();
         let db = connector(&store).unwrap();
         let count = || {
             db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))

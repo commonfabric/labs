@@ -553,3 +553,44 @@ fn t_tool_12_text_is_bounded_at_a_character_boundary() {
         "{visible}"
     );
 }
+
+#[test]
+fn saving_a_picture_is_a_change_a_turn_without_a_command_cannot_make() {
+    let offered = |world: &World| -> Vec<Value> {
+        request(world, 0)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].clone())
+            .collect()
+    };
+    let save = || {
+        vec![
+            calls(
+                "web_save_picture",
+                json!({"url":"http://bread.example/p.png"}),
+            ),
+            says("Finished."),
+        ]
+    };
+    let mut entry = web();
+    entry["tools"] = json!(["web_fetch", "web_save_picture"]);
+    // A change with nothing to bound it is not offered.
+    let world = World::new(save(), json!({"providers":[entry.clone()]}));
+    turn(&world, false);
+    assert_eq!(offered(&world), [json!("web_fetch"), json!("finish")]);
+    // Bounded, it is offered, and a turn without a direct command may not
+    // make it.
+    entry["mediator"] = json!("server");
+    let world = World::new(save(), json!({"providers":[entry]}));
+    let outcomes = turn(&world, false);
+    assert_eq!(
+        offered(&world),
+        [
+            json!("web_fetch"),
+            json!("web_save_picture"),
+            json!("finish")
+        ]
+    );
+    assert_eq!(outcomes, [json!({"state":"refused","class":"evidence"})]);
+}

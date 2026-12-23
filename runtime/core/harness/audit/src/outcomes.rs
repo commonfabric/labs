@@ -2,7 +2,7 @@
 
 use crate::{
     Records, Result,
-    replay::{compared, enforcing},
+    replay::{admitted, compared, enforcing, listed, listing},
     require,
 };
 use commonfabric_core_kernel as kernel;
@@ -468,7 +468,30 @@ impl Records {
     ) -> Result<()> {
         let mut tokens = BTreeSet::new();
         let mut identities = BTreeSet::new();
+        // A handle a child is given fits the child's ceiling (AGENT-40).
+        let ceiling = listing(
+            &self.snapshot.profile.ceiling,
+            self.events.last().map_or(&[], listed),
+        );
+        let enforcing = matches!(
+            self.snapshot.profile.enforcement,
+            EnforcementMode::EnforceStrict | EnforcementMode::EnforceExplicit
+        );
         for entry in &self.handles.entries {
+            if matches!(
+                entry.source,
+                HandleSource::Parent(_) | HandleSource::Mediator(_)
+            ) {
+                let label = entry
+                    .held
+                    .as_ref()
+                    .map(|h| &h.label)
+                    .or(entry.referent.label.as_ref());
+                require(
+                    !enforcing || label.is_none_or(|label| admitted(label, &ceiling)),
+                    "AGENT-40: handle above the child's ceiling",
+                )?;
+            }
             require(
                 tokens.insert(&entry.handle) && identities.insert(&entry.referent.identity),
                 "AUD-5: duplicate handle",
@@ -548,6 +571,18 @@ impl Records {
                         self.delegated(parent, call, entry)?;
                     }
                 }
+                HandleSource::Mediator(call) => {
+                    // A mediator states what it gives the child it asks
+                    // for, and is trusted to (AGENT-57).
+                    require(
+                        self.handles.schema.revision >= 4
+                            && self.snapshot.parent.as_ref().is_some_and(|p| {
+                                p.call == *call
+                                    && parent.is_none_or(|parent| parent.mediates(call, &p.run))
+                            }),
+                        "AGENT-57: stated handle",
+                    )?;
+                }
             }
         }
         Ok(())
@@ -599,5 +634,23 @@ impl Records {
             keeps_labels(entry, &parent.events[..started.unwrap_or(position)]),
             "AUD-24: inherited handle label",
         )
+    }
+
+    /// Whether `run`'s model called `call` on a tool of a provider this
+    /// session trusts as a mediator, whether or not its outcome is in yet.
+    pub(crate) fn mediates(&self, call: &CallId, run: &RunId) -> bool {
+        self.events.iter().any(|event| {
+            let EventBody::ModelMessage(message) = &event.body else {
+                return false;
+            };
+            event.run.as_ref() == Some(run)
+                && message.calls.iter().any(|c| {
+                    c.call == *call
+                        && self.snapshot.profile.providers.iter().any(|entry| {
+                            entry.trust == TrustKind::Mediator
+                                && entry.tools.iter().any(|t| t.as_str() == c.tool)
+                        })
+                })
+        })
     }
 }

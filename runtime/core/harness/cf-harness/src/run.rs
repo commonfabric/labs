@@ -401,7 +401,6 @@ async fn turn(
                     content: prompt.into(),
                     label: None,
                     evidence: None,
-                    data: None,
                 },
             };
             let prompt_confidentiality = match (&options.declaration, &options.profile) {
@@ -565,7 +564,6 @@ mod tests {
                     content: "Say hello.".into(),
                     label: None,
                     evidence: None,
-                    data: None,
                 }],
                 idempotency_key: None,
             });

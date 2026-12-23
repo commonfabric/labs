@@ -918,6 +918,10 @@ impl Roots {
         let Some(auth) = self.sessions.get(&actor.id) else {
             return;
         };
+        policy
+            .access
+            .display_caveats
+            .clone_from(&auth.display_caveats);
         if plan.reads_membership()
             && auth.cap().can_read()
             && auth.live(crate::lifecycle::now()).is_ok()

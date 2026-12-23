@@ -5,8 +5,8 @@
 use harness_records::{
     Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
     DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
-    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
-    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
+    FILE_KIND, FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName,
+    LoopClass, LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
     ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
     ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
     run::ComparedLabel, usage::UsageSource,
@@ -18,7 +18,7 @@ use crate::{
     config::Notices,
     failure::{self, Step, Stop},
     handles, labels,
-    provider::{Call, Progress, Reference},
+    provider::{Beyond, Call, ChildRequest, ChildReturn, Command, Consulted, Progress, Reference},
     run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
     session::{Source, Tool, enforcing, lock},
@@ -264,6 +264,7 @@ fn ceiling_decision(
         raw: Some(DecisionBasis {
             labels: compared,
             evidence: Vec::new(),
+            assessed: Vec::new(),
         }),
     }
 }
@@ -421,7 +422,7 @@ impl Run {
             let returned = match prepared.action {
                 Action::Delegate(plan) => {
                     prepared.action = Action::Done(Shown::ok(""));
-                    match Box::pin(self.run_child(&mut prepared, *plan, true)).await {
+                    match Box::pin(self.run_child(&mut prepared, *plan, true, false)).await {
                         Ok(done) => Some(done),
                         Err(Stop::Store(failure)) => return Err(Stop::Store(failure)),
                         Err(_) => None,
@@ -532,6 +533,7 @@ impl Run {
             () = &mut cancel => true,
             () = clock.at(first) => false,
         };
+        let commands = self.commands_for(*place);
         let mut outcome = provider.outcome(Call {
             observations: Some(&files),
             ifc: prepared.ifc.as_ref(),
@@ -542,6 +544,8 @@ impl Run {
             canceled: &self.flight.canceled,
             files: &files,
             progress: &progress,
+            commands: &commands,
+            beyond: self.beyond_for(*place),
         });
         let mut answered = None;
         while !canceled || answered.is_none() {
@@ -652,7 +656,28 @@ impl Run {
                     pointer: place.pointer,
                     referent: entry.referent,
                     held: entry.held,
+                    fetches: Vec::new(),
                 });
+            }
+        }
+        if prepared
+            .references
+            .iter()
+            .any(|reference| reference.referent.kind == FILE_KIND)
+        {
+            let fetches = self.files.fetches(&self.flight.run, |name| {
+                self.live
+                    .providers
+                    .iter()
+                    .any(|open| &open.name == name && open.provider.records_fetches())
+            })?;
+            for reference in &mut prepared.references {
+                if reference.referent.kind == FILE_KIND
+                    && let Ok(file) =
+                        harness_records::Digest::new(reference.referent.identity.clone())
+                {
+                    reference.fetches = labels::file_fetches(&fetches, &file);
+                }
             }
         }
 
@@ -777,6 +802,7 @@ impl Run {
                         })
                         .unwrap_or_default(),
                     evidence,
+                    assessed: Vec::new(),
                 }),
             });
             if !allowed && enforcing(mode) {
@@ -800,8 +826,13 @@ impl Run {
             && mode != EnforcementMode::Disabled
         {
             let entry = &self.live.profile().providers[self.live.providers[*place].entry];
-            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
-            {
+            // What a mediator lists is in the ceiling before its call is
+            // judged, as a mediator opened again lists anew (AGENT-60).
+            if entry.trust == TrustKind::Mediator {
+                self.live
+                    .list(self.live.providers[*place].provider.listed());
+            }
+            if enforcing(mode) && !labels::within(&head.conversation, &self.live.ceiling()) {
                 return self
                     .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
                     .await;
@@ -826,9 +857,31 @@ impl Run {
                     }
                 }
                 let target = self.h.setup().destinations.label(destination);
-                let allowed = target
-                    .as_ref()
-                    .is_some_and(|target| labels::flows(&sent, target));
+                // An anonymous fetch releases nothing but its address. Code
+                // discharges the influence caveats on its request, which acts
+                // as no one, and the request leaves only where what is left
+                // of the control context fits the public web's ceiling: the
+                // material-risk caveat, and the release of the person's words
+                // in this conversation. No configured label widens it, and a
+                // deployment that names no label for the destination fetches
+                // nothing. A run that holds no live consent, the evidence of
+                // a direct command, fetches nothing either (§18.3.4, WF6).
+                // The person's words pass under R-fetch-prompt.
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+                let fetch = self.live.providers[*place]
+                    .provider
+                    .anonymous_fetch(&descriptor.name, &prepared.resolved);
+                let conversation = self.live.id.as_str();
+                let consented = !self.evidence().is_empty();
+                let allowed = target.as_ref().is_some_and(|target| match &fetch {
+                    Some(_) => consented && labels::request_may_leave(conversation, &sent),
+                    None => labels::flows(&sent, target),
+                });
+                // The discharge is recorded for a request that is sent.
+                let mut assessed = Vec::new();
+                if let Some(address) = fetch.as_ref().filter(|_| allowed || !enforcing(mode)) {
+                    assessed = labels::request_assessments(&sent, address);
+                }
                 let mut compared = vec![ComparedLabel {
                     role: LabelRole::Conversation,
                     label: sent,
@@ -851,6 +904,7 @@ impl Run {
                     raw: Some(DecisionBasis {
                         labels: compared,
                         evidence: Vec::new(),
+                        assessed,
                     }),
                 });
                 if !allowed && enforcing(mode) {
@@ -877,12 +931,31 @@ impl Run {
         Ok(prepared)
     }
 
+    /// The words of the turn's direct commands, for a mediator alone.
+    fn commands_for(&self, place: usize) -> Vec<Command> {
+        let entry = &self.live.profile().providers[self.live.providers[place].entry];
+        if entry.trust == TrustKind::Mediator {
+            self.commands()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn beyond_for(&self, place: usize) -> Beyond {
+        let entry = &self.live.profile().providers[self.live.providers[place].entry];
+        if entry.trust == TrustKind::Mediator {
+            self.context.beyond()
+        } else {
+            Beyond::BOTH
+        }
+    }
+
     fn call_context(&self, head: &Head, prepared: &Prepared) -> CallContext {
         CallContext {
             call: prepared.call.call.clone(),
             session: self.live.id.clone(),
             run: self.flight.run.clone(),
-            ceiling: self.live.profile().ceiling.clone(),
+            ceiling: self.live.ceiling(),
             conversation: head.conversation.clone(),
             evidence: self.evidence(),
             delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
@@ -941,6 +1014,8 @@ impl Run {
             canceled: &self.flight.canceled,
             files: &files,
             progress: &progress,
+            commands: &self.commands_for(place),
+            beyond: self.beyond_for(place),
         };
         if resume {
             if let Some(returned) = provider.outcome(call).await? {
@@ -970,9 +1045,15 @@ impl Run {
         let passed = prepared
             .references
             .iter()
-            .filter_map(|reference| match &reference.held.as_ref()?.content {
-                Content::File(file) => Some(file.digest.clone()),
-                Content::Inline(_) => None,
+            .filter_map(|reference| match reference.held.as_ref() {
+                Some(held) => match &held.content {
+                    Content::File(file) => Some(file.digest.clone()),
+                    Content::Inline(_) => None,
+                },
+                None if reference.referent.kind == FILE_KIND => {
+                    harness_records::Digest::new(reference.referent.identity.clone()).ok()
+                }
+                None => None,
             })
             .collect();
         CallFiles {
@@ -1018,6 +1099,8 @@ impl Run {
             canceled: &self.flight.canceled,
             files: &files,
             progress: &progress,
+            commands: &self.commands_for(*place),
+            beyond: self.beyond_for(*place),
         };
         let deadline = async {
             match until {
@@ -1100,11 +1183,197 @@ impl Run {
         stop.map_or(Ok(()), Err)
     }
 
+    /// Runs a call of a tool its provider consults for, alone: it asks the
+    /// provider for the call's outcome, runs the child runs the provider
+    /// asks for in order, and asks again with their returns (AGENT-57).
+    async fn consult(&mut self, head: &Head, prepared: &mut Prepared) -> Step<Performed> {
+        let Action::Invoke { place, resume } = prepared.action else {
+            return self.perform(head, prepared).await;
+        };
+        if resume {
+            return self.perform(head, prepared).await;
+        }
+        let live = self.live.clone();
+        let provider = live.providers[place].provider.clone();
+        let trusted =
+            live.profile().providers[live.providers[place].entry].trust == TrustKind::Mediator;
+        let mut returns: Vec<ChildReturn> = Vec::new();
+        let mut started = 0;
+        let yields = prepared
+            .tool
+            .as_ref()
+            .is_some_and(|tool| provider.yields_to_messages(&tool.descriptor.name));
+        loop {
+            self.check_running()?;
+            let consulted = {
+                let Some(tool) = &prepared.tool else {
+                    return Err(Stop::Fail(failure::corrupt("a call has no tool")));
+                };
+                let context = self.call_context(head, prepared);
+                let progress = self.progress(prepared);
+                let files = self.call_files(place, prepared);
+                let call = Call {
+                    observations: Some(&files),
+                    ifc: prepared.ifc.as_ref(),
+                    context: &context,
+                    tool: &tool.descriptor.name,
+                    input: &prepared.resolved,
+                    references: &prepared.references,
+                    canceled: &self.flight.canceled,
+                    files: &files,
+                    progress: &progress,
+                    commands: &self.commands_for(place),
+                    beyond: self.beyond_for(place),
+                };
+                prepared.sent = true;
+                provider.consult(call, &returns).await?
+            };
+            let requests = match consulted {
+                Consulted::Outcome(outcome) => return Ok(Performed::Returned(outcome)),
+                // Only a mediator states the labels and the ceiling of the
+                // children it asks for (AGENT-57).
+                Consulted::Children(_) if !trusted => {
+                    return Err(Stop::Fail(failure::failure(
+                        Class::fault(),
+                        harness_records::Boundary::Mediator,
+                        "A provider that is no mediator asked for children.",
+                    )));
+                }
+                Consulted::Children(requests) => requests,
+            };
+            // What the mediator listed bounds the children it asks for.
+            live.list(provider.listed());
+            returns.clear();
+            for request in requests {
+                let session = crate::child::consulted_session(&prepared.call.call, started);
+                started += 1;
+                returns.push(
+                    self.consult_child(head, prepared, request, session, yields)
+                        .await?,
+                );
+            }
+        }
+    }
+
+    /// Runs one child a provider asked for, and returns what it returned.
+    async fn consult_child(
+        &mut self,
+        head: &Head,
+        prepared: &mut Prepared,
+        request: ChildRequest,
+        session: harness_records::SessionId,
+        yields: bool,
+    ) -> Step<ChildReturn> {
+        let mut handles = Vec::new();
+        for (referent, held) in request.referents {
+            handles.push((
+                String::new(),
+                Reference {
+                    pointer: String::new(),
+                    referent,
+                    held,
+                    // A child's own run states the fetches of its files.
+                    fetches: Vec::new(),
+                },
+                true,
+            ));
+        }
+        for &index in &request.references {
+            let Some(reference) = prepared.references.get(index) else {
+                return Err(Stop::Fail(failure::failure(
+                    Class::fault(),
+                    harness_records::Boundary::Mediator,
+                    "A provider asked that a child hold a reference its call does not have.",
+                )));
+            };
+            let token = prepared
+                .call
+                .input
+                .pointer(&reference.pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            handles.push((token, reference.clone(), false));
+        }
+        let spec = crate::child::Spec {
+            profile: request.profile,
+            session,
+            goal: String::new(),
+            parts: Some(request.parts),
+            schema: request.schema,
+            ceiling: request.ceiling,
+            exceeding: request.exceeding,
+            handles,
+        };
+        let refused = |shown: Shown, label: Label| ChildReturn {
+            result: None,
+            message: None,
+            failed: Some(match shown.disposition {
+                Disposition::Failed { class, .. }
+                | Disposition::Refused { class }
+                | Disposition::Withheld { class } => class,
+                _ => Class::fault(),
+            }),
+            label,
+        };
+        let plan = match self.plan_spec(head, prepared, spec).await? {
+            Ok(plan) => plan,
+            Err(shown) => return Ok(refused(shown, Label::default())),
+        };
+        let failed = |class: Class, label: Label| ChildReturn {
+            result: None,
+            message: None,
+            failed: Some(class),
+            label,
+        };
+        Ok(
+            match Box::pin(self.run_child(prepared, plan, false, yields)).await? {
+                Performed::Labeled { outcome, label } => match outcome.disposition {
+                    Disposition::Ok => {
+                        let view = outcome.view.unwrap_or_default();
+                        let message: String = view
+                            .text
+                            .iter()
+                            .filter_map(|span| match span {
+                                harness_records::Span::Text(text) => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        ChildReturn {
+                            result: view.fields,
+                            message: (!message.is_empty()).then_some(message),
+                            failed: None,
+                            label,
+                        }
+                    }
+                    Disposition::Failed { class, .. }
+                    | Disposition::Refused { class }
+                    | Disposition::Withheld { class } => failed(class, label),
+                    _ => failed(Class::fault(), label),
+                },
+                Performed::Shown(shown) => refused(shown, Label::default()),
+                Performed::Returned(_) => failed(Class::fault(), Label::default()),
+            },
+        )
+    }
+
     async fn perform_group(
         &mut self,
         head: &Head,
         group: &mut [Prepared],
     ) -> (Vec<Option<Performed>>, Option<Stop>) {
+        // A call whose provider consults runs alone, and may start children.
+        if let [prepared] = group
+            && let (Action::Invoke { place, .. }, Some(tool)) = (&prepared.action, &prepared.tool)
+            && self.live.providers[*place]
+                .provider
+                .consults(&tool.descriptor.name)
+        {
+            return match self.consult(head, prepared).await {
+                Ok(done) => (vec![Some(done)], None),
+                Err(stop) => (vec![None], Some(stop)),
+            };
+        }
         // A tool of the loop changes the run's own state, so it runs alone.
         if let [prepared] = group
             && matches!(prepared.action, Action::Loop(_) | Action::Delegate(_))
@@ -1113,7 +1382,7 @@ impl Run {
                 match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
                     Action::Loop(tool) => self.perform_loop(tool, prepared),
                     Action::Delegate(plan) => match self.check_running() {
-                        Ok(()) => Box::pin(self.run_child(prepared, *plan, false)).await,
+                        Ok(()) => Box::pin(self.run_child(prepared, *plan, false, false)).await,
                         Err(stop) => {
                             self.abandon_child(*plan).await;
                             Err(stop)
@@ -1311,6 +1580,11 @@ impl Run {
                     return Err(Stop::Fail(failure::corrupt("an outcome has no provider")));
                 };
                 let entry = &self.live.profile().providers[self.live.providers[place].entry];
+                // A mediator lists atoms before its outcome is mediated, so
+                // that what it lists for the outcome is in the ceiling then.
+                if entry.trust == TrustKind::Mediator {
+                    self.live.list(self.live.providers[place].provider.listed());
+                }
                 if let Disposition::Pending { .. } = returned.disposition {
                     return Err(Stop::Fail(failure::failure(
                         Class::fault(),
@@ -1349,6 +1623,13 @@ impl Run {
                 } else {
                     assign(entry.trust, &returned, minimum.as_ref(), &passed)
                 };
+                // The caveats an origin's label carries are the kernel's, so
+                // the ceiling lists them as it lists a mediator's (AGENT-60).
+                if entry.trust == TrustKind::LabeledByOrigin
+                    && let Some(label) = &assigned
+                {
+                    self.live.list(labels::web_page_caveats(label));
+                }
                 // The raw record keeps the outcome whole, as the provider
                 // returned it.
                 let outcome = *returned;
@@ -1494,7 +1775,7 @@ impl Run {
         assumed: bool,
     ) -> Step<Mediated> {
         let mode = self.mode();
-        let ceiling = self.live.profile().ceiling.clone();
+        let ceiling = self.live.ceiling();
         let call = prepared.call.call.clone();
         let Some(view) = &outcome.view else {
             return Ok(Mediated {
@@ -1588,8 +1869,23 @@ impl Run {
 
         // A handle is minted for each referent the outcome lists, and for
         // nothing else.
+        let stored = match prepared.tool.as_ref().map(|tool| &tool.source) {
+            Some(Source::Provider(place)) => Some(&self.live.providers[*place].stored),
+            _ => None,
+        };
         let mut minted = Vec::with_capacity(outcome.referents.len());
         for referent in &outcome.referents {
+            // A file handle names only a file the listing provider stored.
+            if referent.kind == FILE_KIND
+                && !harness_records::Digest::new(referent.identity.clone())
+                    .is_ok_and(|digest| stored.is_some_and(|stored| lock(stored).contains(&digest)))
+            {
+                return Err(Stop::Fail(failure::failure(
+                    Class::fault(),
+                    harness_records::Boundary::Mediator,
+                    "A provider named a file of the session that it did not store.",
+                )));
+            }
             let mut referent = referent.clone();
             if referent.label.is_none() {
                 referent.label = assigned.clone();

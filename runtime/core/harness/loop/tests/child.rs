@@ -19,7 +19,10 @@ use harness_records::{
     ToolEndpoint,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
+};
 use support::*;
 
 /// The parent's profile: it may delegate to the profile `helper`.
@@ -1563,4 +1566,670 @@ async fn delegated_child_honors_parent_active_deadline_across_wall_clock_sleep()
         matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
     );
     assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+}
+
+fn atom(class: &str) -> kernel::Atom {
+    kernel::Atom::Resource {
+        class: class.into(),
+        subject: "did:key:ada".into(),
+        scope: [("site".to_string(), "https://shop.example".to_string())].into(),
+    }
+}
+
+fn label_of(atom: kernel::Atom) -> Label {
+    Label(kernel::Label {
+        confidentiality: vec![vec![atom]],
+        integrity: vec![],
+    })
+}
+
+/// A parent whose tool `ask` asks the loop for one `helper` child with the
+/// prompt `text` labeled `stated`, and returns the child's answer.
+fn consulting(text: &str, stated: Label, ceiling: Vec<kernel::Atom>) -> (Profile, KitTool) {
+    consulting_for(text, stated, ceiling, None)
+}
+
+/// As [`consulting`], with the request saying why the child may read
+/// beyond the parent's ceiling.
+fn consulting_for(
+    text: &str,
+    stated: Label,
+    ceiling: Vec<kernel::Atom>,
+    exceeding: Option<harness_records::Exceeding>,
+) -> (Profile, KitTool) {
+    let mut parent = profile();
+    parent.child_profiles = vec!["helper".into()];
+    let text = text.to_owned();
+    let asks: Asks = Arc::new(move |_| {
+        vec![harness_loop::ChildRequest {
+            profile: "helper".into(),
+            parts: vec![(text.clone(), stated.clone())],
+            references: Vec::new(),
+            referents: Vec::new(),
+            schema: Some(json!({
+                "type": "object",
+                "properties": { "red": { "type": "boolean" } },
+                "required": ["red"],
+                "additionalProperties": false,
+            })),
+            ceiling: ceiling.clone(),
+            exceeding: exceeding.clone(),
+        }]
+    });
+    let answers: Answers = Arc::new(|returns| {
+        let text = match &returns[0] {
+            harness_loop::ChildReturn {
+                result: Some(result),
+                ..
+            } => format!("answered {result}"),
+            harness_loop::ChildReturn { failed, .. } => format!("failed {failed:?}"),
+        };
+        outcome(&text, Some(Label::default()))
+    });
+    let tool = KitTool {
+        descriptor: descriptor("ask", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::Consult(asks, answers),
+    };
+    (parent, tool)
+}
+
+fn submitting() -> Profile {
+    let mut helper = helper(&[]);
+    helper.loop_tools = vec![LoopTool::SubmitResult];
+    helper
+}
+
+#[tokio::test]
+async fn t_agent_57_a_provider_starts_a_child_with_its_own_prompt_and_reads_its_typed_return() {
+    let (parent, ask) = consulting("Is the box red?", Label::default(), Vec::new());
+    let world = world(parent, submitting(), vec![ask]);
+    world.script.push([
+        calls(&[("ask", json!({}))]),
+        calls(&[("submit_result", json!({ "result": { "red": true } }))]),
+        says("done"),
+    ]);
+    let session = world.open("one").await;
+    let report = world
+        .turn(
+            &session,
+            vec![part(PromptRole::Context, "the parent's own plan")],
+        )
+        .await;
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    let child = child_requests(&world);
+    assert_eq!(child.len(), 1);
+    assert_eq!(child[0].context.len(), 1);
+    assert!(matches!(
+        &child[0].context[0],
+        ContextItem::Prompt { role: PromptRole::Context, text, .. } if text == "Is the box red?"
+    ));
+    assert!(!child[0].shown.contains("the parent's own plan"));
+    let seen = world.script.seen();
+    let last = seen.last().unwrap();
+    assert_eq!(
+        shown_outcomes(&last.context)[0],
+        (Disposition::Ok, "answered {\"red\":true}".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn t_agent_43_each_child_of_a_call_is_recorded_with_what_its_parent_listed() {
+    // The provider lists an atom, and asks for two children in one call.
+    let (parent, mut ask) = consulting("Is the box red?", Label::default(), Vec::new());
+    let Behavior::Consult(asks, answers) = ask.behavior else {
+        panic!("a consulting tool")
+    };
+    let twice: Asks = Arc::new(move |call| [asks(call), asks(call)].concat());
+    ask.behavior = Behavior::Consult(twice, answers);
+    let world = world(parent, submitting(), vec![ask]);
+    let listed = vec![harness_records::Listed(atom("web-account-data"))];
+    *world.kit.listed.lock().unwrap() = vec![atom("web-account-data")];
+    let submits = || calls(&[("submit_result", json!({ "result": { "red": true } }))]);
+    world.script.push([
+        calls(&[("ask", json!({}))]),
+        submits(),
+        submits(),
+        says("done"),
+    ]);
+    let session = world.open("one").await;
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    // Each child's start is recorded with the listing that bounds it, and
+    // its end, and the report names both.
+    let (mut started, mut completed) = (Vec::new(), Vec::new());
+    for event in world.events(&session) {
+        match event.body {
+            EventBody::ChildStarted(child) => {
+                assert_eq!(event.labels.unwrap().listed, listed);
+                started.push(child.child.session);
+            }
+            EventBody::ChildCompleted(child) => completed.push(child.child.session),
+            _ => {}
+        }
+    }
+    let children: Vec<SessionId> = report.children.iter().map(|c| c.session.clone()).collect();
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert_ne!(children[0], children[1]);
+    assert_eq!(started, children);
+    assert_eq!(completed, children);
+}
+
+#[tokio::test]
+async fn t_agent_57_a_message_cancels_the_child_of_a_call_that_yields_to_messages() {
+    for yields in [true, false] {
+        let (parent, ask) = consulting("Is the box red?", Label::default(), Vec::new());
+        let world = world(parent, submitting(), vec![ask]);
+        world.kit.yields.store(yields, Ordering::SeqCst);
+        // A child that yields works until it is canceled; one that does not
+        // answers.
+        let child = if yields {
+            Reply::Hang
+        } else {
+            calls(&[("submit_result", json!({ "result": { "red": true } }))])
+        };
+        world
+            .script
+            .push([calls(&[("ask", json!({}))]), child, says("done")]);
+        let session = world.open("one").await;
+        // The person's message arrives while the child's model works.
+        let sent: Messages = Arc::default();
+        let tasks = sent.clone();
+        let (harness, parent) = (world.harness.clone(), session.clone());
+        *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+            if seen.session == parent {
+                return;
+            }
+            let (harness, parent) = (harness.clone(), parent.clone());
+            tasks.lock().unwrap().push(arrive(async move {
+                let words = vec![part(PromptRole::Context, "the person's next words")];
+                harness.message(&parent, words, &Label::default()).await
+            }));
+        }));
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+        let tasks = std::mem::take(&mut *sent.lock().unwrap());
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let seen = world.script.seen();
+        let last = seen.last().unwrap();
+        assert_eq!(last.session, session);
+        assert!(last.shown.contains("the person's next words"));
+        let (_, shown) = &shown_outcomes(&last.context)[0];
+        let expected = if yields {
+            "failed Some(Class(\"cancelled\"))"
+        } else {
+            "answered {\"red\":true}"
+        };
+        assert_eq!(shown, expected);
+    }
+}
+
+#[tokio::test]
+async fn t_agent_57_a_child_whose_prompt_is_above_its_ceiling_starts_only_with_the_listed_atom() {
+    let stated = label_of(atom("web-account-data"));
+    for (listed, started) in [(Vec::new(), false), (vec![atom("web-account-data")], true)] {
+        let (parent, ask) = consulting("Read the page.", stated.clone(), listed);
+        let world = world(parent, submitting(), vec![ask]);
+        world.script.support.lock().unwrap().service = stated.clone();
+        *world.kit.listed.lock().unwrap() = vec![atom("web-account-data")];
+        world.script.push([calls(&[("ask", json!({}))])]);
+        if started {
+            world.script.push([calls(&[(
+                "submit_result",
+                json!({ "result": { "red": false } }),
+            )])]);
+        }
+        world.script.push([says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        assert_eq!(child_requests(&world).len(), usize::from(started));
+        let seen = world.script.seen();
+        let shown = &shown_outcomes(&seen.last().unwrap().context)[0].1;
+        assert_eq!(shown.starts_with("answered"), started, "{shown}");
+    }
+}
+
+/// How a child a provider asks for in [`t_agent_60_a_child_reads_beyond_its_parent_only_as_its_policy_or_for_a_release`]
+/// can act.
+#[derive(Clone, Copy, Debug)]
+enum Acts {
+    /// It can only submit its result.
+    Answers,
+    /// A provider offers it a tool.
+    Peeks,
+    /// Its model has a tool of the model service's own.
+    Searches,
+}
+
+#[tokio::test]
+async fn t_agent_60_a_child_reads_beyond_its_parent_only_as_its_policy_or_for_a_release() {
+    use harness_records::Exceeding;
+    // The provider lists, for the child alone, an atom its parent's ceiling
+    // does not hold, in the clause the child's prompt carries: a page's
+    // caveat, which answers to the child's observation policy (CFC
+    // §13.13.19.4), or `User(p)`, the atom a release rule releases on, for a
+    // child that returns only to a release, as the finder of a need does
+    // (§13.13.19.13). The person is the subject of the turn's command.
+    let caveat = kernel::Atom::Caveat {
+        kind: kernel::PROMPT_INFLUENCE.into(),
+        source: kernel::CaveatSource::WebPage("https://shop.example".into()),
+    };
+    let account = kernel::Atom::Resource {
+        class: "web-account-data".into(),
+        subject: "alice".into(),
+        scope: [("site".to_string(), "https://shop.example".to_string())].into(),
+    };
+    let release = |person: &str| {
+        Some(Exceeding::Release {
+            person: person.into(),
+        })
+    };
+    let run = Some(Exceeding::Run {
+        person: "alice".into(),
+    });
+    let user = kernel::Atom::User("alice".into());
+    let bea = kernel::Atom::User("bea".into());
+    let mixed = Label(kernel::Label {
+        confidentiality: vec![vec![caveat.clone(), bea.clone()]],
+        integrity: vec![],
+    });
+    for (listed, stated, exceeding, acts, started) in [
+        (
+            &user,
+            label_of(user.clone()),
+            &release("alice"),
+            Acts::Answers,
+            true,
+        ),
+        // Only `User(p)`, which the rule releases on, and no atom of the
+        // person's that no rule releases.
+        (
+            &account,
+            label_of(account.clone()),
+            &release("alice"),
+            Acts::Answers,
+            false,
+        ),
+        // Only where the asker says the child returns to a release.
+        (&user, label_of(user.clone()), &None, Acts::Answers, false),
+        (&user, label_of(user.clone()), &run, Acts::Answers, false),
+        // Only for a child that can do nothing else.
+        (
+            &user,
+            label_of(user.clone()),
+            &release("alice"),
+            Acts::Peeks,
+            false,
+        ),
+        (
+            &user,
+            label_of(user.clone()),
+            &release("alice"),
+            Acts::Searches,
+            false,
+        ),
+        // Only the person's, and only for the person who gave the command.
+        (
+            &bea,
+            label_of(bea.clone()),
+            &release("alice"),
+            Acts::Answers,
+            false,
+        ),
+        (
+            &bea,
+            label_of(bea.clone()),
+            &release("bea"),
+            Acts::Answers,
+            false,
+        ),
+        // A clause of a page's caveats alone answers to the policy, and one
+        // that holds anything else answers to the ceiling.
+        (&caveat, label_of(caveat.clone()), &None, Acts::Peeks, true),
+        (&caveat, mixed.clone(), &None, Acts::Peeks, false),
+    ] {
+        let (parent, ask) = consulting_for(
+            "Pick the value.",
+            stated,
+            vec![listed.clone()],
+            exceeding.clone(),
+        );
+        let mut child = submitting();
+        match acts {
+            Acts::Answers => child.providers.clear(),
+            Acts::Peeks => child.providers[0].tools = vec![ToolName::new("peek").unwrap()],
+            Acts::Searches => {
+                child.providers.clear();
+                child.model.native_tools = vec!["web_search".into()];
+            }
+        }
+        let peek = tool("peek", ToolEffect::Read, "a page");
+        let world = world(parent, child, vec![ask, peek]);
+        world.script.support.lock().unwrap().native_tools = vec![harness_loop::NativeTool {
+            name: "web_search".into(),
+            destination: Label::default(),
+        }];
+        world.script.push([calls(&[("ask", json!({}))])]);
+        if started {
+            world.script.push([calls(&[(
+                "submit_result",
+                json!({ "result": { "red": false } }),
+            )])]);
+        }
+        world.script.push([says("done")]);
+        let session = world.open("one").await;
+        world.turn(&session, vec![command("go")]).await;
+        let case = format!("{listed:?} {exceeding:?} {acts:?}");
+        assert_eq!(child_requests(&world).len(), usize::from(started), "{case}");
+        let seen = world.script.seen();
+        let shown = &shown_outcomes(&seen.last().unwrap().context)[0].1;
+        assert_eq!(shown.starts_with("answered"), started, "{case}: {shown}");
+        // The parent records what was listed for the child, and why it may
+        // read beyond, which the audit bounds (AUD-23).
+        let recorded = world
+            .events(&session)
+            .into_iter()
+            .find_map(|e| match e.body {
+                EventBody::ChildStarted(started) => Some((started.listed, started.exceeding)),
+                _ => None,
+            });
+        let expected = (
+            vec![harness_records::Listed(listed.clone())],
+            exceeding.clone(),
+        );
+        assert_eq!(recorded, started.then_some(expected), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn t_agent_57_only_a_mediator_starts_children() {
+    let (mut parent, ask) = consulting("Is the box red?", Label::default(), Vec::new());
+    parent.providers[0].trust = harness_records::TrustKind::Unvouched;
+    parent.providers[0].default_label = Some(Label::default());
+    let world = world(parent, submitting(), vec![ask]);
+    world
+        .script
+        .push([calls(&[("ask", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    assert!(
+        !matches!(report.outcome, RunOutcome::Completed { .. }),
+        "{report:?}"
+    );
+    assert!(child_requests(&world).is_empty());
+}
+
+#[tokio::test]
+async fn t_agent_60_a_mediators_listed_atom_admits_an_outcome_its_ceiling_did_not() {
+    for listed in [false, true] {
+        let label = label_of(atom("released-to-site"));
+        let mut look = tool("look", ToolEffect::Read, "the account page");
+        let shown = label.clone();
+        look.behavior = Behavior::Return(Arc::new(move |_| {
+            Ok(outcome("the account page", Some(shown.clone())))
+        }));
+        // The model service admits nothing the profile's ceiling does not:
+        // what is listed, it admits too.
+        let world = World::with(profile(), vec![look], |_| {});
+        if listed {
+            *world.kit.listed.lock().unwrap() = vec![atom("released-to-site")];
+        }
+        world
+            .script
+            .push([calls(&[("look", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        let seen = world.script.seen();
+        let outcome = &shown_outcomes(&seen.last().unwrap().context)[0];
+        assert_eq!(outcome.0 == Disposition::Ok, listed, "{outcome:?}");
+        assert_eq!(outcome.1.contains("the account page"), listed);
+    }
+}
+
+#[tokio::test]
+async fn t_agent_60_each_event_records_the_listing_and_a_restored_session_keeps_it() {
+    let label = label_of(atom("released-to-site"));
+    let mut look = tool("look", ToolEffect::Read, "the account page");
+    look.behavior = Behavior::Return(Arc::new(move |_| {
+        Ok(outcome("the account page", Some(label.clone())))
+    }));
+    let mut world = World::with(profile(), vec![look], |_| {});
+    *world.kit.listed.lock().unwrap() = vec![atom("released-to-site")];
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    let listed = |world: &World| -> Vec<Vec<harness_records::Listed>> {
+        world
+            .events(&session)
+            .into_iter()
+            .map(|event| event.labels.unwrap().listed)
+            .collect()
+    };
+    let recorded = listed(&world);
+    let atom_listed = vec![harness_records::Listed(atom("released-to-site"))];
+    assert!(recorded[0].is_empty());
+    assert_eq!(recorded.last().unwrap(), &atom_listed);
+
+    // A process that restores the session holds what its last event
+    // recorded, though the provider lists nothing now.
+    world.kit.listed.lock().unwrap().clear();
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "again")])
+        .await;
+    let seen = world.script.seen();
+    let outcome = &shown_outcomes(&seen.last().unwrap().context)[1];
+    assert_eq!(outcome.0, Disposition::Ok, "{outcome:?}");
+    let after = listed(&world);
+    assert!(after[recorded.len()..].iter().all(|l| l == &atom_listed));
+}
+
+#[tokio::test]
+async fn t_agent_59_a_card_number_reaches_a_mediator_alone_and_no_model_reads_it() {
+    let seen: Arc<std::sync::Mutex<Vec<harness_loop::Command>>> = Arc::default();
+    let record = seen.clone();
+    let asks: Asks = Arc::new(move |call| {
+        record.lock().unwrap().extend(call.commands.iter().cloned());
+        vec![harness_loop::ChildRequest {
+            profile: "helper".into(),
+            parts: vec![("Look.".into(), Label::default())],
+            references: Vec::new(),
+            referents: Vec::new(),
+            schema: None,
+            ceiling: Vec::new(),
+            exceeding: None,
+        }]
+    });
+    let answers: Answers = Arc::new(|_| outcome("read", Some(Label::default())));
+    let ask = KitTool {
+        descriptor: descriptor("ask", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::Consult(asks, answers),
+    };
+    let mut parent = profile();
+    parent.child_profiles = vec!["helper".into()];
+    let world = world(parent, helper(&[]), vec![ask]);
+    world
+        .script
+        .push([calls(&[("ask", json!({}))]), says("looked"), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(
+            &session,
+            vec![command("buy the bread, card 4111-1111-1111-1111")],
+        )
+        .await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].words,
+        "buy the bread, card [the payment card number the person wrote, ending 1111]"
+    );
+    assert_eq!(
+        seen[0].cards,
+        ["4111111111111111"],
+        "the mediator reads the digits"
+    );
+    assert!(
+        !format!("{:?}", seen[0]).contains("4111111111111111"),
+        "its debug form shows none"
+    );
+    for request in world.script.seen() {
+        assert!(
+            !format!("{:?}", request.context).contains("4111"),
+            "no model reads them"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t_agent_57_a_mediator_learns_what_its_runs_context_holds_beside_the_commands() {
+    let unlabeled = part(PromptRole::Context, "a note with no label");
+    let labeled = harness_records::PromptPart {
+        label: Some(Label::default()),
+        ..part(PromptRole::Context, "a note its caller labeled")
+    };
+    let both = harness_loop::Beyond::BOTH;
+    let only_labeled = harness_loop::Beyond {
+        unlabeled: false,
+        ..both
+    };
+    // Each case: the turn's parts, whether the run called a tool before,
+    // whether an earlier turn ran, and what the mediator learns.
+    for (parts, looked, earlier, expected) in [
+        (
+            vec![command("go")],
+            false,
+            false,
+            harness_loop::Beyond::default(),
+        ),
+        (
+            vec![command("go"), unlabeled],
+            false,
+            false,
+            harness_loop::Beyond {
+                labeled: false,
+                ..both
+            },
+        ),
+        (vec![command("go"), labeled], false, false, only_labeled),
+        (vec![command("go")], true, false, only_labeled),
+        (vec![command("go")], false, true, only_labeled),
+    ] {
+        let seen: Arc<std::sync::Mutex<Vec<harness_loop::Beyond>>> = Arc::default();
+        let record = seen.clone();
+        let asks: Asks = Arc::new(move |call| {
+            record.lock().unwrap().push(call.beyond);
+            vec![harness_loop::ChildRequest {
+                profile: "helper".into(),
+                parts: vec![("Look.".into(), Label::default())],
+                references: Vec::new(),
+                referents: Vec::new(),
+                schema: None,
+                ceiling: Vec::new(),
+                exceeding: None,
+            }]
+        });
+        let answers: Answers = Arc::new(|_| outcome("read", Some(Label::default())));
+        let ask = KitTool {
+            descriptor: descriptor("ask", ToolEffect::Read),
+            label: Some(Label::default()),
+            behavior: Behavior::Consult(asks, answers),
+        };
+        let mut parent = profile();
+        parent.child_profiles = vec!["helper".into()];
+        let peek = tool("peek", ToolEffect::Read, "a page");
+        let world = world(parent, helper(&[]), vec![ask, peek]);
+        let session = world.open("one").await;
+        if earlier {
+            world.script.push([says("hello")]);
+            world.turn(&session, vec![command("hi")]).await;
+        }
+        if looked {
+            world.script.push([calls(&[("peek", json!({}))])]);
+        }
+        world
+            .script
+            .push([calls(&[("ask", json!({}))]), says("looked"), says("done")]);
+        world.turn(&session, parts).await;
+        assert_eq!(*seen.lock().unwrap(), [expected]);
+    }
+}
+
+#[tokio::test]
+async fn t_agent_57_a_mediator_reads_the_commands_and_names_a_referent_its_child_holds() {
+    let mut parent = profile();
+    parent.child_profiles = vec!["helper".into()];
+    let seen_commands: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+    let record = seen_commands.clone();
+    let asks: Asks = Arc::new(move |call| {
+        record.lock().unwrap().extend(
+            call.commands
+                .iter()
+                .map(|command| (command.words.clone(), command.subject.clone())),
+        );
+        vec![harness_loop::ChildRequest {
+            profile: "helper".into(),
+            parts: vec![("Read your session.".into(), Label::default())],
+            references: Vec::new(),
+            referents: vec![(
+                Referent {
+                    identity: "browser:scope/s1".into(),
+                    kind: "browser-session".into(),
+                    space: None,
+                    label: None,
+                    shape: "a locked-down session".into(),
+                },
+                None,
+            )],
+            schema: None,
+            ceiling: Vec::new(),
+            exceeding: None,
+        }]
+    });
+    let answers: Answers = Arc::new(|_| outcome("read", Some(Label::default())));
+    let ask = KitTool {
+        descriptor: descriptor("ask", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::Consult(asks, answers),
+    };
+    let world = world(parent, helper(&[]), vec![ask]);
+    world.script.push([
+        calls(&[("ask", json!({}))]),
+        says("nothing to read"),
+        says("done"),
+    ]);
+    let session = world.open("one").await;
+    world.turn(&session, vec![command("find a flight")]).await;
+    // Each command comes with who gave it, its evidence's subject.
+    assert_eq!(
+        *seen_commands.lock().unwrap(),
+        [("find a flight".to_owned(), "alice".to_owned())]
+    );
+    let child = child_requests(&world);
+    assert_eq!(child[0].context.len(), 2);
+    assert!(matches!(
+        &child[0].context[1],
+        ContextItem::Prompt { role: PromptRole::Quote, text, .. }
+            if text.contains("a locked-down session") && !text.contains("browser:scope")
+    ));
 }

@@ -380,6 +380,14 @@ fn invalid() -> client::Failure {
     client::usage("Expected a handle in a reference position")
 }
 
+/// A file of the session that a verb's argument names, which the provider
+/// stores in the space before the call and puts there in place of the handle.
+pub(super) struct FileArgument {
+    /// The position in the arguments, as a JSON Pointer.
+    pub(super) at: String,
+    pub(super) reference: harness_loop::Reference,
+}
+
 /// A target tool uses resolved reference positions. A generic tool uses
 /// indexes into its separate, loop-resolved handle array.
 fn references(
@@ -388,20 +396,28 @@ fn references(
     path: &str,
     held: &[Reference],
     generic: bool,
+    files: &mut Vec<FileArgument>,
 ) -> Result<()> {
     match ty {
-        Type::Reference(_) | Type::Instance(_) => {
+        t if catalog::handle_kind(t).is_some() => {
             let pointer = if generic {
                 format!("/handles/{}", value.as_u64().ok_or_else(invalid)?)
             } else {
                 path.into()
             };
-            let r = &held
+            let reference = held
                 .iter()
                 .find(|r| r.pointer == pointer)
-                .ok_or_else(invalid)?
-                .referent;
+                .ok_or_else(invalid)?;
+            let r = &reference.referent;
             *value = match ty {
+                Type::Scalar(_) if r.kind == FILE_KIND => {
+                    files.push(FileArgument {
+                        at: path.into(),
+                        reference: reference.clone(),
+                    });
+                    Value::Null
+                }
                 Type::Reference(_) if r.kind == "row" => {
                     // The descriptor names a row type. Only the server's
                     // projection states which relation this row belongs to.
@@ -416,14 +432,14 @@ fn references(
                 _ => return Err(invalid().into()),
             };
         }
-        Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
+        Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic, files)?,
         Type::Record(fs) | Type::Union(fs) => {
             // The client also accepts a field's ID as its key. A tool's
             // schema has only names, and a skipped field would reach the
             // client with an address that no handle supplied.
             for (name, v) in value.as_object_mut().into_iter().flatten() {
                 let f = fs.iter().find(|f| f.name == *name).ok_or_else(invalid)?;
-                references(&f.ty, v, &catalog::child(path, name), held, generic)?;
+                references(&f.ty, v, &catalog::child(path, name), held, generic, files)?;
             }
         }
         Type::Array(t) => {
@@ -433,7 +449,7 @@ fn references(
                 .iter_mut()
                 .enumerate()
             {
-                references(t, v, &format!("{path}/{i}"), held, generic)?;
+                references(t, v, &format!("{path}/{i}"), held, generic, files)?;
             }
         }
         _ => {}
@@ -441,7 +457,15 @@ fn references(
     Ok(())
 }
 
-pub(super) fn arguments(call: Call<'_>, e: &Export, generic: bool) -> Result<Value> {
+/// A call's arguments with each handle resolved, and the files of the session
+/// they name, whose positions hold null until the files are stored. Only a
+/// verb that needs no person's approval takes a file: a proposal waits for a
+/// person, and a receipt does not.
+pub(super) fn arguments(
+    call: Call<'_>,
+    e: &Export,
+    generic: bool,
+) -> Result<(Value, Vec<FileArgument>)> {
     let mut args = if generic {
         call.input.get("args").cloned().unwrap_or(json!({}))
     } else {
@@ -454,14 +478,24 @@ pub(super) fn arguments(call: Call<'_>, e: &Export, generic: bool) -> Result<Val
         args.remove(&catalog::more(&e.parameters));
     }
     let params = Type::Record(e.parameters.clone());
+    let mut files = Vec::new();
     references(
         e.event.as_ref().unwrap_or(&params),
         &mut args,
         "",
         call.references,
         generic,
+        &mut files,
     )?;
-    Ok(args)
+    if !files.is_empty() {
+        if e.kind != ExportKind::Verb {
+            return Err(client::usage("A view takes no file").into());
+        }
+        if e.needs_person {
+            return Err(client::usage("A verb a person approves takes no file").into());
+        }
+    }
+    Ok((args, files))
 }
 
 pub(super) fn instance(call: Call<'_>, field: &str) -> Result<Address> {
@@ -647,7 +681,7 @@ impl Engine {
             };
             json!({"reference":hex::encode(id)})
         } else {
-            arguments(call, e, true)?
+            arguments(call, e, true)?.0
         };
         let description = catalog::description(&d)?;
         let mut out = self.read(&base, e, args, false, call, true).await?;
@@ -666,6 +700,179 @@ mod tests {
         payload::{decode_projection, evidence},
         wire::Writer,
     };
+
+    struct NoFiles;
+
+    impl harness_loop::Files for NoFiles {
+        fn put(
+            &self,
+            _: Vec<u8>,
+            _: Option<String>,
+        ) -> BoxFuture<'_, std::result::Result<FileRef, Fault>> {
+            unreachable!("resolving arguments stores nothing")
+        }
+        fn read(&self, _: &Digest) -> std::result::Result<Vec<u8>, Fault> {
+            unreachable!("resolving arguments reads nothing")
+        }
+    }
+
+    struct NoProgress;
+
+    impl harness_loop::Progress for NoProgress {
+        fn report(&self, _: &str) {}
+    }
+
+    /// The arguments `input` resolves to, for an export of `kind` taking a
+    /// file `picture`, a text `note` and a row `row`, with `references`
+    /// resolved.
+    fn resolved(
+        kind: ExportKind,
+        needs_person: bool,
+        input: Value,
+        references: Vec<harness_loop::Reference>,
+    ) -> Result<(Value, Vec<FileArgument>)> {
+        use commonfabric_core_protocol::describe::Field;
+        let field = |id, name: &str, ty| Field {
+            id,
+            name: name.into(),
+            ty,
+            optional: true,
+            label: String::new(),
+        };
+        let export = Export {
+            id: 1,
+            name: "attach".into(),
+            kind,
+            description: None,
+            parameters: vec![],
+            rows: None,
+            event: Some(Type::Record(vec![
+                field(1, "picture", Type::Scalar("blob".into())),
+                field(2, "note", Type::Scalar("text".into())),
+                field(3, "row", Type::Reference(5)),
+            ])),
+            result: None,
+            effects: vec![],
+            requirements: vec![],
+            work: commonfabric_core_ir::plan::WorkCounts {
+                rows_returned: false,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person,
+            callable: None,
+        };
+        let context = CallContext {
+            call: "call".into(),
+            session: "ses_1".into(),
+            run: "run_1".into(),
+            ceiling: Label::default(),
+            conversation: Label::default(),
+            evidence: Vec::new(),
+            delegate: None,
+            deadline: Timestamp(u64::MAX),
+        };
+        let tool = ToolName::new("attach").unwrap();
+        let canceled = harness_loop::Canceled::new();
+        let call = Call {
+            observations: None,
+            ifc: None,
+            context: &context,
+            tool: &tool,
+            input: &input,
+            references: &references,
+            canceled: &canceled,
+            files: &NoFiles,
+            progress: &NoProgress,
+            commands: &[],
+            beyond: harness_loop::Beyond::BOTH,
+        };
+        arguments(call, &export, false)
+    }
+
+    fn reference(pointer: &str, kind: &str) -> harness_loop::Reference {
+        harness_loop::Reference {
+            pointer: pointer.into(),
+            referent: Referent {
+                identity: Digest::of(b"picture").as_str().into(),
+                kind: kind.into(),
+                space: None,
+                label: None,
+                shape: "image/png".into(),
+            },
+            held: None,
+            fetches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_file_handle_among_a_verbs_arguments_is_stored_before_the_call() {
+        let digest = Digest::of(b"picture");
+        let file = reference("/picture", FILE_KIND);
+        let (args, files) = resolved(
+            ExportKind::Verb,
+            false,
+            json!({"picture": digest.as_str(), "note": "hello"}),
+            vec![file.clone()],
+        )
+        .unwrap();
+        assert_eq!(args, json!({"picture": null, "note": "hello"}));
+        let [stored] = files.as_slice() else {
+            panic!("expected one file");
+        };
+        assert_eq!(stored.at, "/picture");
+        assert_eq!(stored.reference, file);
+        // A row's handle is no file, and a file's handle is no row.
+        assert!(
+            resolved(
+                ExportKind::Verb,
+                false,
+                json!({"picture": digest.as_str()}),
+                vec![reference("/picture", "row")]
+            )
+            .is_err()
+        );
+        assert!(
+            resolved(
+                ExportKind::Verb,
+                false,
+                json!({"row": digest.as_str()}),
+                vec![reference("/row", FILE_KIND)]
+            )
+            .is_err()
+        );
+        assert!(
+            resolved(
+                ExportKind::Verb,
+                false,
+                json!({"picture": digest.as_str()}),
+                vec![]
+            )
+            .is_err()
+        );
+        // Only a verb that needs no person's approval takes a file, and
+        // without one either still takes its other arguments.
+        for (kind, needs_person) in [(ExportKind::Query, false), (ExportKind::Verb, true)] {
+            assert!(
+                resolved(
+                    kind,
+                    needs_person,
+                    json!({"picture": digest.as_str()}),
+                    vec![file.clone()]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                resolved(kind, needs_person, json!({"note": "hello"}), vec![])
+                    .unwrap()
+                    .0,
+                json!({"note": "hello"})
+            );
+        }
+    }
 
     #[test]
     fn t_tool_4_nested_references_keep_their_instance_kind_and_row_relation() {
@@ -753,8 +960,11 @@ mod tests {
                 label: None,
             },
             held: None,
+            fetches: Vec::new(),
         }];
-        let check = |mut args: Value| references(&event, &mut args, "", &held, true).map(|()| args);
+        let check = |mut args: Value| {
+            references(&event, &mut args, "", &held, true, &mut Vec::new()).map(|()| args)
+        };
         assert_eq!(
             check(json!({"at":{"shop":0}})).unwrap(),
             json!({"at":{"shop":"held"}})
@@ -937,6 +1147,7 @@ mod tests {
             pointer: "/more".into(),
             referent,
             held: None,
+            fetches: Vec::new(),
         }];
         labels.fill(Label::default());
         let last = read(&labels, begin(&held, b"open").unwrap());

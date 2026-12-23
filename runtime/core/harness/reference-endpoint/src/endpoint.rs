@@ -10,7 +10,7 @@ use std::{
 };
 
 use harness_kit::{
-    http::{Address, Bind, Reply, Request, Response, Server},
+    http::{Address, Bind, Body, Reply, Request, Response, Server},
     temp::TempDir,
 };
 use harness_records::{
@@ -77,6 +77,9 @@ fn refused(class: &str) -> ToolOutcome {
         class: Class::new(class).expect("valid class"),
     })
 }
+
+/// The picture `show_sample` attaches, served as it is.
+const SAMPLE: &[u8] = include_bytes!("../sample.png");
 
 fn error(status: u16, class: Class, message: &str) -> Response {
     Response::json(
@@ -226,6 +229,30 @@ impl Service {
         }
     }
 
+    /// The bytes of an attachment a call's outcome names, at
+    /// `/calls/{call}/attachments/{digest}`.
+    fn attachment(&self, path: &str) -> Response {
+        let Some((id, digest)) = path["/calls/".len()..].split_once("/attachments/") else {
+            return error(404, Class::unsupported(), "Unknown request.");
+        };
+        let held = self.calls.outcomes.lock().unwrap();
+        let named = held.get(&CallId::from(id)).is_some_and(|outcome| {
+            outcome.view.as_ref().is_some_and(|view| {
+                view.attachments
+                    .iter()
+                    .any(|attachment| attachment.digest.as_str() == digest)
+            })
+        });
+        if !named || Digest::of(SAMPLE).as_str() != digest {
+            return error(404, Class::not_found(), "No such attachment.");
+        }
+        Response {
+            status: 200,
+            headers: vec![("content-type".into(), "image/png".into())],
+            body: Body::Whole(SAMPLE.to_vec()),
+        }
+    }
+
     fn handle(&self, request: Request) -> Response {
         let mut auth = request
             .headers
@@ -248,6 +275,9 @@ impl Service {
                 }),
             ),
             ("POST", "/calls") => self.post(&request.body),
+            ("GET", path) if path.starts_with("/calls/") && path.contains("/attachments/") => {
+                self.attachment(path)
+            }
             (method, path) if path.starts_with("/calls/") && path.len() > 7 => {
                 let id = CallId::from(&path[7..]);
                 match method {

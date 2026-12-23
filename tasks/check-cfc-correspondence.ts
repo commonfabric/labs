@@ -31,7 +31,6 @@ export const SPEC_PENDING_BUDGET = 40;
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
   RUST_HARNESS,
-  /^runtime\/agent-browsing\/src\/.*\.ts$/,
   /^(?:base\/pattern-language\/test|runtime\/client\/src)\/.*\.tsx?$/,
   /^runtime\/core\/(?:(?:kernel|server|compiler|verify)\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
@@ -137,7 +136,7 @@ function rustDecisionFindings(
 ): Finding[] {
   const findings: Finding[] = [];
   const dataType =
-    "(?:Atom|Clause|Confidentiality|IntegrityAtom|IntegrityCheck|IntegrityPattern|Label|Principal|Writer)";
+    "(?:Atom|Clause|Confidentiality|ExternalIngest|IntegrityAtom|IntegrityCheck|IntegrityPattern|Label|Principal|Writer)";
   const dataImport = new RegExp(
     String
       .raw`^use super::(?:${dataType}|\{\s*${dataType}(?:,\s*${dataType})*,?\s*\});$`,

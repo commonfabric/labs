@@ -60,6 +60,7 @@ fn scripted(tool: &str, outcome: ToolOutcome, then: Option<ToolOutcome>) -> Scri
         hold: false,
         fails: false,
         takes_ms: 0,
+        attachments: Vec::new(),
     }
 }
 
@@ -202,6 +203,7 @@ impl Made {
                 shape: "an order".into(),
             },
             held,
+            fetches: Vec::new(),
         });
         self
     }
@@ -217,6 +219,8 @@ impl Made {
             canceled: &self.canceled,
             files: &NoFiles,
             progress: &NoProgress,
+            commands: &[],
+            beyond: harness_loop::Beyond::BOTH,
         }
     }
 }
@@ -236,6 +240,55 @@ async fn answering(response: String) -> Value {
     });
     json!({ "loopback": address.to_string() })
 }
+
+/// A server that answers a request for a path with the next of the
+/// responses of the first route whose prefix the path has, the last of them
+/// again once the others are given, and any other request with 404. An
+/// empty response closes the connection unanswered, and a request without
+/// the secret is refused.
+async fn routed(mut routes: Vec<(String, Vec<Vec<u8>>)>) -> Value {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = [0; 4096];
+            let read = stream.read(&mut head).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&head[..read]).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            let response = if !head.contains(&format!("Bearer {SECRET}")) {
+                raw("401 Unauthorized", b"")
+            } else {
+                routes
+                    .iter_mut()
+                    .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+                    .map_or_else(
+                        || raw("404 Not Found", b""),
+                        |(_, responses)| match responses.len() {
+                            1 => responses[0].clone(),
+                            _ => responses.remove(0),
+                        },
+                    )
+            };
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    json!({ "loopback": address.to_string() })
+}
+
+fn raw(status: &str, body: &[u8]) -> Vec<u8> {
+    [
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+        body,
+    ]
+    .concat()
+}
+
+const SAMPLE: &[u8] = include_bytes!("../../reference-endpoint/sample.png");
 
 fn response(status: &str, body: &str) -> String {
     format!(
@@ -488,36 +541,57 @@ fn a_call_whose_class_depends_on_its_input_has_the_widest_class() {
 
 #[tokio::test]
 async fn tool_6_an_invalid_attachment_fails_before_any_file_is_written() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let data = STANDARD.encode(b"loaf");
     let file = json!({"digest": Digest::of(b"loaf"), "bytes": 4, "media_type": "text/plain"});
+    let other = json!({"digest": Digest::of(b"rye"), "bytes": 3, "media_type": "text/plain"});
     let repeated = json!({"digest": Digest::of(SECRET.as_bytes()), "bytes": SECRET.len(), "media_type":"text/plain"});
-    for (files, payloads) in [
-        (json!([file]), json!([])),
-        (json!([]), json!([data])),
-        (json!([file, file]), json!([data, "!"])),
-        (json!([file]), json!([STANDARD.encode(b"rye")])),
-        (json!([file]), json!([STANDARD.encode(b"roll")])),
-        (json!([repeated]), json!([STANDARD.encode(SECRET)])),
+    let huge = |bytes: u64| json!({"digest": Digest::of(b"loaf"), "bytes": bytes, "media_type": "text/plain"});
+    let at = |digest: &Value| format!("/calls/call-1/attachments/{}", digest.as_str().unwrap());
+    for (files, served) in [
+        // An attachment whose bytes the endpoint does not serve.
+        (json!([file]), vec![]),
+        // Bytes of another digest, and of another size.
+        (json!([file]), vec![(at(&file["digest"]), b"rye".to_vec())]),
+        (json!([file]), vec![(at(&file["digest"]), b"roll".to_vec())]),
+        // More than a body's bound together, which nothing fetches, and a
+        // sum past the greatest number.
+        (json!([huge(bounds().body_bytes as u64 + 1)]), vec![]),
+        (json!([huge(u64::MAX), huge(u64::MAX)]), vec![]),
+        // The first file is sound and the second is not served.
+        (
+            json!([file, other]),
+            vec![(at(&file["digest"]), b"loaf".to_vec())],
+        ),
+        (
+            json!([repeated]),
+            vec![(at(&repeated["digest"]), SECRET.as_bytes().to_vec())],
+        ),
     ] {
-        let body = json!({"disposition":{"state":"ok"}, "view":{"attachments":files}, "attachment_data":payloads});
-        let address = answering(response("200 OK", &body.to_string())).await;
-        let provider = provider(address, SECRET).unwrap();
+        let body = json!({"disposition":{"state":"ok"}, "view":{"attachments":files}});
+        let mut routes: Vec<(String, Vec<Vec<u8>>)> = served
+            .into_iter()
+            .map(|(path, bytes)| (path, vec![raw("200 OK", &bytes)]))
+            .collect();
+        routes.push((
+            "/calls".into(),
+            vec![raw("200 OK", body.to_string().as_bytes())],
+        ));
+        let provider = provider(routed(routes).await, SECRET).unwrap();
         let made = Made::new("call-1", "list_flavors");
         let fault = provider.invoke(made.call()).await.unwrap_err();
         assert!(!format!("{fault:?}").contains(SECRET));
         let expected = if files[0] == repeated {
             "repeats the secret"
+        } else if files[0]["bytes"].as_u64() > Some(bounds().body_bytes as u64) {
+            "bound"
         } else {
             "attachment"
         };
-        assert!(fault.detail.unwrap().contains(expected));
+        assert!(fault.detail.unwrap().contains(expected), "{files}");
     }
 }
 
 #[tokio::test]
 async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -544,8 +618,15 @@ async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
     }
 
     let body = include_str!("../../records/examples/ToolOutcome.attachment.json");
-    let address = answering(response("200 OK", body)).await;
-    let provider = provider(address, SECRET).unwrap();
+    let serving = |bytes: Vec<Vec<u8>>| {
+        routed(vec![
+            (
+                format!("/calls/call-1/attachments/{}", Digest::of(SAMPLE)),
+                bytes,
+            ),
+            ("/calls".into(), vec![raw("200 OK", body.as_bytes())]),
+        ])
+    };
     let saved = Saved::default();
     let made = Made::new("call-1", "show_sample");
     let call = Call {
@@ -554,18 +635,35 @@ async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
         files: &saved,
         ..made.call()
     };
-    let mut expected: ToolOutcome = serde_json::from_str(body).unwrap();
-    let bytes = STANDARD
-        .decode(expected.attachment_data.pop().unwrap().0)
-        .unwrap();
+    let expected: ToolOutcome = serde_json::from_str(body).unwrap();
     let file = FileRef {
-        digest: Digest::of(&bytes),
-        bytes: bytes.len() as u64,
+        digest: Digest::of(SAMPLE),
+        bytes: SAMPLE.len() as u64,
         media_type: Some("image/png".into()),
     };
-    assert_eq!(provider.settled(call).await.unwrap(), expected);
-    assert_eq!(provider.outcome(call).await.unwrap(), Some(expected));
+    let served = provider(serving(vec![raw("200 OK", SAMPLE)]).await, SECRET).unwrap();
+    assert_eq!(served.settled(call).await.unwrap(), expected);
+    assert_eq!(served.outcome(call).await.unwrap(), Some(expected));
     assert_eq!(*saved.0.lock().unwrap(), [file.clone(), file]);
+
+    // A request for the bytes that is dropped fails the call, or the wait on
+    // it, with the reason, and is not sent again, though the endpoint would
+    // serve the bytes to a later request.
+    for wait in [false, true] {
+        let dropped = provider(
+            serving(vec![Vec::new(), raw("200 OK", SAMPLE)]).await,
+            SECRET,
+        )
+        .unwrap();
+        let fault = if wait {
+            dropped.settled(call).await.unwrap_err()
+        } else {
+            dropped.invoke(call).await.unwrap_err()
+        };
+        assert!(fault.detail.unwrap().contains("the connection failed"));
+        assert_eq!(saved.0.lock().unwrap().len(), 2);
+    }
+    assert_eq!(saved.0.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

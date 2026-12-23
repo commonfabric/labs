@@ -234,6 +234,11 @@ impl Gateway for Script {
 /// What a kit tool returns for a call.
 pub type Run = Arc<dyn Fn(&Call<'_>) -> Result<ToolOutcome, Fault> + Send + Sync>;
 
+/// The child runs a consulting call asks for.
+pub type Asks = Arc<dyn Fn(&Call<'_>) -> Vec<harness_loop::ChildRequest> + Send + Sync>;
+/// What a consulting call returns, from its children's returns.
+pub type Answers = Arc<dyn Fn(&[harness_loop::ChildReturn]) -> ToolOutcome + Send + Sync>;
+
 /// How a kit tool behaves when it is invoked.
 #[derive(Clone)]
 pub enum Behavior {
@@ -246,10 +251,20 @@ pub enum Behavior {
     Hang,
     /// Returns `pending`, and its other outcome when the test settles it.
     Pending(Run),
+    /// Asks the loop for the child runs the first function names, and then
+    /// returns what the second makes of their returns (AGENT-57).
+    Consult(Asks, Answers),
     /// Never returns the first time the provider is invoked for any call,
     /// as a call in flight when its process is killed, and returns as
     /// `Return` does afterwards.
     StallOnce(Run),
+    /// Stores these bytes, of this media type, as a file of the session,
+    /// and returns what `run` makes of the stored file.
+    Store(
+        Vec<u8>,
+        String,
+        Arc<dyn Fn(harness_records::FileRef) -> ToolOutcome + Send + Sync>,
+    ),
 }
 
 /// One tool of the kit's provider.
@@ -288,7 +303,6 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
             field_referents: Vec::new(),
             attachments: Vec::new(),
         }),
-        attachment_data: Vec::new(),
         raw: None,
         label,
         referents: Vec::new(),
@@ -356,6 +370,8 @@ pub struct Kit {
     pub hang_cancel: Mutex<bool>,
     pub hang_outcome: Mutex<bool>,
     pub openings: Mutex<Vec<(SessionId, String, Option<CallId>)>>,
+    /// The atoms the provider lists in its session's ceiling (AGENT-60).
+    pub listed: Mutex<Vec<commonfabric_core_kernel::Atom>>,
     /// The outcomes the provider holds by a call's identifier.
     pub outcomes: Mutex<HashMap<CallId, ToolOutcome>>,
     /// Whether the provider has forgotten the identifiers of its calls.
@@ -365,6 +381,14 @@ pub struct Kit {
     /// Whether the provider, once open, says it is not reachable.
     pub unreachable: Mutex<bool>,
     pub instances: AtomicUsize,
+    /// How many times a session's providers were ended (TOOL-1).
+    pub ended: AtomicUsize,
+    /// Whether its calls are anonymous fetches (CFC §5.6.1).
+    pub anonymous: std::sync::atomic::AtomicBool,
+    /// Whether a message to the run interrupts its calls that consult.
+    pub yields: std::sync::atomic::AtomicBool,
+    /// Whether the provider says it is the host's own web fetcher.
+    pub fetcher: std::sync::atomic::AtomicBool,
     in_flight: AtomicUsize,
     order: AtomicUsize,
     changed: Notify,
@@ -404,6 +428,41 @@ impl Kit {
 struct KitInstance(Arc<Kit>);
 
 impl Provider for KitInstance {
+    fn consults(&self, tool: &ToolName) -> bool {
+        matches!(self.0.find(tool).behavior, Behavior::Consult(..))
+    }
+
+    fn consult<'a>(
+        &'a self,
+        call: Call<'a>,
+        returns: &'a [harness_loop::ChildReturn],
+    ) -> BoxFuture<'a, Result<harness_loop::Consulted, Fault>> {
+        Box::pin(async move {
+            let Behavior::Consult(asks, answers) = &self.0.find(call.tool).behavior else {
+                return Ok(harness_loop::Consulted::Outcome(Box::new(
+                    self.invoke(call).await?,
+                )));
+            };
+            Ok(if returns.is_empty() {
+                harness_loop::Consulted::Children(asks(&call))
+            } else {
+                harness_loop::Consulted::Outcome(Box::new(answers(returns)))
+            })
+        })
+    }
+
+    fn yields_to_messages(&self, tool: &ToolName) -> bool {
+        self.consults(tool) && self.0.yields.load(Ordering::SeqCst)
+    }
+
+    fn listed(&self) -> Vec<commonfabric_core_kernel::Atom> {
+        self.0.listed.lock().unwrap().clone()
+    }
+
+    fn records_fetches(&self) -> bool {
+        self.0.fetcher.load(Ordering::SeqCst)
+    }
+
     fn open<'a>(
         &'a self,
         opening: Opening<'a>,
@@ -477,6 +536,11 @@ impl Provider for KitInstance {
             kit.changed.notify_waiters();
             let returned = match &tool.behavior {
                 Behavior::Return(run) => run(&call),
+                Behavior::Store(bytes, media_type, run) => call
+                    .files
+                    .put(bytes.clone(), Some(media_type.clone()))
+                    .await
+                    .map(|file| run(file)),
                 Behavior::Overlap(count, run) => {
                     loop {
                         let changed = kit.changed.notified();
@@ -515,6 +579,7 @@ impl Provider for KitInstance {
                 Behavior::Pending(_) => Ok(ToolOutcome::of(Disposition::Pending {
                     on: harness_records::PendingOn::Person,
                 })),
+                Behavior::Consult(_, answers) => Ok(answers(&[])),
             };
             kit.in_flight.fetch_sub(1, Ordering::SeqCst);
             let ended = kit.order.fetch_add(1, Ordering::SeqCst);
@@ -590,6 +655,22 @@ impl Provider for KitInstance {
                 std::future::pending::<()>().await;
             }
         })
+    }
+
+    fn anonymous_fetch(&self, _tool: &ToolName, input: &Value) -> Option<String> {
+        self.0
+            .anonymous
+            .load(Ordering::SeqCst)
+            .then(|| input["url"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn end(&self) -> BoxFuture<'_, ()> {
+        self.0.ended.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
+    fn holds_beyond_process(&self) -> bool {
+        true
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -797,6 +878,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        task: None,
     }
 }
 
@@ -837,7 +919,6 @@ pub fn part(role: PromptRole, text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: None,
-        data: None,
     }
 }
 
@@ -872,7 +953,6 @@ pub fn command(text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: Some(evidence("console", text)),
-        data: None,
     }
 }
 

@@ -9,7 +9,7 @@ use crate::{
     ids::{
         AttemptId, CallId, EventId, ProfileName, ProviderName, RunId, SessionId, Timestamp, TurnId,
     },
-    label::Label,
+    label::{Label, Listed},
     prompt::RecordedPart,
     run::{
         ChildRecord, Decision, InputSummary, ModelAttempt, ModelMessage, RunStatus, TerminalReport,
@@ -123,6 +123,64 @@ pub struct ToolDescribed {
 pub struct ChildStarted {
     /// The child, with no terminal state.
     pub child: ChildRecord,
+    /// The atoms the provider that asked for the child listed in its
+    /// ceiling from its start (AGENT-60), recorded from revision 8.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<crate::Listed>,
+    /// Why the child may read a person's clauses beyond its parent's
+    /// ceiling, where the provider that asked for it says it may, recorded
+    /// from revision 9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exceeding: Option<Exceeding>,
+}
+
+/// Why a child may read clauses of a person's beyond its parent's ceiling,
+/// as the provider that asks for it states: what it returns reaches its
+/// parent only through a rule that releases it, or under its own label,
+/// which the parent reads only where its ceiling admits it (CFC
+/// §13.13.19.4, AGENT-60).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "for", rename_all = "kebab-case")]
+pub enum Exceeding {
+    /// The child can only return what it read, to a rule that releases it,
+    /// as the model call that answers a need does (CFC §13.13.19.13). Its
+    /// asker may list `User(person)` for it, the atom the rule releases on.
+    Release {
+        /// The person, as a DID.
+        person: String,
+    },
+    /// The child is the main agent of a browsing run, or of a reading run,
+    /// that its parent's browsing provider starts, whose ceiling admits the
+    /// person's account data and released values at every site whatever its
+    /// starter's admits (BD22). Its own mediators list them site by site.
+    Run {
+        /// The person, as a DID.
+        person: String,
+    },
+}
+
+impl Exceeding {
+    /// The person whose clauses the child may read.
+    pub fn person(&self) -> &str {
+        match self {
+            Self::Release { person } | Self::Run { person } => person,
+        }
+    }
+
+    /// Whether the child may read the clauses of `atom` beyond its parent's
+    /// ceiling: for a release, `User(person)`, and for a run, the person's
+    /// account data and released values at a site.
+    pub fn admits(&self, atom: &commonfabric_core_kernel::Atom) -> bool {
+        use commonfabric_core_kernel::Atom;
+        match (self, atom) {
+            (Self::Release { person }, Atom::User(user)) => user == person,
+            (Self::Run { person }, Atom::Resource { class, subject, .. }) => {
+                subject == person
+                    && matches!(class.as_str(), "web-account-data" | "released-to-site")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The body of the event that a child run reached a terminal state.
@@ -298,6 +356,11 @@ pub struct EventLabels {
     pub event: Option<Label>,
     /// The conversation's label after the event.
     pub conversation: Label,
+    /// The atoms mediators had listed in the session's ceiling when the
+    /// event was recorded, in order, each a clause of the ceiling of its own
+    /// (AGENT-60). Within a session they only grow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<Listed>,
 }
 
 /// A stored event of a session (RUN-8, RUN-9, AGENT-45). It is in the store

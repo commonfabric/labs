@@ -55,7 +55,12 @@ webpki-roots = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 commonfabric-core-client = { path = "../client" }
 commonfabric-core-store = { path = "../store", features = ["test-support"] }
+# The browsing provider of the harness binary reaches a stand-in browser
+# host through this server's relay, and its export is audited.
+harness-audit = { path = "../harness/audit" }
+harness-browsing = { path = "../harness/browsing" }
 harness-kit = { path = "../harness/kit" }
+harness-loop = { path = "../harness/loop" }
 harness-records = { path = "../harness/records" }
 hex = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

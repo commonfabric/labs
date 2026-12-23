@@ -45,6 +45,8 @@ struct State {
     closed: bool,
     failure: Option<Failure>,
     pending: BTreeMap<Key, mpsc::Sender<Packet>>,
+    /// Where the session's messages of the browser relay go.
+    browser: Option<mpsc::UnboundedSender<commonfabric_core_protocol::browser::Message>>,
 }
 
 impl Routes {
@@ -55,10 +57,22 @@ impl Routes {
         }
         state.closed = true;
         state.failure = failure.cloned();
+        state.browser = None;
         for (_, tx) in std::mem::take(&mut state.pending) {
             if let Some(f) = failure {
                 let _ = tx.try_send(Err(f.clone().into()));
             }
+        }
+    }
+
+    /// Sends a message of the browser relay to the session's receiver, and
+    /// drops it where the session has none.
+    pub(super) fn browser(&self, message: commonfabric_core_protocol::browser::Message) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(tx) = &state.browser
+            && tx.send(message).is_err()
+        {
+            state.browser = None;
         }
     }
 
@@ -225,6 +239,32 @@ impl Client {
             return Err(usage("Request exceeds deployment limit").into());
         }
         Ok(Command::Send(self.session, bytes, None))
+    }
+
+    /// Returns the receiver of this session's messages of the browser
+    /// relay, replacing any earlier one (agent browsing, "The link").
+    pub fn browser(
+        &self,
+    ) -> Result<mpsc::UnboundedReceiver<commonfabric_core_protocol::browser::Message>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut state = self.routes.state.lock().unwrap();
+        if state.closed {
+            return Err(disconnected().into());
+        }
+        state.browser = Some(tx);
+        Ok(rx)
+    }
+
+    /// Sends a message of the browser relay, which has no reply of its own.
+    pub async fn send_browser(
+        &self,
+        message: &commonfabric_core_protocol::browser::Message,
+    ) -> Result<()> {
+        let command = self.command(message.encode().ok_or("Invalid browser message")?)?;
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| disconnected().into())
     }
 
     pub(crate) async fn start_request(

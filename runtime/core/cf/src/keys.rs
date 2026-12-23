@@ -156,6 +156,7 @@ pub fn scope(json: &Value) -> Result<Scope> {
             "further" => {
                 scope.further = value.as_bool().ok_or_else(|| usage("Expected boolean"))?
             }
+            "browse" => scope.browse = value.as_bool().ok_or_else(|| usage("Expected boolean"))?,
             "role" => {
                 scope.role = match value.as_str() {
                     Some("reader") => Role::Reader,

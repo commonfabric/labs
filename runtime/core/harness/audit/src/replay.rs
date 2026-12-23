@@ -2,13 +2,65 @@
 //! the log. A live export can end with a request or a call still in flight.
 
 use commonfabric_core_kernel as kernel;
+use harness_records::cards;
 use harness_records::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{Records, Result, require, terminal};
 
-fn within(value: &Label, bound: &Label) -> bool {
+pub(super) fn within(value: &Label, bound: &Label) -> bool {
     kernel::within_ceiling(&value.0, &bound.0)
+}
+
+/// Whether a ceiling admits `value`, as the loop judges it: a clause all of
+/// whose alternatives are a web page's caveats answers to the observation
+/// policy that the caveats the ceiling lists stand for, and any other
+/// clause, without its caveats, to the ceiling alone (CFC §13.13.19.4).
+pub(super) fn admitted(value: &Label, ceiling: &Label) -> bool {
+    let mut value = value.clone();
+    for clause in &mut value.0.confidentiality {
+        if !clause.iter().all(page_caveat) {
+            clause.retain(|atom| !page_caveat(atom));
+        }
+    }
+    within(&value, ceiling)
+}
+
+/// Whether `atom` is one of a web page's caveats.
+fn page_caveat(atom: &kernel::Atom) -> bool {
+    matches!(atom, kernel::Atom::Caveat { kind, .. }
+        if kernel::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+}
+
+/// The role a built-in `browsing` provider's entry gives it, where the
+/// entry is one.
+fn browsing_role<S>(entry: &ProviderEntry<S>) -> Option<&str> {
+    match &entry.source {
+        ProviderSource::BuiltIn { provider, settings } if provider == "browsing" => {
+            settings.get("role")?.as_str()
+        }
+        _ => None,
+    }
+}
+
+/// `ceiling` with each atom of `listed` as a clause of its own: a session's
+/// ceiling once mediators listed those atoms in it (AGENT-60).
+pub(super) fn listing(ceiling: &Label, listed: &[Listed]) -> Label {
+    let mut ceiling = ceiling.clone();
+    ceiling
+        .0
+        .confidentiality
+        .extend(listed.iter().map(|atom| vec![atom.0.clone()]));
+    ceiling
+}
+
+/// What an event records its session's ceiling listed. An event of a
+/// revision before listings were recorded lists nothing.
+pub(super) fn listed(event: &Event) -> &[Listed] {
+    match &event.labels {
+        Some(labels) if event.schema.revision >= 8 => &labels.listed,
+        _ => &[],
+    }
 }
 
 /// Returns the single label for a role validated by `Records::decision`.
@@ -85,7 +137,7 @@ impl Records {
     pub(super) fn replay(
         &self,
         parent: Option<&Records>,
-        children: &BTreeMap<CallId, Records>,
+        children: &BTreeMap<SessionId, Records>,
         usage: &UsageLedger,
     ) -> Result<()> {
         let snapshot = &self.snapshot;
@@ -149,8 +201,99 @@ impl Records {
             )?;
             require(
                 !enforcing(parent.snapshot.profile.enforcement)
-                    || within(&profile.ceiling, &parent.snapshot.profile.ceiling),
+                    || admitted(
+                        &profile.ceiling,
+                        &listing(
+                            &parent.snapshot.profile.ceiling,
+                            parent.events.last().map_or(&[], listed),
+                        ),
+                    ),
                 "AUD-23: child ceiling",
+            )?;
+            // What the child lists is within its parent's ceiling as the
+            // event of its start lists it, apart from a page's caveats, which
+            // answer to its observation policy (AGENT-60). Beside it, the
+            // asker of a child that can only return to a release may list
+            // `User(p)` for it, and a run's main agent's own
+            // mediators the person's account data and released values at a
+            // site (CFC §13.13.19.4). The asker's listing is recorded from
+            // revision 8 and the reason from revision 9, so an earlier start
+            // is judged as one whose asker stated none. Without a reason,
+            // what the asker listed and what the child's own mediators list
+            // have one bound.
+            let start = parent.events.iter().find(|e| {
+                matches!(&e.body, EventBody::ChildStarted(started)
+                    if started.child.session == snapshot.session)
+            });
+            let bound = listing(&parent.snapshot.profile.ceiling, start.map_or(&[], listed));
+            let (asked, exceeding) = match start {
+                Some(Event {
+                    schema,
+                    body: EventBody::ChildStarted(started),
+                    ..
+                }) => (
+                    started.listed.as_slice(),
+                    started.exceeding.as_ref().filter(|_| schema.revision >= 9),
+                ),
+                _ => (&[][..], None),
+            };
+            // A reason names a person who gave one of the direct commands
+            // the asker was given (CFC BD22). A run's is a browsing run's
+            // main agent that a job's browsing provider starts, or a
+            // reading run's that a run's starts (BD33, BD36).
+            let link = snapshot.parent.as_ref().ok_or("AGENT-39: missing parent")?;
+            let tool = parent.events.iter().find_map(|e| match &e.body {
+                EventBody::ModelMessage(m) if e.run.as_ref() == Some(&link.run) => {
+                    m.calls.iter().find(|c| c.call == link.call)
+                }
+                _ => None,
+            });
+            let asker = parent
+                .snapshot
+                .profile
+                .providers
+                .iter()
+                .filter(|p| tool.is_some_and(|c| p.tools.iter().any(|t| t.as_str() == c.tool)))
+                .find_map(browsing_role);
+            let run = matches!(
+                (asker, profile.providers.iter().find_map(browsing_role)),
+                (Some("job"), Some("run")) | (Some("run"), Some("reading"))
+            );
+            require(
+                exceeding.is_none_or(|e| {
+                    self.grant
+                        .iter()
+                        .flatten()
+                        .any(|evidence| evidence.influence.0.subject == e.person())
+                        && (run || matches!(e, Exceeding::Release { .. }))
+                }),
+                "AUD-23: child reason",
+            )?;
+            let beside = |atom: &Listed| {
+                page_caveat(&atom.0)
+                    || within(
+                        &listing(&Label::default(), std::slice::from_ref(atom)),
+                        &bound,
+                    )
+            };
+            let exceeds = |atom: &Listed, release: bool| {
+                exceeding.is_some_and(|e| {
+                    matches!(e, Exceeding::Release { .. }) == release && e.admits(&atom.0)
+                })
+            };
+            require(
+                !enforcing(parent.snapshot.profile.enforcement)
+                    || asked
+                        .iter()
+                        .all(|atom| beside(atom) || profile.returns_only() && exceeds(atom, true))
+                        && self
+                            .events
+                            .last()
+                            .map_or(&[][..], listed)
+                            .iter()
+                            .filter(|atom| !asked.contains(atom))
+                            .all(|atom| beside(atom) || exceeds(atom, false)),
+                "AUD-23: child listing",
             )?;
         }
         let mut seen = BTreeSet::new();
@@ -167,13 +310,14 @@ impl Records {
         let mut calls = BTreeSet::new();
         let mut completed = BTreeMap::new();
         let mut prior = None;
+        let mut ceiling_listed: &[Listed] = &[];
         let mut assumed = false;
         let mut ledger = usage.runs.iter();
         let mut resources = Vec::new();
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=6)
+                matches!(event.schema.revision, 3..=9)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -191,8 +335,18 @@ impl Records {
             )?;
             assumed = labels.label_assumed;
             let current = &labels.conversation;
+            // A session's ceiling grows by what its mediators list, and
+            // never shrinks.
             require(
-                !enforcing(mode) || within(current, &profile.ceiling),
+                ceiling_listed
+                    .iter()
+                    .all(|atom| listed(event).contains(atom)),
+                "AGENT-60: listing fell",
+            )?;
+            ceiling_listed = listed(event);
+            let ceiling = listing(&profile.ceiling, ceiling_listed);
+            require(
+                !enforcing(mode) || admitted(current, &ceiling),
                 "AGENT-26: conversation above ceiling",
             )?;
             if let Some(before) = prior {
@@ -279,7 +433,7 @@ impl Records {
                                     .stated_label
                                     .as_ref()
                                     .is_none_or(|l| within(l, &raw.label))
-                                && (!enforcing(mode) || within(&raw.label, &profile.ceiling)),
+                                && (!enforcing(mode) || admitted(&raw.label, &ceiling)),
                             "AGENT-26: prompt label",
                         )?;
                         if let Some(image) = part.content.as_image() {
@@ -293,6 +447,34 @@ impl Records {
                             part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
                         )?;
+                        // No model is shown a card number the person wrote,
+                        // and no record holds one (AGENT-59): from the
+                        // revision of the event that the loop began to mask.
+                        require(
+                            event.schema.revision < 7
+                                || part
+                                    .content
+                                    .as_text()
+                                    .is_none_or(|text| cards::numbers_in(text).is_empty()),
+                            "AGENT-59: card number in a prompt",
+                        )?;
+                        // The loop minted the evidence again over the masked
+                        // words, and the binding names the capture of the
+                        // evidence it accepted (CFC §8.10.5).
+                        if let Some(masked) = &raw.masked {
+                            let replaced = part
+                                .content
+                                .as_text()
+                                .map_or(0, |text| text.matches(cards::DESCRIBED_PREFIX).count());
+                            require(
+                                raw.evidence.as_ref().is_some_and(|binding| {
+                                    binding.capture() == Some(masked.capture.as_str())
+                                }) && masked.value_digest == part.content.digest()
+                                    && masked.numbers >= 1
+                                    && replaced >= masked.numbers as usize,
+                                "AUD-22: masked binding",
+                            )?;
+                        }
                         if let Some(binding) = &raw.evidence {
                             let influence = &binding.influence.0;
                             let id = binding
@@ -311,7 +493,7 @@ impl Records {
                                     ]
                                     .iter()
                                     .all(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-                                    && within(&binding.label, &profile.ceiling)
+                                    && admitted(&binding.label, &ceiling)
                                     && influence.value_digest == part.content.digest().to_bytes()
                                     && *captures.entry(id).or_insert(owner) == owner,
                                 "AUD-22: prompt binding",
@@ -359,7 +541,7 @@ impl Records {
                     }
                 }
                 EventBody::Decision(d) => {
-                    self.decision(d)?;
+                    self.decision(d, ceiling_listed)?;
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
@@ -400,11 +582,23 @@ impl Records {
                         .as_ref()
                         .and_then(|r| r.inputs.get(ordinal))
                         .ok_or("AGENT-53: missing input")?;
+                    // A delegate call's one child; a mediator's calls can ask for
+                    // several, and its outcome is its own.
+                    let delegated = (record.tool == "delegate")
+                        .then(|| {
+                            children.values().find(|c| {
+                                c.snapshot
+                                    .parent
+                                    .as_ref()
+                                    .is_some_and(|p| p.call == record.call)
+                            })
+                        })
+                        .flatten();
                     // The loop makes an outcome itself only from a child's return.
                     require(
                         record.provider.is_some()
                             || out.raw.as_ref().is_none_or(|raw| raw.outcome.is_none())
-                            || record.tool == "delegate" && children.contains_key(&record.call),
+                            || delegated.is_some(),
                         "AUD-3: outcome without a provider",
                     )?;
                     let closed = self.events[i..]
@@ -413,7 +607,7 @@ impl Records {
                         .is_some_and(|report| {
                             !matches!(report.outcome, RunOutcome::Completed { .. })
                         });
-                    if let Some(child) = children.get(&record.call) {
+                    if let Some(child) = delegated {
                         // A run that ends after its restore was refused does
                         // not prepare its open calls, and a call that is
                         // refused when it is taken up again has no return of
@@ -435,7 +629,9 @@ impl Records {
                     }
                     disclosed.insert(&record.call);
                     decisions.clear();
-                    if let Some(child) = children.get(&record.call)
+                    // A delegate's outcome is its child's return; a
+                    // mediator's is its own, whatever children it asked for.
+                    if let Some(child) = delegated
                         && let Some(label) = child
                             .events
                             .iter()
@@ -465,9 +661,11 @@ impl Records {
                         )?;
                     }
                 }
-                EventBody::ChildStarted(ChildStarted { child })
+                EventBody::ChildStarted(ChildStarted { child, .. })
                 | EventBody::ChildCompleted(ChildCompleted { child }) => {
-                    let held = children.get(&child.call).ok_or("RUN-18: missing child")?;
+                    let held = children
+                        .get(&child.session)
+                        .ok_or("RUN-18: missing child")?;
                     require(
                         held.snapshot.session == child.session
                             && child.records == child.session.as_str()
@@ -492,7 +690,7 @@ impl Records {
                         require(
                             child.state == Some(state)
                                 && report.run == child.run
-                                && completed.insert(&child.call, (child, report)).is_none(),
+                                && completed.insert(&child.session, (child, report)).is_none(),
                             "AGENT-43: child terminal state",
                         )?;
                     }
@@ -520,10 +718,11 @@ impl Records {
                 )?;
                 require(
                     report.children.len() == completed.len()
-                        && report
-                            .children
-                            .iter()
-                            .all(|c| completed.get(&c.call).is_some_and(|(held, _)| c == *held)),
+                        && report.children.iter().all(|c| {
+                            completed
+                                .get(&c.session)
+                                .is_some_and(|(held, _)| c == *held)
+                        }),
                     "AGENT-43: child list",
                 )?;
                 require(
@@ -537,7 +736,7 @@ impl Records {
                 require(pending.is_empty(), "AUD-6: missing outcome")?;
                 let children = report.children.iter().filter_map(|child| {
                     completed
-                        .get(&child.call)
+                        .get(&child.session)
                         .map(|(_, r)| &r.usage.with_children)
                 });
                 crate::usage::ledger(
@@ -700,7 +899,7 @@ impl Records {
         Ok(known && declared && fits)
     }
 
-    fn decision(&self, d: &Decision) -> Result<()> {
+    fn decision(&self, d: &Decision, listed: &[Listed]) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
         require(
@@ -761,12 +960,25 @@ impl Records {
                     d.subject,
                     Subject::Call(_) | Subject::Prompt | Subject::PromptPart(_)
                 ) {
+                    // The ceiling is the profile's, with atoms the session
+                    // had listed when the decision was made.
+                    let profile = &self.snapshot.profile.ceiling.0;
+                    let (stated, added) = ceiling
+                        .0
+                        .confidentiality
+                        .split_at_checked(profile.confidentiality.len())
+                        .ok_or("AGENT-26: substituted ceiling")?;
                     require(
-                        ceiling == &self.snapshot.profile.ceiling,
+                        ceiling.0.integrity == profile.integrity
+                            && stated == profile.confidentiality.as_slice()
+                            && added.iter().all(|clause| {
+                                matches!(clause.as_slice(), [atom]
+                                    if listed.iter().any(|l| &l.0 == atom))
+                            }),
                         "AGENT-26: substituted ceiling",
                     )?;
                 }
-                compared(d, LabelRole::Value).is_some_and(|value| within(value, ceiling))
+                compared(d, LabelRole::Value).is_some_and(|value| admitted(value, ceiling))
             }
         };
         let expected = if allowed {
@@ -782,5 +994,32 @@ impl Records {
             d.verdict == expected && d.class.is_none() == allowed,
             "AUD-21: verdict disagrees with basis",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listed_caveat_admits_a_clause_of_caveats_alone_and_no_other() {
+        let caveat = kernel::Atom::Caveat {
+            kind: kernel::PROMPT_INFLUENCE.into(),
+            source: kernel::CaveatSource::WebPage("https://bakery.test".into()),
+        };
+        let another = kernel::Atom::User("did:key:bea".into());
+        let label = |clause: Vec<kernel::Atom>| {
+            Label(kernel::Label {
+                confidentiality: vec![clause],
+                integrity: Vec::new(),
+            })
+        };
+        let ceiling = listing(&Label::default(), &[Listed(caveat.clone())]);
+        assert!(admitted(&label(vec![caveat.clone()]), &ceiling));
+        let mixed = label(vec![caveat, another.clone()]);
+        assert!(!admitted(&mixed, &ceiling));
+        // The other atom admits it as it would without the caveat.
+        let theirs = listing(&ceiling, &[Listed(another)]);
+        assert!(admitted(&mixed, &theirs));
     }
 }

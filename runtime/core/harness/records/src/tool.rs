@@ -356,6 +356,15 @@ pub enum IngestSource {
     UrlFetch {
         /// The URL that was asked for.
         url: String,
+        /// The target of each redirect the fetch followed, in order, the
+        /// URL that answered excluded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        redirects: Vec<String>,
+        /// The request carried no cookie, credential, client certificate,
+        /// body or signature, and went to public addresses alone (CFC
+        /// §5.6.1): what anyone holding the address receives.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anonymous: bool,
         /// The URL that answered, after every redirect.
         final_url: String,
     },
@@ -389,7 +398,17 @@ impl From<IngestSource> for kernel::IngestOrigin {
                 audience,
                 sender,
             },
-            IngestSource::UrlFetch { url, final_url } => Self::UrlFetch { url, final_url },
+            IngestSource::UrlFetch {
+                url,
+                redirects,
+                anonymous,
+                final_url,
+            } => Self::UrlFetch {
+                url,
+                redirects,
+                anonymous,
+                final_url,
+            },
             IngestSource::Pinned { url, commit_sha } => {
                 Self::Pinned(kernel::PinnedSource { url, commit_sha })
             }
@@ -475,17 +494,6 @@ impl From<ToolDescriptor> for DescribedTool {
     }
 }
 
-/// The bytes of an attachment in standard base64 with padding.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct AttachmentData(pub String);
-
-impl std::fmt::Debug for AttachmentData {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "AttachmentData({} characters)", self.0.len())
-    }
-}
-
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
@@ -502,12 +510,6 @@ pub struct ToolOutcome {
     /// What the model may be shown, within the tool's bound on size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ModelView>,
-    /// In an endpoint response, one base64 string per attachment in
-    /// `view.attachments`, in order. Each decodes to the stated byte count
-    /// and SHA-256 digest. The harness stores the files and omits this field
-    /// from the recorded outcome.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachment_data: Vec<AttachmentData>,
     /// The whole output, for the run's records and not for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Content>,
@@ -547,7 +549,6 @@ impl ToolOutcome {
             label_assumed: false,
             disposition,
             view: None,
-            attachment_data: Vec::new(),
             raw: None,
             label: None,
             referents: Vec::new(),

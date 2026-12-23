@@ -272,20 +272,24 @@ socket caller of that entry.
 ## A connection
 
 A message is one JSON object on a line or in one WebSocket text message. The
+bytes of a file that `file.put` stores follow its request as they are: the next
+stated number of bytes on the socket, or the next WebSocket binary message. The
 requests that name one session are handled in the order they arrived, and those
 of different sessions at the same time. What one connection can make the process
 hold is bounded:
 
-| Bound                                        | Value               |
-| -------------------------------------------- | ------------------- |
-| A line                                       | 32 MiB              |
-| The first line of a connection of the socket | 64 KiB, within 10 s |
-| Requests handled at a time                   | 32                  |
-| Follows                                      | 64                  |
-| Messages that wait to be written             | 4 MiB               |
-| Notices that wait for one follow             | 256                 |
-| Events one response of `events.read` holds   | About 1 MiB         |
-| Connections served at a time per listener    | 128                 |
+| Bound                                        | Value                                              |
+| -------------------------------------------- | -------------------------------------------------- |
+| A line                                       | 32 MiB                                             |
+| The bytes of one file                        | 32 MiB                                             |
+| Files held at a time                         | 33, one per request handled and the one being read |
+| The first line of a connection of the socket | 64 KiB, within 10 s                                |
+| Requests handled at a time                   | 32                                                 |
+| Follows                                      | 64                                                 |
+| Messages that wait to be written             | 4 MiB                                              |
+| Notices that wait for one follow             | 256                                                |
+| Events one response of `events.read` holds   | About 1 MiB                                        |
+| Connections served at a time per listener    | 128                                                |
 
 A caller that reads slowly slows its own connection and no run. It loses notices
 and no event.

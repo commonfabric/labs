@@ -29,6 +29,41 @@ pub(crate) enum Reply {
         media: String,
         text: String,
     },
+    /// A successful reply to a request for a picture.
+    Picture {
+        media: &'static str,
+        bytes: Vec<u8>,
+    },
+    /// An unsuccessful reply to a request for a picture, with its body,
+    /// which is not saved.
+    Failed {
+        status: u16,
+        bytes: Vec<u8>,
+    },
+}
+
+/// What a request asks for: text to show the model, or a picture to save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Want {
+    Text,
+    Picture,
+}
+
+/// The picture format `bytes` hold, by their leading bytes, whatever type
+/// the reply declared. SVG is not a picture format here, since an SVG
+/// document can hold script and text.
+pub(crate) fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn json_media(media: &str) -> bool {
@@ -59,13 +94,21 @@ async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + 'static,
     uri: &Uri,
     max: usize,
+    want: Want,
 ) -> Result<Reply, Error> {
-    let request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+    let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header(
             header::HOST,
             uri.authority().ok_or(Error::Blocked)?.as_str(),
         )
-        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::ACCEPT_ENCODING, "identity");
+    if want == Want::Picture {
+        request = request.header(
+            header::ACCEPT,
+            "image/png, image/jpeg, image/gif, image/webp",
+        );
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| Error::Blocked)?;
     let (mut sender, connection) = http1::Builder::new()
@@ -85,20 +128,26 @@ async fn exchange(
                 single(headers, header::LOCATION)?.to_owned(),
             ));
         }
-        let media = single(headers, header::CONTENT_TYPE)?
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_ascii_lowercase();
-        if !(matches!(
-            media.as_str(),
-            "text/plain"
-                | "text/html"
-                | "text/markdown"
-                | "application/xhtml+xml"
-                | "application/json"
-        ) || json_media(&media))
+        let media = match want {
+            // The bytes, not the declared type, decide whether a reply is a
+            // picture.
+            Want::Picture => String::new(),
+            Want::Text => single(headers, header::CONTENT_TYPE)?
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .to_ascii_lowercase(),
+        };
+        if (want == Want::Text
+            && !(matches!(
+                media.as_str(),
+                "text/plain"
+                    | "text/html"
+                    | "text/markdown"
+                    | "application/xhtml+xml"
+                    | "application/json"
+            ) || json_media(&media)))
             || (headers.contains_key(header::CONTENT_ENCODING)
                 && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
         {
@@ -121,6 +170,15 @@ async fn exchange(
                 }
                 bytes.extend_from_slice(&chunk);
             }
+        }
+        if want == Want::Picture && !(200..300).contains(&status) {
+            return Ok(Reply::Failed { status, bytes });
+        }
+        if want == Want::Picture {
+            return Ok(Reply::Picture {
+                media: picture_type(&bytes).ok_or(Error::Type)?,
+                bytes,
+            });
         }
         let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
         if text.contains('\0') {
@@ -160,7 +218,12 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     Ok(config.clone())
 }
 
-pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
+pub(crate) async fn get(
+    network: &impl Network,
+    url: &str,
+    max: usize,
+    want: Want,
+) -> Result<Reply, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -201,9 +264,28 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
-        exchange(io, &uri, max).await
+        exchange(io, &uri, max, want).await
     } else {
-        exchange(stream, &uri, max).await
+        exchange(stream, &uri, max, want).await
+    }
+}
+
+#[test]
+fn a_picture_is_known_by_its_leading_bytes() {
+    let webp = b"RIFF\x10\0\0\0WEBPVP8 ";
+    for (bytes, media) in [
+        (&b"\x89PNG\r\n\x1a\nrest"[..], Some("image/png")),
+        (&[0xff, 0xd8, 0xff, 0xe0][..], Some("image/jpeg")),
+        (b"GIF87a..", Some("image/gif")),
+        (b"GIF89a..", Some("image/gif")),
+        (webp, Some("image/webp")),
+        (b"RIFF\x10\0\0\0WAVEfmt ", None),
+        (b"RIFFWEBP", None),
+        (b"<svg xmlns='http://www.w3.org/2000/svg'/>", None),
+        (b"\x89PNG", None),
+        (b"", None),
+    ] {
+        assert_eq!(picture_type(bytes), media, "{bytes:?}");
     }
 }
 

@@ -170,5 +170,6 @@
     "max_bytes": 5242880
   },
   "idle_ms": 600000,
+  "task": "browser-task",
   "pending_ms": 86400000
 }

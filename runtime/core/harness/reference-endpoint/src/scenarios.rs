@@ -336,7 +336,10 @@ fn credentials(target: &Address, secret: &str) -> Result<()> {
         let response = http::send(
             target,
             route.method,
-            &route.path.replace("{id}", "unknown"),
+            &route
+                .path
+                .replace("{id}", "unknown")
+                .replace("{digest}", Digest::of(b"").as_str()),
             &[],
             &[],
         )?;
@@ -422,7 +425,7 @@ fn resources(target: &Address, secret: &str) -> Result<()> {
                     .contains(&format!("data:image/png;base64,{}", STANDARD.encode(file)))
             })
             && !String::from_utf8_lossy(&ran.export["events.jsonl"])
-                .contains("\"attachment_data\""),
+                .contains(&STANDARD.encode(file)),
         "Attachment did not reach the model and export intact.",
     )
 }

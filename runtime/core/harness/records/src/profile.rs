@@ -5,7 +5,7 @@
 //! therefore refuses a field it does not know, unlike the records and the
 //! protocol's messages.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
+use std::{borrow::Cow, collections::BTreeMap, convert::Infallible, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -516,25 +516,69 @@ pub struct Profile<S = SecretValue> {
     /// with the class `timeout` (TOOL-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u64>,
+    /// The class of the `Resource` alternative the loop adds to the
+    /// subject's clause of each prompt part whose evidence it accepted,
+    /// scoped to the session as `browsingScope` (AGENT-58), such as
+    /// `browser-task` for a profile that may start browsing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// A profile as a snapshot holds it: the profile a session was accepted
 /// with, with the digest of each secret in place of the secret (AH-INV-2).
 pub type SnapshotProfile = Profile<SecretDigest>;
 
-impl<S> ToolEndpoint<S> {
-    /// The endpoint with `convert` applied to its secret.
-    pub fn map_secret<T>(self, convert: impl FnOnce(S) -> T) -> ToolEndpoint<T> {
-        ToolEndpoint {
-            connect: self.connect,
-            secret: convert(self.secret),
-            spaces: self.spaces,
-            caller: self.caller,
-        }
+impl<S> ProviderEntry<S> {
+    /// The entry with `convert` applied to its secret, where it has one, or
+    /// what `convert` failed with.
+    pub fn try_map_secret<T, E>(
+        self,
+        convert: impl FnOnce(S) -> Result<T, E>,
+    ) -> Result<ProviderEntry<T>, E> {
+        Ok(ProviderEntry {
+            name: self.name,
+            source: match self.source {
+                ProviderSource::BuiltIn { provider, settings } => {
+                    ProviderSource::BuiltIn { provider, settings }
+                }
+                ProviderSource::ToolEndpoint(endpoint) => {
+                    let ToolEndpoint {
+                        connect,
+                        secret,
+                        spaces,
+                        caller,
+                    } = endpoint;
+                    ProviderSource::ToolEndpoint(ToolEndpoint {
+                        connect,
+                        secret: convert(secret)?,
+                        spaces,
+                        caller,
+                    })
+                }
+            },
+            trust: self.trust,
+            required: self.required,
+            tools: self.tools,
+            default_label: self.default_label,
+            mediator: self.mediator,
+            destination: self.destination,
+        })
     }
 }
 
 impl<S> Profile<S> {
+    /// Whether a run of the profile can do nothing but return what it read:
+    /// no provider offers it a tool, its model has no native tool, and the
+    /// loop offers it none but those that end its run.
+    pub fn returns_only(&self) -> bool {
+        self.providers.iter().all(|entry| entry.tools.is_empty())
+            && self.model.native_tools.is_empty()
+            && self
+                .loop_tools
+                .iter()
+                .all(|tool| matches!(tool, LoopTool::Finish | LoopTool::SubmitResult))
+    }
+
     /// The profile with `convert` applied to each secret. A harness makes
     /// the profile of a snapshot this way, with the function that digests a
     /// secret.
@@ -542,22 +586,9 @@ impl<S> Profile<S> {
         let providers = self
             .providers
             .into_iter()
-            .map(|entry| ProviderEntry {
-                name: entry.name,
-                source: match entry.source {
-                    ProviderSource::BuiltIn { provider, settings } => {
-                        ProviderSource::BuiltIn { provider, settings }
-                    }
-                    ProviderSource::ToolEndpoint(endpoint) => {
-                        ProviderSource::ToolEndpoint(endpoint.map_secret(&mut convert))
-                    }
-                },
-                trust: entry.trust,
-                required: entry.required,
-                tools: entry.tools,
-                default_label: entry.default_label,
-                mediator: entry.mediator,
-                destination: entry.destination,
+            .map(|entry| {
+                let Ok(entry) = entry.try_map_secret(|secret| Ok::<_, Infallible>(convert(secret)));
+                entry
             })
             .collect();
         Profile {
@@ -580,6 +611,7 @@ impl<S> Profile<S> {
             attachments: self.attachments,
             idle_ms: self.idle_ms,
             pending_ms: self.pending_ms,
+            task: self.task,
         }
     }
 }

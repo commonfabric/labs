@@ -8,10 +8,10 @@ use std::{
 
 use harness_records::{
     Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
-    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, Mount, ParentRef, Profile,
-    ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId,
-    SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
-    event::{ChildCompleted, ChildStarted},
+    EventBody, Failure, HandleSource, Limits, Listed, LoopClass, ModelView, Mount, ParentRef,
+    Profile, ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome,
+    SessionId, SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
+    event::{ChildCompleted, ChildStarted, Exceeding},
     run::ChildRecord,
 };
 use harness_store::digest_bytes;
@@ -50,8 +50,32 @@ pub(crate) struct ChildPlan {
     inline: Option<Profile>,
     inherited: harness_records::WriteLabel,
     goal: String,
-    /// The handles the child is to hold, each with the parent's token.
-    handles: Vec<(String, Reference)>,
+    /// The handles the child is to hold, each with the parent's token and
+    /// whether a mediator stated it rather than the parent holding it.
+    handles: Vec<(String, Reference, bool)>,
+    /// For a child a provider asked for, its prompt with the labels the
+    /// provider stated, in place of the goal (AGENT-57).
+    parts: Option<Vec<(String, harness_records::Label)>>,
+    /// Atoms the child's ceiling lists from its start (AGENT-60).
+    ceiling: Vec<commonfabric_core_kernel::Atom>,
+    /// Why the child may read beyond its parent's ceiling, as its asker
+    /// states.
+    exceeding: Option<Exceeding>,
+}
+
+/// What a child is started with, from a `delegate` call or from a provider's
+/// request.
+pub(crate) struct Spec {
+    pub(crate) profile: ProfileName,
+    pub(crate) session: SessionId,
+    pub(crate) goal: String,
+    pub(crate) parts: Option<Vec<(String, harness_records::Label)>>,
+    pub(crate) schema: Option<serde_json::Value>,
+    pub(crate) ceiling: Vec<commonfabric_core_kernel::Atom>,
+    pub(crate) exceeding: Option<Exceeding>,
+    /// The references the child holds, each with the parent's handle and
+    /// whether a mediator stated it rather than the parent holding it.
+    pub(crate) handles: Vec<(String, Reference, bool)>,
 }
 
 /// The widest effect class among `tools`, by the order of the classes. A
@@ -321,6 +345,34 @@ impl Run {
                 "an input that matches the schema of `delegate` does not parse",
             )));
         };
+        let spec = Spec {
+            profile: input.profile,
+            session: child_session(&prepared.call.call),
+            goal: input.goal,
+            parts: None,
+            schema: None,
+            ceiling: Vec::new(),
+            exceeding: None,
+            handles: tokens
+                .iter()
+                .cloned()
+                .zip(prepared.references.iter().cloned())
+                .map(|(token, reference)| (token, reference, false))
+                .collect(),
+        };
+        self.plan_spec(head, prepared, spec).await
+    }
+
+    /// Checks a child against the parent's bounds and assembles its session,
+    /// as [`Run::plan_child`] does, for a `delegate` call or for a provider's
+    /// request (AGENT-57).
+    pub(crate) async fn plan_spec(
+        &mut self,
+        head: &Head,
+        prepared: &mut Prepared,
+        spec: Spec,
+    ) -> Step<Result<ChildPlan, Shown>> {
+        let input = &spec;
         let parent = self.live.profile().clone();
         if !parent.child_profiles.contains(&input.profile) {
             return Ok(Err(Shown::failed(
@@ -330,12 +382,20 @@ impl Run {
             )));
         }
         let call = &prepared.call.call;
-        let session = child_session(call);
+        let session = spec.session.clone();
         let store = self.h.setup().store.clone();
         let stored = store.session(&session)?;
         // The child's profile is one the session was opened with, which the
         // snapshot holds, or else the configuration's (RUN-13).
-        let resolved = self.h.child_profile(&self.live, &input.profile);
+        let mut resolved = self.h.child_profile(&self.live, &input.profile);
+        // A child that owes a schema of its asker's choosing is opened from
+        // its profile with that schema as what it owes.
+        if let (Some(schema), Some((profile, inline))) = (&spec.schema, &mut resolved) {
+            profile.owes = vec![ProfileOwed::Result {
+                schema: schema.clone(),
+            }];
+            *inline = true;
+        }
         let child: SnapshotProfile = match (&stored, &resolved) {
             (Some(stored), _) => stored.snapshot.profile.clone(),
             (None, Some((profile, _))) => digests(profile),
@@ -348,9 +408,36 @@ impl Run {
             }
         };
 
+        // The child's ceiling lists what its asker listed for it, and the
+        // parent's what the parent's mediators listed (AGENT-60). What it
+        // lists of a page's caveats answers to its observation policy, which
+        // may admit more than its parent's (CFC §13.13.19.4). A child that
+        // can only return what it read, to a rule that releases it, may read
+        // the person's clauses beside, where its asker says so: what it
+        // returns reaches the parent only through that rule. The person a
+        // reason names is the subject of a direct command the provider was
+        // given, for no one else's clauses are the run's (CFC BD22).
+        let mut child = child;
+        child.ceiling = labels::listed(&child.ceiling, &spec.ceiling);
+        let release = spec
+            .exceeding
+            .as_ref()
+            .filter(|e| matches!(e, Exceeding::Release { .. }));
+        let mut parent = parent;
+        let beside = spec.ceiling.iter().filter(|atom| {
+            labels::page_caveat(atom) || release.is_some_and(|release| release.admits(atom))
+        });
+        parent.ceiling = labels::listed(&self.live.ceiling(), beside);
         // A named profile can change between session open and delegation.
         if wider(&child, &parent, self.h.setup().providers.as_ref()).is_some()
             || !inside_mounts(&child)
+            || release.is_some() && !child.returns_only()
+            || spec.exceeding.as_ref().is_some_and(|e| {
+                !self
+                    .commands()
+                    .iter()
+                    .any(|command| command.subject == e.person())
+            })
         {
             return Ok(Err(Shown::refused(LoopClass::Child.into(), NOT_WITHIN)));
         }
@@ -358,8 +445,15 @@ impl Run {
         // The child's goal comes from the parent's context and the
         // child's instructions come from its own profile. Bind both at
         // preflight so the turn and its eventual return carry both.
+        let stated = spec.parts.as_ref().map(|parts| {
+            let mut label = harness_records::Label::default();
+            for (_, part) in parts {
+                labels::include_inputs(&mut label, part);
+            }
+            label
+        });
         let inherited = labels::write_label(
-            &head.conversation,
+            stated.as_ref().unwrap_or(&head.conversation),
             parent.prompt_confidentiality.as_ref(),
             head.label_assumed,
             &[],
@@ -376,12 +470,7 @@ impl Run {
         let mode = self.mode();
         let mut handles = Vec::new();
         if mode == EnforcementMode::Disabled {
-            handles.extend(
-                tokens
-                    .iter()
-                    .cloned()
-                    .zip(prepared.references.iter().cloned()),
-            );
+            handles.extend(spec.handles.iter().cloned());
         } else {
             let verdict = |allowed: bool| match (allowed, enforcing(mode)) {
                 (true, _) => Verdict::Allowed,
@@ -408,7 +497,7 @@ impl Run {
             }
             // A handle whose referent is above the child's ceiling is
             // refused, and the child holds the others.
-            for (token, reference) in tokens.iter().zip(&prepared.references) {
+            for (token, reference, stated) in &spec.handles {
                 let label = reference
                     .held
                     .as_ref()
@@ -425,7 +514,7 @@ impl Run {
                     ));
                 }
                 if allowed || !enforcing(mode) {
-                    handles.push((token.clone(), reference.clone()));
+                    handles.push((token.clone(), reference.clone(), *stated));
                 }
             }
         }
@@ -490,12 +579,15 @@ impl Run {
         Ok(Ok(ChildPlan {
             inherited,
             session,
-            profile: input.profile,
+            profile: spec.profile,
             class,
             draft,
             inline,
-            goal: input.goal,
+            goal: spec.goal,
             handles,
+            parts: spec.parts,
+            ceiling: spec.ceiling,
+            exceeding: spec.exceeding,
         }))
     }
 
@@ -520,6 +612,32 @@ impl Run {
         }
     }
 
+    /// Completes once a message the run has not read arrives, or the run is
+    /// canceled, and then sets `child`, the signal of a child that yields to
+    /// messages, as the run's own cancel would.
+    async fn interrupted(&self, child: &Canceled) {
+        let run = &self.flight.canceled;
+        loop {
+            let arrived = self.flight.arrived.notified();
+            tokio::pin!(arrived);
+            // The wait is registered before the inbox is read, so a message
+            // that arrives between the two is not missed.
+            arrived.as_mut().enable();
+            if self.unsent_message() {
+                break;
+            }
+            tokio::select! {
+                () = &mut arrived => {}
+                () = run.canceled() => break,
+            }
+        }
+        if run.superseded() {
+            child.supersede();
+        } else {
+            child.cancel();
+        }
+    }
+
     /// Starts the child a `delegate` call planned, or takes up the one a
     /// resumed call started before, carries its run to its terminal state
     /// in this task, and returns what the child returned as the call's
@@ -529,7 +647,15 @@ impl Run {
         prepared: &mut Prepared,
         plan: ChildPlan,
         closing: bool,
+        yields: bool,
     ) -> Step<Performed> {
+        // A child that yields to a message holds a signal of its own, which
+        // a message the run has not read sets, as the run's cancel does.
+        let signal = if yields && !closing {
+            Canceled::new()
+        } else {
+            self.flight.canceled.clone()
+        };
         let may_have_started = closing || plan.draft.is_none();
         let open_failed = || {
             if may_have_started {
@@ -582,26 +708,41 @@ impl Run {
             let mut table = Handles::new(store.clone(), session.clone(), stored.salt);
             let mut goal = plan.goal;
             let mut held = String::new();
-            for (token, reference) in plan.handles {
-                let handle = table.mint(
-                    reference.referent.clone(),
-                    HandleSource::Parent(call.clone()),
-                    reference.held,
-                )?;
-                goal = goal.replace(&token, handle.as_str());
+            for (token, reference, stated) in plan.handles {
+                let named = !token.is_empty();
+                let source = if stated {
+                    HandleSource::Mediator(call.clone())
+                } else {
+                    HandleSource::Parent(call.clone())
+                };
+                let handle = table.mint(reference.referent.clone(), source, reference.held)?;
+                if named {
+                    goal = goal.replace(&token, handle.as_str());
+                }
                 held.push_str(&format!(
                     "\n- {handle}: {} ({})",
                     reference.referent.shape, reference.referent.kind
                 ));
             }
             let inherited = plan.inherited.label;
-            let mut parts = vec![PromptPart {
-                role: PromptRole::Context,
-                content: goal.into(),
-                label: Some(inherited.clone()),
-                evidence: None,
-                data: None,
-            }];
+            self.h.live(&session)?.list(plan.ceiling.iter().cloned());
+            let mut parts: Vec<PromptPart> = match &plan.parts {
+                Some(stated) => stated
+                    .iter()
+                    .map(|(text, label)| PromptPart {
+                        role: PromptRole::Context,
+                        content: text.clone().into(),
+                        label: Some(label.clone()),
+                        evidence: None,
+                    })
+                    .collect(),
+                None => vec![PromptPart {
+                    role: PromptRole::Context,
+                    content: goal.into(),
+                    label: Some(inherited.clone()),
+                    evidence: None,
+                }],
+            };
             if !held.is_empty() {
                 // What a handle names was described by a provider, so the
                 // list is quoted material.
@@ -610,7 +751,6 @@ impl Run {
                     content: format!("The handles this run holds:{held}").into(),
                     label: Some(inherited.clone()),
                     evidence: None,
-                    data: None,
                 });
             }
             let turn = TurnStart {
@@ -618,10 +758,7 @@ impl Run {
                 idempotency_key: None,
                 default_label: inherited,
             };
-            let started = self
-                .h
-                .start_with(&session, turn, self.flight.canceled.clone())
-                .await;
+            let started = self.h.start_with(&session, turn, signal.clone()).await;
             if let Err(failure) = started {
                 self.h.forget(&session).await;
                 if of_store(&failure) {
@@ -638,7 +775,7 @@ impl Run {
                 signal.cancel();
                 signal
             } else {
-                self.flight.canceled.clone()
+                signal.clone()
             };
             self.h.adopt(&session, signal);
         }
@@ -657,10 +794,17 @@ impl Run {
             state: None,
             records: session.to_string(),
         };
-        if !self.state.children.iter().any(|child| child.call == call) {
+        if !self
+            .state
+            .children
+            .iter()
+            .any(|child| child.session == session)
+        {
             self.push(
                 EventBody::ChildStarted(ChildStarted {
                     child: record.clone(),
+                    listed: plan.ceiling.iter().cloned().map(Listed).collect(),
+                    exceeding: plan.exceeding.clone(),
                 }),
                 None,
             );
@@ -671,10 +815,22 @@ impl Run {
             let grant = Grant {
                 active_deadline: self.active_deadline,
                 bindings: self.bindings().to_vec(),
+                commands: self.commands(),
                 delegate: call.clone(),
                 class,
             };
-            let driven = Box::pin(self.h.drive_with(&session, Some(grant))).await;
+            let mut driven = Box::pin(self.h.drive_with(&session, Some(grant)));
+            let driven = if yields && !closing {
+                let interrupted = self.interrupted(&signal);
+                tokio::pin!(interrupted);
+                tokio::select! {
+                    biased;
+                    driven = &mut driven => driven,
+                    () = &mut interrupted => driven.await,
+                }
+            } else {
+                driven.await
+            };
             if let Err(failure) = driven {
                 self.h.forget(&session).await;
                 return Err(if of_store(&failure) {
@@ -701,7 +857,7 @@ impl Run {
             .state
             .children
             .iter()
-            .any(|child| child.call == call && child.state.is_some());
+            .any(|child| child.session == session && child.state.is_some());
         if !recorded {
             self.push(
                 EventBody::ChildCompleted(ChildCompleted { child: record }),
@@ -783,6 +939,14 @@ impl Run {
     }
 }
 
+/// The session of the `index`th child a provider asked for in `call`.
+pub(crate) fn consulted_session(call: &CallId, index: usize) -> SessionId {
+    SessionId(format!(
+        "child-{}-{index}",
+        call.as_str().trim_start_matches("call-")
+    ))
+}
+
 /// The session of the child a `delegate` call starts.
 fn child_session(call: &CallId) -> SessionId {
     SessionId(format!(
@@ -828,6 +992,7 @@ fn decision(
         raw: Some(DecisionBasis {
             labels,
             evidence: Vec::new(),
+            assessed: Vec::new(),
         }),
     }
 }

@@ -1,8 +1,9 @@
 //! Pure decisions corresponding to the pinned CFC spec functions.
 
 pub mod exchange;
+pub mod web_fetch;
 
-use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
+use super::{Atom, Clause, Confidentiality, ExternalIngest, IntegrityAtom, Label, Principal};
 use super::{IntegrityCheck, IntegrityPattern, Writer};
 
 /// Joins confidentiality by concatenating the two conjunctions.
@@ -25,7 +26,13 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 IntegrityAtom::RepresentsPrincipal { .. }
                 | IntegrityAtom::AuthoredBy { .. }
                 | IntegrityAtom::ExternalIngest(_)
-                | IntegrityAtom::TransformedBy(_) => false,
+                | IntegrityAtom::NetworkProvenance { .. }
+                | IntegrityAtom::TransformedBy(_)
+                | IntegrityAtom::ReleaseDecided { .. }
+                | IntegrityAtom::AnswerReleased { .. }
+                | IntegrityAtom::NeedReleased { .. }
+                | IntegrityAtom::FetchPromptCovered { .. }
+                | IntegrityAtom::Generalized { .. } => false,
                 // Environment provenance under §15.
                 IntegrityAtom::RuntimeImage { .. } => false,
                 // RULING-PENDING(LABEL-101) One invocation only.
@@ -50,7 +57,11 @@ pub fn join_labels(a: &Label, b: &Label) -> Label {
 /// Forms one access context from authenticated facts and current time.
 /// @spec 04-label-representation.md §4.4.5 makePrincipal sha256:57d8b0439c7fbb2a55002f8ef9bbf1b93082c9c911f0bdd842710081194b5c2a
 pub fn make_principal(now: u64, facts: &[Atom]) -> Principal<'_> {
-    Principal { now, facts }
+    Principal {
+        now,
+        facts,
+        caveats: &[],
+    }
 }
 
 /// Tests whether the context satisfies at least one alternative per clause.
@@ -64,6 +75,10 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
             Atom::Redacted { .. } => false,
             Atom::Expires(timestamp) => principal.now <= *timestamp,
             Atom::Ttl(_) | Atom::ModulePolicy(_) | Atom::SpaceReader { .. } => false,
+            // A caveat answers to the observation policy of the node or the
+            // sink that reads it, never to an identity (§3.1.8).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+            Atom::Caveat { kind, .. } => principal.caveats.contains(kind),
             _ => principal.facts.contains(atom),
         })
     })

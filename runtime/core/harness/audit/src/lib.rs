@@ -96,6 +96,9 @@ fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)>
 
 struct Records {
     passages: passages::ByRun,
+    /// The cited results of the session's descendants, each with its own
+    /// passages (BD34).
+    cited: Vec<CitedResult>,
     grant: Option<Vec<PromptEvidence>>,
     snapshot: Snapshot,
     events: Vec<Event>,
@@ -181,8 +184,8 @@ fn session(
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
-        matches!(snapshot.schema.revision, 2..=6)
-            && matches!(handles.schema.revision, 1 | 2)
+        matches!(snapshot.schema.revision, 2..=7)
+            && matches!(handles.schema.revision, 1..=4)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session
             && usage.session == snapshot.session
@@ -226,6 +229,7 @@ fn session(
     };
     let mut records = Records {
         passages: BTreeMap::new(),
+        cited: Vec::new(),
         grant,
         snapshot,
         events,
@@ -254,7 +258,7 @@ fn session(
                     .calls
                     .iter()
                     .any(|c| c.call == link.call && c.tool == "delegate")
-        });
+        }) || records.mediates(&link.call, &link.run); // A mediator's child (AGENT-57).
         require(
             child.snapshot.session.as_str() == name
                 && link.session == records.snapshot.session
@@ -262,7 +266,9 @@ fn session(
             "AGENT-39: wrong child",
         )?;
         require(
-            descendants.insert(link.call.clone(), child).is_none(),
+            descendants
+                .insert(child.snapshot.session.clone(), child)
+                .is_none(),
             "AGENT-43: duplicate child",
         )?;
     }
