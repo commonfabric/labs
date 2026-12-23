@@ -108,6 +108,15 @@ keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 under each tree. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
+The entries keep the response of an external service for at least 30 days after
+its request has expired. A space with a connector then removes it when it opens
+or sends requests. Set `journal_retention_ms` in `creation.json` to at least the
+age of the oldest backup that you would restore. With 0, a response goes as soon
+as its request has expired. After a restore from an older backup, a request whose
+response is no longer in the entries ends as expired and is not sent again. A
+response that was waiting for its handler in that backup is handled again, and
+the requests that the handler makes are sent.
+
 Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
 backup. Copy and restore each space directory whole, so `space.sqlite`, its
 `-wal` file and its `-synced` file come from one moment. A space whose log is
