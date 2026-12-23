@@ -14,6 +14,9 @@ use commonfabric_core_exec::{
 use commonfabric_core_store::schema::Value as Stored;
 use std::collections::BTreeSet;
 
+mod settled;
+pub(in crate::directory::application) use settled::{RuleKey, Settled};
+
 struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
@@ -470,6 +473,7 @@ impl Live {
         let writer = RuleWriter::new(actor, peer);
         // Some inputs load only for a session that acts as the writer alone.
         let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
+        let mut batches = settled::Batches::default();
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
@@ -488,6 +492,27 @@ impl Live {
                 }) {
                     continue;
                 }
+                // A retry owes the events that it was kept for.
+                let settled = if checking_withdrawal {
+                    None
+                } else {
+                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                };
+                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                    live.report_trigger(instance, installed, id, (actor, full), cause);
+                    if let Some(scan) = local.as_mut() {
+                        scan.failed.insert(id.0);
+                    }
+                };
+                if let Some(outcome) = settled
+                    && !crate::exec_core::cursor::check_loads()
+                {
+                    if let Err(failure) = outcome {
+                        failed(&mut self, &failure);
+                    }
+                    continue;
+                }
+                let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing
                 // it must complete on every pass to establish withdrawal.
                 let attempt = checking_withdrawal.then(|| {
@@ -495,12 +520,6 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, (actor, full), cause);
-                    if let Some(scan) = local.as_mut() {
-                        scan.failed.insert(id.0);
-                    }
-                };
                 let projected = match peer {
                     Some(peer) => self.projection(peer, instance, installed, false),
                     None => self
@@ -532,6 +551,11 @@ impl Live {
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
+                        // The rows that the query reads decide what it costs.
+                        if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
+                            let rule = (instance, installed);
+                            self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
+                        }
                         continue;
                     }
                 };
@@ -599,7 +623,15 @@ impl Live {
                     let shape = projected.labels.resolve(&arg.label)?.clone();
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
+                assert!(
+                    settled.is_none() || unmarked.is_empty(),
+                    "CF_CHECK_LOADS: {id:?} was settled with an event to send"
+                );
                 if unmarked.is_empty() {
+                    if !checking_withdrawal {
+                        let rule = (instance, installed);
+                        self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
+                    }
                     continue;
                 }
                 let writers = crate::directory::restore::issue_writers(

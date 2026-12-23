@@ -707,6 +707,13 @@ impl Verified {
         }
     }
 
+    /// Narrows the session to reading, whatever its principal may do.
+    pub(crate) fn capped_at_reader(mut self) -> Self {
+        let role = &mut self.authority.scope.role;
+        *role = (*role).min(Ceiling::Reader);
+        self
+    }
+
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
     /// all time intervals and home records at the operation's clock position.
     pub fn live(&self, time: u64) -> Result<(), Closing> {
