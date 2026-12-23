@@ -242,14 +242,15 @@ pub(crate) fn build(
         return Ok(None);
     }
     for pattern in patterns.values() {
-        let state = (&pattern.body_file, &pattern.body, Some(&pattern.state));
-        let events = pattern.handlers.iter();
-        let events = events.map(|((file, _), _, body, types)| (file, body, types[0].fields()));
-        for (file, body, fields) in std::iter::once(state).chain(events) {
-            let mut fields = fields.into_iter().flatten();
-            if let Some(member) =
-                fields.find_map(|(name, field)| interface::unmatched(name, &field.ty))
-            {
+        let state = pattern.state.iter();
+        let state = state.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, state);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
                 return Err(graph.error(
                     file,
                     body.params.span,

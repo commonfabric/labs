@@ -13383,7 +13383,7 @@ fn an_interface_whose_list_or_query_mixes_record_types_is_refused_with_its_name(
     const MIXED: &str = r#"{ kind: "text"; body: string } | { kind: "image"; width: number }"#;
     let source = |board: &str, field: &str| {
         format!(
-            r#"import {{ type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+            r#"import {{ type Available, type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
 interface Board {{ title: string; {board} }}
 type State = {{ size: number; {field} }};
 export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{s.size}}</p> }}));
@@ -13395,6 +13395,8 @@ export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{
         (format!("notes: ({MIXED})[]"), one, "board.notes"),
         (format!("notes?: ({MIXED})[]"), one, "board.notes"),
         (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
+        (format!("notes: Available<({MIXED})[]>"), one, "board.notes"),
+        (format!("notes: Available<{MIXED}>[]"), one, "board.notes"),
         (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
         (
             format!("find: (n: number) => ({MIXED})[]"),
@@ -13444,12 +13446,24 @@ export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{
              s.size = board.title.length; });\nexport default",
         )
         .replace("({ size: s.size,", "({ size: s.size, open: open(s),");
-    let refusal = refused(&request(&event), "PLAN-14");
-    assert!(
-        refusal
-            .message
-            .starts_with("No instance can supply `board.notes`"),
-        "{refusal:?}"
-    );
-    assert_eq!(refusal.line, 4);
+    // One case of an event can be the only use too.
+    let case = event
+        .replace(
+            "handler<{ board: InstanceRef<Board> }, State>",
+            r#"handler<{ kind: "size"; size: number } | { kind: "open"; board: InstanceRef<Board> }, State>"#,
+        )
+        .replace(
+            "({ board }, s) => { s.size = board.title.length; }",
+            r#"(e, s) => { s.size = e.kind === "open" ? e.board.title.length : e.size; }"#,
+        );
+    for source in [event, case] {
+        let refusal = refused(&request(&source), "PLAN-14");
+        assert!(
+            refusal
+                .message
+                .starts_with("No instance can supply `board.notes`"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.line, 4);
+    }
 }

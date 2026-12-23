@@ -182,6 +182,45 @@ export const Board = pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// A page shows the elements of a list that a check found present. The list
+/// comes and goes while the page is open.
+#[tokio::test]
+async fn an_optional_list_renders_while_it_is_present() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
+interface State { labels?: PerSpace<string[]> }
+const fill = handler<void, State>((_, s) => { s.labels = ["Fig", "Pear"]; });
+const clear = handler<void, State>((_, s) => { s.labels = undefined; });
+export const Board = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={fill(s)}>Fill</button>
+    <button onClick={clear(s)}>Clear</button>
+    {s.labels ? <ul>{s.labels.map(label => <li>{label}</li>)}</ul> : <p>none</p>}
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let shows = |app: &Harness, labels: &[&str]| {
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "li"), labels, "viewer {viewer}");
+            let none = app.view(viewer).all("p").count();
+            assert_eq!(none, usize::from(labels.is_empty()), "viewer {viewer}");
+        }
+    };
+    shows(&app, &[]);
+    for (button, labels) in [
+        ("Fill", &["Fig", "Pear"][..]),
+        ("Clear", &[]),
+        ("Fill", &["Fig", "Pear"]),
+    ] {
+        let result = app.fire(0, click(button)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        shows(&app, labels);
+        app.reload(1).await;
+        shows(&app, labels);
+    }
+    app.shutdown().await;
+}
+
 fn texts(view: &View, tag: &str) -> Vec<String> {
     view.all(tag).map(|e| e.text.clone()).collect()
 }

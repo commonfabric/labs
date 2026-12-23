@@ -112,10 +112,7 @@ impl<'a> Provider<'a> {
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
                 {
@@ -143,7 +140,7 @@ impl<'a> Provider<'a> {
         {
             return Ok(());
         }
-        let array = checked(evaluator.input(input, labels))?;
+        let array = checked(evaluator.list_input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
         self.inputs.insert(input, output);
@@ -508,11 +505,7 @@ impl<'a> Provider<'a> {
                         cursors: Default::default(),
                     },
                 );
-            } else if matches!(
-                plan.types[plan.inputs[&input].ty.0 as usize],
-                TypeDef::Array { .. }
-            ) && plan.inputs[&input].wish.is_none()
-            {
+            } else if plan.is_list(plan.inputs[&input].ty) && plan.inputs[&input].wish.is_none() {
                 // The evaluator resolves a collection wish when its branch
                 // opens. Reading it here would bypass an isReady guard.
                 let collection =
