@@ -1198,19 +1198,19 @@ async fn presentation_can_mount_without_becoming_the_web_view() {
     server.stop().await;
 }
 
+/// Whether an added or updated row has a field with the text `expected`.
+fn contains(rows: &commonfabric_core_client::TypedDelivery, expected: &str) -> bool {
+    use commonfabric_core_client::{TypedEdit, TypedValue};
+    rows.changes.values().flatten().any(|edit| {
+        matches!(edit, TypedEdit::Update(row)
+        if row.fields.iter().any(|f| f.value == Some(TypedValue::Text(expected.into()))))
+    })
+}
+
 #[tokio::test]
 async fn instance_spread_preserves_live_provider_exports_across_upgrades() {
-    use commonfabric_core_client::{
-        Client, Credentials, Journal, Read, TypedDelivery, TypedEdit, TypedValue, parse_lenient,
-    };
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, TypedEdit, parse_lenient};
     use serde_json::json;
-
-    fn contains(rows: &TypedDelivery, expected: &str) -> bool {
-        rows.changes.values().flatten().any(|edit| {
-            matches!(edit, TypedEdit::Update(row)
-            if row.fields.iter().any(|f| f.value == Some(TypedValue::Text(expected.into()))))
-        })
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -3251,4 +3251,82 @@ export const Page=pattern<{items:Item[]},Out>(s=>({items:s.items.filter(r=>r.tit
         }
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let task = r#"
+import {pattern, handler, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
+type State = {done:PerSpace<Default<boolean,false>>};
+const finish = handler<void,State>((_,s)=>{s.done=true;});
+export const Task = pattern((s:PatternState<State>)=>({done:s.done, finish:finish(s)}));
+"#;
+    let list = r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type PerSpace, type Default} from "@commonfabric/pattern-language";
+type Entry = {piece:InstanceRef<{done:boolean}>};
+type State = {entries:Default<Entry[],[]>; saved:Default<{note:string}[],[]>; stamp:PerSpace<Default<number,0>>};
+const append = handler<Entry,State>(({piece},s)=>{s.entries.push({piece});});
+const touch = handler<void,State>((_,s)=>{s.stamp+=1;});
+const save = handler<{note:string},State>(({note},s)=>{s.saved.push({note});});
+export const List = pattern((s:PatternState<State>)=>{
+    const send = save(s);
+    return {append:append(s), touch:touch(s), send, saved:s.saved.map(row=>row.note),
+        entries:s.entries.map(row=>({
+            pending:once(send, row.piece.done ? {note:"finished"} : undefined).pending}))};
+});
+"#;
+    let installed = pattern(&mut owner, space, task, 1).await;
+    let task = instance(&mut owner, space, &installed, 2, &[]).await;
+    let installed = pattern(&mut owner, space, list, 3).await;
+    let list = instance(&mut owner, space, &installed, 4, &[]).await;
+    let mut client = Client::connect(
+        &format!("ws://{}", server.addr),
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap();
+    let at = |app: Space, path: &[&str]| {
+        let path = path.iter().map(|&p| p.into()).collect();
+        commonfabric_core_client::at(&base, commonfabric_core_client::Entity::Row(app.1), path)
+            .unwrap()
+    };
+    let saved = at(list, &["saved"]);
+    let piece = json!({"piece":at(task, &[]).to_string()});
+    for (n, (target, verb, args)) in (10..).zip([
+        (list, "append", piece),
+        (list, "touch", json!({})),
+        (task, "finish", json!({})),
+        (list, "touch", json!({})),
+    ]) {
+        let rows = client.read_typed(&saved, Read::default()).await.unwrap();
+        assert!(!contains(&rows, "finished"), "{verb}: {rows:?}");
+        let reply = client
+            .call(&at(target, &[verb]), args, [n; 32], &mut |_| Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{verb}: {reply}");
+    }
+    let mut live = client.follow_handle(&saved, Read::default()).await.unwrap();
+    let sent = async {
+        loop {
+            let next = live.next().await.unwrap();
+            if contains(&next, "finished") {
+                break;
+            }
+        }
+    };
+    timeout(LIMIT, sent).await.expect("the rule sent its event");
 }

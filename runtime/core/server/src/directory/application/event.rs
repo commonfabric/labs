@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
+pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -2170,19 +2171,27 @@ impl Execution<'_> {
             Some((live, peer)) => {
                 // Reviewing the action evaluates the mounted template, which
                 // reads relations the handler's effects do not name.
-                let named = if !full && let Input::Verb(_, message, ..) = input {
-                    // Admission checks the existence of every reference, even
-                    // when the handler never reads any of the row's fields.
-                    let argument = commonfabric_core_abi::Core::pending_arguments(
-                        &message.arguments,
-                        &commonfabric_core_kernel::LabelDictionary::new().public(),
-                    )
-                    .ok_or(ReasonClass::Invalid)?;
-                    client::event_relations(plan, definition.argument_row_type, &argument)
-                        .and_then(|targets| super::cursor::handler(plan, handler, targets))
-                } else {
-                    None
+                // Admission checks the existence of every reference, even
+                // when the handler never reads any of the row's fields.
+                let supplied;
+                let argument = match input {
+                    _ if full => None,
+                    Input::Verb(_, message, ..) => {
+                        supplied = commonfabric_core_abi::Core::pending_arguments(
+                            &message.arguments,
+                            &commonfabric_core_kernel::LabelDictionary::new().public(),
+                        )
+                        .ok_or(ReasonClass::Invalid)?;
+                        Some(&supplied)
+                    }
+                    Input::Issue(_, _, _, argument, _) => Some(argument),
+                    _ => None,
                 };
+                let named = argument.and_then(|argument| {
+                    let ty = definition.argument_row_type;
+                    let targets = client::event_relations(plan, ty, argument)?;
+                    super::cursor::handler(plan, handler, targets)
+                });
                 let windows = named
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
