@@ -76,9 +76,9 @@ export interface Board extends Filing {
   mentions: PerSpace<Default<Mention[], []>>;
   shown: PerUser<Private<Default<number, 50>>>;
   query: PerSession<Private<Default<string, "">>>;
-  mode: PerSession<Private<Default<"activity" | "words", "activity">>>;
-  /** The search text `mode` was chosen for. Any other text shows its matches. */
-  modeQuery: PerSession<Private<Default<string, "">>>;
+  list: PerSession<Private<Default<"activity" | "words", "activity">>>;
+  /** The search text `list` was chosen for. Any other text shows its matches. */
+  listQuery: PerSession<Private<Default<string, "">>>;
   selectedNumber: PerSession<Private<Default<number, 0>>>;
   title: PerSession<Private<Default<string, "">>>;
   body: PerSession<Private<Default<string, "">>>;
@@ -365,11 +365,11 @@ export const setDraft = handler<Input, Pick<Board, "commentDraft">>(
 
 /** Chooses a list for the current search text. */
 export const setMode = handler<
-  { mode: "activity" | "words"; query: string },
-  Pick<Board, "mode" | "modeQuery">
->(({ mode, query }, state) => {
-  state.mode = mode;
-  state.modeQuery = query;
+  { list: "activity" | "words"; query: string },
+  Pick<Board, "list" | "listQuery">
+>(({ list, query }, state) => {
+  state.list = list;
+  state.listQuery = query;
 });
 
 export const selectTopic = handler<

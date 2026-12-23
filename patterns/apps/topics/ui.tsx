@@ -52,8 +52,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
     shown,
     selectedNumber,
     query,
-    mode,
-    modeQuery,
+    list,
+    listQuery,
     authorName,
     commentDraft,
   } = state;
@@ -210,19 +210,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
           </strong>
           <button
             type="button"
-            aria-pressed={!(query === modeQuery
-              ? mode === "words"
+            aria-pressed={!(query === listQuery
+              ? list === "words"
               : query.trim() !== "")}
-            onClick={() => switchMode({ mode: "activity", query })}
+            onClick={() => switchMode({ list: "activity", query })}
           >
             Activity
           </button>
           <button
             type="button"
-            aria-pressed={query === modeQuery
-              ? mode === "words"
+            aria-pressed={query === listQuery
+              ? list === "words"
               : query.trim() !== ""}
-            onClick={() => switchMode({ mode: "words", query })}
+            onClick={() => switchMode({ list: "words", query })}
           >
             Words
           </button>
@@ -287,7 +287,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
             )}
             <ul style="padding:0">
               {(query.trim() === "" ||
-                (query === modeQuery && mode === "activity")) && (
+                (query === listQuery && list === "activity")) && (
                 <>
                   {topics.toSorted((a, b) =>
                     b.lastActivityAt - a.lastActivityAt
@@ -307,7 +307,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 </>
               )}
               {query.trim() !== "" &&
-                (query !== modeQuery || mode === "words") && (
+                (query !== listQuery || list === "words") && (
                 <>
                   {searchText(topics, query, {
                     fields: (row) => [row.title, row.body],
