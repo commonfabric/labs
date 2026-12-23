@@ -454,6 +454,10 @@ impl Runner<'_> {
                 rule,
                 &mut self.labels,
             );
+            // The chain waits for these also where the query as a whole waits.
+            for request in host.iter().flat_map(|host| host.pending.take()) {
+                self.rules.wait(request, cause.0);
+            }
             // A query that failed sends no request, and neither does one that
             // no longer has its principal.
             let (Some(host), Ok(_), Some(actor)) = (host, &sent, runner) else {

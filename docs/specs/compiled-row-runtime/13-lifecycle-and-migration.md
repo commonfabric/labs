@@ -568,28 +568,29 @@ and a case that shows it:
   LANG-137](02-pattern-language.md)) with the server host's code for the
   evaluation of a trigger query, the key and the marker of an event, the count
   against an allowance, the place of an event in its chain, and the label of a
-  result or a refusal. When it runs the rules, and how it keeps the events
-  that wait, are its own. The rules run at the commit of the step that causes
-  them, or at a read that causes them (EFFECT-61), until none has an event
-  that it may send. The next step observes the effects of those events. Each
-  rule runs as the principal that VIEW-90 gives it: the creator of the
-  instance, or the principal of the step, or, where a response at a wait
-  causes it, the principal whose request is answered. It runs under the
-  allowance and the hop limit of [VIEW-69 and
-  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
-  is held until a wait reaches the time at which it may be sent, and is then
-  sent as the same principal. Each principal of the test may send to
-  the harness's sink. The runner grants a sink a public ceiling, so a test
-  does not show that a deployment's sink refuses a request's label. A request
-  of `agent` is pending until a wait, which gives it the next reply queued for
-  the harness's sink, and it stays pending where none is queued. Requests that
-  one step causes are given replies in the order of their rows. The runner
-  reads nothing for an agent, so a result has the label of its request and not
-  that of what a run would have read (EFFECT-62). A refused event reads as an
-  error of its call, as in a deployment, and the report of a later failure in
-  the same test names it. The step fails where a trigger query reaches a
-  limit, where the handler of a rule's event faults, or where rules send more
-  than a stated number of events within the step.
+  result or a refusal. When it runs the rules, and how it keeps the events that
+  wait, are its own. The rules run at the commit of the step that causes them,
+  or at a read that causes them (EFFECT-61), until none has an event that it
+  may send. The next step observes the effects of those events. Each rule runs
+  as the principal that VIEW-90 gives it: the creator of the instance, or the
+  principal of the step, or, where a response at a wait causes it, the first
+  person who may write of those whose chains wait for it, and the principal of
+  the request where only a view reads the response. It runs under the allowance
+  and the hop limit of [VIEW-69 and
+  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
+  held until a wait reaches the time at which it may be sent, and is then sent
+  as the same principal. Each principal of the test may send to the harness's
+  sink. The runner grants a sink a public ceiling, so a test does not show that
+  a deployment's sink refuses a request's label. A request of `agent` is
+  pending until a wait, which gives it the next reply queued for the harness's
+  sink, and it stays pending where none is queued. Requests that one step
+  causes are given replies in the order of their rows. The runner reads nothing
+  for an agent, so a result has the label of its request and not that of what a
+  run would have read (EFFECT-62). A refused event reads as an error of its
+  call, as in a deployment, and the report of a later failure in the same test
+  names it. The step fails where a trigger query reaches a limit, where the
+  handler of a rule's event faults, or where rules send more than a stated
+  number of events within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 

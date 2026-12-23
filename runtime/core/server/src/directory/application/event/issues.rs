@@ -844,6 +844,7 @@ impl Live {
                         actor,
                         peer,
                         consumer: Consumer::Rule(id.0.into()),
+                        cause: Some(began),
                     };
                     let (sent, held);
                     (self, sent, held) =
