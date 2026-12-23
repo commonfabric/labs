@@ -87,6 +87,13 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The spaces whose turns the callers of the current read hold,
+    /// outermost first. Empty while this space reads for itself.
+    pub held: RefCell<Vec<super::SpaceId>>,
+    /// The edges the current read could not follow because of `held`.
+    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The number of edges on the longest path the current read followed.
+    pub height: std::cell::Cell<usize>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -390,6 +397,9 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            held: Default::default(),
+            cuts: Default::default(),
+            height: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,

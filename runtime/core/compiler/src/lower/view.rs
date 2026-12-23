@@ -1507,6 +1507,13 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
+                    } else if component && let Some((ty, value)) = scalar(e) {
+                        // A literal is part of the template, so the conditions
+                        // around the element add no label to it.
+                        let ty = self.ty(ty);
+                        Attribute::Constant {
+                            value: self.constant(ty, value),
+                        }
                     } else {
                         let mut value = if key == "href" && self.undefined(f, e) {
                             let string = self.ty(TypeDef::String);
@@ -1552,6 +1559,12 @@ impl<'a> Lower<'a, '_> {
                         {
                             value = self.instance(f, value)?.0;
                         }
+                        let shape =
+                            if component && matches!(sink, SinkClass::ComponentProperty { .. }) {
+                                self.property_shape(f, tag, key, value.ty)?
+                            } else {
+                                None
+                            };
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
@@ -1564,7 +1577,13 @@ impl<'a> Lower<'a, '_> {
                                     .ok_or_else(|| f.fail("editor needs a writable field"))?,
                             );
                         }
-                        Attribute::Hole { hole }
+                        match shape {
+                            Some(shape) => Attribute::Named {
+                                hole,
+                                shape: shape.into(),
+                            },
+                            None => Attribute::Hole { hole },
+                        }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
@@ -3566,4 +3585,23 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a number or a boolean written directly as a component property.
+fn scalar(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let number = |value| {
+        let value = Number::new(value);
+        Some((TypeDef::Number, Literal::Number { value }))
+    };
+    match e.get_inner_expression() {
+        Expression::NumericLiteral(n) => number(n.value),
+        Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
+            match u.argument.get_inner_expression() {
+                Expression::NumericLiteral(n) => number(-n.value),
+                _ => None,
+            }
+        }
+        Expression::BooleanLiteral(b) => Some((TypeDef::Bool, Literal::Bool { value: b.value })),
+        _ => None,
+    }
 }

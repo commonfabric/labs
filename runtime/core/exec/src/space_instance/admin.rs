@@ -11,8 +11,8 @@ use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
     plan::{
-        ExecutablePlan, InputDef, InputId, InputKind, LineageId, PlanHash, RefKind, SiteId,
-        SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
+        ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
+        SiteId, SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
@@ -1930,6 +1930,33 @@ fn compatible_value(
     }
 }
 
+/// Resolve the interface of a required or optional instance slot.
+/// Optionality changes whether the handle may be absent.
+pub fn instance_interface(plan: &ExecutablePlan, slot: &InputDef) -> Option<InterfaceId> {
+    let ty = match plan.types[slot.ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => slot.ty,
+    };
+    match plan.types[ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+fn instance_binding(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    id: InputId,
+    slot: &InputDef,
+    binding: &Binding,
+) -> bool {
+    matches!(&binding.source, Source::Instance(edge)
+        if instance_interface(plan,slot).is_some_and(|i| i.0 == edge.interface)
+            && edge.consumer == hash.0 && edge.input == id.0)
+}
+
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
 pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
@@ -1957,6 +1984,7 @@ pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Bindi
 
 /// Initial browser state checked against the installed plan by the host.
 pub struct InitialState {
+    pub external: Vec<commonfabric_core_store::instances::ExternalInstance>,
     pub descriptor: Option<Vec<u8>>,
     pub members: Vec<InputId>,
     pub rows: Vec<(RelationKey, Row)>,
@@ -2102,18 +2130,10 @@ impl SpaceInstance {
         let mut members = Vec::new();
         for (&id, slot) in &plan.inputs {
             let ty = &plan.types[slot.ty.0 as usize];
-            let inner = match ty {
-                TypeDef::Optional { value } => &plan.types[value.0 as usize],
-                _ => ty,
-            };
             match bindings.get(&id) {
-                Some(value) if compatible(&plan, slot, value) => {}
-                Some(Binding {
-                    source: Source::Instance(edge),
-                    ..
-                }) if matches!(inner, TypeDef::Reference { kind: RefKind::Instance { interface } }
-                        if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
-                    {}
+                Some(value)
+                    if compatible(&plan, slot, value)
+                        || instance_binding(&plan, saved.plan_hash, id, slot, value) => {}
                 Some(Binding {
                     source: Source::Instance(edge),
                     ..
@@ -2167,8 +2187,8 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let (descriptor, mut rows) = initial
-            .map(|state| (state.descriptor, state.rows))
+        let (descriptor, mut rows, external) = initial
+            .map(|state| (state.descriptor, state.rows, state.external))
             .unwrap_or_default();
         let defaults = super::collection_defaults(
             &self.store,
@@ -2199,6 +2219,9 @@ impl SpaceInstance {
                 operation.map(|(event, pos)| (content_hash(event), pos)),
             ),
             |writer| {
+                for address in external {
+                    writer.bind_external_instance(address)?;
+                }
                 writer.create_instance(instance, bindings)?;
                 // RULING-PENDING(IDENT-26) Creation and visibility commit together.
                 if let Some(class) = existence {
@@ -2306,29 +2329,29 @@ impl SpaceInstance {
         self.editable(actor, id)?;
         let current = self.store.read(|s| s.instance(id))?.ok_or(INVALID)?;
         let plan = self.plan(current.plan)?;
-        if !plan
-            .inputs
-            .get(&input)
-            .is_some_and(|slot| compatible(&plan, slot, binding))
+        let slot = plan.inputs.get(&input).ok_or(ReasonClass::Invalid)?;
+        let handle = instance_binding(&plan, current.plan, input, slot, binding);
+        if !handle && !compatible(&plan, slot, binding) {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let prior = self.store.read(|s| Ok(s.bindings(id)?.remove(&input)))?;
+        if prior.is_none()
+            && !(handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }))
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let prior = self
-            .store
-            .read(|s| Ok(s.bindings(id)?.remove(&input)))?
-            .ok_or(ReasonClass::Invalid)?;
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
         let batch = self.next_batch()?;
         let mut rows = projection::load(&self.store, projection::BINDINGS)?;
         let key = content_hash(&batch.to_le_bytes());
-        if let Source::Value(value) = prior.source {
+        if let Some(Source::Value(value)) = prior.map(|b| b.source) {
             let mut row = projection::row(key, batch, value.value);
             row.existence = value.label;
             rows.insert(key, row);
         }
         self.write_admin(call, Change::Bind(id, input), |writer| {
-            writer.rebind(id, input, binding)?;
             update(writer)?;
+            writer.rebind(id, input, binding)?;
             projection::publish(writer, projection::BINDINGS, rows)
         })
     }
@@ -2353,7 +2376,7 @@ impl SpaceInstance {
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
     }
 
-    /// Restores the scalar bindings visible at a retained branch base.
+    /// Restores the scalar and instance bindings visible at a retained branch base.
     /// Missing prior evidence fails closed instead of substituting main.
     pub fn bindings_at(
         &self,
@@ -2367,6 +2390,7 @@ impl SpaceInstance {
         }
         Ok(self.store.read(|snapshot| {
             let mut bindings = snapshot.bindings(id)?;
+            let mut absent = Vec::new();
             for (&input, binding) in &mut bindings {
                 let Some(&(batch, _)) = self
                     .admin
@@ -2376,6 +2400,14 @@ impl SpaceInstance {
                 else {
                     continue;
                 };
+                if matches!(binding.source, Source::Instance(_)) {
+                    let position = self.prior_binding_batch(id, input, base).ok_or(INVALID)?;
+                    match snapshot.binding_change(position, id, input)? {
+                        Some(previous) => *binding = previous,
+                        None => absent.push(input),
+                    }
+                    continue;
+                }
                 let prior = projection::get(
                     &self.store,
                     projection::BINDINGS,
@@ -2386,6 +2418,9 @@ impl SpaceInstance {
                     value: prior.fields[&1].clone(),
                     label: prior.existence,
                 });
+            }
+            for input in absent {
+                bindings.remove(&input);
             }
             Ok(bindings)
         })?)

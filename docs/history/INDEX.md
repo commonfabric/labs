@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [What `cf` and `cf-harness` lost in the runtime cutover](development/2026-12-22-cf-and-harness-cutover-audit.md) — 2026-12-22; before, after and missing for every command and tool of both, comparing 0038f47fce with d6759912fa.
 - [Original tests the rewritten patterns dropped](base/pattern-language/2026-12-22-dropped-parity-tests.md) — 2026-12-22; the 342 tests of the original FabriChat, Home, Lunch Poll and Topics with no counterpart, and the reason for each.
 - [Removing Ed25519 identities from labs](development/2026-12-21-ed25519-removal.md) — 2026-12-21; what the removal found, what still names Ed25519 and why, and recommendations.
 - [Spec to pattern browser replay](scripts/pattern-evals/crr/2026-12-20-browser-replay.md) — 2026-12-20, 92 programs, independent assertions, starting records and optional draft controls.

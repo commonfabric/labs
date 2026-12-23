@@ -32,12 +32,12 @@ use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
 
 // PLAN-104 reports the verified bindings, including those of linked plans.
 fn guest_inventory(plans: &[SourcePlan<'_>]) -> Vec<String> {
-    use commonfabric_core_ir::plan::{GuestShape, TemplateNode, Text};
+    use commonfabric_core_ir::plan::{TemplateNode, Text, ValueShape};
 
     fn text(t: &Text) -> String {
         String::from_utf16_lossy(&t.to_utf16())
     }
-    fn shape(s: &GuestShape) -> String {
+    fn shape(s: &ValueShape) -> String {
         let mut ty = text(&s.kind);
         if !s.fields.is_empty() {
             let fields = s
