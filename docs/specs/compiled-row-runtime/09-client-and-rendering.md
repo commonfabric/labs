@@ -705,11 +705,6 @@ server's durable store (DATA-24).
   draft after a send, is applied by the client and discarded by the server.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft.
-  The browser cannot run a handler that reads a wish or a member of another
-  instance. It applies the session write of such a handler only if the plan
-  proves that the handler leaves one field at its literal default. The
-  compiler refuses a handler that reads one of these and changes session state
-  in another way, except a trusted action that reads a wish.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

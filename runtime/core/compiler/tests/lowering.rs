@@ -2350,38 +2350,36 @@ fn a_handler_takes_only_the_instance_members_that_it_needs() {
         }));
     "#,
     ));
-    let inputs = [
-        ("board", "input:entry#App.board"),
-        ("note", "member:entry#App.board.note"),
-        ("count", "member:entry#App.board.count"),
-        ("score", "member:entry#App.board.score"),
-        ("other", "input:entry#App.other"),
-        ("other.note", "member:entry#App.other.note"),
-        ("other.count", "member:entry#App.other.count"),
-    ]
-    .map(|(name, key)| (name, InputId(app.updated_lock.exports.active[key])));
+    let members = ["note", "count", "score", "other.note", "other.count"].map(|name| {
+        let key = if name.contains('.') {
+            format!("member:entry#App.{name}")
+        } else {
+            format!("member:entry#App.board.{name}")
+        };
+        (name, InputId(app.updated_lock.exports.active[&key]))
+    });
     for (verb, expected) in [
         ("touch", vec![]),
-        ("keep", vec!["board"]),
-        ("copy", vec!["board", "count"]),
-        ("add", vec!["board", "count"]),
-        ("both", vec!["board", "note", "count"]),
-        ("vetted", vec!["board", "score"]),
+        ("keep", vec![]),
+        ("copy", vec!["count"]),
+        ("add", vec!["count"]),
+        ("both", vec!["note", "count"]),
+        ("vetted", vec!["score"]),
         // The helper reads the member when it runs, through the reference.
-        ("helped", vec!["board"]),
-        ("ask", vec!["board", "note"]),
-        ("asked", vec!["board", "count"]),
-        ("filtered", vec!["board", "count"]),
+        ("helped", vec![]),
+        ("ask", vec!["note"]),
+        ("asked", vec!["count"]),
+        ("filtered", vec!["count"]),
         // The instances of the rows are no state field.
         ("each", vec![]),
-        ("seen", vec!["board"]),
-        ("second", vec!["other", "other.count"]),
-        ("either", vec!["board", "note", "other", "other.note"]),
+        ("seen", vec![]),
+        ("second", vec!["other.count"]),
+        ("either", vec!["note", "other.note"]),
     ] {
         let mut verbs = plan.interface.verbs.values();
         let export = verbs.find(|v| v.name.current == verb.into()).unwrap();
         let state = &plan.handlers[&export.handler].state;
-        let taken: Vec<_> = inputs
+        let taken: Vec<_> = members
             .iter()
             .filter(|(_, input)| state.values().any(|id| id == input))
             .map(|(name, _)| *name)
@@ -6332,10 +6330,10 @@ fn captured_state_keeps_the_read_and_write_on_distinct_fields() {
 
 #[test]
 fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
-    use commonfabric_core_ir::plan::{InputId, Prediction};
+    use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
     let src = r#"
     import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
-        type RequiresIntegrity,type Principal,type CurrentPrincipal,type InstanceRef} from '@commonfabric/pattern-language';
+        type RequiresIntegrity,type Principal,type CurrentPrincipal} from '@commonfabric/pattern-language';
     type S={a:Default<number,0>; b:FIELD; draft:PerSession<Default<number,0>>};
     const set=handler<void,S>((_,s)=>{BODY s.draft=1;});
     export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
@@ -6344,6 +6342,7 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
         ("number", ""),
         ("Principal", ""),
         ("Writable<Default<number,1>>", ""),
+        ("Wish<number,'home','x'>", ""),
         (
             "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>",
             "",
@@ -6354,24 +6353,25 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
         let (compiled, plan) =
             accepted(&request(&src.replace("FIELD", field).replace("BODY", body)));
         let handler = plan.handlers.values().next().unwrap();
-        let other = InputId(compiled.updated_lock.exports.active["state:entry#App.b"]);
+        let prefix = if field.starts_with("Wish") {
+            "input"
+        } else {
+            "state"
+        };
+        let other = InputId(compiled.updated_lock.exports.active[&format!("{prefix}:entry#App.b")]);
         assert_eq!(handler.state.len(), 2, "{field} {body}");
         assert!(handler.state.values().any(|&input| input == other));
-        if !body.is_empty() {
-            assert_ne!(predictions(&plan), [Prediction::SessionLocal]);
+        if !body.is_empty() || prefix == "input" {
+            let TemplateNode::Element { events, .. } =
+                &plan.templates.values().next().unwrap().root
+            else {
+                panic!()
+            };
+            assert_ne!(
+                events.values().next().unwrap().prediction,
+                Prediction::SessionLocal
+            );
         }
-    }
-    // The browser may not hold the value. A handler that does not use it runs
-    // without it.
-    for field in [
-        "Wish<number,'home','x'>",
-        "InstanceRef<{count:number}>",
-        "Default<number,1>",
-    ] {
-        let (_, plan) = accepted(&request(&src.replace("FIELD", field).replace("BODY", "")));
-        let handler = plan.handlers.values().next().unwrap();
-        assert_eq!(handler.state.len(), 1, "{field}");
-        assert_eq!(predictions(&plan), [Prediction::SessionLocal], "{field}");
     }
 }
 
@@ -6474,91 +6474,6 @@ fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
             "{body}: {prediction:?}"
         );
     }
-}
-
-/// CLIENT-54. The server drops a session change, and the browser cannot run
-/// these handlers. It applies only a reset that the plan proves.
-#[test]
-fn a_handler_that_reads_a_member_or_a_wish_changes_session_state_only_by_a_last_reset() {
-    let source = r#"
-    import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from '@commonfabric/pattern-language';
-    type Board=InstanceRef<{count:number}>;
-    type S={board:Board; name?:Wish<string,"home","name">; total:Default<number,0>; text:Default<string,"">;
-        draft:PerSession<Default<number,0>>; other:PerSession<Default<number,0>>;
-        rows:PerSession<Default<{text:string}[],[]>>};
-    const size=(board:Board):number=>board.count;
-    const clear=(s:PatternState<Pick<S,"draft">>):void=>{s.draft=0;};
-    const set=handler<EVENT,Pick<S,FIELDS>>((event,s)=>{BODY});
-    export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<p>{s.total}</p>}));
-    "#;
-    let handled = |event: &str, fields: &str, body: &str| {
-        request(
-            &source
-                .replace("EVENT", event)
-                .replace("FIELDS", fields)
-                .replace("BODY", body),
-        )
-    };
-    let member = |body: &str| {
-        let fields = r#""board"|"total"|"draft"|"other"|"rows""#;
-        handled("void", fields, body)
-    };
-    let wish = |body: &str| handled("void", r#""name"|"text"|"total"|"draft""#, body);
-    for body in [
-        "s.total=s.board.count; s.draft=0;",
-        "s.draft=0; s.total=s.board.count;",
-        "s.total=size(s.board); s.draft=0;",
-        "s.draft=1; s.total=s.board.count; s.draft=0;",
-        "if(s.total>1) throw new Error('Too many'); s.total=s.board.count; s.draft=0;",
-        "s.draft=1;",
-    ] {
-        accepted(&member(body));
-    }
-    // A handler takes a wish only if it reads it.
-    for body in [
-        "s.text=s.name??''; s.draft=0;",
-        "s.text=s.name??'';",
-        "s.draft=1;",
-    ] {
-        accepted(&wish(body));
-    }
-    let refusal = "This handler can only set one `PerSession` field to its literal default";
-    for body in [
-        "s.draft=s.board.count;",
-        "s.draft=size(s.board);",
-        "if(isUnavailable(s.board.count)) s.draft=1;",
-        "s.total=s.board.count; s.draft=1;",
-        "s.total=s.board.count; s.draft=0; s.other=0;",
-        "s.total=s.board.count; if(s.total>1) s.draft=0;",
-        "if(s.total>1) return; s.total=s.board.count; s.draft=0;",
-        "s.total=s.board.count; clear(s);",
-        "s.total=s.board.count; s.rows.push({text:'a'}); s.draft=0;",
-    ] {
-        refused_with(&member(body), refusal, body);
-    }
-    let body = "s.text=s.name??''; s.draft=1;";
-    refused_with(&wish(body), refusal, body);
-    let sent = "s.total=event.board.count; s.draft=1;";
-    let fields = r#""total"|"draft""#;
-    refused_with(&handled("{board:Board}", fields, sent), refusal, sent);
-    // A child pattern writes the field that its parent gives it.
-    let child = r#"
-    import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from '@commonfabric/pattern-language';
-    type Inner={board:InstanceRef<{count:number}>; draft:PerSession<Default<number,0>>};
-    const load=handler<void,Inner>((_,s)=>{s.draft=s.board.count;});
-    const Child=pattern((s:PatternState<Inner>)=>({[UI]:<button onClick={load(s)}>{s.draft}</button>}));
-    export const App=pattern((s:PatternState<Inner>)=>({[UI]:<div><Child board={s.board} draft={s.draft}/></div>}));
-    "#;
-    refused_with(&request(child), refusal, "child");
-    // The browser runs no trusted action, whether or not it reads a wish.
-    let trusted = r#"
-    import {handler,pattern,UI,type Default,type PatternState,type PerSession,type TrustedActionWrite,type Wish} from '@commonfabric/pattern-language';
-    type Edited={name?:Wish<string,"home","name">; draft:PerSession<Default<string,"">>};
-    const save=handler<void,Edited & {title:string}>((_,s)=>{s.title=s.name??""; s.draft="next";});
-    type S=Edited & {title:TrustedActionWrite<string,typeof save,"Save","Surface">};
-    export const App=pattern((s:PatternState<S>)=>({save:save(s),[UI]:<p>{s.draft}</p>}));
-    "#;
-    accepted(&request(trusted));
 }
 
 #[test]

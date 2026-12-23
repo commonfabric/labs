@@ -613,19 +613,20 @@ export const Home=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s
 "#;
 
 const ALBUM: &str = r#"
-import { type BlobRef, type Default, handler, pattern, type PatternState, type PerUser, UI, type Wish } from "@commonfabric/pattern-language";
+import { type BlobRef, type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI, type Wish } from "@commonfabric/pattern-language";
 type Entry={ name:string; picture?:BlobRef; own?:PerUser<BlobRef> };
-type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]> };
+type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]>; open?:PerSession<BlobRef> };
 const write=handler<void,Pick<State,"entries">>((_,s)=>{s.entries.push({name:"written"});});
 const row=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.entries.push({name:"row",picture:file});});
 const user=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.own=file;});
+const session=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.open=file;});
 export const Album=pattern((s:PatternState<State>)=>({
  shared:s.entries.map(e=>e.name), available:s.picture!==undefined,
- write:write(s), row:row(s), user:user(s),
+ write:write(s), row:row(s), user:user(s), session:session(s),
  [UI]:<div>
   <button onClick={write(s)}>Write</button><button onClick={row(s)}>Row</button>
-  <button onClick={user(s)}>User</button>
-  <p>{s.picture===undefined?"":"available"}</p>
+  <button onClick={user(s)}>User</button><button onClick={session(s)}>Session</button>
+  <p>{s.picture===undefined?"":"available"}{s.open===undefined?"":"open"}</p>
   {s.entries.map(e=><p>{e.name}{e.own===undefined?"":"own"}</p>)}
  </div>,
 }));
@@ -643,7 +644,11 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
     let handlers = &album.updated_lock.handlers.active;
     for mounted in [false, true] {
         let mut owner = site.with_picture().await;
-        for name in ["write", "row", "user", "write"] {
+        for name in ["write", "row", "user", "session", "write"] {
+            // An exported verb cannot write a session's own value.
+            if name == "session" && !mounted {
+                continue;
+            }
             let outcome = if mounted {
                 let handler = handlers[&format!("entry#{name}")];
                 site.send(&mut owner, handler, Some(site.hash.0), None)
@@ -651,7 +656,8 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
             } else {
                 site.send(&mut owner, site.verbs[name], None, None).await
             };
-            if name == "write" {
+            // A session's own value is never stored.
+            if matches!(name, "write" | "session") {
                 assert!(
                     matches!(outcome, Outcome::Committed { .. }),
                     "{name}, mounted: {mounted}: {outcome:?}"

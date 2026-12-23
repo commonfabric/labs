@@ -56,15 +56,6 @@ pub fn compile(source: &str) -> CompiledPlan {
 }
 
 pub fn compile_modules(modules: BTreeMap<String, String>) -> CompiledPlan {
-    compiled(modules).unwrap_or_else(|errors| panic!("{errors}"))
-}
-
-/// Compiles an inline entry, or gives the messages of the compiler's refusal.
-pub fn compiled_or_refused(source: &str) -> Result<CompiledPlan, String> {
-    compiled([("main.tsx".into(), source.into())].into())
-}
-
-fn compiled(modules: BTreeMap<String, String>) -> Result<CompiledPlan, String> {
     match compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules,
@@ -76,8 +67,8 @@ fn compiled(modules: BTreeMap<String, String>) -> Result<CompiledPlan, String> {
         CompileResponse::Analyzed {
             executable: Some(plan),
             ..
-        } => Ok(*plan),
-        CompileResponse::Rejected(errors) => Err(format!("{errors:?}")),
+        } => *plan,
+        CompileResponse::Rejected(errors) => panic!("{errors:?}"),
         _ => panic!("Expected a compiled pattern"),
     }
 }
@@ -218,8 +209,7 @@ impl Drop for Renderer {
     }
 }
 
-/// One page on its own socket.
-pub struct Viewer {
+struct Viewer {
     signer: u8,
     socket: Socket,
     core: Core,
@@ -253,8 +243,7 @@ impl Viewer {
         Self::start(socket, first, signer)
     }
 
-    /// Shows the page of a subscription that `signer` opened on `socket`.
-    pub fn start(socket: Socket, first: FirstMessage, signer: u8) -> Self {
+    fn start(socket: Socket, first: FirstMessage, signer: u8) -> Self {
         let mut viewer = Self {
             signer,
             socket,
@@ -268,37 +257,6 @@ impl Viewer {
         };
         viewer.deliver(&ServerMessage::First(first));
         viewer
-    }
-
-    pub fn view(&self) -> &View {
-        &self.view
-    }
-
-    /// Dispatches a gesture and waits for the outcome of its event, if it
-    /// sends one.
-    pub async fn fire(&mut self, gesture: Gesture<'_>) -> Option<Outcome> {
-        let event = self.submit(gesture)?;
-        Some(self.settle(&event).await)
-    }
-
-    fn submit(&mut self, gesture: Gesture<'_>) -> Option<EventMessage> {
-        let encoded = self.renderer.request(b'G', &gesture.select(&self.view));
-        self.predict(encoded)
-    }
-
-    fn predict(&mut self, encoded: Vec<u8>) -> Option<EventMessage> {
-        let reply = self.core.submit(&timed(encoded));
-        self.paint(b'S', reply)
-    }
-
-    async fn settle(&mut self, event: &EventMessage) -> Outcome {
-        self.send(ClientMessage::Event(event.clone())).await;
-        let frame = self.frame().await;
-        let [receipt] = frame.outcomes.as_slice() else {
-            panic!("Expected one settlement, got {:?}", frame.outcomes)
-        };
-        assert_eq!(receipt.client_event_id, event.client_event_id);
-        receipt.kind.clone()
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
@@ -707,16 +665,15 @@ impl Harness {
 
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
-        let event = self.viewers[actor].submit(gesture);
-        self.submission(actor, event)
+        let viewer = &mut self.viewers[actor];
+        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        self.predict(actor, encoded)
     }
 
     /// Runs an SDK call on the rendered guest port and returns its final receipt.
     pub async fn guest_bump(&mut self, actor: usize) -> Delivery {
-        let viewer = &mut self.viewers[actor];
-        let encoded = viewer.renderer.request(b'B', &[]);
-        let event = viewer.predict(encoded);
-        let submission = self.submission(actor, event);
+        let encoded = self.viewers[actor].renderer.request(b'B', &[]);
+        let submission = self.predict(actor, encoded);
         let result = self.settle(submission).await;
         let committed = matches!(result.outcome, Some(Outcome::Committed { .. }));
         let receipt = self.viewers[actor]
@@ -733,10 +690,13 @@ impl Harness {
         result
     }
 
-    fn submission(&self, actor: usize, event: Option<EventMessage>) -> Submission {
+    fn predict(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+        let viewer = &mut self.viewers[actor];
+        let reply = viewer.core.submit(&timed(encoded));
+        let event = viewer.paint(b'S', reply);
         Submission {
             actor,
-            predicted: self.viewers[actor].view.clone(),
+            predicted: viewer.view.clone(),
             event,
         }
     }
@@ -747,7 +707,14 @@ impl Harness {
         let mut broadcasts = 0;
         let mut outcome = None;
         if let Some(event) = &submission.event {
-            outcome = Some(self.viewers[submission.actor].settle(event).await);
+            let viewer = &mut self.viewers[submission.actor];
+            viewer.send(ClientMessage::Event(event.clone())).await;
+            let frame = viewer.frame().await;
+            let [receipt] = frame.outcomes.as_slice() else {
+                panic!("Expected one settlement, got {:?}", frame.outcomes)
+            };
+            assert_eq!(receipt.client_event_id, event.client_event_id);
+            outcome = Some(receipt.kind.clone());
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor {
                     broadcasts += peer.sync().await;

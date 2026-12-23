@@ -250,23 +250,16 @@ A handler can read a member too, for example with
 `state.total = state.board.count`. It reads with the access of the person who
 sent the event and gets the value at that moment, so the stored copy does not
 follow later changes. The event is refused when that person cannot read the
-member, or when the board is on another server. A handler that only stores or
-passes the reference does not need that access. When the board is in another
-space on the same server, the handler can use the value, but the runtime
+member. A handler cannot read a member of a board on another server: the event
+is refused as unavailable and changes nothing. A handler that only stores or
+passes the reference does not need to read the board. When the board is in
+another space on the same server, the handler can use the value, but the runtime
 refuses to store it in a field that everyone in the handler's own space can
 read, unless everyone can read the board's space.
 
 A handler that asks `isUnavailable` about a member needs access to it, so
 `isUnavailable(state.board.count) ? 0 : state.board.count` does not help in a
 handler: without access, the event is refused.
-
-Only the server runs a handler that reads a member, and the server does not keep
-changes to `PerSession` state. The handler can set one `PerSession` field to its
-literal default, for example with `state.draft = ""` as its last statement. The
-compiler refuses any other change of `PerSession` state there, also a reset in a
-condition or after an early `return`. Store the value in a `PerUser` or
-`PerSpace` field, or change the `PerSession` state in another handler. The same
-holds for a handler that reads a `Wish` field.
 
 A handler cannot read members yet when it runs without a live session of the
 person that it acts for. This is the case for the answer of a connector, for

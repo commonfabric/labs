@@ -92,6 +92,10 @@ import {pattern, handler, type PatternState, type InstanceRef, type Default,
 type Entry = {profile:InstanceRef<{name:string}>};
 type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
 const addProfile = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const removeProfile = handler<Entry,State>(({profile},s)=>{
+    const row = s.profiles.find(row=>row.profile===profile);
+    if (row!==undefined) s.profiles.remove(row);
+});
 const greetLast = handler<{},State>((_,s)=>{
     for (const row of s.profiles) s.greeting=row.profile.name;
 });
@@ -99,7 +103,8 @@ const relay = handler<{people:InstanceRef<{greetLast:Verb<{}>}>},State>(({people
     people.greetLast({});
 });
 export default pattern((s:PatternState<State>)=>({
-    addProfile:addProfile(s), greetLast:greetLast(s), relay:relay(s), greeting:s.greeting
+    addProfile:addProfile(s), removeProfile:removeProfile(s), greetLast:greetLast(s),
+    relay:relay(s), greeting:s.greeting
 }));
 "#;
 
@@ -892,13 +897,19 @@ async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostR
             .await?,
     );
     let sender = host.instance(&client).await?;
-    for _ in 0..2 {
-        // The second attempt shows that the first left the event ID unspent.
+    let relay = || {
         let mut event = host.event("relay", Argument::Handle(host.people), 2);
         event.instance = sender.to_vec();
-        let outcome = host.settle(&mut client, event).await?;
-        assert_eq!(rejected(outcome), ReasonClass::Unavailable);
-    }
+        event
+    };
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    // Without the row, the handler reads no remote value. The same event now
+    // commits, so its refusal was not recorded.
+    let removal = host.remote("removeProfile", 3);
+    let before = committed(host.settle(&mut client, removal).await?);
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(committed(outcome), before + 1);
     Ok(())
 }
 

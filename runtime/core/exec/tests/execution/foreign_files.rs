@@ -76,21 +76,6 @@ fn a_run_stores_only_the_files_that_its_changes_leave() {
         let files = run.foreign_files(&HERE, app.plan()).count();
         assert_eq!(files, expected, "{name}");
     }
-    // A session's own value is never stored.
-    let mut relation = app.plan().clone();
-    relation.relations.get_mut(&key.relation).unwrap().scope = Scope::PerSession;
-    let mut column = app.plan().clone();
-    let used = FieldUse {
-        relation: key.relation,
-        field: *field,
-    };
-    column
-        .interface
-        .field_scopes
-        .insert(used, Scope::PerSession);
-    for plan in [relation, column] {
-        assert_eq!(stored.foreign_files(&HERE, &plan).count(), 0);
-    }
 }
 
 #[test]

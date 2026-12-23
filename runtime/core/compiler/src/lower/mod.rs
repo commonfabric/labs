@@ -497,7 +497,6 @@ pub(crate) fn build(
             let id = HandlerId(l.lock.handlers.active[&name]);
             let start = l.sinks.len();
             let branch = l.handler(&key.0, id, callback, &ts)?;
-            l.check_session_changes(&key, id, callback.params.span)?;
             let handler = reports
                 .get(&origin)
                 .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)));
