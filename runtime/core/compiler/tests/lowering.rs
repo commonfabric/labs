@@ -9004,6 +9004,242 @@ export const App = pattern((s: PatternState<{items: Item[]}>) => ({
 }
 
 #[test]
+fn a_refused_style_is_reported_wherever_constants_decide_it() {
+    let request = |constants: &str, body: &str| {
+        let mut request = request(&format!(
+            r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+import {{imported, helper}} from './styles.ts';
+type State = {{wide: Default<string, "1px">; on: Default<boolean, false>; rows: Default<{{name: string}}[], []>}};
+{constants}
+export const App = pattern((s: PatternState<State>) => {{
+  return {{
+    used: imported.length + helper(true).length,
+    [UI]: {body}
+  }};
+}});"##
+        ));
+        request.modules.insert(
+            "styles.ts".into(),
+            r##"export const imported = "float: left";
+export const helper = (on: boolean): string => on ? "color: red" : "float: left";"##
+                .into(),
+        );
+        request
+    };
+    // Each case gives the expression that the diagnostic points at.
+    for (constants, body, at) in [
+        ("const css = 'float: left';", "<p style={css}>a</p>", "css}"),
+        (
+            "const css: string = 'float: left';",
+            "<p style={css}>a</p>",
+            "css}",
+        ),
+        ("", "<p style={imported}>a</p>", "imported}"),
+        ("", "<p style={helper(s.on)}>a</p>", "helper("),
+        (
+            "const css = 'float: left';",
+            "<p style={`width: ${s.wide}; ${css}`}>a</p>",
+            "`width",
+        ),
+        (
+            "const side = 'left';",
+            "<p style={`width: ${s.wide}; float: ${side}`}>a</p>",
+            "`width",
+        ),
+        (
+            "const a = 'color: red'; const b = 'float: left'; const css = (on: boolean): string => on ? a : b;",
+            "<p style={css(s.on)}>a</p>",
+            "css(",
+        ),
+        (
+            "const a = 'color: red'; const b = 'float: left';",
+            "<p style={`${s.on ? a : b}; width: ${s.wide}`}>a</p>",
+            "`${",
+        ),
+        (
+            "const css = 'float: left';",
+            "<ul>{s.rows.map((row) => <li style={css}>{row.name}</li>)}</ul>",
+            "css}",
+        ),
+        // A helper can return before its end.
+        (
+            "const css = (on: boolean): string => { if (on) return 'float: left'; return 'color: red'; };",
+            "<p style={css(s.on)}>a</p>",
+            "css(",
+        ),
+        (
+            "const base = 'width: 1px; '; const css = (w: string): string => { if (w === 'a') return base; \
+             if (w === 'b') return base + 'color: red'; return base + 'float: left'; };",
+            "<p style={css(s.wide)}>a</p>",
+            "css(",
+        ),
+        // A helper can return a style object, or a record that holds one.
+        (
+            "const card = () => ({color: 'red', float: 'left'});",
+            "<p style={card()}>a</p>",
+            "card()",
+        ),
+        (
+            "const card = () => ({color: 'red', float: 'left'});",
+            "<div>{s.on ? <p style={card()}>a</p> : <p>b</p>}</div>",
+            "card()",
+        ),
+        (
+            "const css = (on: boolean) => ({card: {width: on ? '1px' : '2px', float: 'left'}});",
+            "<p style={css(s.on).card}>a</p>",
+            "css(",
+        ),
+    ] {
+        let source = request(constants, body);
+        let d = refused(&source, "PLAN-61");
+        let column = 11 + body.find(at).unwrap();
+        assert_eq!((d.line, d.column), (8, column), "{body}: {d:?}");
+        assert!(
+            d.message.contains("`float: left`") || d.message.contains("`float:left`"),
+            "{body}: {d:?}"
+        );
+    }
+    let d = refused(
+        &request(
+            "const side = 'left';",
+            "<p style={{width: s.wide, float: side}}>a</p>",
+        ),
+        "PLAN-61",
+    );
+    assert!(d.message.contains("`float:left`"), "{d:?}");
+
+    // The renderer writes a small number with an exponent, which CSS here refuses.
+    let d = refused(
+        &request(
+            "const faint = 0.0000001;",
+            "<p style={`width: ${s.wide}; opacity: ${faint}`}>a</p>",
+        ),
+        "PLAN-61",
+    );
+    assert!(d.message.contains("`opacity: 1e-7`"), "{d:?}");
+
+    // A declaration with a part that is not known yet is checked when it renders.
+    for (constants, body) in [
+        ("const css = 'color: red';", "<p style={css}>a</p>"),
+        ("", "<p style={s.wide}>a</p>"),
+        ("", "<p style={`float: ${s.wide}`}>a</p>"),
+        (
+            "const side = 'left';",
+            "<p style={`${s.wide}: ${side}`}>a</p>",
+        ),
+        (
+            "const css = 'color: red';",
+            "<p style={`${s.on ? css : s.wide}; ${css}`}>a</p>",
+        ),
+        // A condition leaves out a value that its branch cannot hold.
+        (
+            "const css = (w: string): string => w ? `width: ${w}` : '';",
+            "<p style={css('')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => t === 'none' ? '' : `background: ${t}`;",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => { if (t === 'none') return ''; return `background: ${t}`; };",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => ['none', 'other'].includes(t) ? '' : `background: ${t}`;",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const accent = '';",
+            "<p style={{background: accent || 'transparent'}}>a</p>",
+        ),
+        (
+            "const css = (w: string): string => w ? `width: ${w}` : '';",
+            "<p style={css(s.on ? '' : '1px')}>a</p>",
+        ),
+        (
+            "const css = (on: boolean): string => `width: ${on ? '' : '1px'}`;",
+            "<p style={s.on ? '' : css(s.on)}>a</p>",
+        ),
+        (
+            "const hex = (c: string): string => c === 'none' ? '' : 'f00'; \
+             const css = (c: string): string => c === 'none' ? '' : `background: #${hex(c)}`;",
+            "<p style={css(s.wide)}>a</p>",
+        ),
+        (
+            "const css = (c: string): string => c === 'none' ? '' : c;",
+            "<p style={css(s.on ? 'none' : 'color: red')}>a</p>",
+        ),
+        (
+            "const css = (w: string, compact: boolean): string => { let show = w !== ''; \
+             if (compact) show = false; return show ? `width: ${w}` : ''; };",
+            "<p style={css('', s.on)}>a</p>",
+        ),
+        (
+            "const css = (): string => { const m = new Map<string, string>(); m.set('s', '1px'); \
+             return `width: ${m.get('s') ?? ''}`; };",
+            "<p style={css()}>a</p>",
+        ),
+        (
+            "const css = (hex: string): string => /^[0-9a-f]{6}$/.test(hex) ? `background: #${hex}` : '';",
+            "<p style={css('')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => ['left', 'other'].includes(t) ? '' : `float: ${t}`.trim();",
+            "<p style={css('left')}>a</p>",
+        ),
+        // The condition can be outside the style.
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={`color: ${accent}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={`background: #${accent}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={'background: #' + accent}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const width = (z: string): string => z === 'none' ? '' : '1px';",
+            "<div>{s.wide !== 'none' ? <p style={`width: ${width(s.wide)}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const width = (z: string): string => z === 'none' ? '' : '1px';",
+            "<ul>{s.rows.filter((row) => row.name !== 'none').map((row) => \
+             <li style={{width: width(row.name)}}>{row.name}</li>)}</ul>",
+        ),
+        // `cf test` reports a declaration that several parts and a condition decide.
+        (
+            "const css = (on: boolean) => ({color: 'red', float: on ? 'left' : 'none'});",
+            "<p style={css(s.on)}>a</p>",
+        ),
+    ] {
+        accepted(&request(constants, body));
+    }
+}
+
+#[test]
+fn long_styles_do_not_use_up_the_budget_of_a_build() {
+    // Each use of the helper reaches the limit for one style.
+    let part = format!(
+        "${{on ? '{}' : '{}'}}",
+        "width: 1px;".repeat(40),
+        "width: 2px;".repeat(40)
+    );
+    let source = format!(
+        r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+const css = (on: boolean): string => `{}`;
+export const App = pattern((s: PatternState<{{on: Default<boolean, false>}}>) => ({{
+  [UI]: <div>{}</div>
+}}));"##,
+        part.repeat(10),
+        "<p style={css(s.on)}>a</p>".repeat(100)
+    );
+    accepted(&request(&source));
+}
+
+#[test]
 fn diagnostic_locates_a_refused_style_declaration() {
     let app = |attribute: &str| {
         format!(
