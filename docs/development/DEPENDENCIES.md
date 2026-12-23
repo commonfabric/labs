@@ -165,6 +165,72 @@ everything again, and `cf` starts without compiled code. When the pin here
 changes, the pins of the other Common Fabric repositories worked on alongside
 this one, such as infra and web-weaver, should change with it.
 
+### Rust toolchain
+
+`runtime/core/rust-toolchain.toml` is the canonical pin.
+`runtime/client/integration/native/rust-toolchain.toml` repeats it, because
+that crate is a workspace of its own. CI installs the pinned toolchain by
+running `rustup toolchain install` in `runtime/core`
+(`tasks/ci-capabilities.ts`), so the two files must name the same toolchain.
+The pin takes effect only when rustup's `cargo` and `rustc` come first on
+`PATH`. A Rust installed by another package manager, such as Homebrew's `rust`
+formula, ignores the file.
+
+To bump the toolchain, change both files. Then run the checks and tests that
+`tasks/test-topology/cargo.ts` lists, at least `cargo fmt` and the three clippy
+runs, locally. Each release adds lints, and CI rejects every warning.
+
+The runtime's text operations follow one pinned Unicode version, whatever the
+toolchain. Search reads `base/pattern-language/src/unicode-data.json`, casing
+reads `runtime/core/oplib/casing.json`, and normalization uses the exact
+release of the `unicode-normalization` crate that `runtime/core/oplib/Cargo.toml`
+names. `runtime/core/oplib/build.rs` checks that the three report the same
+version. So that the toolchain can move to any release, code that decides a
+result must not use the Unicode tables of Rust's standard library. It takes
+letter and case classes from the pinned data, not from methods such as
+`char::is_alphanumeric` or `char::to_uppercase`, and it quotes strings that
+persist or are compared across builds as JSON, not with `Debug`, whose escapes
+follow those tables. The conversion from HTML to Markdown still breaks this rule
+(top/4910).
+
+The TypeScript search tokenizer, `base/pattern-language/src/tokenizer.ts`,
+reads the same `unicode-data.json`, so it moves with the runtime. Two kinds of
+test take expected results from the JavaScript engine itself:
+`runtime/core/oplib/generate-vectors.ts`, which records the text library's
+reference vectors by running the operations in Deno, and
+`base/pattern-language/test/harness/compare.test.ts`, which compares compiled
+programs with JavaScript. The ICU in the pinned Deno is Unicode 17, so their
+inputs use only characters whose casing, normalization and properties are the
+same in Unicode 17 and in the pinned version. A test that breaks this rule
+fails, because the runtime and Deno then give different results.
+
+The Unicode version belongs to the build of the core, not to a plan's
+execution profile, so moving to another version needs no recompile.
+[Changing Unicode or time zone data](../common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data)
+explains why. To move, change these together:
+
+- `VERSION` in `base/pattern-language/scripts/generate-unicode.py`, then run it
+  to rebuild `base/pattern-language/src/unicode-data.json`;
+- the version and the source digests in `runtime/core/oplib/generate-casing.py`
+  and `runtime/core/oplib/generate-emoji.py`, then run them to rebuild
+  `casing.json` and `emoji.bin`;
+- the `unicode-normalization` crate in `runtime/core/oplib/Cargo.toml`, to a
+  release with the new version, in both lockfiles;
+- `FORMAT` in `runtime/core/store/src/search/index.rs`, so that the store
+  rebuilds each text index from its rows;
+- the version named in the READMEs of `runtime/core/oplib` and
+  `base/pattern-language`, and the counts of emoji sequences in
+  `runtime/core/oplib/src/collections/regexp/machine.rs`.
+
+Stored rows stay as they are. Unicode 18, for example, gave U+0277 LATIN SMALL
+LETTER CLOSED OMEGA an uppercase form, and a row written before the change keeps
+the text its handler wrote.
+
+Cargo 1.100 and later store each crate's intermediate build artifacts in a
+directory of their own. The tools that link a test program against workspace
+libraries with `rustc` therefore pass the directory of every file Cargo
+reports, never one shared `deps` directory.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository

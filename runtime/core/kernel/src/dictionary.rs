@@ -137,7 +137,7 @@ impl LabelDictionary {
     /// Starts a dictionary with the empty label already interned.
     pub fn new() -> Self {
         let dictionary_id = NEXT_DICTIONARY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("dictionary IDs exhausted");
         let public = Arc::new(LabelClass(FactoredLabel::default()));
         Self {

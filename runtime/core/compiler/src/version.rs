@@ -44,6 +44,8 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
     "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
+    "Names in a contract's shape are quoted as JSON.",
+    "Casing follows Unicode 18.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
