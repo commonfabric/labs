@@ -5,9 +5,9 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-Today no scheduled benchmark times a page or a shipped app. Tests check that some
-views of the Topics app use an index, but no check fails when an action in an app
-does more work or takes longer.
+`deno task work-limits` fails a pull request that makes a main action in one of
+four apps do more work. A nightly run compares the Topics page with an accepted
+version. No scheduled benchmark times a page of another shipped app.
 
 ## Goals
 
@@ -190,8 +190,8 @@ Each step is one item. Steps on one line can be built at the same time.
    charted report.
    In parallel, let CI file a Topic: the network login in `commonfabric/infra`, the
    signing key, and the job that posts. A test post to a test board proves it.
-2. Work limits for the four apps (1). Nightly server timings (3). Compile and
-   install timings (6).
+2. Nightly server timings (3). Compile and install timings (6). The work limits
+   (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
    growth (7).
 4. A person's first visit (5). Several people at once (4). Many watchers (8).

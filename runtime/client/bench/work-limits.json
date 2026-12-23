@@ -149,7 +149,7 @@
     "steps": 4594,
     "syncs": 0,
     "messages": 2,
-    "bytes": 73454
+    "bytes": 73404
   },
   "lunch-poll, 14 votes: open": {
     "rowsRead": 22,
@@ -157,15 +157,15 @@
     "steps": 286,
     "syncs": 0,
     "messages": 2,
-    "bytes": 73404
+    "bytes": 73454
   },
   "lunch-poll, 14 votes: vote": {
     "rowsRead": 40,
-    "rowsDecoded": 1,
-    "steps": 409,
+    "rowsDecoded": 0,
+    "steps": 378,
     "syncs": 1,
     "messages": 3,
-    "bytes": 8500
+    "bytes": 8429
   },
   "lunch-poll, 140 votes: open after a restart": {
     "rowsRead": 245,
@@ -173,7 +173,7 @@
     "steps": 8329,
     "syncs": 0,
     "messages": 2,
-    "bytes": 75727
+    "bytes": 75791
   },
   "lunch-poll, 140 votes: open": {
     "rowsRead": 22,
@@ -181,15 +181,15 @@
     "steps": 286,
     "syncs": 0,
     "messages": 2,
-    "bytes": 75705
+    "bytes": 75727
   },
   "lunch-poll, 140 votes: vote": {
     "rowsRead": 40,
-    "rowsDecoded": 1,
-    "steps": 409,
+    "rowsDecoded": 0,
+    "steps": 378,
     "syncs": 1,
     "messages": 3,
-    "bytes": 8502
+    "bytes": 8435
   },
   "home, 10 spaces: open after a restart": {
     "rowsRead": 148,

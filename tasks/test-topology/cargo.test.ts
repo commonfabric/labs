@@ -84,6 +84,11 @@ describe("cargo", () => {
           "patterns/apps/lunch-poll/main.tsx",
           "patterns/system/home/model.ts",
           "runtime/client/bench/work-limits.json",
+          "runtime/client/scripts/reviewed-actions.rs",
+          "runtime/client/src/trusted/interaction.ts",
+          "runtime/core/Cargo.toml",
+          "runtime/core/rust-toolchain.toml",
+          "deno.jsonc",
         ]
       ) {
         expect([file, reached("cargo-checks", file).includes("work-limits")])

@@ -366,7 +366,7 @@ export async function install(
     const child = new Deno.Command(server, {
       cwd: root,
       args: ["--compile-mode", "in-process", config],
-      env: { CF_SIGNING_SEED_FILE: seed, ...env },
+      env: { ...env, CF_SIGNING_SEED_FILE: seed },
       stdout: "null",
       stderr: "piped",
     }).spawn();

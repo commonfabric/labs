@@ -73,13 +73,15 @@ or the check's own files.
 
 [The script](../../runtime/client/scripts/work-limits.ts) compiles each app
 from the checkout, fills it with generated data at two sizes and restarts the
-server. Two people then open the app, and one of them performs each action
-once. For each action the script counts:
+server. Two people then open the app, and the first of them performs each action
+once. In Home, one person opens the app twice. The larger poll has 11 members,
+of whom two open it. For each action the script counts:
 
-- `rowsRead`, `rowsDecoded`, `steps` (SQLite virtual machine instructions in
-  read statements) and `syncs`, from the server's `CF_WORK_LOG`. Both database
-  connections are added together.
-- `messages` and `bytes`: the request, and every message that either person
+- `rowsRead`, `rowsDecoded` and `steps` (SQLite virtual machine instructions in
+  read statements), from the server's `CF_WORK_LOG`. Each is the sum over the
+  connection that reads for pages and the connection that writes.
+- `syncs`, from the same log. Only the connection that writes counts them.
+- `messages` and `bytes`: the request, and every message that either open page
   receives because of it.
 
 Bytes can exceed their limit by 2%. The other counts cannot exceed it at all.

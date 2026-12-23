@@ -294,6 +294,10 @@ class Visit {
 /** The people, rows and gestures of one app at one data size. */
 interface Scenario {
   people: number;
+
+  /** Who opens the app, in order. The first of them performs the actions. */
+  viewers: [number, number];
+
   rows?: SeedRow[];
   seed?(url: string, installed: Installed, app: Compiled, root: Root): Promise<
     string[]
@@ -334,6 +338,7 @@ const apps: Record<string, App> = {
       );
       return {
         people: 2,
+        viewers: [0, 1],
         seed: (url, { space, signers }, { dir }) =>
           seed(url + "/spaces/" + space, dir, topics, signers),
         async act(visit, [{ person }], { app, ids }) {
@@ -382,6 +387,7 @@ const apps: Record<string, App> = {
     home: true,
     scenario: (size) => ({
       people: 2,
+      viewers: [0, 1],
       rows: [...roomRows(false), ...messages(size)],
       async act(visit, [{ person, first }], { installed, root }) {
         const send = reviewSend({ ...installed, root }, 0, first);
@@ -396,14 +402,16 @@ const apps: Record<string, App> = {
     home: true,
     scenario(size) {
       const options = 14;
+      const voters = size / options;
       return {
-        // The first person votes last, so the seeded votes leave them out.
-        people: size / options + 1,
+        // The last person joins without voting, and casts the measured vote.
+        people: voters + 1,
+        viewers: [voters, 0],
         seed: (url, installed, app, root) =>
           seedPoll(
             { ...installed, root, optionRelation: app.relation("options") },
             url,
-            size / options + 1,
+            voters + 1,
             options,
             size,
           ),
@@ -425,6 +433,8 @@ const apps: Record<string, App> = {
     home: false,
     scenario: (size) => ({
       people: 2,
+      // Home belongs to one person, who opens it twice.
+      viewers: [0, 0],
       rows: [
         {
           relation: "/PerSpace",
@@ -527,9 +537,10 @@ async function measure(
   const visit = new Visit(installed, root);
   await installed.serve("work", false, async (url) => {
     try {
+      const [first, second] = scenario.viewers;
       const pages = [
-        await visit.open(url, 0, "open after a restart"),
-        await visit.open(url, app === apps.home ? 0 : 1, "open"),
+        await visit.open(url, first, "open after a restart"),
+        await visit.open(url, second, "open"),
       ];
       await scenario.act(visit, pages, {
         installed,
@@ -624,7 +635,10 @@ async function main() {
   const selected = (action: string) =>
     names.some((name) => action.startsWith(name + ","));
   if (flags.update) {
-    const kept = Object.entries(limits).filter(([name]) => !selected(name));
+    // An action that is measured again keeps its place in the file.
+    const kept = Object.entries(limits).filter(([name]) =>
+      !selected(name) || Object.hasOwn(measured, name)
+    );
     const next = Object.fromEntries([...kept, ...Object.entries(measured)]);
     await Deno.writeTextFile(file, JSON.stringify(next, null, 2) + "\n");
     return;

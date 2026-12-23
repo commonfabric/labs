@@ -98,10 +98,13 @@ describe("work-limits", () => {
       ]);
     });
 
-    it("fails when a limit lacks a counter", () => {
+    it("fails when a limit is not a whole number", () => {
       const { steps: _, ...rest } = work();
-      expect(check({ open: work() }, { open: rest as Work }).failures)
-        .toHaveLength(1);
+      for (const steps of [undefined, null, "Infinity", "100", 100.5]) {
+        const limit = { ...rest, steps } as Work;
+        expect(check({ open: work() }, { open: limit }).failures)
+          .toEqual([`open: steps is not a count: ${steps} -> 100`]);
+      }
     });
   });
 });

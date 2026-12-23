@@ -100,9 +100,12 @@ export function check(measured: Actions, limits: Actions) {
     }
     for (const counter of counters) {
       const now = work[counter], old = limit[counter];
+      if (!Number.isSafeInteger(now) || !Number.isSafeInteger(old)) {
+        failures.push(`${action}: ${counter} is not a count: ${old} -> ${now}`);
+        continue;
+      }
       const most = counter === "bytes" ? old * (1 + bytesMargin) : old;
-      // A limit that is missing or not a number must not pass.
-      if (!(now <= most)) {
+      if (now > most) {
         failures.push(`${action}: ${counter} ${old} -> ${now}`);
       } else if (now < (counter === "bytes" ? old * (1 - bytesMargin) : old)) {
         lower.push(`${action}: ${counter} ${old} -> ${now}`);
