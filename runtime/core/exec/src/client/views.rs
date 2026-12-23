@@ -2171,7 +2171,7 @@ mod tests {
             plan.types.push(ty);
             TypeId(plan.types.len() as u32 - 1)
         };
-        let text = add(TypeDef::Text);
+        let text = add(TypeDef::String);
         let field = |ty, optional| FieldType {
             ty,
             optional,
