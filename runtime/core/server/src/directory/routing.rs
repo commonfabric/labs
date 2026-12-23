@@ -1974,6 +1974,7 @@ impl Shared {
                                 Field {
                                     value: Some(v?),
                                     wrapped: false,
+                                    reason: None,
                                     labels: vec![Default::default()],
                                     references: Default::default(),
                                 },

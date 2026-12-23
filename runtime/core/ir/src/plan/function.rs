@@ -440,6 +440,65 @@ impl Operation {
         }
     }
 
+    /// Reports whether a block of this instruction can end one that encloses
+    /// it, so that the instruction after this one is not reached.
+    pub fn may_leave_block(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut depth = 1;
+        while !pending.is_empty() {
+            let mut inner = Vec::new();
+            for block in pending {
+                let leaves = |branch: &Branch| branch.depth >= depth;
+                if match &block.exit {
+                    Exit::Return { .. } => true,
+                    Exit::Branch { target } => leaves(target),
+                    Exit::BranchIf { yes, no, .. } => leaves(yes) || leaves(no),
+                    Exit::Yield { .. } | Exit::Fault { .. } | Exit::InvalidValue => false,
+                } {
+                    return true;
+                }
+                for instruction in &block.instructions {
+                    instruction.operation.push_blocks(&mut inner);
+                }
+            }
+            pending = inner;
+            depth += 1;
+        }
+        false
+    }
+
+    /// Reports whether a block of this instruction ends with a `throw`.
+    pub fn may_throw(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            if matches!(block.exit, Exit::Fault { .. }) {
+                return true;
+            }
+            for instruction in &block.instructions {
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        false
+    }
+
+    /// The variables that a block of this instruction can assign.
+    pub fn assigned_locals(&self) -> Vec<LocalId> {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut locals = Vec::new();
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                if let Self::LocalSet { local, .. } = instruction.operation {
+                    locals.push(local);
+                }
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        locals
+    }
+
     /// Adds the blocks directly inside this operation.
     pub fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {

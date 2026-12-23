@@ -464,6 +464,7 @@ impl Call {
         for (&slot, field) in &self.fields {
             let packed = Field {
                 wrapped: field.wrapped,
+                reason: None,
                 value: field.value.clone(),
                 labels: field.labels.clone(),
                 references: Default::default(),
