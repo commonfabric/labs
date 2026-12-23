@@ -4207,6 +4207,38 @@ async fn a_revocation_on_record_ends_routed_streams_with_closing_authority() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_refusal_gives_way_only_to_a_revocation_on_record() {
+    let delegated = Delegated::start().await;
+    let gate = &delegated.host.gate;
+    let space = space(10);
+    let sealed = GateRefusal::GateClosed { current: Some(1) };
+
+    let mut live = delegated.live().await;
+    gate.seal(space.as_str());
+    assert_eq!(live.refused().await, sealed);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+
+    gate.open(space.as_str(), 1);
+    let mut live = delegated.live().await;
+    let id = Revoked::Id(delegated.link.id);
+    delegated
+        .records
+        .record(&delegated.link.issuer, &id)
+        .unwrap();
+    // The session's authority is not checked again, so the gate ends it.
+    gate.seal(space.as_str());
+    assert_authority_lost(&mut live, "open stream").await;
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_authority_lost(&mut refused, "new stream").await;
+
+    delegated.records.unavailable.store(true, Ordering::SeqCst);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+    delegated.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_revocation_records_leave_a_routed_session_free_to_return() {
     let delegated = Delegated::start().await;
     let mut live = delegated.live().await;
