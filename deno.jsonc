@@ -62,6 +62,7 @@
     "bench-server-guard": "deno run -A --frozen runtime/client/scripts/bench-server-guard.ts",
     "bench-topics-guard": "deno run -A --frozen runtime/client/scripts/bench-topics-guard.ts",
     "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
+    "compare-row-plans": "deno run -A --frozen ./tasks/compare-row-plans.ts",
     "check-bench-workflow": "deno run --allow-read ./tasks/check-bench-workflow.ts",
     "check-test-aliases": "deno run --allow-read --allow-run=git ./tasks/check-test-aliases.ts",
     "check-test-topology": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net --allow-run=git ./tasks/ci.ts check-topology",
