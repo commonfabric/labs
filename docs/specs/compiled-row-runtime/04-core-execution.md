@@ -272,6 +272,11 @@ source.
   which is possible because every control-flow merge in the representation
   states the types of the values that enter it. The verifier iterates to no
   fixed point and recurses to no depth that input sets.
+  A single pass over a part of the plan needs no count. The checks count the
+  work that each use of a shared part repeats, and refuse a plan that needs
+  more than 1,048,576 units, with the reason `SizeLimit`. A unit is one entry
+  that a check follows or looks up, 32 entries that it compares, or 32 bytes
+  of text that it reads. Comparing two names of up to 32 bytes is one entry.
 
 **Types inside a function**
 
