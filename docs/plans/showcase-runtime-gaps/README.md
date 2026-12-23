@@ -19,7 +19,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building in #10989, a draft; cause found: nobody who is let in later has rows for `PerUser` values |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
-| 22 | An embedded view stays inside its own area | SHOW-39 | Showcase builder | | ☐ | | | ☐ | ☐ | not started; before 4 and 5; starts from #10891 or from `main` once that is merged |
+| 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ☐ | #10891 | | ☐ | ☐ | being fixed in #10891 with a browser test; the builder does not start on it |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | in review; contains #10891, which has to merge first |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | waiting for an answer from the confirmer (Topic, comment 3): an embedded view is not confined today, which was passed on to #10891 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
@@ -174,8 +174,8 @@ the check has succeeded. A file of *another* space is other work and not part of
 ### 22. An embedded view stays inside its own area
 
 **Files:** `shell/src/row/space-view.ts` as in #10891, its browser tests, and CLIENT-134 in
-`docs/specs/compiled-row-runtime/09-client-and-rendering.md`. Its own pull request, on the branch of #10891 until that merges
-and on `main` afterwards. It merges before items 4 and 5. The runtime review session also reviews it.
+`docs/specs/compiled-row-runtime/09-client-and-rendering.md`. The session that owns #10891 fixes this in #10891. It merges
+before items 4 and 5.
 
 **Fault.** An embedded instance with a button of `position:absolute;left:0;top:0;width:3000px;height:3000px;z-index:1000`
 covers the pattern around it and takes its presses. `main` has the fault too, in `mountInlineSpaces` in
