@@ -105,28 +105,41 @@ describe("bench-topics-guard", () => {
   });
 
   describe("confirmed()", () => {
-    const changes = (cold: number, search: number) =>
-      compareRuns([timed(1000)], [timed(cold, search)], limits);
+    const compare = (...after: Run[]) =>
+      compareRuns([timed(1000)], after, limits);
+
+    /** The confirmed changes of a comparison and its repeat. */
+    const both = (first: Run, repeat: Run) =>
+      confirmed(compare(first), compare(repeat), compare(first, repeat));
 
     it("returns only the actions that fail in both comparisons", () => {
-      const twice = confirmed(changes(1300, 130), changes(1300, 100));
-      expect(twice.map((c) => c.action)).toEqual(["cold"]);
-      expect(confirmed(changes(1300, 100), changes(1000, 130))).toEqual([]);
+      expect(both(timed(1300, 130), timed(1300)).map((c) => c.action))
+        .toEqual(["cold"]);
+      expect(both(timed(1300), timed(1000, 130))).toEqual([]);
+    });
+
+    it("requires the same measure to fail twice", () => {
+      expect(both(timed(1300), timed(1000, 100, "a", 1100))).toEqual([]);
+    });
+
+    it("takes the values from all runs", () => {
+      const [cold] = both(timed(1300), timed(1200));
+      expect(cold.ms).toMatchObject({ before: 1000, after: 1200, over: true });
     });
   });
 
   describe("hasSlowdown()", () => {
-    it("tells which version a time is nearer to", () => {
+    it("tells which version the lowest time is nearer to", () => {
       const [cold] = compareRuns([timed(1000)], [timed(1400)], limits);
-      expect(hasSlowdown(cold, timed(1190))).toBe(false);
-      expect(hasSlowdown(cold, timed(1210))).toBe(true);
+      expect(hasSlowdown(cold, [timed(1300), timed(1190)])).toBe(false);
+      expect(hasSlowdown(cold, [timed(1300), timed(1210)])).toBe(true);
     });
 
     it("judges by bytes when only they are over the limit", () => {
       const bytes = (value: number) => timed(1000, 100, "a", value);
       const [cold] = compareRuns([bytes(1000)], [bytes(1100)], limits);
-      expect(hasSlowdown(cold, timed(5000, 100, "a", 1040))).toBe(false);
-      expect(hasSlowdown(cold, timed(1000, 100, "a", 1060))).toBe(true);
+      expect(hasSlowdown(cold, [timed(5000, 100, "a", 1040)])).toBe(false);
+      expect(hasSlowdown(cold, [timed(1000, 100, "a", 1060)])).toBe(true);
     });
   });
 

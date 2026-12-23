@@ -18,7 +18,7 @@ import baseline from "../bench/topics-timing-baseline.json" with {
 const usage =
   `deno task bench-topics-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 5] [--output FILE] [--report-only]
-  [--finding FILE] [--passed COMMIT] [--search-minutes 120]
+  [--finding FILE] [--passed COMMIT] [--search-minutes 150]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order. Its
@@ -99,6 +99,21 @@ export function checkEnvironment(names: string[]) {
   }
 }
 
+type Field = "medianMs" | "payloadBytes";
+
+/**
+ * The lowest value of an action in a version's runs. Other work on the machine
+ * only adds to a value.
+ */
+function lowest(runs: Run[], action: Action, field: Field): number {
+  const key = metricKey(action);
+  return minOf(runs.map((run) => {
+    const metric = run.browser[key];
+    if (!metric) throw new Error("Missing timing " + key);
+    return metric[field];
+  }));
+}
+
 /** Compares the runs of two versions that timed the same generated board. */
 export function compareRuns(
   before: Run[],
@@ -116,19 +131,9 @@ export function compareRuns(
     );
   }
   return (Object.keys(actions) as Action[]).map((action) => {
-    const key = metricKey(action);
-    // Other work on the machine only adds to a value, so the lowest is compared.
-    const growth = (
-      field: "medianMs" | "payloadBytes",
-      limit: number,
-    ): Growth => {
-      const [from, to] = [before, after].map((runs) =>
-        minOf(runs.map((run) => {
-          const metric = run.browser[key];
-          if (!metric) throw new Error("Missing timing " + key);
-          return metric[field];
-        }))
-      );
+    const growth = (field: Field, limit: number): Growth => {
+      const from = lowest(before, action, field);
+      const to = lowest(after, action, field);
       const percent = (to - from) / from * 100;
       return { before: from, after: to, percent, over: percent > limit };
     };
@@ -156,12 +161,22 @@ export function table(changes: Change[]): string {
   ].join("\n");
 }
 
-/** The changes that are over a limit in the comparison and in its repeat. */
-export function confirmed(first: Change[], repeat: Change[]): Change[] {
-  const failed = new Set(
-    first.filter(isOver).map(({ action }) => action),
-  );
-  return repeat.filter((change) => failed.has(change.action) && isOver(change));
+/**
+ * The actions with a value over its limit in the comparison and in its repeat.
+ * Their values are those of `all`, which compares the runs of both.
+ */
+export function confirmed(
+  first: Change[],
+  repeat: Change[],
+  all: Change[],
+): Change[] {
+  return all.map((change, i) => {
+    const growth = (field: "ms" | "bytes"): Growth => ({
+      ...change[field],
+      over: first[i][field].over && repeat[i][field].over,
+    });
+    return { ...change, ms: growth("ms"), bytes: growth("bytes") };
+  }).filter(isOver);
 }
 
 function isOver({ ms, bytes }: Change) {
@@ -170,16 +185,14 @@ function isOver({ ms, bytes }: Change) {
 
 /**
  * Tells whether a version between the two that `change` compares has the
- * slowdown. It has it when a value that is over its limit is nearer to the
- * slow version's than to the fast one's.
+ * slowdown. It has it when the lowest value of its runs, for a measure that is
+ * over its limit, is nearer to the slow version's than to the fast one's.
  */
-export function hasSlowdown(change: Change, timed: Run): boolean {
-  const metric = timed.browser[metricKey(change.action)];
-  if (!metric) throw new Error("Missing timing of " + change.action);
-  const nearer = (growth: Growth, value: number) =>
-    growth.over && value > (growth.before + growth.after) / 2;
-  return nearer(change.ms, metric.medianMs) ||
-    nearer(change.bytes, metric.payloadBytes);
+export function hasSlowdown(change: Change, runs: Run[]): boolean {
+  const nearer = (growth: Growth, field: Field) =>
+    growth.over &&
+    lowest(runs, change.action, field) > (growth.before + growth.after) / 2;
+  return nearer(change.ms, "medianMs") || nearer(change.bytes, "payloadBytes");
 }
 
 /** A commit as a Topic shows it. */
@@ -316,7 +329,7 @@ async function main() {
     bytes: Number(flags["bytes-limit"] ?? baseline.bytesLimitPercent),
   };
   const iterations = Number(flags.iterations ?? 5);
-  const minutes = Number(flags["search-minutes"] ?? 120);
+  const minutes = Number(flags["search-minutes"] ?? 150);
   if (
     !/^[0-9a-f]{40}$/.test(commit) || !(limits.ms > 0) || !(limits.bytes > 0) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
@@ -334,16 +347,21 @@ async function main() {
     for (const [i, dir] of [root, old].entries()) {
       await measure(dir, 1, join(temp, "discarded-" + i + ".jsonl"));
     }
-    const before: Run[] = [], after: Run[] = [];
-    for (const [i, base] of [true, false, false, true].entries()) {
-      (base ? before : after).push(
-        await measure(
-          base ? old : root,
-          iterations,
-          join(temp, "run-" + i + ".jsonl"),
-        ),
-      );
-    }
+    // Mirrored order spreads a slow change of the machine over both versions.
+    const compare = async (name: string) => {
+      const before: Run[] = [], after: Run[] = [];
+      for (const [i, base] of [true, false, false, true].entries()) {
+        (base ? before : after).push(
+          await measure(
+            base ? old : root,
+            iterations,
+            join(temp, name + "-" + i + ".jsonl"),
+          ),
+        );
+      }
+      return { before, after };
+    };
+    const { before, after } = await compare("run");
     const changes = compareRuns(before, after, limits);
     const text =
       `Topics page against ${commit}, limits ${limits.ms}% for time and ` +
@@ -362,12 +380,17 @@ async function main() {
     }
     if (flags["report-only"] || !changes.some(isOver)) return;
 
-    const again = compareRuns(
-      [await measure(old, iterations, join(temp, "repeat-old.jsonl"))],
-      [await measure(root, iterations, join(temp, "repeat-new.jsonl"))],
-      limits,
+    const repeat = await compare("repeat");
+    const again = compareRuns(repeat.before, repeat.after, limits);
+    const slow = confirmed(
+      changes,
+      again,
+      compareRuns(
+        [...before, ...repeat.before],
+        [...after, ...repeat.after],
+        limits,
+      ),
     );
-    const slow = confirmed(changes, again);
     const repeated = "\nThe comparison was repeated because it failed. " +
       (slow.length ? "It failed again." : "It passed.") + "\n\n" +
       table(again) + "\n";
@@ -397,18 +420,22 @@ async function main() {
     if (!commits.length) return;
 
     const started = Date.now();
-    let longest = 20 * 60_000;
-    const timed = new Map<string, Promise<Run>>();
+    let longest = 25 * 60_000;
+    const timed = new Map<string, Promise<Run[]>>();
     const time = async (sha: string) => {
       const begun = Date.now();
       await run(old, "git", ["checkout", "--force", "--detach", sha]);
       await measure(old, 1, join(temp, sha + "-discarded.jsonl"));
-      const result = await measure(old, iterations, join(temp, sha + ".jsonl"));
+      const runs = [];
+      for (const i of [1, 2]) {
+        const history = join(temp, sha + "-" + i + ".jsonl");
+        runs.push(await measure(old, iterations, history));
+      }
       longest = Math.max(longest, Date.now() - begun);
-      if (result.snapshot.generated !== before[0].snapshot.generated) {
+      if (runs[0].snapshot.generated !== before[0].snapshot.generated) {
         throw new Error("Version " + sha + " generates a different board");
       }
-      return result;
+      return runs;
     };
     const passed = flags.passed && await lastRelated(root, flags.passed);
     for (const change of slow) {

@@ -19,7 +19,7 @@ jobs:
   topics-timing:
     name: "Time the Topics page against the baseline"
     runs-on: ubuntu-32-core
-    timeout-minutes: 250
+    timeout-minutes: 285
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,16 +54,24 @@ jobs:
           fi
           test -x /opt/google/chrome/chrome
 
-      - name: 🏋️ Compare the Topics page with the baseline
-        timeout-minutes: 240
+      - name: 🔍 Find the last version that passed
+        id: passed
+        continue-on-error: true # The search works without it.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed="$(gh run list --workflow topics-timing.yml --branch main \
+          sha="$(gh run list --workflow topics-timing.yml --branch main \
             --status success --limit 1 --json headSha --jq '.[0].headSha // ""')"
-          deno task bench-topics-guard --report-only \
-            --output "$RUNNER_TEMP/topics-timing.json" \
-            --finding "$RUNNER_TEMP/finding.json" --passed "$passed"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: 🏋️ Compare the Topics page with the baseline
+        timeout-minutes: 270
+        env:
+          PASSED: ${{ steps.passed.outputs.sha }}
+        run: >
+          deno task bench-topics-guard --report-only
+          --output "$RUNNER_TEMP/topics-timing.json"
+          --finding "$RUNNER_TEMP/finding.json" --passed "$PASSED"
 
       - name: 📤 Upload the comparison
         if: always()

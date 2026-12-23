@@ -131,7 +131,7 @@ limit, and fails when the action exceeds a limit again.
 It then searches for the cause. It builds and times versions between the baseline
 and `main`, starting at the last version that passed, and halves the range each
 time. The search ends at one commit, or when a version cannot be timed, or when
-no time is left for another version, which takes about 18 minutes on the CI
+no time is left for another version, which takes about 25 minutes on the CI
 machine. `--finding FILE` receives the slow actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
