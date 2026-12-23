@@ -101,16 +101,20 @@ pub(super) fn unmatched(path: &str, t: &Ty) -> Option<String> {
     };
     match t {
         Ty::Instance(output) => output.fields()?.iter().find_map(|(name, field)| {
+            let path = format!("{path}.{name}");
             let mut ty = &field.ty;
             while let Ty::Optional(value) | Ty::Nullable(value) = ty {
                 ty = value;
             }
-            let (value, call) = match ty {
-                Ty::Array(item, _) => (item, ""),
-                Ty::Function(_, result, crate::types::Effect::PURE) => (result, "()"),
-                _ => return None,
-            };
-            mixes_records(value).then(|| format!("{path}.{name}{call}"))
+            match ty {
+                Ty::Array(item, _) if mixes_records(item) => Some(path),
+                Ty::Function(parameters, result, crate::types::Effect::PURE)
+                    if parameters.iter().any(mixes_records) || mixes_records(result) =>
+                {
+                    Some(path + "()")
+                }
+                _ => unmatched(&path, ty),
+            }
         }),
         Ty::Record(fields) | Ty::Row(_, fields) => within(fields),
         Ty::Union(cases) => cases.iter().find_map(|case| unmatched(path, case)),

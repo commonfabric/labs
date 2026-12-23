@@ -233,11 +233,17 @@ pub(crate) fn build(
         return Ok(None);
     }
     for pattern in patterns.values() {
-        for (name, field) in &pattern.state {
-            if let Some(member) = interface::unmatched(name, &field.ty) {
+        let state = (&pattern.body_file, &pattern.body, Some(&pattern.state));
+        let events = pattern.handlers.iter();
+        let events = events.map(|((file, _), _, body, types)| (file, body, types[0].fields()));
+        for (file, body, fields) in std::iter::once(state).chain(events) {
+            let mut fields = fields.into_iter().flatten();
+            if let Some(member) =
+                fields.find_map(|(name, field)| interface::unmatched(name, &field.ty))
+            {
                 return Err(graph.error(
-                    &pattern.body_file,
-                    pattern.body.params.span,
+                    file,
+                    body.params.span,
                     "PLAN-14",
                     format!(
                         "No instance can supply `{member}`, because it mixes record types. Declare \

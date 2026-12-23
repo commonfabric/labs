@@ -954,53 +954,64 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
     }
 }
 
-/// The checked type of `item.list` in a guard has no `undefined`, so every use
-/// of the value reads it as present.
+/// The checker leaves `undefined` out of the type of a value that a guard found
+/// present, so every use of the value reads it as present.
 #[test]
 fn an_optional_field_that_a_check_found_present_is_used_as_its_value() {
-    for (used, expected) in [
+    let uses = [
         ("item.list.slice(1).join()", "1,2"),
-        ("item.list.map((n) => n * 2).join()", "6,2,4"),
+        ("item.list.slice(item.size).join()", "2"),
+        ("item.list.map((n) => n * 2).join(item.code)", "67274"),
         ("item.list.filter((n) => n > 1).length", "2"),
-        ("item.list.at(0)", "3"),
-        ("item.list.includes(2)", "true"),
+        ("item.list.at(0) ?? 0", "3"),
+        ("item.list.includes(item.size)", "true"),
+        ("item.list.indexOf(item.size)", "2"),
+        ("item.list.with(0, item.size).join()", "2,1,2"),
+        ("item.list.concat(item.list).length", "6"),
         ("item.list.reduce((all, n) => all + n, 0)", "6"),
-        ("[...item.list, 9].join()", "3,1,2,9"),
+        ("[...item.list, item.size].join()", "3,1,2,2"),
         ("Array.from(item.list).length", "3"),
         ("new Set(item.list).size", "3"),
         ("total(item.list)", "6"),
+        ("tail(item.size)", "9"),
         ("item.names.toSorted().join()", "a,b"),
-        ("Math.floor(item.size)", "2"),
-        ("Math.max(1, item.size)", "2.5"),
-        ("Number(item.size)", "2.5"),
+        ("Math.floor(item.half)", "2"),
+        ("Math.max(1, item.half)", "2.5"),
+        ("Number(item.half)", "2.5"),
+        ("Number.isInteger(item.half)", "false"),
         ("Number(item.code)", "7"),
-    ] {
-        let source = format!(
-            r#"
-            import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
-            type Item = {{ list?: number[]; names?: string[]; size?: number; code?: string }};
-            type State = {{ out: Default<string, ""> }};
-            const total = (list: number[]): number => {{
-                let sum = 0;
-                for (const n of list) sum += n;
-                return sum;
-            }};
-            const load = handler<{{text: string}}, State>(({{text}}, s) => {{
-                const item: Item = JSON.parse(text);
-                s.out = item.list && item.names && item.size !== undefined && item.code
-                    ? String({used})
-                    : "absent";
-            }});
-            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
-        "#
-        );
-        let mut app = App::new(&source);
-        let item = r#"{"list":[3,1,2],"names":["b","a"],"size":2.5,"code":"7"}"#;
-        for (item, expected) in [(item, expected), ("{}", "absent")] {
-            let run = app.load(item);
-            assert!(run.result.is_ok(), "{used}: {:?}", run.result);
-            assert_eq!(app.written(&run, "out"), text(expected), "{used}");
-        }
+        ("item.half.toString()", "2.5"),
+        ("-item.half", "-2.5"),
+    ];
+    let shown: String = uses.map(|(used, _)| format!("String({used}),\n")).concat();
+    let mut app = App::new(&format!(
+        r#"
+        import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+        type Item = {{ list?: number[]; names?: string[]; size?: number; half?: number; code?: string }};
+        type State = {{ out: Default<string, ""> }};
+        const total = (list: number[]): number => {{
+            let sum = 0;
+            for (const n of list) sum += n;
+            return sum;
+        }};
+        const tail = (start: number): string => [7, 8, 9].slice(start).join();
+        const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+            const item: Item = JSON.parse(text);
+            if (!item.list || !item.names || !item.code || item.size === undefined || item.half === undefined) {{
+                s.out = "absent";
+                return;
+            }}
+            s.out = [{shown}].join("|");
+        }});
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+    "#
+    ));
+    let item = r#"{"list":[3,1,2],"names":["b","a"],"size":2,"half":2.5,"code":"7"}"#;
+    let expected = uses.map(|(_, expected)| expected).join("|");
+    for (item, expected) in [(item, expected.as_str()), ("{}", "absent")] {
+        let run = app.load(item);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(app.written(&run, "out"), text(expected));
     }
 }
 
@@ -1015,8 +1026,13 @@ fn a_loop_visits_an_optional_list_that_a_check_found_present() {
             const list = item.list;
             if (!list) return;
             let out = "";
-            for (const n of list) out += n;
-            if (item.more) for (const n of item.more) out += "+" + n;
+            for (const n of list) out += `${n}`;
+            if (item.more) for (const n of item.more) out += `+${n}`;
+            let own: number[] | undefined = out === "" ? undefined : [0];
+            if (own) {
+                own.push(3);
+                out += ":" + own.join();
+            }
             s.list = list;
             if (s.list) s.out = out + "=" + s.list.map((n) => n + 1).join();
         });
@@ -1024,12 +1040,72 @@ fn a_loop_visits_an_optional_list_that_a_check_found_present() {
     "#,
     );
     for (item, expected) in [
-        (r#"{"list":[1,2]}"#, "12=2,3"),
-        (r#"{"list":[1,2],"more":[5]}"#, "12+5=2,3"),
+        (r#"{"list":[1,2]}"#, "12:0,3=2,3"),
+        (r#"{"list":[1,2],"more":[5]}"#, "12+5:0,3=2,3"),
     ] {
         let run = app.load(item);
         assert!(run.result.is_ok(), "{:?}", run.result);
         assert_eq!(app.written(&run, "out"), text(expected));
     }
     assert!(app.load("{}").changes.is_empty());
+}
+
+#[test]
+fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    // An event pays for reading its own text. The 1,000,000 units of the
+    // handler pay for the result, once to write it and once to store it.
+    let item = r#"<li class="entry item"><a href="/a">word</a></li>"#;
+    let page = format!("<ul>{}", item.repeat((1_048_576 - 4) / item.len()));
+    let run = app.load(&page);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let Value::Text(markdown) = app.written(&run, "out") else {
+        panic!("the field holds text");
+    };
+    assert!(String::from_utf16_lossy(&markdown.to_utf16()).ends_with("- [word](/a)"));
+    let hostile = "<b><!--".repeat(1_048_576 / 7);
+    assert!(app.load(&hostile).result.is_ok());
+    assert!(app.load(&"word ".repeat(90_000)).result.is_ok());
+    let refused = app.load(&"word ".repeat(110_000)).result.unwrap_err();
+    assert_eq!(refused.fault, RunFault::FuelExhausted);
+}
+
+#[test]
+fn markdown_keeps_the_label_of_the_html() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let run = app.load("<p>a <b>b</b><!-- c -->");
+    assert_eq!(app.written(&run, "out"), text("a **b**"));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    // The field that receives the text is public. A text without visible
+    // content is refused too.
+    for html in ["<p>a", "<!-- a -->"] {
+        let html = Datum::new(text(html), private.clone());
+        let (run, _) = app.send("load", Value::Record([(0, html)].into()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private);
+    }
 }

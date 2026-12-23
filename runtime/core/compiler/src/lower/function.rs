@@ -920,18 +920,25 @@ impl<'a> Lower<'a, '_> {
         let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
-        self.plan.handlers.insert(
-            id,
-            HandlerDef {
-                function,
-                argument_row_type,
-                state,
-                result,
-                exported_verb: None,
-                bound: false,
-                effects,
-            },
-        );
+        let handler = HandlerDef {
+            function,
+            argument_row_type,
+            state,
+            result,
+            exported_verb: None,
+            bound: false,
+            effects,
+        };
+        if self.server_only(function) && self.changes_session(&handler) {
+            return Err(self.plan_error(
+                file,
+                body.params.span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
 
@@ -1245,7 +1252,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
-            .and_then(|value| self.narrow_null(f, e, value))
+            .and_then(|value| self.narrow(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 

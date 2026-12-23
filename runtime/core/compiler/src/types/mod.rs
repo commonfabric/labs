@@ -133,7 +133,7 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -141,6 +141,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {
@@ -230,6 +232,21 @@ impl Ty {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
             _ => self.clone(),
         }
+    }
+    /// Reports whether the type says that a value is there. A type parameter
+    /// can stand for a type whose values can be absent.
+    pub(crate) fn excludes_absence(&self) -> bool {
+        !matches!(
+            self,
+            Self::Optional(_)
+                | Self::Undefined
+                | Self::Void
+                | Self::Opaque
+                | Self::View
+                | Self::Available(_)
+                | Self::Generic(_)
+                | Self::Parameter(..)
+        )
     }
     /// Reports whether `null` is one of the type's values.
     pub(crate) fn admits_null(&self) -> bool {
