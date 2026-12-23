@@ -247,7 +247,7 @@ async function drag(page: Page, target: string, across: number, down: number) {
 const mounts = async (page: Page) =>
   (await calls(page)).filter((call) => call === "mount").length;
 
-describe("T-CLIENT-37 space views", () => {
+describe("T-CLIENT-38 space views", () => {
   it("draws another instance's view and commits a visible click", () =>
     withPage(async (page) => {
       await show(page);

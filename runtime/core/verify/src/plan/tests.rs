@@ -6109,7 +6109,7 @@ fn plan_with_constants(
 }
 
 #[test]
-fn t_client_37_elements_take_only_the_attributes_listed_for_them() {
+fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
     for (tag, name, valid) in [
         ("button", "popover", false),
         ("button", "popovertarget", false),

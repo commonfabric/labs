@@ -1437,21 +1437,43 @@ presence.
   `connect-src` does not govern WebRTC, so the host also begins the guest's
   script with a statement that deletes the WebRTC interfaces. The statement is
   part of the one admitted script, so it runs first in every frame that script
-  runs in, including one the guest nests. The shell serves its
-  own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
-  where a guest can navigate its own frame: the browser loads `about:srcdoc`
-  under this policy and blocks HTTP navigation by `location.href`, a refresh
-  directive, or a link click before sending a request, including to the
-  shell's own origin. A guest can send no request and receives nothing from
-  the network. It can still cause a browser to look up a host name it chose
-  and open a connection to it
-  ([open question](#open-questions)). The frame receives only
-  the grants its guest node states (LANG-133). The `pointer-lock` grant adds
-  the `sandbox` token that allows it, `gamepad` lets the frame read
-  controllers, and `autoplay` lets media start with no gesture. A frame whose
-  node states none has none of them. No declaration grants fullscreen, which
-  would let a guest cover a surface the shell draws (CLIENT-73), or a camera,
-  a microphone, a location, or a read of the clipboard.
+  runs in, including one the guest nests. A `srcdoc` document
+  also runs under the policy of the document that embeds it. The shell's page
+  admits no inline script but its own (CLIENT-133), so the shell places each
+  guest inside a _holder_: a document the server serves at `/.guest`, which
+  the shell loads in a frame with the same `sandbox` attribute. The holder
+  makes the guest's frame from the message its embedder sends once and passes
+  it the bridge's port. It then takes only the color scheme of the page around
+  it, which keeps a transparent guest transparent. It accepts messages only
+  from its embedder, and only where that is a page of the server's own origin.
+  A host page on another origin embeds the guest itself. The holder's policy
+  has `frame-src 'none'`, and a host page that shows guests states it in its
+  own. This restricts where a guest can navigate its own frame: the browser
+  loads `about:srcdoc` under this policy and blocks HTTP navigation by
+  `location.href`, a refresh directive, or a link click before sending a
+  request, including to the shell's own origin. A guest can send no request and
+  receives nothing from the network. It can still cause a browser to look up a
+  host name it chose and open a connection to it
+  ([open question](#open-questions)). The frame receives only the grants its guest node states (LANG-133). The
+  `pointer-lock` grant adds the `sandbox` token that allows it, `gamepad` lets
+  the frame read controllers, and `autoplay` lets media start with no gesture.
+  A frame whose node states none has none of them. No declaration grants
+  fullscreen, which would let a guest cover a surface the shell draws
+  (CLIENT-73), or a camera, a microphone, a location, or a read of the
+  clipboard.
+- **CLIENT-133.** The server sends the shell's page with a content security
+  policy that starts from `default-src 'none'`. It admits scripts from the
+  server's own origin, the inline scripts written in the page by their hashes,
+  and the compilation of WebAssembly. It admits no other inline script, no
+  event-handler attribute, no script from another origin or from a `data:` or
+  `blob:` location, and no JavaScript made from a string. Workers, frames, and
+  connections come from the server's own origin. Images and media come from
+  any location, because a pattern may show them, and a file a person uploads is
+  shown from a `blob:` location. The policy admits no plugin, no `base`
+  element that changes the page's address, and no form target. It names no
+  exception for a development server. A host that serves the shell's build from
+  its own origin sets its own policy. The policy does not protect the page
+  from a script the server itself serves.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -1678,6 +1700,7 @@ presence.
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
 | A guest sends a value it was given to a server it names, through an interface its policy does not govern | CLIENT-74 | T-CLIENT-16 | |
+| The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1695,9 +1718,9 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
-| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-37 | |
+| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-38 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
-| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-38 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-39 | |
 
 ## Tests
 
@@ -1815,6 +1838,18 @@ run in a native application in place of a browser.
   evidence. A guest whose declaration grants pointer lock, a gamepad, and
   autoplay uses each, and the same guest with no grants is refused each. A
   request for fullscreen is refused whatever the declaration states.
+  Each attempt to reach a location or another window is made both by a guest
+  its page embeds and by one in the server's holder document.
+- **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
+  added to the shell's page holds an inline script, an event-handler
+  attribute, a script from another origin, and one from a `data:` location,
+  and the page adds an inline script, a script from a `blob:` location, and a
+  `base` element while it runs. None of the scripts runs, no request reaches
+  the other origin, and the page's base address does not change. The same
+  markup runs on the same page sent with no policy. Under the policy, a person
+  signs in, a pattern with a guest frame is drawn and commits, and Members,
+  History, Inspector, an update of the build, and the embedded form of the
+  page work with no violation reported.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
@@ -2115,7 +2150,7 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
-- **T-CLIENT-37. An embedded view.** A pattern draws a counter from another
+- **T-CLIENT-38. An embedded view.** A pattern draws a counter from another
   space, directly and inside a second embedded view, and a click on it
   commits there. A guest frame in an embedded view does the same. A view
   that would contain itself, a fifth level, and a thirty-third view on a
@@ -2123,7 +2158,7 @@ run in a native application in place of a browser.
   while the view is transparent, cut off, too narrow, in a scroll window too
   small to read, or covered, and a guest frame is out of use meanwhile. A
   person can still use a view they have scrolled partly out of sight.
-- **T-CLIENT-38. Listed attributes.** The verifier refuses a new plan that
+- **T-CLIENT-39. Listed attributes.** The verifier refuses a new plan that
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the
   same list.

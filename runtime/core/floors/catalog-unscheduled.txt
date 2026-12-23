@@ -14,10 +14,15 @@ T-CLIENT-35
 # runtime/shell/test/row-shell-browser.test.ts, outside any package.
 T-CLIENT-36
 
+# Client and rendering: the shell's page policy (CLIENT-133). Written in
+# runtime/shell/test/row-entry.test.ts and row-host-browser.test.ts, outside
+# any package.
+T-CLIENT-37
+
 # Client and rendering: embedded space views and attribute lists. Both have
 # tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
-T-CLIENT-37
 T-CLIENT-38
+T-CLIENT-39
 
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
