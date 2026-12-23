@@ -1250,6 +1250,14 @@ fn a_damaged_journal_does_not_keep_the_data_of_a_deleted_space() {
     }
 }
 
+/// Creates the journal's entries. A new space has none before it needs them.
+fn write_entries(path: &Path) -> rusqlite::Connection {
+    let log = rusqlite::Connection::open(path).unwrap();
+    log.execute_batch(include_str!("../src/directory/entries.sql"))
+        .unwrap();
+    log
+}
+
 /// Neither a missing data folder nor a missing registration says that a space
 /// was deleted.
 #[test]
@@ -1263,6 +1271,7 @@ fn entries_stay_without_a_record_of_the_deletion() {
         drop(directory);
         let lost = sharded_path(&root.join(missing), space.space_id);
         let entries = sharded_path(&root.join("restore"), space.space_id).with_extension("entries");
+        drop(write_entries(&entries));
         let kept = fs::read(&entries).unwrap();
         if missing == "data" {
             fs::remove_dir_all(lost).unwrap();
@@ -1317,8 +1326,7 @@ fn tombstone_rename_before_cleanup_releases_one_charge_and_the_wake_indexes() {
     )
     .unwrap();
     let proof = proof.encode().unwrap();
-    rusqlite::Connection::open(&entries)
-        .unwrap()
+    write_entries(&entries)
         .execute(
             "INSERT INTO statements VALUES('revocations',?,?,?)",
             rusqlite::params![a.space_id, [4u8; 16], proof],

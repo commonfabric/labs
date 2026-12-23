@@ -1229,6 +1229,10 @@ fn a_write_of_the_entries_that_a_stop_cut_is_made_good() {
         // While this connection is open, the log keeps its commits.
         let keeper = rusqlite::Connection::open(&entries).unwrap();
         keeper.pragma_update(None, "journal_mode", mode).unwrap();
+        // The connection opens the log with its first read.
+        keeper
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+            .unwrap();
         d.dispatch(&mut TestSink::new(dir.path(), true), 1010)
             .unwrap();
         drop(d);

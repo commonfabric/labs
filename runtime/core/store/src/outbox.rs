@@ -300,6 +300,9 @@ pub struct Attempt {
 
 /// Names every attempt that the space holds, in the order of the attempts.
 pub fn attempts(store: &Store) -> Result<Vec<(RequestId, u32)>> {
+    if !dispatches(store)? {
+        return Ok(vec![]);
+    }
     store.db().query(
         "SELECT request_id,attempt FROM outbox_attempts ORDER BY request_id,attempt",
         [],
@@ -309,12 +312,27 @@ pub fn attempts(store: &Store) -> Result<Vec<(RequestId, u32)>> {
 
 /// How many attempts the space holds, and how many of them have an end.
 pub fn count_attempts(store: &Store) -> Result<[u64; 2]> {
+    if !dispatches(store)? {
+        return Ok([0, 0]);
+    }
     let counts = store.db().query(
         "SELECT (SELECT count(*) FROM outbox_attempts),(SELECT count(*) FROM outbox_egress)",
         [],
         |r| Ok([r.get(0)?, r.get(1)?]),
     )?;
     Ok(counts.into_iter().next().unwrap_or_default())
+}
+
+/// Whether a dispatcher has installed its tables. A space that never sent a
+/// request can be without them.
+fn dispatches(store: &Store) -> Result<bool> {
+    let tables = store.db().query(
+        "SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name IN ('outbox_attempts','outbox_egress')",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(tables.len() == 2)
 }
 
 pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attempt>> {
