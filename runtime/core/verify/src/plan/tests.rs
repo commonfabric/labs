@@ -5158,6 +5158,9 @@ fn a_file_source_takes_a_stored_file_that_can_be_absent() {
         (maybe, SinkClass::BlobSource, true),
         (STRING, SinkClass::BlobSource, false),
         (blob, SinkClass::Url, false),
+        // Stored plans have this pair, and a space verifies them again when it
+        // opens. The server refuses such a file when it shows the page.
+        (maybe, SinkClass::Url, true),
         (STRING, SinkClass::Url, true),
     ] {
         let mut plan = base.clone();
