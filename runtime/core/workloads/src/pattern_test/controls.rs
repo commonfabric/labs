@@ -298,7 +298,7 @@ impl<'a> Tree<'a> {
                     Value::Some(_) => 1,
                     Value::Undefined => 0,
                     // An unavailable condition selects neither branch (LANG-92).
-                    Value::Reason(_) => return Ok(String::new()),
+                    Value::Reason(_) => return Ok(Shown::default()),
                     _ => return Err("invalid region selector".into()),
                 };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {

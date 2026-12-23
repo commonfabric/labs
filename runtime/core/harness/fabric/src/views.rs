@@ -959,6 +959,20 @@ mod tests {
         assert!(begin(&held, b"finished").is_err());
     }
 
+    /// A failed value is distinct from a value that the row does not have.
+    #[test]
+    fn a_row_names_its_values_that_failed() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let ceiling = Label::default();
+        let mut page = labeled(&[ceiling.clone(), ceiling.clone()]);
+        page.json["edits"][1]["unavailable"] = json!({"9":"error"});
+        let out = projection(&space, vec![page], None, None, &ceiling, Reading::default());
+        let rows = &out.unwrap().view.unwrap().fields.unwrap()["rows"];
+        assert_eq!(rows[0].get("unavailable"), None);
+        assert_eq!(rows[1]["unavailable"], json!({"9":"error"}));
+    }
+
     #[test]
     fn t_tool_17_20_an_excluded_instance_taints_the_listing() {
         use commonfabric_core_protocol::{outcome::Value as Data, payload::server};

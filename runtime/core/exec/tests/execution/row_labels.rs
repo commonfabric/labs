@@ -9,7 +9,7 @@ use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
 use std::fmt::Write;
 
-const PUBLIC: Label = Label {
+pub(super) const PUBLIC: Label = Label {
     confidentiality: vec![],
     integrity: vec![],
 };
@@ -21,18 +21,20 @@ fn row_id(id: u16) -> Id {
 }
 
 /// The first list of a pattern, evaluated for the user `alice`.
-struct Tasks {
-    plan: ExecutablePlan,
+pub(super) struct Tasks {
+    pub(super) plan: ExecutablePlan,
     lock: commonfabric_core_compiler::PlanLock,
     world: World,
-    labels: LabelDictionary,
+    pub(super) labels: LabelDictionary,
 }
 
 impl Tasks {
-    fn source(list: &str) -> String {
+    fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, type PatternState}} from "@commonfabric/pattern-language";
+import {{handler, isUnavailable, once, pattern, type Available, type PatternState, UI}} from "@commonfabric/pattern-language";
+type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
+{functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[] }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
@@ -43,7 +45,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list`, an expression over the state `s` and the verb `send`.
     fn new(list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(list));
+        Self::with_functions("", list)
+    }
+
+    /// Compiles `list` with functions that it can call.
+    pub(super) fn with_functions(functions: &str, list: &str) -> Self {
+        let compiled = compile_pattern(&Self::source(functions, list));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -67,7 +74,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// Adds a task whose text has `label`. Its other fields are public.
-    fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
+    pub(super) fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
         let relation = self.relation();
         let public = self.labels.public();
         let label = self.labels.intern(label).unwrap();
@@ -161,13 +168,14 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         direct
     }
 
-    /// Reads the list as a view does, where a failed row fails by itself.
-    fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+    /// Reads the list as a view does, where a failed row fails by itself. In a
+    /// pattern with a user interface this is the list that it renders.
+    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
         let (bindings, authority) = Default::default();
-        let query = self.plan.views.values().next().unwrap().query;
+        let query = self.plan.views.values().last().unwrap().query;
         Evaluator::new(
             &verified,
             &self.world,

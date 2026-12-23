@@ -147,3 +147,16 @@ pub(crate) fn nested(
     }
     Ok(winner)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_keeps_its_kind_in_a_row() {
+        use UnavailableReason::*;
+        for kind in [Pending, Syncing, Refused, Error, Obsolete] {
+            assert_eq!(Reason::from(kind).kind(), kind);
+        }
+    }
+}

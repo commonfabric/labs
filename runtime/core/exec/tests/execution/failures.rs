@@ -1,0 +1,196 @@
+//! Checks what remains of a row when a computation in it fails (VIEW-79).
+use super::row_labels::{PUBLIC, Tasks};
+use super::*;
+use commonfabric_core_exec::client::views::Field;
+
+/// `first` throws for an empty text. Each function below keeps, changes or
+/// only reads a collection around such a failure.
+const FUNCTIONS: &str = r#"
+const first = (text: string): string => {
+  if (text === "") throw new Error("empty");
+  return text.slice(0, 1);
+};
+const shown = (text: Available<string>): string => isUnavailable(text) ? "?" : text;
+const nested = (text: Available<string>, open: boolean): string => open ? `[${shown(text)}]` : "";
+const kind = (rank: number): Kind => {
+  if (rank > 5) return { type: "plain" };
+  return { type: "marked", mark: "!" };
+};
+const chosen = (kind: Kind, text: Available<string>): string => {
+  switch (kind.type) {
+    case "plain": return "plain";
+    case "marked": return isUnavailable(text) ? "?" : `${text}${kind.mark}`;
+  }
+};
+const repeated = (texts: string[], text: Available<string>): string => {
+  let out = "";
+  for (const one of texts) out += isUnavailable(text) ? `${one}?` : `${one}${text}`;
+  return out;
+};
+const constant = (text: string, other: string): string => other === "" ? text : "same";
+const add = (to: string[], word: string): void => { to.push(word); };
+const fill = (to: string[], word: string): number => { to.push("draft"); return first(word).length; };
+const size = (of: readonly string[]): number => of.length;
+"#;
+
+/// Renders a task `t` with the statements `body`, which can call `functions`
+/// too. Returns the first value that a task with the text "fig" shows, and the
+/// one that a task with an empty text shows.
+fn run(functions: &str, body: &str) -> [Option<String>; 2] {
+    let functions = format!("{FUNCTIONS}{functions}");
+    let list = format!("{{ [UI]: <main>{{s.tasks.map((t) => {{ {body} }})}}</main> }}");
+    let mut tasks = Tasks::with_functions(&functions, &list);
+    tasks.insert(1, PUBLIC, "fig", None);
+    tasks.insert(2, PUBLIC, "", None);
+    let rows = tasks.view().unwrap().rows;
+    let texts = rows.iter().map(|row| {
+        let Value::Record(fields) = &*row.record.value else {
+            return row
+                .record
+                .reason()
+                .map(|_| None)
+                .expect("a record or a reason");
+        };
+        match &*fields.values().next().unwrap().value {
+            Value::Text(text) => Some(String::from_utf8(text.index_key().to_vec()).unwrap()),
+            Value::Number(number) => Some(f64::from_bits(number.bits()).to_string()),
+            Value::Reason(UnavailableReason::Error) => None,
+            value => panic!("{value:?}"),
+        }
+    });
+    texts.collect::<Vec<_>>().try_into().unwrap()
+}
+
+#[test]
+fn a_function_that_guards_its_argument_receives_a_failed_one() {
+    for (value, good, bad) in [
+        ("shown(first(t.text))", "f", Some("?")),
+        ("nested(first(t.text), t.rank > 0)", "[f]", Some("[?]")),
+        ("chosen(kind(t.rank), first(t.text))", "f!", Some("?")),
+        (
+            r#"repeated(["a", "b"], first(t.text))"#,
+            "afbf",
+            Some("a?b?"),
+        ),
+        (r#"constant(first(t.text), t.text + "x")"#, "same", None),
+        ("first(t.text)", "f", None),
+        (r#"t.rank > 5 ? first(t.text) : "few""#, "few", Some("few")),
+        (
+            r#"isUnavailable(first(t.text)) ? "?" : "ok""#,
+            "ok",
+            Some("?"),
+        ),
+    ] {
+        let body = format!("return <i>{{{value}}}</i>;");
+        assert_eq!(
+            run("", &body),
+            [Some(good.into()), bad.map(Into::into)],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_takes_along_a_list_that_it_could_have_changed() {
+    let guarded = r#"const n = first(t.text) === "f" ? change(list) : 0;"#;
+    for (change, statement, good) in [
+        ("", "add(list, first(t.text));", "2"),
+        ("", "fill(list, t.text);", "2"),
+        (r#"list.push("b");"#, guarded, "2"),
+        (r#"add(list, "b");"#, guarded, "2"),
+        (r#"const same = list; same.push("b");"#, guarded, "2"),
+        (
+            r#"const box = { same: list }; box.same.push("b");"#,
+            guarded,
+            "2",
+        ),
+        (
+            r#"let same = ["x"]; same = list; same.push("b");"#,
+            guarded,
+            "2",
+        ),
+        (
+            r#"for (const one of ["x", "y"]) list.push(one);"#,
+            guarded,
+            "3",
+        ),
+        (
+            r#"if (list.length > 5) { list.push("a"); } else { list.push("b"); }"#,
+            guarded,
+            "2",
+        ),
+    ] {
+        let body = format!(r#"const list = ["a"]; {statement} return <i>{{list.length}}</i>;"#);
+        let functions =
+            format!("const change = (list: string[]): number => {{ {change} return 0; }};");
+        let shown = run(&functions, &body);
+        assert_eq!(shown, [Some(good.into()), None], "{change} {statement}");
+    }
+}
+
+#[test]
+fn a_failure_leaves_a_list_that_it_only_read() {
+    let guarded = r#"const n = first(t.text) === "f" ? read(list) : 0;"#;
+    for (read, statement) in [
+        (
+            "return list.length;",
+            "const n = read(list) + first(t.text).length;",
+        ),
+        ("return list.length;", guarded),
+        (
+            r#"const copy = [...list]; copy.push("b"); return copy.length;"#,
+            guarded,
+        ),
+        ("return list.slice(0, 1).length;", guarded),
+        (r#"return list.concat(["b"]).length;"#, guarded),
+        (
+            r#"let n = 0; for (const one of list) n += one.length; return n;"#,
+            guarded,
+        ),
+        (
+            r#"const seen = new Map<string, number>(); for (const one of list) seen.set(one, 1); return [...seen.keys()].length;"#,
+            guarded,
+        ),
+    ] {
+        let functions = format!("const read = (list: string[]): number => {{ {read} }};");
+        let body =
+            format!(r#"const list = ["a"]; {statement} return <i>{{list.length}}{{n}}</i>;"#);
+        let shown = run(&functions, &body);
+        assert_eq!(shown, [Some("1".into()), Some("1".into())], "{read}");
+    }
+}
+
+/// A browser receives a failed field as its reason, under the field's label.
+#[test]
+fn a_failed_field_reaches_a_browser_as_its_reason() {
+    // One field fails by itself. The other is a record of which a part failed.
+    let list = r#"{ [UI]: <main>{s.tasks.map((t) => <i>{t.rank}{first(t.text)}</i>)}</main>,
+        pairs: s.tasks.map((t) => ({ name: t.rank, v: first(t.text) })) }"#;
+    let mut tasks = Tasks::with_functions(FUNCTIONS, list);
+    tasks.insert(1, PUBLIC, "", None);
+    let output = tasks.view().unwrap();
+    let Value::Record(fields) = &*output.rows[0].record.value else {
+        panic!("{:?}", output.rows[0].record);
+    };
+    let plan = tasks.plan.clone();
+    let TypeDef::Row { fields: types } =
+        &plan.types[plan.views.values().last().unwrap().row_type.0 as usize]
+    else {
+        panic!("a list has a row type");
+    };
+    let mut reasons = 0;
+    for (id, datum) in fields.iter() {
+        let ty = &types[&FieldId(*id)];
+        let packed = Field::pack(&plan, ty, datum, &tasks.labels).unwrap();
+        reasons += usize::from(packed.reason.is_some());
+        assert_eq!(packed.reason.is_some(), packed.value.is_none());
+        assert_eq!(
+            packed.restore(&plan, ty, &mut tasks.labels).unwrap(),
+            *datum
+        );
+        let mut wrong = packed.clone();
+        wrong.labels.clear();
+        assert!(wrong.reason.is_none() || wrong.restore(&plan, ty, &mut tasks.labels).is_err());
+    }
+    assert_eq!(reasons, 1);
+}
