@@ -11,18 +11,13 @@ pub struct DueEvent {
     pub target: EventTarget,
     /// The row that the call belongs to, where it is inside a `map`.
     pub owner: Option<[u8; 32]>,
+    /// The person of a call in the user scope.
+    pub user: Option<[u8; 32]>,
     pub rule: u32,
     /// In milliseconds since the start of 1970.
     pub at: i64,
-    /// Identifies the event and its time. It differs once either has changed.
-    pub digest: [u8; 32],
     /// The label class of the event, its key, and each time it has had.
     pub class: u32,
-    /// The host's record of who last changed the event or its time (VIEW-96).
-    pub writer: Vec<u8>,
-    /// Whether the event is sent at its time. Otherwise it waits for a person
-    /// to change it or its time.
-    pub armed: bool,
 }
 
 impl DueEvent {
@@ -34,12 +29,10 @@ impl DueEvent {
                 owning_row: row.get("marker")?,
             },
             owner: row.get("owner")?,
+            user: row.get("user")?,
             rule: row.get("rule")?,
             at: row.get("at")?,
-            digest: row.get("digest")?,
             class: row.get("class")?,
-            writer: row.get("writer")?,
-            armed: row.get("armed")?,
         })
     }
 }
@@ -57,19 +50,17 @@ impl Store {
             }
             for due in set {
                 db.execute(
-                    "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO due_events VALUES(?,?,?,?,?,?,?,?,?)",
                     params![
                         due.target.encode(),
                         due.target.instance,
                         due.target.handler,
                         due.target.owning_row,
                         due.owner,
+                        due.user,
                         due.rule,
                         due.at,
-                        due.digest,
-                        due.class,
-                        due.writer,
-                        due.armed
+                        due.class
                     ],
                 )?;
             }
@@ -92,7 +83,7 @@ impl Store {
     pub fn events_due_by(&self, now: i64) -> Result<Vec<DueEvent>> {
         self.db.query(
             "SELECT * FROM due_events
-             WHERE armed AND at<=? ORDER BY at,target",
+             WHERE at<=? ORDER BY at,target",
             params![now],
             DueEvent::read,
         )
@@ -103,7 +94,7 @@ impl Store {
         Ok(self
             .db
             .query(
-                "SELECT at FROM due_events WHERE armed AND at>? ORDER BY at LIMIT 1",
+                "SELECT at FROM due_events WHERE at>? ORDER BY at LIMIT 1",
                 [now],
                 |r| r.get(0),
             )?
@@ -116,10 +107,10 @@ impl Store {
 pub(super) const DUE_EVENTS: &str = "
       CREATE TABLE IF NOT EXISTS due_events(
         target BLOB PRIMARY KEY,instance BLOB NOT NULL,handler INTEGER NOT NULL,
-        marker BLOB NOT NULL,owner BLOB,rule INTEGER NOT NULL,at INTEGER NOT NULL,digest BLOB NOT NULL,
-        class INTEGER NOT NULL,writer BLOB NOT NULL,armed INTEGER NOT NULL);
+        marker BLOB NOT NULL,owner BLOB,user BLOB,rule INTEGER NOT NULL,
+        at INTEGER NOT NULL,class INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS due_event_rules ON due_events(instance,rule);
-      CREATE INDEX IF NOT EXISTS due_event_times ON due_events(at) WHERE armed;
+      CREATE INDEX IF NOT EXISTS due_event_times ON due_events(at);
       CREATE TRIGGER IF NOT EXISTS consume_due_event AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN DELETE FROM due_events WHERE target=NEW.target; END;";
@@ -136,12 +127,10 @@ mod tests {
                 owning_row: Some([marker; 32]),
             },
             owner: None,
+            user: None,
             rule: 3,
             at,
-            digest: [marker; 32],
             class: 0,
-            writer: vec![marker],
-            armed: true,
         }
     }
 
@@ -166,23 +155,6 @@ mod tests {
         assert_eq!(store.events_due_by(70)?, [due(1, 50), due(2, 70)]);
         store.set_due_events(&[], &[due(1, 50).target])?;
         assert_eq!(store.next_due_event(0)?, Some(70));
-        Ok(())
-    }
-
-    #[test]
-    fn a_refused_event_is_not_due_until_it_changes() -> Result<()> {
-        let mut store = Store::open_in_memory()?;
-        store.install_origins()?;
-        let refused = DueEvent {
-            armed: false,
-            ..due(1, 50)
-        };
-        store.set_due_events(std::slice::from_ref(&refused), &[])?;
-        assert_eq!(store.next_due_event(0)?, None);
-        assert_eq!(store.events_due_by(100)?, []);
-        assert_eq!(store.due_events([1; 32], 3)?, [refused]);
-        store.set_due_events(&[due(1, 60)], &[])?;
-        assert_eq!(store.next_due_event(0)?, Some(60));
         Ok(())
     }
 
