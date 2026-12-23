@@ -72,6 +72,16 @@ impl PublishedSpaceHead {
         }
     }
 
+    /// The cut as a consumer's receipt records it.
+    pub(crate) fn basis(&self) -> commonfabric_core_store::log::RemoteBasisEntry {
+        let positions = self.root.positions();
+        commonfabric_core_store::log::RemoteBasisEntry {
+            space_id: self.space,
+            generation: positions.generation,
+            position: positions.batch,
+        }
+    }
+
     pub(crate) fn has_home(&self) -> bool {
         self.home().is_some()
     }

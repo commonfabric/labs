@@ -27,6 +27,7 @@ commonfabric_core_oplib::select_build! {
 
 pub mod collaborative;
 mod value;
+mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
@@ -42,6 +43,7 @@ pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
+pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};

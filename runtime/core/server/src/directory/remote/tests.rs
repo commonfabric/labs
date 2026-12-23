@@ -1,0 +1,902 @@
+//! Checks that a space reads instances on another server without waiting for
+//! that server.
+
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use commonfabric_core_abi::administration::Options;
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+};
+use commonfabric_core_exec::{Datum, Value};
+use commonfabric_core_ir::plan::ViewId;
+use commonfabric_core_kernel::Atom;
+use commonfabric_core_protocol::{
+    argument::{Argument, encode_arguments},
+    payload::{Edit, decode_projection},
+};
+use futures_util::FutureExt;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use super::*;
+use crate::{
+    HostResult,
+    directory::{
+        CreationPolicy, Directory,
+        routing::{Admission, DeliveryQueue, tests},
+    },
+    http::socket::Request,
+    http::{LookupPool, lookup_pool},
+    interconnect::GateTable,
+    lifecycle::{Deployment, Lease},
+    protocol::{
+        ClientMessage, Disposition, EventMessage, Outcome, ReasonClass, ServerMessage,
+        SubscribeMessage, ViewWindow,
+    },
+};
+
+const PEOPLE: &str = r#"
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
+const addProfile = handler<Entry,State>(({profile},s)=>{
+    if (s.profiles.find(row=>row.profile===profile)===undefined) s.profiles.push({profile});
+});
+const greet = handler<Entry,State>(({profile},s)=>{s.greeting=profile.name;});
+const greetLast = handler<void,State>((_,s)=>{
+    for (const row of s.profiles) s.greeting=row.profile.name;
+});
+const clear = handler<void,State>((_,s)=>{s.greeting="none";});
+const sign = handler<{text:string},State>(({text},s)=>{s.greeting=text;});
+export default pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), greet:greet(s), sign:sign(s),
+    names:s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name),
+    greeting:s.greeting,
+    [UI]:<div><button onClick={greetLast(s)}>Greet</button><button onClick={clear(s)}>Clear</button>
+        {s.profiles.map(row=><p>{isUnavailable(row.profile.name) ? "syncing" : row.profile.name}</p>)}</div>
+}));
+"#;
+
+const PROFILE: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
+"#;
+
+/// The space of an instance on another server.
+const ELSEWHERE: SpaceId = [0x77; 32];
+const INSTANCE: [u8; 32] = [0x55; 32];
+const SECOND: [u8; 32] = [0x56; 32];
+
+fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    match compile_in_process(&request) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => (request, plan),
+        other => panic!("the test pattern does not compile: {other:?}"),
+    }
+}
+
+/// Returns the image of a profile with one name, which anyone may read.
+fn profile(name: &str, position: u64) -> ExportImage {
+    let compiled = compile(PROFILE).1;
+    let plan = InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
+    let verified = plan.verified();
+    let output = verified.interface.outputs.values().next().unwrap();
+    let column = output.fields.values().next().unwrap();
+    let labels = LabelDictionary::new();
+    let value = Datum::new(Value::Text(name.into()), labels.public());
+    let field = Field::pack(&verified, &column.ty, &value, &labels).unwrap();
+    ExportImage {
+        cut: Cut {
+            epoch: 1,
+            generation: 0,
+            position,
+        },
+        role: Role::Reader,
+        audience: Label::default(),
+        existence: Label::default(),
+        fields: [("name".into(), field)].into(),
+        pending: Default::default(),
+        members: None,
+        sources: vec![],
+        hops: 0,
+        plan,
+    }
+}
+
+fn ready(image: ExportImage) -> RemoteLookup {
+    RemoteLookup::Ready(Arc::new(image))
+}
+
+/// Gives the answers a test sets, and reports each request to it.
+struct Peers {
+    /// Answers to give once each, before `answer`.
+    script: Mutex<VecDeque<RemoteLookup>>,
+    answer: Mutex<RemoteLookup>,
+    requests: UnboundedSender<ImageKey>,
+    arrivals: OnceLock<Arrivals>,
+}
+
+impl Peers {
+    fn answer(&self, lookup: RemoteLookup) {
+        *self.answer.lock().unwrap() = lookup;
+        self.arrivals.get().unwrap().changed(ELSEWHERE);
+    }
+}
+
+impl RemoteView for Peers {
+    fn get(&self, key: &ImageKey) -> RemoteLookup {
+        assert_eq!(key.space, ELSEWHERE);
+        assert!([INSTANCE, SECOND].contains(key.instance.as_bytes()));
+        let scripted = self.script.lock().unwrap().pop_front();
+        scripted.unwrap_or_else(|| self.answer.lock().unwrap().clone())
+    }
+
+    fn need(&self, key: ImageKey) {
+        self.requests.send(key).unwrap();
+    }
+
+    fn attach(&self, arrivals: Arrivals) {
+        assert!(self.arrivals.set(arrivals).is_ok());
+    }
+}
+
+struct Client {
+    _lease: Lease,
+    peer: Arc<Peer>,
+    output: DeliveryQueue,
+}
+
+impl Client {
+    async fn next(&mut self) -> ServerMessage {
+        let (bytes, _) = self.output.recv().await.unwrap();
+        ServerMessage::decode_positioned(&bytes).unwrap().0
+    }
+
+    /// Returns the answer to the next event that settles.
+    async fn outcome(&mut self) -> (Vec<u8>, Outcome) {
+        loop {
+            match self.next().await {
+                ServerMessage::Frame(frame) => {
+                    if let Some(event) = frame.replies.into_iter().chain(frame.outcomes).next() {
+                        return (event.client_event_id, event.kind);
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// Returns the text fields that the next delivery sets.
+    async fn texts(&mut self) -> Vec<String> {
+        let (rows, delta) = match self.next().await {
+            ServerMessage::First(first) => (first.rows, false),
+            ServerMessage::Frame(mut frame) => (frame.deltas.remove(0).delta, true),
+            other => panic!("unexpected {other:?}"),
+        };
+        decode_projection(&rows, delta)
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .filter_map(|field| match &field.value {
+                Some(commonfabric_core_store::schema::Value::Text(bytes)) => {
+                    Some(String::from_utf8(bytes.clone()).unwrap())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_silent(&mut self) -> bool {
+        self.output.try_recv().is_err()
+    }
+}
+
+/// One server that hosts a space with a [`PEOPLE`] instance.
+struct Host {
+    _root: tempfile::TempDir,
+    deployment: Deployment,
+    directory: Directory,
+    lookups: Arc<LookupPool>,
+    gate: Arc<GateTable>,
+    peers: Arc<Peers>,
+    requests: UnboundedReceiver<ImageKey>,
+    home: SpaceId,
+    people: [u8; 32],
+    plan: InstalledPlan,
+    handlers: std::collections::BTreeMap<String, u32>,
+}
+
+impl Host {
+    async fn new(answer: RemoteLookup) -> HostResult<Self> {
+        use commonfabric_core_identity::SigningKey;
+        let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _) = tests::connect(&deployment);
+        let root = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let (sender, requests) = unbounded_channel();
+        let peers = Arc::new(Peers {
+            script: Default::default(),
+            answer: Mutex::new(answer),
+            requests: sender,
+            arrivals: Default::default(),
+        });
+        let policy = CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory =
+            Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
+        gate.open(&did(&SigningKey::from_seed(&[3; 32]).did().digest()), 1);
+        let (home, _) = tests::create_space(&directory, &peer)?;
+        let (request, compiled) = compile(PEOPLE);
+        let plan =
+            InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
+        let lineage = plan.verified().header.lineage;
+        let handlers = compiled.updated_lock.handlers.active.clone();
+        let mut turn = directory.shared.turn(home).await?;
+        turn.slot.wake(&directory.shared, home)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        live.save_system(peer.session, lineage, request, compiled)?;
+        let people = *live
+            .core
+            .instantiate_event(
+                peer.session,
+                lineage,
+                &Default::default(),
+                false,
+                crate::lifecycle::now() as i64,
+                Some((&[33; 32], live.position + 1)),
+            )
+            .unwrap()
+            .instance_id
+            .as_bytes();
+        live.position += 1;
+        for label in crate::exec_core::principal_labels(peer.session.principal) {
+            live.core.admin_class(label).unwrap();
+        }
+        drop(turn);
+        Ok(Self {
+            _root: root,
+            deployment,
+            directory,
+            lookups: Arc::new(lookup_pool()?),
+            gate,
+            peers,
+            requests,
+            home,
+            people,
+            plan,
+            handlers,
+        })
+    }
+
+    /// Opens another session of the space's owner.
+    fn connect(&self) -> Client {
+        let (lease, peer, output) = tests::connect(&self.deployment);
+        peer.ids.lock().unwrap().sent(self.home, self.people);
+        Client {
+            _lease: lease,
+            peer,
+            output,
+        }
+    }
+
+    /// Opens a browser session of the space's owner.
+    fn browse(&self) -> Client {
+        let mut client = self.connect();
+        Arc::get_mut(&mut client.peer).unwrap().engine = true;
+        client
+    }
+
+    fn event(&self, verb: &str, argument: Argument, id: u8) -> EventMessage {
+        let plan = self.plan.verified();
+        let (verb, handler) = plan
+            .handlers
+            .values()
+            .find_map(|handler| {
+                let id = handler.exported_verb?;
+                (plan.interface.verbs[&id].name.current == verb.into()).then_some((id, handler))
+            })
+            .unwrap();
+        let commonfabric_core_ir::plan::TypeDef::Row { fields } =
+            &plan.types[handler.argument_row_type.0 as usize]
+        else {
+            panic!("a verb takes a row")
+        };
+        let field = fields.first_key_value().unwrap().0.0;
+        self.message(verb.0, &[(field, argument)].into(), id)
+    }
+
+    /// A click on a control of the pattern's page.
+    fn action(&self, handler: &str, id: u8) -> EventMessage {
+        let handler = self.handlers[&format!("entry#{handler}")];
+        self.message(handler, &Default::default(), id)
+    }
+
+    fn message(
+        &self,
+        handler: u32,
+        arguments: &std::collections::BTreeMap<u32, Argument>,
+        id: u8,
+    ) -> EventMessage {
+        EventMessage {
+            space: self.home.to_vec(),
+            instance: self.people.to_vec(),
+            handler,
+            client_event_id: vec![id; 32],
+            plan: Some(self.plan.verified().hash().0),
+            created_at_ms: crate::lifecycle::now() as f64,
+            arguments: encode_arguments(arguments).unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        }
+    }
+
+    fn remote(&self, verb: &str, id: u8) -> EventMessage {
+        self.refer(verb, INSTANCE, id)
+    }
+
+    fn refer(&self, verb: &str, instance: [u8; 32], id: u8) -> EventMessage {
+        let argument = Argument::ExternalInstance {
+            space: ELSEWHERE,
+            instance,
+        };
+        self.event(verb, argument, id)
+    }
+
+    fn sign(&self, text: &str, id: u8) -> EventMessage {
+        self.event("sign", Argument::Text(text.into()), id)
+    }
+
+    /// Admits an event as a socket does. The result resolves once the event
+    /// has its answer.
+    fn send(
+        &self,
+        client: &Client,
+        event: EventMessage,
+    ) -> tokio::task::JoinHandle<HostResult<()>> {
+        let shared = self.directory.shared.clone();
+        let lookups = self.lookups.clone();
+        let peer = client.peer.clone();
+        let permit = shared.admit_local(self.home).unwrap();
+        let mut request = Request::View(ClientMessage::Event(event), Default::default());
+        let admission = shared.admit(&peer, &mut request, true).unwrap();
+        tokio::spawn(async move {
+            let admission = (admission, permit);
+            shared
+                .enqueue(&lookups, peer, admission, request, Options::default())
+                .await
+        })
+    }
+
+    async fn settle(&self, client: &mut Client, event: EventMessage) -> HostResult<Outcome> {
+        let id = event.client_event_id.clone();
+        self.send(client, event).await??;
+        let (settled, outcome) = client.outcome().await;
+        assert_eq!(settled, id);
+        Ok(outcome)
+    }
+
+    /// Subscribes to an output and returns the texts it first shows.
+    async fn subscribe(&self, client: &mut Client, output: &str) -> HostResult<Vec<String>> {
+        let plan = self.plan.verified();
+        let mut outputs = plan.interface.outputs.iter();
+        let view = outputs
+            .find(|(_, o)| {
+                o.name.current == output.into()
+                    || o.fields.values().any(|f| f.name.current == output.into())
+            })
+            .unwrap()
+            .0;
+        self.show(client, *view).await
+    }
+
+    /// Subscribes to a view and returns the texts it first shows.
+    async fn show(&self, client: &mut Client, view: ViewId) -> HostResult<Vec<String>> {
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: self.home.to_vec(),
+            instance: self.people.to_vec(),
+            view: view.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let shared = self.directory.shared.clone();
+        let turn = shared.turn(self.home).await?;
+        let peer = client.peer.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            shared
+                .dispatch(
+                    Some(turn),
+                    Admission::default(),
+                    &peer,
+                    Request::View(ClientMessage::Subscribe(request), Default::default()),
+                    Options::default(),
+                    Default::default(),
+                )
+                .map_err(|error| error.to_string())
+        })
+        .await??;
+        Ok(client.texts().await)
+    }
+}
+
+/// The space position at which an event committed.
+fn committed(outcome: Outcome) -> u64 {
+    match outcome {
+        Outcome::Receipt(receipt) => match receipt.disposition {
+            Disposition::Committed { positions, .. } => positions.space,
+            other => panic!("the event did not commit: {other:?}"),
+        },
+        other => panic!("the event did not commit: {other:?}"),
+    }
+}
+
+fn rejected(outcome: Outcome) -> ReasonClass {
+    match outcome {
+        Outcome::Rejected { reason } => reason.class(),
+        other => panic!("the event was settled: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_peer_holds_up_neither_other_sessions_nor_a_seal() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let (mut first, mut second) = (host.connect(), host.connect());
+    let waiting = host.send(&first, host.remote("addProfile", 1));
+    let key = host.requests.recv().await.unwrap();
+    assert_eq!(key.viewer, first.peer.session.principal);
+
+    committed(host.settle(&mut second, host.sign("hello", 2)).await?);
+    // The wait holds no runtime thread, so another timer still fires.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let name = did(&host.home);
+    assert_eq!(host.gate.in_flight(&name), 0);
+    host.gate.seal(&name);
+    host.directory.shared.evict(host.home).await?;
+    assert!(!waiting.is_finished());
+    assert!(first.is_silent());
+
+    // The space has no writer here when the image arrives.
+    host.peers.answer(ready(profile("Ada", 1)));
+    waiting.await??;
+    let (id, outcome) = first.outcome().await;
+    assert_eq!(id, [1; 32]);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let (mut writer, mut viewer) = (host.connect(), host.connect());
+    assert!(host.subscribe(&mut viewer, "names").await?.is_empty());
+    let waiting = host.send(&writer, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    assert!(viewer.is_silent());
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    waiting.await??;
+    let (id, outcome) = writer.outcome().await;
+    assert_eq!(id, [1; 32]);
+    let position = committed(outcome);
+    assert_eq!(viewer.texts().await, ["Ada"]);
+
+    // The same event ID returns the first receipt.
+    let repeated = host
+        .settle(&mut writer, host.remote("addProfile", 1))
+        .await?;
+    assert_eq!(committed(repeated), position);
+    let next = host.settle(&mut writer, host.sign("next", 2)).await?;
+    assert_eq!(committed(next), position + 1);
+
+    host.peers.answer(ready(profile("Grace", 2)));
+    assert_eq!(viewer.texts().await, ["Grace"]);
+    assert!(writer.is_silent());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_that_wakes_its_space_waits_for_its_image() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let name = did(&host.home);
+    host.gate.seal(&name);
+    host.directory.shared.evict(host.home).await?;
+    host.gate.open(&name, 2);
+    let mut client = host.connect();
+    let waiting = host.send(&client, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    host.peers.answer(ready(profile("Ada", 1)));
+    waiting.await??;
+    committed(client.outcome().await.1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
+    let mut host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    for (instance, id) in [(INSTANCE, 1), (SECOND, 2)] {
+        let event = host.refer("addProfile", instance, id);
+        committed(host.settle(&mut client, event).await?);
+    }
+    // The two images were computed from different cuts of a third space.
+    let at = |position| {
+        ready(ExportImage {
+            sources: vec![RemoteBasisEntry {
+                space_id: [0x99; 32],
+                generation: 0,
+                position,
+            }],
+            ..profile("Ada", 1)
+        })
+    };
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    for mut viewer in [host.connect(), host.browse()] {
+        *host.peers.script.lock().unwrap() = [at(1), at(2)].into();
+        let shown = if viewer.peer.engine {
+            host.show(&mut viewer, page).await?
+        } else {
+            host.subscribe(&mut viewer, "names").await?
+        };
+        assert!(shown.contains(&"syncing".to_owned()), "{shown:?}");
+        let requested = [host.requests.recv().await, host.requests.recv().await];
+        let requested = requested.map(|key| *key.unwrap().instance.as_bytes());
+        assert!(requested.contains(&INSTANCE) && requested.contains(&SECOND));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let image = |space_id, position| {
+        Arc::new(ExportImage {
+            sources: vec![RemoteBasisEntry {
+                space_id,
+                generation: 0,
+                position,
+            }],
+            ..profile("Ada", 1)
+        })
+    };
+    let key = |space, instance| ImageKey {
+        space,
+        instance: Id::from_bytes(instance),
+        viewer: PrincipalId([1; 32]),
+        authority: [2; 32],
+        reader: host.plan.verified().hash(),
+        interface: InterfaceId(0),
+    };
+    let first = image([0x99; 32], 1);
+    for (second, mixed) in [
+        (image([0x99; 32], 1), false),
+        (image([0x99; 32], 2), true),
+        // The first image is itself at position 1 of its space.
+        (image(ELSEWHERE, 2), true),
+    ] {
+        let mut pass = Pass {
+            display: true,
+            ..Default::default()
+        };
+        let keys = [key(ELSEWHERE, INSTANCE), key([0x78; 32], SECOND)];
+        pass.reads.extend([
+            (keys[0].clone(), RemoteLookup::Ready(first.clone())),
+            (keys[1].clone(), RemoteLookup::Ready(second.clone())),
+        ]);
+        let view = host.peers.as_ref();
+        assert_eq!(pass.mixes(view, keys[1].space, &second), mixed);
+        let mut requested = Vec::new();
+        while let Ok(key) = host.requests.try_recv() {
+            requested.push(key);
+        }
+        requested.sort();
+        assert_eq!(requested, if mixed { keys.to_vec() } else { vec![] });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let (mut first, mut second) = (host.connect(), host.connect());
+    let remote = host.send(&first, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    let local = host.send(&first, host.sign("second", 2));
+
+    let other = committed(host.settle(&mut second, host.sign("third", 3)).await?);
+    assert!(!local.is_finished());
+    assert!(first.is_silent());
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    remote.await??;
+    local.await??;
+    let (id, outcome) = first.outcome().await;
+    assert_eq!((id, committed(outcome)), (vec![1; 32], other + 1));
+    let (id, outcome) = first.outcome().await;
+    assert_eq!((id, committed(outcome)), (vec![2; 32], other + 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_past_its_deadline_is_unavailable_and_can_be_sent_again() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut client = host.connect();
+    let waiting = host.send(&client, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    let behind = host.send(&client, host.sign("behind", 2));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    waiting.await??;
+    let (id, outcome) = client.outcome().await;
+    assert_eq!(
+        (id, rejected(outcome)),
+        (vec![1; 32], ReasonClass::Unavailable)
+    );
+    behind.await??;
+    committed(client.outcome().await.1);
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_requests_its_images_three_times_at_most() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut client = host.connect();
+    // Each image is gone again by the time the event runs.
+    let gone = || [RemoteLookup::Pending, ready(profile("Ada", 1))];
+    *host.peers.script.lock().unwrap() = [gone(), gone(), gone()].into_iter().flatten().collect();
+    let outcome = host
+        .settle(&mut client, host.remote("addProfile", 1))
+        .await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    for _ in 0..3 {
+        host.requests.try_recv()?;
+    }
+    assert!(host.requests.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_has_a_bounded_number_of_waiting_events() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut client = host.connect();
+    let mut waiting = vec![host.send(&client, host.remote("addProfile", 1))];
+    host.requests.recv().await.unwrap();
+    waiting.extend((2..=8).map(|id| host.send(&client, host.sign("held", id))));
+    let refused = host.settle(&mut client, host.sign("refused", 9)).await?;
+    assert!(matches!(refused, Outcome::Busy { .. }), "{refused:?}");
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    for (task, id) in waiting.into_iter().zip(1..) {
+        task.await??;
+        let (settled, outcome) = client.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        committed(outcome);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_instance_the_viewer_cannot_read_looks_absent() -> HostResult<()> {
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User("did:key:other".into())]],
+        ..Default::default()
+    };
+    let answers = [
+        RemoteLookup::Refused,
+        ready(ExportImage {
+            role: Role::Sender,
+            ..profile("Ada", 1)
+        }),
+        ready(ExportImage {
+            existence: secret,
+            ..profile("Ada", 1)
+        }),
+    ];
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    for (answer, id) in answers.into_iter().zip(1..) {
+        host.peers.answer(answer);
+        let outcome = host
+            .settle(&mut client, host.remote("addProfile", id))
+            .await?;
+        assert_eq!(rejected(outcome), ReasonClass::NotFound);
+    }
+
+    // A refusal can also end a wait.
+    let mut host = host;
+    host.peers.answer(RemoteLookup::Pending);
+    let waiting = host.send(&client, host.remote("addProfile", 9));
+    host.requests.recv().await.unwrap();
+    host.peers.answer(RemoteLookup::Refused);
+    waiting.await??;
+    assert_eq!(rejected(client.outcome().await.1), ReasonClass::NotFound);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_host_makes_an_event_unavailable_at_once() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Unavailable).await?;
+    let mut client = host.connect();
+    let outcome = host
+        .settle(&mut client, host.remote("addProfile", 1))
+        .await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    assert!(host.requests.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    let before = committed(host.settle(&mut client, host.sign("before", 1)).await?);
+    for _ in 0..2 {
+        // The second attempt shows that the first left the event ID unspent.
+        let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
+        assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    }
+    let greeting = host.subscribe(&mut viewer, "greeting").await?;
+    assert!(greeting.contains(&"before".to_owned()), "{greeting:?}");
+
+    // The same reference can be stored.
+    let stored = host
+        .settle(&mut client, host.remote("addProfile", 3))
+        .await?;
+    assert_eq!(committed(stored), before + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_browser_action_that_reads_a_remote_value_commits_nothing() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let (mut client, mut browser) = (host.connect(), host.browse());
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    let shown = host.show(&mut browser, page).await?;
+    assert!(shown.contains(&"Ada".to_owned()), "{shown:?}");
+    for _ in 0..2 {
+        let outcome = host
+            .settle(&mut browser, host.action("greetLast", 2))
+            .await?;
+        assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    }
+    committed(host.settle(&mut browser, host.action("clear", 3)).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
+    let mut host = Host::new(ready(profile("Ada", 1))).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    host.peers.answer(RemoteLookup::Pending);
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    host.requests.recv().await.unwrap();
+
+    host.peers.answer(ready(profile("Ada", 2)));
+    assert_eq!(viewer.texts().await, ["Ada"]);
+    host.peers.answer(RemoteLookup::Unavailable);
+    assert_eq!(viewer.texts().await, ["syncing"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
+    use crate::directory::application::exports::Missing;
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let shared = &host.directory.shared;
+    let mut turn = shared.source_turn(host.home).await.unwrap();
+    let mut read = |name: &str| {
+        shared.read_source(&mut turn, &client.peer, &[], |source| {
+            source.exports(host.people, &[name.to_owned()].into())
+        })
+    };
+    let names = read("names")?.flatten().unwrap();
+    assert!(names.fields.is_empty() && names.sources.is_empty());
+    assert_eq!(names.missing, [("names".into(), Missing::Waiting)].into());
+    // The reader tries again once the gate opens the space here.
+    assert_eq!(names.basis.busy, [ELSEWHERE].into());
+    assert!(!names.basis.current(shared));
+    let mut arrival = std::pin::pin!(shared.source_ready(ELSEWHERE));
+    assert!(arrival.as_mut().now_or_never().is_none());
+    host.gate.open(&did(&ELSEWHERE), 1);
+    tokio::time::timeout(Duration::from_secs(10), arrival).await?;
+
+    // The first read leaves nothing behind that a later one would report.
+    let greeting = read("greeting")?.flatten().unwrap();
+    assert!(greeting.fields.contains_key("greeting"));
+    assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
+    let live = turn.slot.live.as_ref().unwrap();
+    assert!(live.application.remote.borrow().touched.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    // Every edge that closes the cycle is refused, not only the first.
+    let second = host.refer("addProfile", SECOND, 2);
+    committed(host.settle(&mut client, second).await?);
+    let home = RemoteBasisEntry {
+        space_id: host.home,
+        generation: 0,
+        position: 1,
+    };
+    let limit = crate::directory::wave::MAX_DERIVATION_HOPS;
+    for (sources, hops, expected) in [
+        (vec![home], 1, "syncing"),
+        (vec![], limit, "syncing"),
+        (vec![], limit - 1, "Ada"),
+    ] {
+        host.peers.answer(ready(ExportImage {
+            sources,
+            hops,
+            ..profile("Ada", 1)
+        }));
+        let mut viewer = host.connect();
+        assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected; 2]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_peer_request_inside_a_turn_panics() {
+    assert_not_in_turn();
+    let turn = Active::enter();
+    assert!(std::panic::catch_unwind(assert_not_in_turn).is_err());
+    drop(turn);
+    assert_not_in_turn();
+}
