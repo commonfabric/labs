@@ -2458,3 +2458,28 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
 }
+
+#[test]
+fn only_a_number_that_is_nan_equals_nothing_also_as_a_case_of_a_union() {
+    let fixture = Fixture::new();
+    let number = |value: f64| Value::Number(Number::new(value));
+    let case = |value| Value::Union {
+        tag: 1,
+        payload: fixture.public(value),
+    };
+    for value in [
+        number(f64::NAN),
+        case(number(f64::NAN)),
+        Value::Some(fixture.public(case(number(f64::NAN)))),
+    ] {
+        assert!(value.is_nan(), "{value:?}");
+    }
+    for value in [
+        number(0.0),
+        case(number(0.0)),
+        case(Value::Null),
+        Value::Null,
+    ] {
+        assert!(!value.is_nan(), "{value:?}");
+    }
+}
