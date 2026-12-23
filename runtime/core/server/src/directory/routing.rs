@@ -16248,9 +16248,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                 if !deferred {
                     assert!(pending.is_empty());
                     // Only the first writer holds the connector grant. The second
-                    // attempt must be refused under its own principal, even when
-                    // the first writer's response triggers another issue scan.
-                    // Its call then reads as an error.
+                    // attempt must be refused under its own principal. Its call
+                    // then reads as an error.
                     assert_eq!(rows.len(), 2);
                     let refused = rows
                         .iter()
@@ -16299,7 +16298,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                     drop(turn);
                     shared.tasks.close();
                     shared.tasks.wait().await;
-                    assert_eq!(calls.lock().unwrap().len(), 1);
+                    // The first writer's run waits until a harness asks for it.
+                    assert!(calls.lock().unwrap().is_empty());
                     return Ok(());
                 }
                 assert_eq!(actors.len(), 1);
