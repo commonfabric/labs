@@ -5925,10 +5925,7 @@ pub(super) mod tests {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
         let delegated = matches!(
             case,
-            AuthorityCase::Delegate
-                | AuthorityCase::DelegateWriter
-                | AuthorityCase::DelegateReader
-                | AuthorityCase::Revoked
+            AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
@@ -5941,13 +5938,10 @@ pub(super) mod tests {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
                 reads: Some(vec![owner.did().clone()]),
-                verbs: match case {
-                    AuthorityCase::DelegateWriter | AuthorityCase::DelegateReader => Covered::All,
-                    _ => Covered::Only(vec![]),
-                },
-                role: match case {
-                    AuthorityCase::DelegateReader => commonfabric_core_identity::Role::Reader,
-                    _ => Scope::ALL.role,
+                verbs: if matches!(case, AuthorityCase::DelegateWriter) {
+                    Covered::All
+                } else {
+                    Covered::Only(vec![])
                 },
                 ..Scope::ALL
             };
@@ -14839,9 +14833,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// Two instances of one pattern in a space, made by two people. The change of
-    /// a sender starts nothing, and neither does that of a member's session that
-    /// may only read. The next change of a member sends the events of all rows.
+    /// Two instances of one pattern in a space, made by two people. A sender's
+    /// change starts nothing. The next change of a member sends the events of
+    /// both rows.
     #[tokio::test]
     async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
         use commonfabric_core_ir::plan::RulePrincipal;
@@ -14850,7 +14844,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_a, first, _out_a) = connect(&host);
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let (_c, sender, _out_c) = connect_as(&host, AuthorityCase::Direct, 6);
-        let (_d, narrowed, _out_d) = connect_as(&host, AuthorityCase::DelegateReader, 5);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -14915,15 +14908,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 ..space
             };
             let before = [sent(&turn, false)?, sent(&turn, true)?];
-            for peer in [&sender, &narrowed] {
-                space.submit(shared, &mut turn, steps.next().unwrap(), peer, "add")?;
-                assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
-            }
+            space.submit(shared, &mut turn, steps.next().unwrap(), &sender, "add")?;
+            assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
             space.submit(shared, &mut turn, steps.next().unwrap(), member, "add")?;
             let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), 3 * n);
+            assert_eq!(actors.len(), 2 * n);
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
-            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 3);
+            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 2);
         }
         Ok(())
     }
@@ -15273,19 +15264,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 db.query_row("SELECT target, writer FROM issue_writers", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?;
-            type Pin<T> = (
-                PrincipalId,
-                Option<SpaceId>,
-                Option<commonfabric_core_store::space::Provenance>,
-                T,
-            );
-            let (actor, session, proof, (depth, as_creator)): Pin<(u32, bool)> = {
-                let (actor, session, proof, depth, as_creator) = rmp_serde::from_slice(&pin)?;
-                (actor, session, proof, (depth, as_creator))
-            };
-            assert!(as_creator);
-            assert_eq!(actor, second.session.principal);
-            let pin: Pin<u32> = (actor, session, proof, depth);
+            let pin: super::super::restore::IssueWriter = rmp_serde::from_slice(&pin)?;
+            assert_eq!(pin.actor(), creator);
+            let cause = RuleWriter::new(second.session.principal, Some(&second));
+            // The older server had no field for the creator.
+            let pin = (cause.actor, cause.session, &cause.proof, pin.depth);
             let pin = rmp_serde::to_vec(&pin)?;
             db.execute("UPDATE issue_writers SET writer=?", [pin])?;
             if matches!(case, LocalRetry::OlderEnded) {
@@ -15737,7 +15720,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
-        DelegateReader,
         Narrowed,
         Revoked,
         Independent,
