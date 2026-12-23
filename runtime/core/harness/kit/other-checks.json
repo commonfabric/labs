@@ -522,7 +522,7 @@
   },
   {
     "id": "RUN-15",
-    "check": "T-RUN-12 races two delegated workers, checks requester and prompt authority, renews a bounded lease and records one result. It also checks refusal at the lease cap and write floor. See tests/worker.rs of harness-binary.",
+    "check": "T-RUN-12 races two delegated workers, checks the requester and the role of its prompt, renews a bounded lease and records one result. It also checks refusal at the lease cap and write floor. See tests/worker.rs of harness-binary.",
     "package": "H.13"
   },
   {
