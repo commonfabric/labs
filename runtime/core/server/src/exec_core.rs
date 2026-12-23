@@ -64,6 +64,7 @@ pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::Provider;
 mod text;
+pub(crate) use text::PublishedText;
 #[cfg(test)]
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
