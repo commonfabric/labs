@@ -3282,11 +3282,11 @@ fn an_output_with_the_name_of_a_passed_list_does_not_widen_its_readers() {
         let diagnostic = refused(&request(source), "D18");
         assert!(diagnostic.message.contains("alice"), "{diagnostic:?}");
         let source = source.replace("number,Bob", "number,Alice");
-        accepted(&request(&source));
+        linked(&request(&source));
         // The input can declare the readers itself.
         let source = source.replace("{items:Item[]}", "{items:Confidential<Item[],Alice>}");
-        accepted(&request(&source));
-        accepted(&request(&source.replace(
+        linked(&request(&source));
+        linked(&request(&source.replace(
             "List=Confidential<Default<Item[],[]>,Alice>",
             "List=Confidential<MaxConfidentiality<Default<Item[],[]>,Alice>,Alice>",
         )));
@@ -3303,7 +3303,7 @@ fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
     export const Child=pattern((s:PatternState<{items:Confidential<Item[],Alice>}>)=>({[UI]:<Grand items={s.items}/>}));
     export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
     "#;
-    accepted(&request(source));
+    linked(&request(source));
     refused(
         &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
         "D18",

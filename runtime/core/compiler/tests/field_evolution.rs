@@ -680,7 +680,7 @@ fn a_new_export_under_the_name_of_a_private_field_extends_an_earlier_lock() {
 }
 
 #[test]
-fn a_private_field_can_take_the_name_of_a_private_output() {
+fn a_new_private_field_cannot_take_the_name_of_an_earlier_private_output() {
     let source = HEADING
         .replace("title:Confidential<Default", "text:Confidential<Default")
         .replace(
@@ -693,27 +693,22 @@ fn a_private_field_can_take_the_name_of_a_private_output() {
         v1.lock.policies.active.keys().collect::<Vec<_>>(),
         ["entry#Page.text:floor", "entry#Page.title:floor"]
     );
-    let v2 = version(
-        &source.replace(
-            "State = {",
-            "State = {title:Confidential<Default<string,''>,Owner>;",
-        ),
-        LockMode::Update,
-        Some(&v1.lock),
+    let both = source.replace(
+        "State = {",
+        "State = {title:Confidential<Default<string,''>,Owner>;",
     );
-    // The ID stays with the output (PLAN-10).
-    let before = &v1.lock.policies.active;
-    let after = &v2.lock.policies.active;
-    assert_eq!(after.len(), 3);
-    assert_eq!(
-        after["output:entry#Page.title:floor"],
-        before["entry#Page.title:floor"]
-    );
-    assert_ne!(
-        after["entry#Page.title:floor"],
-        before["entry#Page.title:floor"]
-    );
-    assert_eq!(reader_clauses(&v2, "title"), (Some(1), 2));
+    let CompileResponse::Rejected(errors) = compile(&both, LockMode::Update, Some(&v1.lock)) else {
+        panic!("the lock cannot name both policies");
+    };
+    assert_eq!(errors[0].rule, "PLAN-10");
+    assert_eq!(errors[0].line, 6);
+    assert!(errors[0].message.contains("stored field `title`"));
+
+    // Without an earlier lock, each policy gets its own name.
+    let fresh = version(&both, LockMode::Init, None);
+    assert_eq!(reader_clauses(&fresh, "title"), (Some(1), 2));
+    let renamed = both.replace("State = {title:", "State = {name:");
+    let v2 = version(&renamed, LockMode::Update, Some(&v1.lock));
     assert_eq!(upgrade(&v1, &v2).changes.len(), 1);
 }
 

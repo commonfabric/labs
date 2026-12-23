@@ -983,18 +983,21 @@ pub(super) fn storage(
 /// A stored field and an output of the same name can each have a policy, and
 /// the two can differ. The output's policy then has a name of its own. A lock
 /// can hold the shorter name for an output, from before the stored field had a
-/// policy or from an earlier compiler. The output keeps that ID (PLAN-10).
+/// policy or from an earlier compiler. The output keeps that name, because a
+/// lock never gives a name to another ID (LIFE-2).
 pub(super) fn output_policies(
+    graph: &Graph,
     patterns: &Map<String, Pattern>,
-    lock: &mut Option<PlanLock>,
     decl: &mut Declarations,
 ) -> Result<()> {
+    let lock = graph.request.lock.as_ref();
+    let held = |name: &str| lock.is_some_and(|l| l.policies.active.contains_key(name));
     let stored: Set<_> = decl.policies.iter().cloned().collect();
     for (root, pattern) in patterns {
         for (name, field) in &pattern.output {
-            if !pattern.outputs.contains_key(name) {
+            let Some(value) = pattern.outputs.get(name) else {
                 continue;
-            }
+            };
             // The stored column has the write policies of a direct export.
             let mut field = field.clone();
             field
@@ -1006,26 +1009,28 @@ pub(super) fn output_policies(
             schema::declare_policies(&path, &field, &mut output)?;
             for policy in output.policies {
                 let role = &policy[path.len() + 1..];
-                let shared = schema::policy_path(lock.as_ref(), &path, role);
-                let separate = schema::policy_path(lock.as_ref(), &own, role);
-                let held = |name: &str| {
-                    lock.as_ref()
-                        .is_some_and(|l| l.policies.active.contains_key(name))
-                };
-                let separated = held(&separate);
-                let path = if separated
-                    || stored.contains(&policy)
-                    || pattern.state.contains_key(name) && !held(&shared)
-                {
+                let shared = held(&schema::policy_path(lock, &path, role));
+                let path = if held(&schema::policy_path(lock, &own, role)) {
+                    &own
+                } else if stored.contains(&policy) {
                     // Without the stored field, the shorter name was the
                     // output's.
-                    if !separated
-                        && let Some(lock) = lock
-                        && !lock.exports.active.contains_key(&format!("input:{path}"))
-                        && let Some(id) = lock.policies.active.remove(&shared)
+                    if shared
+                        && lock.is_some_and(|l| {
+                            !l.exports.active.contains_key(&format!("input:{path}"))
+                        })
                     {
-                        lock.policies.active.insert(separate, id);
+                        return Err(graph.error(
+                            &pattern.body_file,
+                            value.span(),
+                            "PLAN-10",
+                            format!(
+                                "the lock keeps the policy of the output `{name}` under the name that the new stored field `{name}` needs. Give the stored field another name"
+                            ),
+                        ));
                     }
+                    &own
+                } else if pattern.state.contains_key(name) && !shared {
                     &own
                 } else {
                     &path

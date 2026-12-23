@@ -295,8 +295,7 @@ pub(crate) fn build(
         }
     }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
-    let mut previous = req.lock.clone();
-    composition::output_policies(&patterns, &mut previous, &mut decl)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -309,14 +308,14 @@ pub(crate) fn build(
     let lineage = req.lineage(graph.analysis);
     for name in &mut decl.policies {
         if let Some(path) = name.strip_suffix(":Confidential") {
-            *name = schema::policy_path(previous.as_ref(), path, "Confidential");
+            *name = schema::policy_path(req.lock.as_ref(), path, "Confidential");
         } else if let Some(path) = name.strip_suffix(":pairedContract") {
-            *name = schema::policy_path(previous.as_ref(), path, "pairedContract");
+            *name = schema::policy_path(req.lock.as_ref(), path, "pairedContract");
         }
     }
     let (lock, _) = req
         .lock_mode
-        .reconcile(previous.as_ref(), &lineage, &decl, &req.edits)
+        .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
         .map_err(|e| {
             let message = match e {
                 lock::LockError::Changes(diff) => format!(
