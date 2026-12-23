@@ -1,4 +1,4 @@
-//! Checks which values the operations of a block use.
+//! Checks which values operations and blocks use.
 
 use super::*;
 
@@ -435,5 +435,121 @@ fn an_operation_visits_each_value_it_uses_once() {
         let mut held = held(&operation);
         held.sort();
         assert_eq!(held, moved, "{operation:?}");
+    }
+}
+
+fn values(numbers: &[u32]) -> Vec<ValueId> {
+    numbers.iter().copied().map(ValueId).collect()
+}
+
+/// A block that computes with its first value and hands on nothing.
+fn uses_first() -> Block {
+    let first = Operation::Not { value: ValueId(0) };
+    ends(vec![first], Exit::Yield { value: None })
+}
+
+fn ends(operations: Vec<Operation>, exit: Exit) -> Block {
+    let instruction = |operation| Instruction {
+        result: None,
+        operation,
+    };
+    Block {
+        instructions: operations.into_iter().map(instruction).collect(),
+        exit,
+        ..block()
+    }
+}
+
+#[test]
+fn a_block_uses_no_value_that_a_nested_block_ignores() {
+    let arm = |arguments| Arm {
+        arguments: values(arguments),
+        body: uses_first(),
+    };
+    let condition = ValueId(1);
+    let cases = [
+        (
+            Operation::Block {
+                arm: Box::new(arm(&[10, 11])),
+            },
+            vec![10],
+        ),
+        (
+            Operation::If {
+                condition,
+                yes: Box::new(arm(&[10, 11])),
+                no: Box::new(arm(&[12, 13])),
+            },
+            vec![1, 10, 12],
+        ),
+        (
+            Operation::Switch {
+                value: condition,
+                arms: [(0, arm(&[10, 11]))].into(),
+                default: Some(Box::new(arm(&[12, 13]))),
+            },
+            vec![1, 10, 12],
+        ),
+        (
+            Operation::Loop {
+                initial: values(&[10, 11]),
+                body: Box::new(uses_first()),
+            },
+            vec![10],
+        ),
+        (
+            Operation::BoolEq {
+                left: ValueId(2),
+                right: ValueId(3),
+            },
+            vec![2, 3],
+        ),
+    ];
+    for (operation, used) in cases {
+        let block = ends(vec![operation], Exit::Yield { value: None });
+        assert_eq!(block.used_values(), values(&used).into_iter().collect());
+    }
+}
+
+#[test]
+fn a_block_uses_the_values_that_it_ends_with() {
+    let branch = |arguments| Branch {
+        depth: 0,
+        kind: BranchKind::Leave,
+        arguments: values(arguments),
+    };
+    let cases = [
+        (
+            Exit::Yield {
+                value: Some(ValueId(1)),
+            },
+            vec![1],
+        ),
+        (
+            Exit::Return {
+                value: Some(ValueId(1)),
+            },
+            vec![1],
+        ),
+        (Exit::Fault { reason: ValueId(1) }, vec![1]),
+        (
+            Exit::Branch {
+                target: branch(&[1, 2]),
+            },
+            vec![1, 2],
+        ),
+        (
+            Exit::BranchIf {
+                condition: ValueId(1),
+                yes: branch(&[2]),
+                no: branch(&[3]),
+            },
+            vec![1, 2, 3],
+        ),
+        (Exit::InvalidValue, vec![]),
+    ];
+    for (exit, used) in cases {
+        let block = ends(vec![], exit);
+        assert_eq!(block.used_values(), values(&used).into_iter().collect());
     }
 }
