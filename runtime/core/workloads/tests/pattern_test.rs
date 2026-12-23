@@ -685,6 +685,42 @@ export const local = test("a row", (t) => {
 }
 
 #[test]
+fn a_text_that_is_not_json_leaves_the_rest_of_the_view() {
+    let report = list_test(
+        r#"import { type Default, handler, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Page = { title: string; count: number };
+type State = { text: Default<string, "{\"title\":\"Rye\",\"count\":2}"> };
+const read = (text: string): Page => {
+  const page: Page = JSON.parse(text);
+  return page;
+};
+const set = handler<{ text: string }, State>(({ text }, s) => { s.text = text; });
+export default pattern((s: PatternState<State>) => {
+  const page = read(s.text);
+  return { set: set(s), [UI]: <main>
+    <p role="status" aria-label="Length">{s.text.length}</p>
+    <p role="status" aria-label="Title">{page.title}</p>
+    <p role="status" aria-label="State">{isUnavailable(page) ? "bad" : "good"}</p>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const json = test("json", (t) => {
+  const a = t.owner("Ada");
+  const p = App({});
+  return [
+    a.sees(control("status", "Title").textContent, "Rye"), a.sees(control("status", "State").textContent, "good"),
+    a.sends(p.set, { text: "{\"title\":\"Rye\"}" }),
+    a.sees(control("status", "Length").textContent, "15"), a.sees(control("status", "Title").textContent, ""),
+    a.sees(control("status", "State").textContent, "bad"),
+    a.sends(p.set, { text: "nonsense" }), a.sees(control("status", "State").textContent, "bad"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_failed_check_refuses_the_view() {
     let report = failures(
         r#"ada.sends(app.limit, { strict: true }), ada.sends(app.tag, { text: "fig" }),

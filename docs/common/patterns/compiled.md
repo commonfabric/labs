@@ -137,7 +137,8 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field has another type, or a field without `?` is missing,
 the event is refused and changes nothing. The message names the place, for
-example `JSON.parse at [2].loaves: expected a number, found a string`.
+example `JSON.parse at [2].loaves: expected a number, found a string`. In a
+view, such a result is unavailable, and the other values stay.
 
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
