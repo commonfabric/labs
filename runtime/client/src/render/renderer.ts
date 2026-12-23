@@ -28,10 +28,11 @@ import type {
   DomSelection,
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
-import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
+import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
 type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
@@ -160,6 +161,9 @@ interface HoleWriter {
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
 
+  /** Names that `write` restores before its component receives the value. */
+  readonly shape?: ValueShape;
+
   /** Names the declaration a style sink refuses in a value. */
   readonly refused?: ReturnType<typeof makeWriter>["refused"];
 }
@@ -272,6 +276,9 @@ export interface RendererOptions {
   /** Receives the mounted root's title, including resets. */
   readonly onTitleChange?: (title: string | undefined) => void;
 
+  /** Holds the parameters of the page whose root pattern this draws. */
+  readonly urlParameters?: UrlParameters;
+
   /** Receives only the values written to this control by its template. */
   readonly onSpaceAct?: (
     proposal: Readonly<Record<string, unknown>>,
@@ -306,6 +313,9 @@ export interface RendererOptions {
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** Names of the disclosed string literal unions, by hole and tag. */
+    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
 
     /** A challenge protocol can prepare the binding before activation. */
     onFocus: boolean;
@@ -681,6 +691,37 @@ export class Renderer {
       };
     }
 
+    const urlValues = new Map<DomNode, (value: unknown) => boolean>();
+    for (const { path, name, change } of blueprint.urlParameters) {
+      const element = atPath(fragment, path);
+      const { eventType, handles, payload } = blueprint.events[change];
+      const inputs = (names: readonly string[], value: string) =>
+        Object.fromEntries(names.map((key) => [key, value]));
+      urlValues.set(
+        element,
+        urlParameterWriter(
+          name,
+          () => mounted.owner ? undefined : this.#options.urlParameters,
+          (value) =>
+            // An event cannot be sent while a delivery is being applied.
+            queueMicrotask(() => {
+              if (this.#disposed || !this.#root.contains(element)) return;
+              this.#options.onEvent?.({
+                instance,
+                bindingIndex: change,
+                eventType,
+                handles: inputs(handles, value),
+                payload: inputs(payload, value),
+              });
+            }),
+        ),
+      );
+    }
+    const urlValue = (node: DomNode, name?: string) => {
+      const write = name === "value" ? urlValues.get(node) : undefined;
+      return write && { write, dispose: undefined };
+    };
+
     if (this.#options.bindEditor) {
       for (const [hole, targets] of blueprint.holes) {
         for (const { path, component, name } of targets) {
@@ -727,7 +768,7 @@ export class Renderer {
                 this.#options.files,
                 () => fileLocation(hole),
               )
-              : proposed(node, name) ?? makeWriter(
+              : proposed(node, name) ?? urlValue(node, name) ?? makeWriter(
                 node,
                 name,
                 sink,
@@ -741,6 +782,7 @@ export class Renderer {
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
+            shape,
             write: shape ? namedWriter(shape, write) : write,
             refused,
           };
@@ -804,6 +846,7 @@ export class Renderer {
     ) {
       if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
+      if (urlValues.has(element)) continue;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")
@@ -828,8 +871,11 @@ export class Renderer {
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
         const columns = new Map<string, number>();
+        const cases = new Map<string, ReadonlyMap<number, string>>();
         for (const id of review.discloses) {
-          columns.set(String(id), definition.holes.get(id)!.field);
+          const hole = definition.holes.get(id)!;
+          columns.set(String(id), hole.field);
+          if (hole.cases) cases.set(String(id), hole.cases);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
           disclosed[id] = String(value);
@@ -844,6 +890,7 @@ export class Renderer {
           disclosed,
           view,
           columns,
+          cases,
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -914,6 +961,16 @@ export class Renderer {
       });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
+      const url = urlValue(atPath(fragment, path), name);
+      if (url && typeof value === "string") {
+        // Whether this template is the page's root is known once it is mounted.
+        queueMicrotask(() => {
+          if (!this.#disposed && this.#root.contains(mounted.first)) {
+            url.write(value);
+          }
+        });
+        continue;
+      }
       const { write, dispose, refused }: ReturnType<typeof makeWriter> =
         proposed(atPath(fragment, path), name) ??
           makeWriter(
@@ -954,8 +1011,7 @@ export class Renderer {
           if (!attr) return;
           if (attr.kind === "Hole") {
             const value = mounted.shown.get(attr.hole);
-            if (value === undefined) return;
-            return String(attr.shape ? restoreNames(attr.shape, value) : value);
+            return value === undefined ? undefined : String(value);
           }
           const value = constants.get(attr.value);
           if (
@@ -1100,12 +1156,15 @@ export class Renderer {
       }
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
+    // A review discloses the name that the component received.
+    const shape = writers.find((writer) => writer.shape)?.shape;
+    const shown = accepted && shape ? restoreNames(shape, value) : value;
     if (
       accepted &&
-      (typeof value === "boolean" || typeof value === "string" ||
-        typeof value === "number" || typeof value === "bigint")
+      (typeof shown === "boolean" || typeof shown === "string" ||
+        typeof shown === "number" || typeof shown === "bigint")
     ) {
-      mounted.shown.set(hole, value);
+      mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
   }
 

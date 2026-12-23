@@ -17,6 +17,7 @@ import {
   file,
   link,
   mention,
+  openLinked,
   retractComment,
   retractLink,
   revise,
@@ -552,6 +553,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ol>
           </article>
         </div>
+        {/* Last, since its private branch labels everything computed after it. */}
+        <cf-url-param
+          name="topic"
+          value={selectedNumber === 0 ? "" : String(selectedNumber)}
+          oncf-change={openLinked(state)}
+        />
       </section>
     ),
   };

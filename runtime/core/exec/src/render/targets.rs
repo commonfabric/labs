@@ -59,7 +59,7 @@ pub(crate) fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    native: bool,
+    pub native: bool,
     pub local: bool,
     pub style: bool,
 }
@@ -191,6 +191,9 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                         // the shell's proposal. Only confirmation sends their
                         // values. Routing fields still require a public sink.
                         (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
+                            // CLIENT-132: the shell writes this value after
+                            // the `#` of the viewer's own address bar.
+                            | (b"cf-url-param", b"value")
                             | (b"cf-markdown", b"content")
                             | (b"cf-textarea", b"rows")
                             | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
@@ -222,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_shell_held_space_arguments_are_local_to_the_viewer() {
+    fn only_shell_held_values_are_local_to_the_viewer() {
         let hole = HoleId(0);
         let component = |name: &str, property: &str| TemplateNode::Component {
             component: name.into(),
@@ -240,6 +243,8 @@ mod tests {
             };
             assert!(!hole_targets(&both)[&hole].local);
         }
+        assert!(hole_targets(&component("cf-url-param", "value"))[&hole].local);
+        assert!(!hole_targets(&component("cf-url-param", "name"))[&hole].local);
         // The names of a value do not change where it may go.
         let mut named = component("cf-space-act", "subjects");
         if let TemplateNode::Component { properties, .. } = &mut named {

@@ -79,6 +79,58 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn a_tagged_union_converts_to_a_record_only_after_a_guard() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Shape = {{ kind: "round"; size: number }} | {{ kind: "named"; name: string; size: number }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ shape: Shape }}, State>(({{ shape }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    let read =
+        "const plain: { kind: string; size: number } = shape; s.text = JSON.stringify(plain);";
+    let wide = refused(&source(read), "PLAN-61");
+    assert!(wide.message.starts_with("Incompatible values"), "{wide:?}");
+    let guarded = format!("if (shape.kind === 'round') {{ {read} }}");
+    let compiled = parity(&source(&guarded));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // Only the case with the same fields is the wider record.
+    let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
+    refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn json_names_the_way_to_declare_a_union_of_records() {
+    for ty in ["Round | Named", "Round | { kind: 'other' }"] {
+        let error = refused(
+            &request(&format!(
+                r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+interface Round {{ kind: "round"; size: number }}
+interface Named {{ kind: "named"; size: number }}
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const value: {ty} = JSON.parse(text);
+    s.text = [value].length === 1 ? "read" : "";
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+            )),
+            "PLAN-61",
+        );
+        assert!(
+            error.message.contains("Declare each record with `type`"),
+            "{ty}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn event_names_belong_to_the_verb_even_when_the_row_type_is_shared() {
     let mut req = request(
         r#"
@@ -5146,6 +5198,36 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
 }
 
 #[test]
+fn a_handler_that_converts_json_runs_in_the_browser() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,pattern,UI,type PatternState,type PerSession,type Default} from '@commonfabric/pattern-language';
+    type S={count:Default<number,0>; draft:PerSession<Default<string,"1">>};
+    const size=(text:string):number=>{ const n:number=JSON.parse(text); return n; };
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, session_local) in [
+        ("s.count=size('1');", false),
+        ("s.count=size(s.draft); s.draft='';", false),
+        ("s.draft=JSON.stringify(size(s.draft)+1);", true),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        assert_ne!(*prediction, Prediction::ConfirmedOnly, "{body}");
+        assert_eq!(
+            *prediction == Prediction::SessionLocal,
+            session_local,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn t_lang_3_numeric_and_unicode_set_operands() {
     let source = |expression: &str| {
         request(&format!(
@@ -5722,6 +5804,83 @@ fn t_lang_24_slots_once_and_per_row() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,UI,type Default,type PerSession} from '@commonfabric/pattern-language';
+    type State={open:PerSession<Default<string,"">>; saved:Default<string,"">};
+    type Input={detail:{value:string}};
+    const choose=handler<Input,Pick<State,"open">>(({detail},s)=>{s.open=detail.value;});
+    const save=handler<Input,Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
+    export default pattern((s:PatternState<State>)=>({
+        saved:s.saved, save:save(s),
+        [UI]:<div><cf-url-param name="topic" value={s.open} oncf-change={choose(s)}/></div>
+    }));"#;
+    let (_, plan) = accepted(&request(src));
+    for (from, to) in [
+        (r#"name="topic""#, r#"name="panel""#),
+        (r#"name="topic""#, r#"name="k""#),
+        (r#"name="topic""#, r#"name="cf-topic""#),
+        (r#"name="topic""#, r#"name="Topic""#),
+        (r#"name="topic""#, "name={s.open}"),
+        (r#"name="topic" "#, ""),
+        ("oncf-change={choose(s)}", ""),
+        ("oncf-change={choose(s)}", "oncf-change={save(s)}"),
+        (
+            "oncf-change={choose(s)}",
+            "oncf-change={s.saved === '' ? choose(s) : undefined}",
+        ),
+        (
+            "oncf-change={choose(s)}/>",
+            "oncf-change={choose(s)}>x</cf-url-param>",
+        ),
+    ] {
+        let bad = src.replace(from, to);
+        assert_ne!(bad, src);
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+
+    // A character reference in the name is read as its character.
+    accepted(&request(
+        &src.replace("name=\"topic\"", "name=\"t&#111;pic\""),
+    ));
+
+    // A plan from another compiler is held to the same rules.
+    let reject = |change: &dyn Fn(&mut TemplateNode)| {
+        let mut plan = plan.clone();
+        let node = plan
+            .templates
+            .values_mut()
+            .find_map(|t| match &mut t.root {
+                TemplateNode::Element { children, .. } => children.first_mut(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(node, TemplateNode::Component { .. }), "{node:?}");
+        change(node);
+        assert!(verify_plan(&plan).is_err());
+    };
+    reject(&|node| {
+        if let TemplateNode::Component { events, .. } = node {
+            events.clear();
+        }
+    });
+    reject(&|node| {
+        if let TemplateNode::Component { events, .. } = node {
+            events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+        }
+    });
+    reject(&|node| {
+        if let TemplateNode::Component { children, .. } = node {
+            children.push(TemplateNode::Fragment { children: vec![] });
+        }
+    });
 }
 
 #[test]

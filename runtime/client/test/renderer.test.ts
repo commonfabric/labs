@@ -28,6 +28,76 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("discloses the name that a component property receives", () => {
+      const disclosures: Record<string, string>[] = [];
+      const { root, renderer } = fixture({
+        onReview({ disclosed }) {
+          disclosures.push(disclosed);
+          return undefined;
+        },
+      });
+      const literal = {
+        kind: "literal",
+        name: "",
+        fields: ["green", "yellow"].map((name) => ({
+          kind: "string",
+          name,
+          fields: [],
+        })),
+      };
+      const shape = {
+        kind: "union",
+        name: "",
+        fields: [{ kind: "number", name: "", fields: [] }, literal],
+      };
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Fragment",
+          children: [
+            {
+              kind: "Component",
+              component: "cf-textarea",
+              properties: new Map([["value", {
+                kind: "Hole",
+                hole: 0,
+                shape,
+              }]]),
+              events: new Map(),
+              children: [],
+            },
+            element("button", [], [
+              ["data-ui-pattern", { kind: "Constant", value: 0 }],
+              ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
+              ["data-ui-action", { kind: "Constant", value: 1 }],
+            ], [["click", {
+              ...binding(),
+              target: {
+                kind: "Reviewed",
+                handler: 1,
+                node: 1,
+                templateHash: "review",
+                discloses: [0],
+              },
+            }]]),
+          ],
+        }, [{ kind: "ComponentProperty", property: "value" }]),
+        new Map([[0, "Card"], [1, "Save"]]),
+      );
+      const set = (value: unknown) => {
+        expect(renderer.apply(
+          [
+            { kind: "SetHole", instance: 1, hole: 0, value },
+          ] as Parameters<typeof renderer.apply>[0],
+        )).toEqual([]);
+        root.elements("button")[0].dispatch(new Event("focusin"));
+      };
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      set({ tag: 1, payload: 1 });
+      set({ tag: 0, payload: 3 });
+      expect(disclosures).toEqual([{ 0: "yellow" }, { 0: "3" }]);
+    });
+
     it("reviews each row in its core-assigned window and the root in slot zero", () => {
       const reviews: [string | undefined, number][] = [];
       const { root, renderer } = fixture({

@@ -323,21 +323,40 @@ own order, so it never negotiates it.
 
 The router verifies its client's `open` and starts each stream with a header:
 `CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
-`did:peer:3` carries), the epoch as a little-endian `u64`, and the space's DID
-as a length byte and its text. After the header each direction is a sequence of
+`did:peer:3` carries), the epoch as a little-endian `u64`, the space's DID as a
+length byte and its text, and the extensions. The extensions are a count byte
+and then, in ascending order of tag, a tag byte, a little-endian `u32` length
+and the value of each: tag 1 is a signed session's binding, 2 the proof of that
+binding, 3 the client kind and 4 the session's delegation, which holds its
+chain, scope and read grant. After the header each direction is a sequence of
 frames, a little-endian `u32` length and then the bytes. Towards the server a
 frame is one CRAB message of at most `MAX_FRAME_BYTES`. Towards the router it is
 tag 0 and a CRAB message, tag 1 and the server's epoch (stale epoch), or tag 2
 followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
 last frame on its stream.
 
-The server serves each stream as a session of its own: the principal acting as
-itself, with no delegation chain, scope or read grant, through the same dispatch
-as the session socket. A request may act only on the header's space, and the
-server answers any other with its refusal, as it answers a request for a space
-the session cannot see. The router renews the client's session, so a renewal on
-a stream ends it. A session that ends for another reason ends the stream without
-a CRAB `closing`, since the router's client session goes on.
+The server serves each stream under a lease of its own: the principal acting as
+itself, or with the delegation the header carries, through the same dispatch as
+the session socket. A request may act only on the header's space, and the server
+answers any other with its refusal, as it answers a request for a space the
+session cannot see. The router renews the client's session, so a renewal on a
+stream ends it. A session that ends for another reason ends the stream without a
+CRAB `closing`, since the router's client session goes on.
+
+A client may name only an identifier the server has sent to its session
+([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+The router splits one client session into a stream for each space, so the server
+keeps those identifiers for the client session: an event on one stream can carry
+a reference the server sent on another. Streams belong to the same session when
+the router's certificate and the header's session identifier, principal, binding
+and delegation are all equal. The identifiers are dropped when the session's
+last stream closes. A router must draw the session identifier at random for each
+client session it authenticates and never take it from the client. A stream
+whose session identifier is zero shares with no other.
+
+The server logs `Refused event` with the reason class of an event it refuses, a
+pseudonym for the space that lasts until the process exits, and the router if
+there is one. It logs at most 32 for each client session.
 
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
@@ -377,8 +396,9 @@ still starts. Without a gate, opening a directory recovers every such space.
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed
 (`open_bytes` of the router's nonce, the identity its `challenge` named, and the
-authority). It accepts only an `open` with no chain and no scope, since the
-header can name nothing more than the principal, and returns that principal.
-`verify_routed_open` currently lives in `session/chain.rs` alongside the core
-workspace crates (`core-abi`, `core-exec`, `core-identity`, `core-kernel`,
-`core-protocol`, and `core-store`).
+authority). It accepts only an `open` with no chain and no scope and returns the
+principal. A router that accepts a delegated `open` verifies the chain itself
+and puts it in the header's delegation extension, and the server verifies it
+again when the stream opens. `verify_routed_open` currently lives in
+`session/chain.rs` alongside the core workspace crates (`core-abi`, `core-exec`,
+`core-identity`, `core-kernel`, `core-protocol`, and `core-store`).

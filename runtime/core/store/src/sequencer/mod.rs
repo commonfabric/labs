@@ -90,6 +90,12 @@ impl QueuedEvent {
         }
     }
 
+    /// Returns the admission time in the unit of label deadlines, whole seconds
+    /// since the Unix epoch. A time before the epoch returns zero.
+    pub fn admitted_at_seconds(&self) -> u64 {
+        self.admitted_at_ms.max(0) as u64 / 1000
+    }
+
     /// Counts queue bytes using fixed-width scalar, length, and optional tags.
     pub fn byte_len(&self) -> usize {
         queued_len(

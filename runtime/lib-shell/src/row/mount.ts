@@ -54,7 +54,7 @@ export function refusalMessage(reason: Reason): string {
 type MountCallbacks =
   & Pick<
     RendererOptions,
-    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange"
+    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange" | "urlParameters"
   >
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
@@ -201,6 +201,14 @@ export async function mountPattern(
         },
         onTitleChange(title) {
           if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
+        },
+        urlParameters: callbacks.urlParameters && {
+          read: (name) => callbacks.urlParameters!.read(name),
+          write(name, value) {
+            if (!closed && root.isConnected) {
+              callbacks.urlParameters!.write(name, value);
+            }
+          },
         },
         onSpaceAct,
         components: componentBindings,

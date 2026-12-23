@@ -150,9 +150,13 @@ browser (D1). Both builds are held to one result for one input.
   250,000 gzip bytes for WebAssembly and 220,000 for JavaScript. Report their
   combined decoded size as well. Moving work between the two counts as a
   size reduction only if the total falls. From the client milestone on,
-  continuous integration enforces the ceilings in
-  [Client and rendering](09-client-and-rendering.md). The ceilings follow
-  the cold-open budget and are not raised to make a change pass.
+  continuous integration enforces the JavaScript ceilings in
+  [Client and rendering](09-client-and-rendering.md), and warns when
+  WebAssembly or the total is over its limit. It fails when WebAssembly
+  exceeds **655,360 gzip bytes** (`runtime/core/wasm-size-ceiling.txt`).
+  That ceiling is an exception to the 250,000-byte limit, which stays the
+  target. The owner set it for the planned language and runtime steps
+  together (2026-12-22). A ceiling is not raised to make a change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
   from a pinned toolchain, and fails when the two differ in any byte.
   A deployment fixes the build it serves in one of three ways. It uses
