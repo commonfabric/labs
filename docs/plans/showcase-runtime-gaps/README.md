@@ -145,7 +145,9 @@ all three scopes. Instances that are already broken work again without another s
 
 Test patterns: [`cases/3-stored-file`](cases/3-stored-file).
 
-**Files:** to be named by the owner; no open pull request is known to change `server/src/directory/files.rs`.
+**Files:** expected before the cause is known: `server/src/directory/files.rs`, `server/src/http.rs` (the answer of `/api/fetch`),
+`server/tests/files.rs`, `server/README.md`, `client/src/render/files.ts`, and EFFECT-59 in
+`docs/specs/compiled-row-runtime/10-effects-and-agents.md`. No open pull request is known to change `files.rs`.
 
 **Where to look first,** from reading and not from a run: `fetch` in that file makes a new `Demand`, releases the view again
 and serves the file only if that succeeds. Every failure there becomes "not found", and nothing in `fetch` loads the reader's
