@@ -131,6 +131,8 @@ impl Instance<'_> {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
+                .clone()
+                .with_lent_rows(&snap.world)
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
             let site = ReferenceSite {

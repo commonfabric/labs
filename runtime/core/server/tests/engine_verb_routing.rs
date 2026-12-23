@@ -1584,6 +1584,175 @@ async fn a_button_creates_an_instance_beside_a_per_session_column() {
     create_from_a_button(&source).await;
 }
 
+/// The list that `Note` keeps, and a `make` that fills it.
+fn notes_with_lines(make: &str) -> String {
+    let source = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"type Line = { text: string; done: Default<boolean, false>; by?: string };
+type NoteInput = { title: Default<string, "Note">; lines: Default<Line[], []> };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.lines.map(line => <i>{line.text}</i>)}</p>\n",
+        )
+        .replace(
+            "marks: Default<{ name: string }[], []>",
+            "marks: Default<{ mark: string }[], []>",
+        )
+        .replace("{mark.name}", "{mark.mark}")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"  const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name: "New", piece });
+"#,
+            make,
+        );
+    assert!(source.contains(make));
+    source
+}
+
+/// Every stored row of the relation that declares the column `name`.
+fn stored_rows(
+    dir: &std::path::Path,
+    lock: &PlanLock,
+    name: &str,
+) -> (
+    std::collections::BTreeMap<String, u32>,
+    Vec<commonfabric_core_store::binding::Row>,
+) {
+    use commonfabric_core_store::schema::RelationKey;
+    let store = Store::open(installed::path(dir, 7)).unwrap();
+    let (&relation, fields) = lock
+        .fields
+        .iter()
+        .find(|(_, fields)| fields.active.contains_key(name))
+        .unwrap();
+    let rows = store
+        .read(|s| {
+            let lineage = s.root_instance()?.unwrap().lineage;
+            let relation = RelationId(relation);
+            if !s.relations().contains(&RelationKey { lineage, relation }) {
+                return Ok(vec![]);
+            }
+            s.scan_relation(RelationKey { lineage, relation })
+        })
+        .unwrap();
+    (fields.active.clone().into_iter().collect(), rows)
+}
+
+// DATA-32. The rows that a creation writes out are ordinary rows of the new
+// instance, in the commit of the creating event.
+#[tokio::test]
+async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with_lines(
+        r#"  const piece: InstanceRef<Shown> = Note({
+    title: "New", lines: [{ text: "one" }, { text: "two", done: true, by: "me" }],
+  });
+  s.topics.push({ name: "New", piece });
+  s.marks.push({ mark: "one" });
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    // The receipt answers a resent click, so no row appears twice.
+    assert_eq!(settle(&mut author, &make).await, made);
+    let again = click(&author, hash, &lock, "make", 2);
+    let second = settle(&mut author, &again).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (columns, lines) = stored_rows(dir.path(), &lock, "text");
+    let (_, marks) = stored_rows(dir.path(), &lock, "mark");
+    assert_eq!((topics.len(), lines.len(), marks.len()), (2, 4, 2));
+    for topic in &topics {
+        let mark = marks
+            .iter()
+            .find(|mark| mark.version == topic.version)
+            .unwrap();
+        let piece = topic
+            .fields
+            .values()
+            .find_map(|value| match value {
+                Value::Ref(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let mut own: Vec<_> = lines.iter().filter(|line| line.owner == piece).collect();
+        own.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
+        let [first, second] = own.as_slice() else {
+            panic!("{own:?}")
+        };
+        let text = |row: &commonfabric_core_store::binding::Row, name: &str| {
+            row.fields.get(&columns[name]).cloned()
+        };
+        let string = |value: &str| Some(Value::Text(value.into()));
+        assert_eq!(text(first, "text"), string("one"));
+        assert_eq!(text(first, "done"), Some(Value::Bool(false)));
+        assert_eq!(text(first, "by"), None);
+        assert_eq!(text(second, "text"), string("two"));
+        assert_eq!(text(second, "done"), Some(Value::Bool(true)));
+        assert_eq!(text(second, "by"), string("me"));
+        // A row that the same handler pushes has the same labels and writer.
+        for line in own {
+            assert_eq!(line.labels, mark.labels);
+            assert_eq!(line.version, mark.version);
+            assert_eq!(line.issuer, mark.issuer);
+            for row in [line, mark] {
+                let mut labels = row
+                    .fields
+                    .keys()
+                    .map(|id| row.field_labels.get(id).unwrap_or(&row.labels.derived));
+                assert!(labels.all(|&label| label == 0), "{row:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_creation_leaves_no_rows_behind() {
+    // An event creates at most one instance, so the second creation refuses
+    // the first one with its rows.
+    let source = notes_with_lines(
+        r#"  s.marks.push({ mark: "early" });
+  for (const text of ["one", "two"]) {
+    const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
+    s.topics.push({ name: "New", piece });
+  }
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(!matches!(made, Outcome::Committed { .. }), "{made:?}");
+    let add = click(&author, hash, &lock, "add", 2);
+    let added = settle(&mut author, &add).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for column in ["piece", "text", "mark"] {
+        assert_eq!(stored_rows(dir.path(), &lock, column).1, [], "{column}");
+    }
+}
+
 #[tokio::test]
 async fn a_button_starts_an_event_that_a_pattern_sends_once() {
     let source = NOTES

@@ -417,14 +417,21 @@ impl<'a> Checker<'a, '_> {
             let Some(T::Array(item, _)) = fields.get(&name).map(|field| field.ty.present()) else {
                 continue;
             };
-            if !matches!(&*item, T::Row(..)) {
+            // Type arguments of `pattern` name the plain record of a row.
+            if !matches!(&*item, T::Row(..) | T::Record(_)) {
                 continue;
             }
             let stored = self.path(&property.value).is_some()
                 && matches!(self.expr(&property.value, None)?.present(),
                     T::Array(item, _) if matches!(&*item, T::Row(..) | T::Ref(_)));
             if !stored {
-                let row = self.creation(&item, s)?;
+                // The declarations of the columns stay with the collection.
+                let mut row = self.creation(&item, s)?;
+                if let T::Record(columns) = &mut row {
+                    for field in Rc::make_mut(columns).values_mut() {
+                        *field = Field::new(field.ty.clone());
+                    }
+                }
                 if let Expression::ArrayExpression(list) = property.value.get_inner_expression() {
                     for row_value in list.elements.iter().filter_map(|e| e.as_expression()) {
                         self.check_creation(row_value, &row)?;

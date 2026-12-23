@@ -11711,8 +11711,230 @@ fn collection_defaults_reject_linked_children() {
     assert!(
         diagnostic
             .message
-            .contains("starting rows require an entry pattern")
+            .contains("declares starting rows, which only the entry pattern can do")
     );
+    assert_ne!((diagnostic.line, diagnostic.column), (1, 1));
+}
+
+/// A shop whose handler creates a bakery with the arguments `call`.
+fn bakery(list: &str, call: &str) -> CompileRequest {
+    request(
+        &r#"import { type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Shown { total: number }
+interface Review { text: string }
+interface Sealed { text: Confidential<string, Own> }
+interface Visit { text: string; private: Confidential<string, Own> }
+interface Guest { visitor: InstanceRef<Shown> }
+type Inner = { name: string; reviews: LIST };
+export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
+interface Kind { make: PatternRef<{ name: string; reviews: Review[] }, Shown> }
+type State = { bakeries: Default<{ bakery: InstanceRef<Shown> }[], []>; kinds: Default<Kind[], []>; mine: Default<Review[], []> };
+const create = handler<{ text: string }, State>(({ text }, s) => {
+  CALL
+});
+export default pattern((s: PatternState<State>) => ({
+  create: create(s), totals: s.bakeries.map((b) => b.bakery.total), mine: s.mine.length, kinds: s.kinds.length,
+}));"#
+            .replace("LIST", list)
+            .replace("CALL", call),
+    )
+}
+
+// DATA-32. The argument names the collection and its columns by the
+// permanent IDs of the new instance's plan.
+#[test]
+fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
+    use commonfabric_core_ir::plan::{FieldType, SubPlanTarget};
+    use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+    let (compiled, plan) = linked(&bakery(
+        "Default<Review[], []>",
+        r#"const bakery: InstanceRef<Shown> = Bakery({ name: "Rye", reviews: [{ text }] });
+  s.bakeries.push({ bakery });"#,
+    ));
+    let lock = &compiled.updated_lock;
+    let (_, &relation) = lock
+        .relations
+        .active
+        .iter()
+        .find(|(path, _)| path.ends_with("#Bakery.reviews"))
+        .unwrap_or_else(|| panic!("{:?}", lock.relations.active));
+    let column = lock.fields[&relation].active["text"];
+    let (argument, list) = plan
+        .types
+        .iter()
+        .enumerate()
+        .find_map(|(i, ty)| match ty {
+            TypeDef::Record { fields } if fields.len() == 1 => {
+                let list = fields.get(&relation)?.ty;
+                matches!(plan.types[list.0 as usize], TypeDef::Array { .. }).then_some((i, list))
+            }
+            _ => None,
+        })
+        .expect("a record of the collection");
+    let TypeDef::Array { element } = plan.types[list.0 as usize] else {
+        unreachable!()
+    };
+    let row = element.0 as usize;
+    let TypeDef::Record { fields } = &plan.types[row] else {
+        panic!("expected a record row")
+    };
+    assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [column]);
+
+    // The verifier compares the argument with the installed collection.
+    let [link] = compiled.links.as_slice() else {
+        panic!("expected one child")
+    };
+    let (child, _) = decode_hashed_executable(&link.plan_bytes).unwrap();
+    let check = |plan: &ExecutablePlan, child: &ExecutablePlan| {
+        let hash = verify_plan(child).unwrap().hash();
+        let child = InstalledPlan::from_executable(child.clone(), hash).unwrap();
+        let mut plan = plan.clone();
+        for sub in plan.sub_plans.values_mut() {
+            sub.target = SubPlanTarget::Plan { hash };
+        }
+        verify_plan_with_imports(&plan, &[&child]).map(|_| ())
+    };
+    check(&plan, &child).unwrap();
+    let flag = TypeId(plan.types.len() as u32);
+    let forge = |edit: &dyn Fn(&mut Vec<TypeDef>)| {
+        let mut plan = plan.clone();
+        plan.types.push(TypeDef::Bool);
+        edit(&mut plan.types);
+        plan
+    };
+    let record =
+        |types: &mut Vec<TypeDef>, at: usize, edit: &dyn Fn(u32, &mut FieldType) -> u32| {
+            let TypeDef::Record { fields } = &mut types[at] else {
+                unreachable!()
+            };
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(id, mut field)| (edit(id, &mut field), field))
+                .collect();
+        };
+    for (name, forged) in [
+        (
+            "another relation",
+            forge(&|types| record(types, argument, &|id, _| id + 1)),
+        ),
+        (
+            "another column",
+            forge(&|types| record(types, row, &|id, _| id + 1)),
+        ),
+        (
+            "an optional required column",
+            forge(&|types| {
+                record(types, row, &|id, field| {
+                    field.optional = true;
+                    id
+                });
+            }),
+        ),
+        (
+            "another column type",
+            forge(&|types| {
+                record(types, row, &|id, field| {
+                    field.ty = flag;
+                    id
+                });
+            }),
+        ),
+    ] {
+        assert!(check(&forged, &child).is_err(), "{name}");
+    }
+
+    // A collection that restricts its rows takes none from a creator, even
+    // when its columns are the same.
+    for (list, takes_rows) in [
+        ("Default<Review[], []>", true),
+        ("PerUser<Default<Review[], []>>", false),
+        ("Confidential<Default<Review[], []>, Own>", false),
+        ("Default<Sealed[], []>", false),
+    ] {
+        let (compiled, _) = linked(&bakery(
+            list,
+            r#"const bakery: InstanceRef<Shown> = Bakery({ name: "Rye" });
+  s.bakeries.push({ bakery });"#,
+        ));
+        let (child, _) = decode_hashed_executable(&compiled.links[0].plan_bytes).unwrap();
+        let lock = &compiled.updated_lock;
+        assert_eq!(lock.fields[&relation].active["text"], column, "{list}");
+        assert_eq!(check(&plan, &child).is_ok(), takes_rows, "{list}");
+    }
+}
+
+#[test]
+fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
+    let create = |reviews: &str| {
+        format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {reviews} }});
+  s.bakeries.push({{ bakery }});"#
+        )
+    };
+    let verb = "Leave `reviews` out, and add the rows through a verb of the new instance.";
+    for (list, call, rule, message) in [
+        (
+            "Default<Visit[], []>",
+            create("[{ text, private: text }]"),
+            "PLAN-61",
+            format!("because `private` declares a policy or a scope. {verb}"),
+        ),
+        (
+            "Confidential<Default<Review[], []>, Own>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because it declares a policy or a source of its own. {verb}"),
+        ),
+        (
+            "PerUser<Default<Review[], []>>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because each person has their own rows in it. {verb}"),
+        ),
+        (
+            "Default<Guest[], []>",
+            create("s.bakeries.map((b) => ({ visitor: b.bakery }))"),
+            "PLAN-61",
+            format!("because `visitor` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Review[], []>",
+            create("[...s.mine]"),
+            "PLAN-61",
+            "write the new rows out, as in `list.map((row) => ({ title: row.title }))`".into(),
+        ),
+        (
+            "Default<Review[], []>",
+            create("s.mine"),
+            "PLAN-61",
+            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
+                .into(),
+        ),
+        (
+            "Review[]",
+            create("s.mine"),
+            "PLAN-61",
+            "a handler cannot pass `mine` by reference, because it has a default. To copy the rows, write `mine.map("
+                .into(),
+        ),
+        (
+            "Default<Review[], []>",
+            "s.kinds.push({ make: Bakery.bind({}) });".into(),
+            "PLAN-61",
+            "a pattern reference takes no rows. Leave `reviews` out of its inputs".into(),
+        ),
+        (
+            "Default<Review[], []>",
+            create("[{}]"),
+            "Type error",
+            "missing required row field `text`".into(),
+        ),
+    ] {
+        let diagnostic = refused(&bakery(list, &call), rule);
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 13, "{diagnostic:?}");
+    }
 }
 
 #[test]

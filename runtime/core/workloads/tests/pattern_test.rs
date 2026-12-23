@@ -453,6 +453,116 @@ export const created=test("reads a created card",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// Runs a shop whose handler opens a bakery with the given arguments, and
+/// states what the shop then shows.
+fn bakery_test(edit: impl Fn(String) -> String, arguments: &str, steps: &str) -> String {
+    let main = r#"import {pattern,handler,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+interface Review {stars:Default<number,3>;by?:string;text:string}
+type BakeryState={name:string;reviews:Default<Review[],[]>};
+export const Bakery=pattern((s:PatternState<BakeryState>)=>({
+    line:`${s.name} ${s.reviews.length}: ${s.reviews.map(r=>`${r.text} ${r.stars} ${r.by??"-"}`).join(", ")}`,
+    [UI]:<p>{s.name}</p>,
+}));
+type Ref=InstanceRef<{line:string}>;
+interface Visit {note:string;score:number}
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={bakeries:Default<{bakery:Ref}[],[]>;visits:Default<Visit[],[]>;shared:Review[];secret:PerUser<Confidential<Default<string,"">,Own>>};
+const open=handler<{text:string},State>(({text},s)=>{
+    const bakery:Ref=Bakery({ARGUMENTS});
+    s.bakeries.push({bakery});
+});
+const visit=handler<{note:string},State>(({note},s)=>{s.visits.push({note,score:4});});
+const share=handler<{text:string},State>(({text},s)=>{s.shared.push({text});});
+export const Main=pattern((s:PatternState<State>)=>({
+    open:open(s),visit:visit(s),share:share(s),
+    lines:s.bakeries.map(b=>b.bakery.line),
+}));
+"#
+    .replace("ARGUMENTS", arguments);
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Main} from "./main.tsx";
+export const opened=test("opens a bakery",t=>{
+    const ada=t.owner("Ada");
+    const main=Main({shared:[]});
+    return [STEPS];
+});"#
+        .replace("STEPS", steps);
+    list_test(&edit(main), &tests).to_string()
+}
+
+// DATA-32. A list that a creating handler writes out holds the first rows of
+// the new instance.
+#[test]
+fn a_handler_writes_out_the_first_rows_of_a_new_instance() {
+    for (arguments, line) in [
+        (r#"name:"Rye""#, "Rye 0: "),
+        (r#"name:"Rye",reviews:[]"#, "Rye 0: "),
+        (r#"name:"Rye",reviews:[{text}]"#, "Rye 1: Good 3 -"),
+        (
+            r#"name:"Rye",reviews:[{text,stars:5,by:"Bo"},{by:text===""?"Cy":undefined,text:"Fair"}]"#,
+            "Rye 2: Good 5 Bo, Fair 3 -",
+        ),
+        (
+            r#"name:"Rye",reviews:text===""?[]:[{text},{text:"Fair",stars:1}]"#,
+            "Rye 2: Good 3 -, Fair 1 -",
+        ),
+        (
+            r#"name:"Rye",reviews:text===""?undefined:[{text}]"#,
+            "Rye 1: Good 3 -",
+        ),
+        (
+            r#"name:"Rye",reviews:s.visits.map(v=>({text:v.note,stars:v.score}))"#,
+            "Rye 2: Early 4 -, Late 4 -",
+        ),
+        (
+            r#"name:"Rye",reviews:[{text},...s.visits.filter(v=>v.note!=="Early").map(v=>({text:v.note}))]"#,
+            "Rye 2: Good 3 -, Late 3 -",
+        ),
+    ] {
+        let report = bakery_test(
+            |main| main,
+            arguments,
+            &format!(
+                r#"ada.sends(main.visit,{{note:"Early"}}),ada.sends(main.visit,{{note:"Late"}}),
+ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}"]),
+ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}","{line}"])"#
+            ),
+        );
+        assert!(report.contains("PASS"), "{arguments}: {report}");
+    }
+}
+
+// LANG-59. Passing a collection of the creating pattern shares it.
+#[test]
+fn a_handler_shares_its_own_collection_with_a_new_instance() {
+    let report = bakery_test(
+        |main| main.replace("reviews:Default<Review[],[]>", "reviews:Review[]"),
+        r#"name:"Rye",reviews:s.shared"#,
+        r#"ada.sends(main.share,{text:"Before"}),ada.sends(main.open,{text:""}),
+ada.sees(main.lines,["Rye 1: Before 3 -"]),
+ada.sends(main.share,{text:"After"}),ada.sees(main.lines,["Rye 2: Before 3 -, After 3 -"])"#,
+    );
+    assert!(report.contains("PASS"), "{report}");
+}
+
+// A new instance has no label of its own, so a private value has no place in
+// its first rows. Nothing is written.
+#[test]
+fn private_values_refuse_the_first_rows() {
+    for arguments in [
+        r#"name:"Rye",reviews:[{text:s.secret}]"#,
+        r#"name:"Rye",reviews:[{text,by:s.secret===""?"Bo":"Cy"}]"#,
+        r#"name:"Rye",reviews:s.secret===""?[]:[{text}]"#,
+    ] {
+        let report = bakery_test(
+            |main| main,
+            arguments,
+            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        );
+        assert!(report.contains("PASS"), "{arguments}: {report}");
+    }
+}
+
 #[test]
 fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";

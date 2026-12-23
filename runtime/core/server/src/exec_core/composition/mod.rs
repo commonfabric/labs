@@ -117,6 +117,8 @@ pub struct State {
     users: BTreeMap<String, PartitionValues>,
     sessions: BTreeMap<(String, Vec<u8>), PartitionValues>,
     arguments: BTreeMap<InputId, Datum>,
+    /// The collections that the creating instance passed by reference.
+    lent: BTreeSet<RelationId>,
 }
 
 impl State {
@@ -218,7 +220,30 @@ impl State {
             users: Default::default(),
             sessions: Default::default(),
             arguments: inputs,
+            lent: Default::default(),
         })
+    }
+
+    /// Reads the collections that this instance was lent from the world of
+    /// the instance that owns them.
+    pub fn with_lent_rows(mut self, owner: &World) -> Self {
+        let lent = std::mem::take(&mut self.lent);
+        self.base
+            .rows
+            .retain(|key, _| !lent.contains(&key.relation));
+        self.base
+            .row_order
+            .retain(|key, _| !lent.contains(&key.relation));
+        for (key, row) in owner.rows.iter() {
+            if lent.contains(&key.relation) {
+                self.base.rows.insert(key.clone(), row.clone());
+                if let Some(order) = owner.row_order.get(key) {
+                    self.base.row_order.insert(key.clone(), order.clone());
+                }
+            }
+        }
+        self.lent = lent;
+        self
     }
 
     /// Registers an installation-specific audience for a stored flag before
@@ -870,18 +895,10 @@ impl State {
                 {
                     return Err("Invalid collection source".into());
                 }
-                for (key, row) in &self.base.rows {
-                    if key.relation == *relation {
-                        state.base.rows.insert(key.clone(), row.clone());
-                        state
-                            .base
-                            .row_order
-                            .insert(key.clone(), self.base.row_order[key].clone());
-                    }
-                }
+                state.lent.insert(*relation);
             }
         }
-        Ok(state)
+        Ok(state.with_lent_rows(&self.base))
     }
 }
 
