@@ -1375,6 +1375,65 @@ fn private_map_aggregation_only_affects_its_consumers() {
     );
 }
 
+#[path = "fixtures/null.rs"]
+mod null;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_function_computes_with_null() {
+    let operators = null::OPERATORS.iter();
+    let sources = operators
+        .map(|(body, _)| null::operator(body))
+        .chain(null::CHOICES.iter().map(|body| null::choice(body)))
+        .chain(null::PARSED.iter().map(|body| null::parsed(body)));
+    for source in sources {
+        let response = compile_in_process(&request(&source));
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = response
+        else {
+            panic!("{source}: {response:?}")
+        };
+        let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+        // No pattern here stores a `null`.
+        let mut stored = plan.relations.values().flat_map(|row| row.fields.values());
+        assert!(stored.all(|field| plan.types[field.ty.ty.0 as usize] == TypeDef::String));
+    }
+}
+
+#[test]
+fn a_view_says_what_to_show_for_null() {
+    let source = |shown: &str| {
+        request(&format!(
+            r#"
+import {{pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ text: Default<string, ""> }};
+const known = (text: string): string | null => text === "" ? null : text;
+const nothing = (text: string): null | undefined => text === "" ? null : undefined;
+export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> }}));"#
+        ))
+    };
+    for shown in [
+        "known(s.text) ?? 'a' ? 'some' : 'none'",
+        "known(s.text) === null ? 'none' : known(s.text) || ''",
+        "nothing(s.text) === null ? 'none' : 'absent'",
+        "[known(s.text)].map((x) => x === null ? '' : x)",
+        "s.text === '' ? null : <b>some</b>",
+    ] {
+        accepted(&source(shown));
+    }
+    for (shown, message) in [
+        ("known(s.text)", "can be `null` yet"),
+        ("nothing(s.text)", "can be `null` yet"),
+        ("null", "can be `null` yet"),
+        ("[known(s.text)]", "a list that holds `null` yet"),
+    ] {
+        let error = refused(&source(shown), "Type error");
+        assert!(error.message.contains(message), "{shown}: {error:?}");
+    }
+}
+
 #[path = "fixtures/composites.rs"]
 mod composites;
 
@@ -2144,13 +2203,68 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
 
 #[test]
 fn svg_geometry_requires_static_attributes() {
-    refused(
-        &request(
-            r#"import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
-        export const App=pattern((s:PatternState<{n:number}>)=>({[UI]:<svg><line x1={s.n}/></svg>}));"#,
-        ),
-        "PLAN-7",
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    let line = |attributes: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<svg><line {attributes}/></svg>}}));"#,
+        ))
+    };
+    let diagnostic = refused(&line("x1={s.n}"), "PLAN-7");
+    assert!(
+        diagnostic
+            .message
+            .starts_with("`x1` on `line` takes only a literal"),
+        "{diagnostic:?}"
     );
+    assert_eq!(diagnostic.line, 2);
+    let (_, plan) = accepted(&line(
+        r#"x1={6} y1={-1.5} x2={1e-7} y2={"50%"} strokeWidth={0.25}"#,
+    ));
+    for text in ["6", "-1.5", "1e-7", "50%", "0.25"] {
+        let written = |c: &Constant| {
+            matches!(c, Constant::Value { value: Literal::String { value }, .. }
+                if value.index_key() == text.as_bytes())
+        };
+        assert!(plan.constants.iter().any(written), "{text}");
+    }
+    refused(&line("strokeWidth={true}"), "Type error");
+    let clicked = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+type State = { n: number };
+const add = handler<void, State>((_, s) => { s.n = s.n + 1; });
+export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add(s)}/></svg>}));"#;
+    let diagnostic = refused(&request(clicked), "PLAN-7");
+    assert_eq!(
+        diagnostic.message,
+        "A drawing handles no events. Put `onClick` on an element around it."
+    );
+    assert_eq!(diagnostic.line, 4);
+    for (attributes, message) in [
+        ("class={\"a\"}", "A drawing has no attribute `class`"),
+        ("className=\"a\"", "A drawing has no attribute `class`"),
+        (
+            "transform=\"scale(2)\"",
+            "A drawing has no attribute `transform`",
+        ),
+        (
+            "style={{color:\"red\"}}",
+            "A drawing has no attribute `style`",
+        ),
+        ("fill={6}", "`fill` on `line` does not accept this value"),
+        ("cx={1e309}", "`cx` on `line` does not accept this value"),
+        (
+            "width=\"-3.\"",
+            "`width` on `line` does not accept this value",
+        ),
+        (
+            "aria-label={\"\\uD800\"}",
+            "`aria-label` on `line` does not accept this value",
+        ),
+    ] {
+        let diagnostic = refused(&line(attributes), "PLAN-7");
+        assert!(diagnostic.message.starts_with(message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 2, "{attributes}");
+    }
 }
 
 #[test]
@@ -2246,7 +2360,7 @@ fn svg_numbers_are_finite_decimals() {
     };
     let rect = |attributes: &str| svg(&format!("<svg><rect {attributes}/></svg>"));
     for attributes in [
-        r#"width="1e2" height="+.5" x="-3." y="1E-2px" rx="50%""#,
+        r#"width="1e2" height="+.5" x="-3.0" y="1E-2px" rx="50%""#,
         r#"opacity="0""#,
         r#"opacity="1.0""#,
     ] {
@@ -2255,6 +2369,7 @@ fn svg_numbers_are_finite_decimals() {
     for attributes in [
         r#"width="""#,
         r#"width="1e""#,
+        r#"width="-3.""#,
         r#"width="0x10""#,
         r#"width="inf""#,
         r#"width="Infinity""#,
@@ -3037,6 +3152,40 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
 }
 
 #[test]
+fn rows_share_a_variable_that_no_row_changes() {
+    use commonfabric_core_ir::plan::{Operation, Operator, QueryArgument};
+    let source = r#"
+import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface Item { n:number }
+interface Input { xs:Item[]; parts:Item[] }
+export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
+    VARIABLE
+    return <li>{x.n>1 ? total : 0}</li>;
+})}</ul>}));"#;
+    for (variable, passed) in [
+        ("let total=s.parts.filter(p=>p.n>1).length;", true),
+        (
+            "let own=x.n; let total=s.parts.filter(p=>p.n>own).length;",
+            false,
+        ),
+        ("let total=s.parts.filter(p=>p.n>x.n).length;", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("VARIABLE", variable)));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        let shared = nodes.filter_map(|node| match &node.operator {
+            Operator::Project { arguments, .. } => QueryArgument::shared_function(arguments),
+            _ => None,
+        });
+        // The shared function returns the variable to every row.
+        let returned = shared.map(|id| &plan.functions[id.0 as usize].body.instructions);
+        let returned = returned
+            .flatten()
+            .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
+        assert_eq!(returned, passed, "{variable}");
+    }
+}
+
+#[test]
 fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument};
     let (_, plan) = accepted(&request(
@@ -3153,10 +3302,19 @@ fn a_scalar_conditional_with_null_is_not_an_empty_view() {
             [UI]: <div>{s.ready ? "Ready" : null}</div>
         }));
     "#;
-    refused(&request(source), "PLAN-61");
+    for source in [
+        source.to_string(),
+        source.replace(
+            "s.ready ? \"Ready\" : null",
+            "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
+        ),
+    ] {
+        let shown = refused(&request(&source), "Type error").message;
+        assert!(shown.contains("Write what to show for `null`"), "{shown}");
+    }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
-    refused(&request(&view.replace("null", "(null as null)")), "PLAN-61");
+    refused(&request(&view.replace("null", "(null as null)")), "PLAN-14");
 }
 
 #[test]
@@ -8290,21 +8448,148 @@ export default pattern((s:PatternState<State>)=>{
 }
 
 #[test]
-fn keyed_filters_keep_state_and_row_reads_inside_the_predicate() {
+fn a_lookup_reads_its_key_once_before_it_runs() {
+    use commonfabric_core_ir::plan::Operation;
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface State { items:Default<{a:number,b:number}[],[]>; wanted:Default<number,0> }
-const byState=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.b===s.wanted).length);
-const byRow=handler<void,State>((_,s)=>{
-    for(const other of s.items) {
-        const matches=s.items.filter(r=>r.a===0 && r.b===other.b);
-        if(matches.length>1) throw new Error("duplicate");
-    }
-});
-export default pattern((s:PatternState<State>)=>({byState:byState(s),byRow:byRow(s)}));
+const count=handler<{ row:{a:number,b:number} },State>((e,s)=>s.items.filter(r=>r.a===0 && KEY).length);
+export default pattern((s:PatternState<State>)=>({count:count(s)}));
 "#;
-    let (_, plan) = accepted(&request(source));
-    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+    for (key, seeks) in [
+        ("r.b===s.wanted", true),
+        ("r.b===e.row.b", true),
+        // These would read the row, or do work, for each row that is tested.
+        ("r.b===r.a", false),
+        ("r.b===e.row.b+1", false),
+        ("r.b===s.items.length", false),
+        ("r.b!==s.wanted", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("KEY", key)));
+        let handler = plan.handlers.values().next().unwrap().function;
+        let body = &plan.functions[handler.0 as usize].body.instructions;
+        let at = |wanted: fn(&Operation) -> bool| body.iter().position(|i| wanted(&i.operation));
+        let seek = at(|o| matches!(o, Operation::RowSeek { .. }));
+        assert_eq!(seek.is_some(), seeks, "{key}");
+        let read = at(|o| matches!(o, Operation::RowGet { .. } | Operation::RecordGet { .. }));
+        assert!(!seeks || read < seek, "{key}");
+    }
+}
+
+#[test]
+fn a_lookup_that_reads_every_row_gets_a_notice() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
+interface Other { first:"a"; same:"b"|"a" }
+interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
+interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
+const WANTED='x', FIRST='a';
+const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
+const busy=(rows:Item[])=>rows.some((r)=>!r.done);
+const isOpen=(r:Item)=>!r.done;
+function isNamed(r:Item) { return r.name==='x'; }
+const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
+const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
+const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+export default pattern((s:PatternState<State>)=>({run:run(s)}));
+"#;
+    let tests = "An index serves only fields compared by `===` with a value from outside the row.";
+    let others = "Give those tests a `filter` of their own";
+    let constant = "Assign the value that a field is compared with to a `const`";
+    let missing = "compare it with `undefined` before the call";
+    let absent = "An index does not find the rows that have no value in a field.";
+    let form = "An index serves only a test written as one expression over the row";
+    let copy = "A variable or a parameter holds a copy of the rows.";
+    let own_type = "An index serves only values of the field's own type.";
+    for (call, reason) in [
+        ("s.items.find((r)=>r.name===e.name)", None),
+        ("s.items.some((r)=>r.next===e.row)", None),
+        ("s.items.find((r)=>r===e.row)", None),
+        ("s.items.some((r)=>r===e.row)", None),
+        ("s.items.filter((r)=>r===e.row)", Some(tests)),
+        ("s.names.filter((n)=>n===e.name)", None),
+        (
+            "s.items.toSorted((a,b)=>a.count-b.count).find((r)=>r.done)",
+            None,
+        ),
+        ("s.items.find((r)=>r.name===(e.name))", None),
+        ("s.items.find((r)=>r.name===(e.name as string))", None),
+        ("s.items.find((r)=>r===(e.row))", None),
+        ("s.items.find((r)=>r.count===(1))", None),
+        ("s.items.find((r)=>r.name===WANTED)", None),
+        ("s.items.find((r)=>r.kind===FIRST)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.first)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.same)", None),
+        ("byName(s.items,e.name)", None),
+        ("byName(s.items,'x')", None),
+        ("s.items.filter((r)=>r.done)", Some(tests)),
+        ("s.items.filter((r)=>r.name===r.kind)", Some(tests)),
+        ("s.items.filter((r)=>r.name===r.kind.trim())", Some(tests)),
+        ("s.items.filter((r)=>r.name.trim()===e.name)", Some(tests)),
+        ("s.items.find((r)=>r.next===undefined)", Some(absent)),
+        ("s.items.find((r,i)=>r.name===e.name)", Some(form)),
+        (
+            "s.items.find((r)=>{ const n=r.name; return n===e.name; })",
+            Some(form),
+        ),
+        ("busy(s.items)", Some(tests)),
+        ("s.items.find(isOpen)", Some(form)),
+        ("s.items.find(isNamed)", Some(form)),
+        ("late(s.items,e.name)", Some(copy)),
+        ("outer(s.items,e.name)", Some(copy)),
+        ("s.items.some((r)=>r.count>e.row.count)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name||r.done)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name&&!r.done)", Some(others)),
+        ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
+        ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
+        ("s.items.find((r)=>r===e.other)", Some(missing)),
+        ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
+        ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
+        ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),
+    ] {
+        let response = compile_in_process(&request(&source.replace("CALL", call)));
+        let CompileResponse::Analyzed { diagnostics, .. } = response else {
+            panic!("{call}: {response:?}");
+        };
+        let found: Vec<_> = diagnostics
+            .iter()
+            .map(|d| (&*d.rule, &*d.message))
+            .collect();
+        match reason {
+            None => assert!(found.is_empty(), "{call}: {found:?}"),
+            Some(reason) => {
+                let [("LANG-126", message)] = found[..] else {
+                    panic!("{call}: {found:?}");
+                };
+                assert!(message.contains("reads every row"), "{call}: {message}");
+                assert!(message.contains(reason), "{call}: {message}");
+                assert_eq!(diagnostics[0].severity, Severity::Notice);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lookup_does_not_drop_a_default_of_its_parameter() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { name:string; note?:string }
+interface State { items:Default<Item[],[]>; found:Default<number,0> }
+const run=handler<void,State>((_,s)=>{ s.found=s.items.filter(({PARAM})=>note==='x').length; });
+export default pattern((s:PatternState<State>)=>({run:run(s)}));
+"#;
+    let compile = |param| compile_in_process(&request(&source.replace("PARAM", param)));
+    let response = compile("note");
+    assert!(
+        matches!(&response, CompileResponse::Analyzed { diagnostics, .. } if diagnostics.is_empty()),
+        "{response:?}"
+    );
+    let response = compile("note='x'");
+    assert!(
+        matches!(&response, CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-61"),
+        "{response:?}"
+    );
 }
 
 #[test]
