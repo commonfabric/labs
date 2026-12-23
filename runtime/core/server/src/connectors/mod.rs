@@ -185,6 +185,9 @@ struct InFlight {
     request: Request,
     cancellation: CancellationToken,
     frames: Receiver<Frame>,
+    /// The size of the chunks so far.
+    received: usize,
+    /// The chunks, unless the end frame holds the complete response.
     bytes: Vec<u8>,
     limit: usize,
     complete_end_frame: bool,
@@ -354,6 +357,7 @@ impl OutboxDispatcher {
                         InFlight {
                             cancellation,
                             frames,
+                            received: 0,
                             bytes: Vec::new(),
                             limit: self.sinks[&request.sink_id].max_response_bytes,
                             complete_end_frame: connector.complete_end_frame(),
@@ -401,10 +405,10 @@ impl OutboxDispatcher {
             } else {
                 active.frames.try_recv()
             };
-            // A complete end frame repeats the chunks.
+            // The chunks before a complete end frame are not part of the response.
             let received = match frame {
                 Ok(Frame::End(_)) if active.complete_end_frame => 0,
-                _ => active.bytes.len(),
+                _ => active.received,
             };
             match frame {
                 Ok(Frame::Chunk(bytes) | Frame::End(Ok(bytes)))
@@ -414,7 +418,10 @@ impl OutboxDispatcher {
                     Err(Failure::Decode)
                 }
                 Ok(Frame::Chunk(chunk)) => {
-                    active.bytes.extend_from_slice(&chunk);
+                    active.received += chunk.len();
+                    if !active.complete_end_frame {
+                        active.bytes.extend_from_slice(&chunk);
+                    }
                     return Ok(Progress::Chunk(
                         chunk,
                         active.request.binding.response_label.clone(),
