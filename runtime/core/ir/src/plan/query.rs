@@ -765,8 +765,36 @@ impl ExecutablePlan {
             calls: PlanKeys::default(),
             charge,
         };
-        reads.call(function, vec![true])?;
+        reads.call(function, vec![Held::Row])?;
         Some(reads.fields)
+    }
+}
+
+/// Where a value holds the row that a function was given.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Nowhere,
+    Row,
+    /// The fields that hold it, up to `Held::LIMIT` in all.
+    Record(Vec<(u32, Held)>),
+}
+
+impl Held {
+    const LIMIT: usize = 16;
+
+    fn size(&self) -> usize {
+        match self {
+            Held::Record(fields) => 1 + fields.iter().map(|(_, held)| held.size()).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    fn record(fields: Vec<(u32, Held)>) -> Held {
+        match Held::Record(fields) {
+            Held::Record(fields) if fields.is_empty() => Held::Nowhere,
+            record if record.size() > Self::LIMIT => Held::Nowhere,
+            record => record,
+        }
     }
 }
 
@@ -775,43 +803,52 @@ struct RowReads<'p, C> {
     plan: &'p ExecutablePlan,
     relation: RelationId,
     fields: PlanKeys<FieldId>,
-    calls: PlanKeys<(FunctionId, Vec<bool>)>,
+    calls: PlanKeys<(FunctionId, Vec<Held>)>,
     charge: C,
 }
 
 impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
-    /// `rows` marks the arguments that are the row.
-    fn call(&mut self, function: FunctionId, rows: Vec<bool>) -> Option<()> {
-        (self.charge)(1 + rows.len()).then_some(())?;
-        if !self.calls.insert((function, rows.clone())) {
+    fn call(&mut self, function: FunctionId, arguments: Vec<Held>) -> Option<()> {
+        (self.charge)(1 + arguments.len()).then_some(())?;
+        if !self.calls.insert((function, arguments.clone())) {
             return Some(());
         }
         let plan = self.plan;
-        self.block(&plan.functions.get(function.0 as usize)?.body, rows)
+        self.block(&plan.functions.get(function.0 as usize)?.body, arguments)
     }
 
-    /// `rows` marks the values that are the row, from the parameters on.
-    fn block(&mut self, block: &Block, mut rows: Vec<bool>) -> Option<()> {
+    /// `values` describes the values of the block, from its parameters on.
+    fn block(&mut self, block: &Block, mut values: Vec<Held>) -> Option<()> {
         use Operation::*;
-        (self.charge)(rows.len() + block.instructions.len()).then_some(())?;
+        (self.charge)(values.len() + block.instructions.len()).then_some(())?;
         for instruction in &block.instructions {
-            let is_row = |id: &ValueId| rows.get(id.0 as usize) == Some(&true);
-            let pass = |ids: &[ValueId]| ids.iter().map(is_row).collect::<Vec<_>>();
-            let mut row = false;
+            let held = |id: &ValueId| values.get(id.0 as usize).cloned().unwrap_or(Held::Nowhere);
+            let pass = |ids: &[ValueId]| ids.iter().map(held).collect::<Vec<_>>();
+            let mut result = Held::Nowhere;
             match &instruction.operation {
-                RowResolve { relation, row: id } if *relation == self.relation && is_row(id) => {
-                    row = true;
+                RowResolve { relation, row }
+                    if *relation == self.relation && held(row) == Held::Row =>
+                {
+                    result = Held::Row;
                 }
-                RowGet { row: id, field } if is_row(id) => {
-                    let field_def = self.plan.relations.get(&self.relation)?.fields.get(field)?;
-                    let stored = matches!(
-                        field_def.storage,
-                        StorageClass::Column | StorageClass::Packed
-                    );
-                    if !stored || field_def.ty.requires_integrity.is_some() {
+                RowGet { row, field } if held(row) == Held::Row => {
+                    let def = self.plan.relations.get(&self.relation)?.fields.get(field)?;
+                    if !matches!(def.storage, StorageClass::Column | StorageClass::Packed)
+                        || def.ty.requires_integrity.is_some()
+                    {
                         return None;
                     }
                     self.fields.insert(*field);
+                }
+                RecordNew { fields } => {
+                    let fields = fields.iter().map(|entry| (entry.field, held(&entry.value)));
+                    result = Held::record(fields.filter(|(_, v)| *v != Held::Nowhere).collect());
+                }
+                RecordGet { record, field } => {
+                    if let Held::Record(fields) = held(record) {
+                        let found = fields.into_iter().find(|(id, _)| id == field);
+                        result = found.map_or(Held::Nowhere, |(_, value)| value);
+                    }
                 }
                 Block { arm } => self.block(&arm.body, pass(&arm.arguments))?,
                 If { yes, no, .. } => {
@@ -828,12 +865,12 @@ impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
                     function,
                     arguments,
                 } => self.call(*function, pass(arguments))?,
-                ArraySort { compare, .. } => self.call(*compare, vec![false; 2])?,
+                ArraySort { compare, .. } => self.call(*compare, vec![Held::Nowhere; 2])?,
                 operation if operation.uses_operands_only() => {}
                 _ => return None,
             }
             if instruction.result.is_some() {
-                rows.push(row);
+                values.push(result);
             }
         }
         Some(())

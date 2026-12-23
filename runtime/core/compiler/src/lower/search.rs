@@ -858,15 +858,19 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("invalid search result"));
         };
         // A structural row type in the source can denote a stored row.
-        // Keep the scan's reference type in both the ranker and its query edge.
-        let hit = if indexed
-            && text
-            && let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
-            && fields[&0].ty != row
+        // Keep the source's reference type in both the ranker and its result.
+        let names: &[&str] = if text {
+            &["row", "score", "spans"]
+        } else {
+            &["distance", "row"]
+        };
+        let at = u32::from(!text);
+        let hit = if let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
+            && fields[&at].ty != row
         {
             let mut fields = fields.clone();
-            fields.insert(0, field_type(row));
-            self.record_type(vec!["row".into(), "score".into(), "spans".into()], fields)
+            fields.insert(at, field_type(row));
+            self.record_type(names.iter().map(|&n| n.into()).collect(), fields)
         } else {
             hit
         };

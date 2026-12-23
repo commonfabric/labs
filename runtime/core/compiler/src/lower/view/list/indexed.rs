@@ -98,8 +98,8 @@ impl<'a> Lower<'a, '_> {
             )
     }
 
-    /// Finds the source of the filters and maps of single rows that a search
-    /// reads. Each of them runs in the search's query, with an index or not.
+    /// Finds the source of the stages before a search that can run in its
+    /// query, with an index or not.
     pub(super) fn searched_collection(
         &self,
         file: &str,
@@ -117,7 +117,12 @@ impl<'a> Lower<'a, '_> {
             let Some(member) = call.callee.as_member_expression() else {
                 break;
             };
-            if !matches!(method, "filter" | "map") || Self::row_callback(call).is_none() {
+            let kept = match method {
+                "filter" | "map" => Self::row_callback(call).is_some(),
+                "toSorted" | "slice" | "toReversed" => true,
+                _ => false,
+            };
+            if !kept {
                 break;
             }
             source = member.object();

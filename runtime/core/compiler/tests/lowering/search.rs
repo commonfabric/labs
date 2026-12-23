@@ -3,13 +3,17 @@ use commonfabric_core_compiler::{CompiledPlan, Diagnostic};
 use commonfabric_core_ir::plan::*;
 
 const STATE: &str = r#"
-import {pattern,searchText,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
-type Item = {title:string; body:string; room:string; done:boolean; rank:number; tags:string[]};
+import {pattern,searchText,UI,type PatternState,type Default,type PerSession,type PerUser} from '@commonfabric/pattern-language';
+type Item = {title:string; body:string; room:string; done:boolean; rank:number; tags:string[]; topic?:string; hidden?:boolean};
 type State = {
     items:Default<Item[],[]>;
+    others:Default<Item[],[]>;
+    mine:PerUser<Default<Item[],[]>>;
     room:PerSession<Default<string,"lobby">>;
     least:PerSession<Default<number,0>>;
 };
+const LIMIT = 3;
+const label = (r:{title:string}) => r.title.trim().toLowerCase();
 "#;
 
 /// Compiles one search and returns its plan, its output's query and the
@@ -99,6 +103,51 @@ fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
             1,
             true,
         ),
+        // The rows of a map can hold the row they came from.
+        (
+            "s.items.map(r=>({note:r,text:r.title}))",
+            "e=>[e.text,e.note.body]",
+            false,
+            0,
+            true,
+        ),
+        (
+            "s.items.filter(r=>label(r)!==\"\"&&r.rank>LIMIT)",
+            "r=>[label(r)]",
+            true,
+            0,
+            false,
+        ),
+        (
+            "s.items.filter(r=>r.tags.includes(\"a\"))",
+            "r=>[r.tags.join(\" \")]",
+            true,
+            0,
+            false,
+        ),
+        (
+            "s.items.filter(r=>{const t=r.title.trim();return t.length>2&&r.room===s.room;})",
+            "r=>[r.title]",
+            true,
+            1,
+            false,
+        ),
+        // A row without the optional value is in no part.
+        (
+            "s.items.filter(r=>r.topic===s.room)",
+            "r=>[r.title]",
+            true,
+            1,
+            false,
+        ),
+        (
+            "s.items.filter(r=>r.room===s.room&&!r.hidden)",
+            "r=>[r.title]",
+            true,
+            1,
+            false,
+        ),
+        ("s.items", "r=>[r.title,r.topic??\"\"]", false, 0, false),
     ] {
         let (compiled, plan, query) = search(rows, &format!("{{fields:{fields}}}"));
         let Some([source]) = sources(&query) else {
@@ -164,6 +213,28 @@ fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
             "r=>[r.text]",
             "its own row",
         ),
+        (
+            "s.items.map(r=>({text:r.title,all:s.items.length}))",
+            "r=>[r.text]",
+            "its own row",
+        ),
+        (
+            "s.items.filter(r=>s.others.some(o=>o.title===r.title))",
+            "r=>[r.title]",
+            "row alone",
+        ),
+        (
+            "s.items.filter(r=>r.room===s.room&&\"x\".repeat(r.rank)!==\"\")",
+            "r=>[r.title]",
+            "can fail",
+        ),
+        ("s.items", "r=>r.rank>1?[r.title]:[r.body]", "array literal"),
+        (
+            "s.items.toSorted((a,b)=>a.rank-b.rank)",
+            "r=>[r.title]",
+            "sorted",
+        ),
+        ("s.mine.filter(r=>r.rank>1)", "r=>[r.title]", "whole space"),
         (
             "s.items.flatMap(r=>r.tags.map(tag=>({tag})))",
             "r=>[r.tag]",
