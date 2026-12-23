@@ -167,8 +167,9 @@ accepted version and not timings, because each night runs on its own machine. Ke
 the Topic's title and its table when you edit it, because the workflow finds the
 Topic by its whole title and reads the reported growth from the table. The text
 is also in the summary of the workflow's run. If a post fails, the public log
-names the action, the kind of error and whether the board holds the change, and
-withholds the error's text, which can quote the board.
+names the action, the kind of error and whether the board holds the change. It
+withholds the error's text, which can quote the board. Errors from before the
+board is contacted are printed in full.
 
 A Topic does not follow an action that recovers. If the action slows again to a
 level that the Topic already reports, no comment is added, and after one very slow
