@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
@@ -238,8 +239,57 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        let mut pending = vec![function];
+        let mut seen = Set::new();
+        let mut found = false;
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = &self.plan.functions[id.0 as usize];
+                pending.extend(&function.calls);
+                function.body.operations(&mut |op| {
+                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                });
+            }
+        }
+        found
+    }
+
+    /// Reports whether a handler changes state of the session. Only the
+    /// browser applies such a change (CLIENT-54).
+    pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
+        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        // The type names the row also where a child pattern writes a field of
+        // its parent, which is no slot of the child's own state.
+        let refers = |input: &InputId| {
+            let input = &self.plan.inputs[input];
+            let TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::Collection { row_type }
+                    | RefKind::Output { row_type },
+            } = &self.plan.types[input.ty.0 as usize]
+            else {
+                return false;
+            };
+            let mut relations = self.plan.relations.values();
+            input.scope == Some(Scope::PerSession)
+                || relations.any(|r| r.row_type == *row_type && r.scope == Scope::PerSession)
+        };
+        let effects = &h.effects;
+        let mut written = effects.writes_through_parameters.keys();
+        effects.creates.iter().chain(&effects.removes).any(session)
+            || effects.writes.iter().any(|field| session(&field.relation))
+            || written.any(|param| h.state.get(param).is_some_and(refers))
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
         if self.reviewable(id)
+            || self.server_only(h.function)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -986,7 +1036,11 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && (self.is_instance(value)
                 || self.plan.types[value.0 as usize] == TypeDef::Blob
-                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+                || deferred
+                    && matches!(
+                        self.plan.types[value.0 as usize],
+                        TypeDef::Principal | TypeDef::Union { .. }
+                    ))
         {
             FieldType {
                 optional: true,
@@ -1278,7 +1332,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),
@@ -1599,14 +1656,19 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;
