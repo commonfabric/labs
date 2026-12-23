@@ -845,8 +845,7 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         assert_eq!(sink.attempts.len(), 2);
         assert_eq!(sink.attempts[0], sink.attempts[1]);
         assert_eq!(sink.keys.len(), 1);
-        Sink::reply(retry).await;
-        let (owner, first) = subscription(
+        let (mut owner, first) = subscription(
             signed_socket(addr, 1).await,
             space.to_vec(),
             entity.to_vec(),
@@ -854,9 +853,13 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
             fixture::VIEW.0,
         )
         .await;
+        Sink::reply(retry).await;
+        // The delta arrives after the server has stored the reply.
+        let delta = settled(&mut owner).await;
         drop((owner, child));
         let row = verify(&data, &sink, 0, false);
-        assert!(first.rows.windows(32).any(|v| v == row));
+        assert!(!first.rows.windows(32).any(|v| v == row));
+        assert!(delta.windows(32).any(|v| v == row));
         let denied = sharded_path(&root.join("spaces/data"), neighbor);
         verify_refused(&denied, false);
         untouched();
