@@ -793,7 +793,9 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
         at(8)[&REL][&[10; 32]].fields[&6],
         Value::text(&Text::from("extra"))
     );
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.restored.len(), 1);
     assert_eq!(report.restored[0].field, Some(F.0));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
@@ -825,7 +827,8 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
         drop(s);
         let mut s = f.open();
         if restore == "undo" {
-            s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+            s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
         } else {
             let proof = signed(
                 review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
@@ -1563,8 +1566,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120));
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.batch, 8);
     let mut store = s.into_store().unwrap();
     assert_eq!(main_value(&store), Value::Int(10));
@@ -1580,7 +1585,7 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     );
     assert!(s.branch(session(OWNER), 3).is_err());
     assert!(matches!(
-        s.undo(session(OWNER), WRITER, &[10; 16], 121),
+        s.undo(session(OWNER), WRITER, &[10; 16], 121, None),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
 }

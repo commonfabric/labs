@@ -427,6 +427,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 struct Execution<'a> {
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
+    /// What the handler of a rule's event used, for the label of its refusal.
+    used: commonfabric_core_exec::firing::Used,
     render_positions: Option<Positions>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
@@ -543,6 +545,7 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             render_slice: Default::default(),
+            used: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
