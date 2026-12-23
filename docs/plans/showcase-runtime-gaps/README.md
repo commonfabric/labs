@@ -30,7 +30,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; found while running SHOW-34 again |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; Berni first decides whose tab holds the value; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
-| 28 | An ordinary page is not refused as too large (`SizeLimit`) | SHOW-45 | | | ☐ | | | ☐ | ☐ | being measured by the confirmer; free after that |
+| 28 | A row that uses many shared values is not refused as too large | SHOW-45 | | | ☐ | | | ☐ | ☐ | free; since #10885, not #10882 |
 
 ### Items that already have an owner
 
@@ -520,6 +520,37 @@ a second one, keep the page (`one-paragraph.md`, case 1).
 - [ ] The person can press again at once, and what they typed elsewhere on the page is still there.
 - [ ] A person whose access is taken away still loses the page.
 - [ ] It also holds on a page that embeds another view, and for a refusal with `not-found`.
+
+### 28. A row that uses many shared values is not refused as too large
+
+Two pages that differ by one value: [`cases/28-shared-values`](cases/28-shared-values).
+
+**Fault.** `works-62.tsx` compiles and `refused-63.tsx` does not: `main.tsx:1:1 [PLAN-7] invalid executable: Invalid(SizeLimit)`.
+`cdacc08e42` compiles both. An older version of One Paragraph (1,193 lines) fails in the same way. Its row shows a fixed list,
+and it compiles with 9 entries in that list and not with 10. At `cdacc08e42` it compiled with 40.
+
+**Cause.** `effect_summary` in `verify/src/plan/effects.rs` refuses a function with more than 64 parameters. The limit is old.
+Since #10885, `share_row_work` in `compiler/src/lower/view/shared.rs` moves work that all rows share into one function, and
+each result that a row needs becomes a parameter of the row's function. Nothing there counts them. I confirmed the check with
+a compiler that prints it. That #10885 is the change follows from its code and from the two builds. I did not build the commits
+around it.
+
+It is not the work limit of #10882. The most that a finished showcase uses of that is 73,259 of 1,048,576 units (Line 4).
+
+**Build.**
+- The compiler never makes a function with more parameters than the verifier accepts. When a row needs more shared values, pass
+  them together as one record, or let the row compute the rest, as it did before #10885.
+- A refusal of the verifier for a limit names the limit, and the compiler gives the line of the list. "Invalid(SizeLimit)" at
+  line 1 of the entry tells an author nothing.
+
+**Confirm.**
+- [ ] `refused-63.tsx` compiles, and so does the same page with 70 values.
+- [ ] A row shows the same numbers with 62 and with 63 values, and they change when `names` changes.
+- [ ] The shared work still runs once for the list and not once for each row, also above the limit. If it does not, the pull
+  request says what a list of 1,000 rows then costs.
+- [ ] A filter with many shared values compiles too (`selection.rs` calls the same function).
+- [ ] The 17 entries of the finished showcases compile.
+- [ ] A function that an author writes with more than 64 parameters gets a message with the limit and the line.
 
 ## Batch 2
 
