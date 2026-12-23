@@ -241,6 +241,21 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Reports whether the type says that a value is there. A type parameter
+    /// can stand for a type whose values can be absent.
+    pub(crate) fn excludes_absence(&self) -> bool {
+        !matches!(
+            self,
+            Self::Optional(_)
+                | Self::Undefined
+                | Self::Void
+                | Self::Opaque
+                | Self::View
+                | Self::Available(_)
+                | Self::Generic(_)
+                | Self::Parameter(..)
+        )
+    }
     /// Reports whether `null` is one of the type's values.
     pub(crate) fn admits_null(&self) -> bool {
         match self {

@@ -896,6 +896,13 @@ ends.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.
+  The records in a list, and in an argument or a result of a query, are
+  matched by the names of their fields. The cases of a union have no names in
+  the plan, so no member could export an interface that has a union of record
+  types there. Such an interface in the state of a pattern or the event of a
+  handler, or inside another interface there, is a compile error that names the
+  field. An optional field is refused too, because its value would always be
+  absent.
 - **LANG-63.** A reader's interface can state a minimum that every member
   provides: a stable reference, an order, and a text to show when no richer
   view is available. A member whose pattern the reader does not know is

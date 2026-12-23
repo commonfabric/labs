@@ -6678,14 +6678,14 @@ export default pattern((s: PatternState<State>) => ({
         .filter(|hole| hole.sink == SinkClass::BlobSource)
         .collect::<Vec<_>>();
     assert_eq!(sources.len(), 4);
-    let optional = sources
-        .iter_mut()
-        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
-        .unwrap();
-    // An installed plan can present an optional file as an address. Its space
-    // still opens, and the display check refuses the file.
-    optional.sink = SinkClass::Url;
-    verify_plan(&plan).unwrap();
+    // The guard makes the optional file a file, which is no address.
+    assert!(
+        sources
+            .iter()
+            .all(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
 
     for replacement in [
         "s.file.hash",
@@ -13716,6 +13716,96 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         };
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
+    }
+}
+
+#[test]
+fn an_interface_whose_list_or_query_mixes_record_types_is_refused_with_its_name() {
+    const MIXED: &str = r#"{ kind: "text"; body: string } | { kind: "image"; width: number }"#;
+    let source = |board: &str, field: &str| {
+        format!(
+            r#"import {{ type Available, type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface Board {{ title: string; {board} }}
+type State = {{ size: number; {field} }};
+export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{s.size}}</p> }}));
+"#
+        )
+    };
+    let one = "board: InstanceRef<Board>";
+    for (board, field, member) in [
+        (format!("notes: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes?: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
+        (format!("notes: Available<({MIXED})[]>"), one, "board.notes"),
+        (format!("notes: Available<{MIXED}>[]"), one, "board.notes"),
+        (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
+        (
+            format!("find: (n: number) => ({MIXED})[]"),
+            "boards: InstanceRef<Board>[]",
+            "boards.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "rows: { board?: InstanceRef<Board> }[]",
+            "rows.board.notes",
+        ),
+        (
+            format!("find: (note: {MIXED}) => string"),
+            one,
+            "board.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "outer: InstanceRef<{ title: string; children: InstanceRef<Board>[] }>",
+            "outer.children.notes",
+        ),
+    ] {
+        let refusal = refused(&request(&source(&board, field)), "PLAN-14");
+        assert_eq!((refusal.line, refusal.column), (4, 24), "{board}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "No instance can supply `{member}`, because it mixes record types. Declare one \
+                 record type with a field that names the kind and optional fields for the rest, \
+                 or one list or query for each record type."
+            )
+        );
+    }
+    for board in [
+        r#"notes: { kind: "text" | "image"; body?: string; width?: number }[]"#.to_owned(),
+        "texts: { body: string }[]; images: { width: number }[]".to_owned(),
+        format!("note: {MIXED}"),
+    ] {
+        accepted(&request(&source(&board, one)));
+    }
+    // An event can be the only use of an interface.
+    let event = source(&format!("notes: ({MIXED})[]"), "")
+        .replace("import {", "import { handler,")
+        .replace(
+            "export default",
+            "const open = handler<{ board: InstanceRef<Board> }, State>(({ board }, s) => { \
+             s.size = board.title.length; });\nexport default",
+        )
+        .replace("({ size: s.size,", "({ size: s.size, open: open(s),");
+    // One case of an event can be the only use too.
+    let case = event
+        .replace(
+            "handler<{ board: InstanceRef<Board> }, State>",
+            r#"handler<{ kind: "size"; size: number } | { kind: "open"; board: InstanceRef<Board> }, State>"#,
+        )
+        .replace(
+            "({ board }, s) => { s.size = board.title.length; }",
+            r#"(e, s) => { s.size = e.kind === "open" ? e.board.title.length : e.size; }"#,
+        );
+    for source in [event, case] {
+        let refusal = refused(&request(&source), "PLAN-14");
+        assert!(
+            refusal
+                .message
+                .starts_with("No instance can supply `board.notes`"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.line, 4);
     }
 }
 
