@@ -268,6 +268,10 @@ pub(crate) struct GrantCache {
     state: Arc<GrantState>,
 }
 
+/// The class of each committed label. A projection shares this table while the
+/// store that it came from can still add classes.
+pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
+
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
@@ -276,7 +280,7 @@ pub struct LabelStore {
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
-    shapes: HashMap<FactoredLabel, LabelClassId>,
+    shapes: Shapes,
     atoms: BTreeMap<StoredAtom, u32>,
     policies: PolicySet,
     grant_state: Arc<GrantState>,
@@ -477,6 +481,11 @@ impl LabelStore {
     /// Looks up a previously interned shape from an independent execution dictionary.
     pub fn find_class(&self, label: &FactoredLabel) -> Option<LabelClassId> {
         self.shapes.get(label).copied()
+    }
+
+    /// Returns the table that `find_class` reads.
+    pub fn shapes(&self) -> Shapes {
+        self.shapes.clone()
     }
 
     /// Returns the class shape with expiry slots, for comparing or transporting
@@ -699,7 +708,7 @@ impl LabelStore {
 
     fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
         self.class_ids.insert(handle.class_id(), id);
-        self.shapes.insert(class.label.clone(), id);
+        Arc::make_mut(&mut self.shapes).insert(class.label.clone(), id);
         self.classes.push(ClassEntry { handle, class });
     }
 

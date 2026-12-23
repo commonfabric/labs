@@ -1369,3 +1369,140 @@ fn tombstone_rename_before_cleanup_releases_one_charge_and_the_wake_indexes() {
         }
     }
 }
+
+/// Its connector is never called.
+struct Silent;
+
+impl commonfabric_core_server::connectors::Connector for Silent {
+    fn sink_id(&self) -> [u8; 32] {
+        [3; 32]
+    }
+    fn accepts(&self, _: &[u8]) -> bool {
+        false
+    }
+    fn send(
+        &mut self,
+        _: commonfabric_core_server::connectors::Delivery<'_>,
+    ) -> commonfabric_core_server::connectors::Reply {
+        unreachable!()
+    }
+    fn decodes(&self, _: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Without a setting an answer stays for thirty days after its request has
+/// expired (SERVER-48).
+#[test]
+fn a_space_that_opens_removes_old_answers_from_its_journal() {
+    use commonfabric_core_exec::outbox::SinkSpec;
+    use commonfabric_core_server::connectors::{OutboxDispatcher, Registry};
+    use commonfabric_core_store::{
+        binding::Store,
+        events::EventAdmission,
+        outbox::{Binding, Egress, Outbox, OutboxResponse},
+    };
+    use rusqlite::{Connection, params};
+    let actor = PrincipalId(id(1));
+    let a = genesis(10, 1, 7).genesis;
+    let day = 24 * 60 * 60 * 1000;
+    let today = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let today = today.unwrap().as_millis() as i64;
+    for (journal_retention_ms, expires, left) in [
+        (None, today - 31 * day, 0),
+        (None, today - 29 * day, 1),
+        (Some(u64::MAX), today - 31 * day, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let directory = || {
+            let mut registry = Registry::default();
+            let spec = SinkSpec {
+                sink_id: [3; 32],
+                ceiling: vec![],
+                integrity: vec![],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: false,
+                max_retries: 0,
+                max_response_bytes: 100,
+            };
+            registry.register(spec, Silent, vec![]).unwrap();
+            let policy = CreationPolicy {
+                journal_retention_ms,
+                ..policy()
+            };
+            Directory::with_effects(root, policy, Arc::new(registry)).unwrap()
+        };
+        let first = directory();
+        first.create(actor, &a).unwrap();
+        first.park_idle(Duration::ZERO).unwrap();
+        drop(first);
+        let database = sharded_path(&root.join("data"), a.space_id).join("space.sqlite");
+        let open = || Store::open(&database).unwrap();
+        let journal = || drop(OutboxDispatcher::open(open(), Default::default()).unwrap());
+        journal();
+        let binding = Binding {
+            grant: [3; 32],
+            idempotent: false,
+            response_label: Default::default(),
+            instance: [22; 32],
+            handler: 9,
+            owning_row: None,
+        };
+        let request = [8; 32];
+        let conn = Connection::open(&database).unwrap();
+        conn.execute(
+            "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,
+                expires_at_ms,enqueued_at_ms,repeatable,binding) VALUES(?,42,?,?,?,0,?,?,1,0,?)",
+            params![
+                request,
+                [3u8; 32],
+                [1u8],
+                commonfabric_core_identity::sha256(&[1]),
+                actor.0,
+                expires,
+                rmp_serde::to_vec_named(&binding).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let admission = EventAdmission::open(open(), Default::default(), 0, |_| Ok(())).unwrap();
+        let mut outbox = Outbox::open(admission).unwrap();
+        let sent = |outbox: &Outbox| outbox.request(request).unwrap().unwrap();
+        outbox.reserve(&sent(&outbox), 1).unwrap();
+        let answer = Egress {
+            response: OutboxResponse::Ok(vec![]),
+            recorded_at_ms: 2,
+            retry: false,
+        };
+        outbox.record(&sent(&outbox), answer).unwrap();
+        drop(outbox);
+        let conn = Connection::open(&database).unwrap();
+        conn.execute("UPDATE outbox SET state=3", []).unwrap();
+        drop(conn);
+        journal();
+        let entries = sharded_path(&root.join("restore"), a.space_id).with_extension("entries");
+        let answers = || {
+            let log = Connection::open(&entries).unwrap();
+            log.query_row("SELECT count(*) FROM dispatch", [], |r| r.get::<_, u64>(0))
+                .unwrap()
+        };
+        assert_eq!(answers(), 1);
+        let backup = root.join("backup.sqlite");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+            .unwrap();
+        drop(conn);
+
+        let directory = directory();
+        let due = SystemTime::now() + Duration::from_secs(3600);
+        directory.reschedule(a.space_id, Some(due)).unwrap();
+        assert_eq!(directory.wake_due(due).unwrap(), 1);
+        drop(directory);
+        assert_eq!(answers(), left, "{journal_retention_ms:?} {expires}");
+        // The active space still holds the attempt that the sweep removed.
+        Directory::restore_backup(root, a.space_id, &backup, true).unwrap();
+        assert_eq!(answers(), left, "restored");
+    }
+}

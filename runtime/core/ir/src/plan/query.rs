@@ -500,6 +500,21 @@ tagged! {
     } operands([0u32; 2])
 }
 
+/// The shortest time bucket that a view may read, and the shortest freshness
+/// interval of a request, in seconds (LANG-47, EFFECT-27).
+pub const MIN_PERIOD_SECONDS: u64 = 60;
+
+impl ViewInput {
+    /// The length in seconds of the date or time bucket that this input reads.
+    pub fn period(&self) -> Option<u64> {
+        match self {
+            Self::CurrentDate => Some(86_400),
+            Self::TimeBucket { seconds } => Some(*seconds).filter(|&seconds| seconds > 0),
+            _ => None,
+        }
+    }
+}
+
 tagged! {
     RowSetMode {
         0 => Strict,
@@ -621,6 +636,20 @@ impl ExecutablePlan {
         };
         scalar(ty)
             || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
+    }
+
+    /// The column of a response relation that holds the typed response.
+    pub const REPLY: FieldId = FieldId(11);
+
+    /// The type an author reads from a demand rule's typed response. An
+    /// embedding stores its vector elsewhere and has no such column.
+    pub fn reply(&self, rule: RuleId) -> Option<TypeId> {
+        matches!(self.rules.get(&rule)?.trigger, RuleTrigger::Demand { .. })
+            .then(|| self.relations.get(&RelationId(rule.0)))
+            .flatten()?
+            .fields
+            .get(&Self::REPLY)
+            .map(|field| field.ty.ty)
     }
 
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {

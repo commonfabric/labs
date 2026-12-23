@@ -5,10 +5,7 @@
 
 import { join, resolve } from "@std/path";
 
-import {
-  encodeAddressComponent,
-  parseAddressStrict,
-} from "@commonfabric/client/address";
+import { parseAddressStrict, rowPath } from "@commonfabric/client/address";
 import { type DID, type Identity, isDID } from "@commonfabric/identity";
 import type { AppView } from "@commonfabric/navigation";
 import {
@@ -509,7 +506,7 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   } else {
     throw new Error(`Unsupported row view: ${JSON.stringify(view)}`);
   }
-  const path = "/" + encodeAddressComponent(parseAddressStrict(address));
+  const path = rowPath(address, false, server.host);
   const url = new URL(path, server).href;
   const bindings = page.astralPage.unsafelyGetCelestialBindings();
   // Switching principals drops the prior device before the new document boots.
