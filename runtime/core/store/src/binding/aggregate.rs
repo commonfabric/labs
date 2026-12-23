@@ -788,6 +788,9 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
+            // `wait()` would close this pipe first. A killed child that is still
+            // running would read the end of the file, and its commit would go through.
+            let _control = child.stdin.take().unwrap();
             let ready = BufReader::new(child.stdout.take().unwrap())
                 .lines()
                 .any(|line| line.unwrap().ends_with(fault::READY));
