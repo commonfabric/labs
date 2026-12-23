@@ -275,7 +275,7 @@ impl Shared {
         };
         // The session stays open until the rules that the call causes have
         // its limits.
-        let session = delivery.session();
+        let maker = delivery.maker();
         let home = turn.slot.home(id);
         let mut delivered = None;
         let updated = turn.slot.update(|live| {
@@ -283,7 +283,7 @@ impl Shared {
             let (mut live, reply) = live.receive_call(delivery, &self.policy, admitted, charge)?;
             self.finish_sources(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
-                self.invalidate_from(id, Some(delivery.cause(session.as_ref())))?;
+                self.invalidate_from(id, Some(delivery.cause(maker.as_ref())))?;
             }
             delivered = Some(reply);
             Ok(live)

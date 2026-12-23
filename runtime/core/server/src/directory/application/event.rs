@@ -3156,6 +3156,7 @@ impl Execution<'_> {
             &run,
             &given,
             &world,
+            &home_inputs,
             &effects.external,
             claim.is_none() && prefix.is_none(),
             &mut labels,

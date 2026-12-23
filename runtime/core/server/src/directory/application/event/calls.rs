@@ -53,10 +53,10 @@ pub(in crate::directory) struct Calls {
     /// The sessions to answer, by the sequence of the call. They are not
     /// durable. A client that reconnects sends its event or a query again.
     callers: BTreeMap<u64, Vec<Caller>>,
-    /// The sessions whose grant limits the calls they made, by the sequence
-    /// of the call. A grant is not durable, so such a call is refused if its
-    /// session has ended or the server has restarted.
-    limited: BTreeMap<u64, Weak<Peer>>,
+    /// The sessions that made the calls, by the sequence of the call. A grant
+    /// is not durable, so a call that it limits is refused if its session has
+    /// ended or the server has restarted.
+    makers: BTreeMap<u64, Weak<Peer>>,
 }
 
 struct Caller {
@@ -168,7 +168,7 @@ pub(in crate::directory) struct Delivery {
     call: Call,
     /// The plan that made the call, whose contract the argument follows.
     program: Option<super::super::compose::Program>,
-    session: Option<Weak<Peer>>,
+    maker: Option<Weak<Peer>>,
 }
 
 impl Delivery {
@@ -176,15 +176,16 @@ impl Delivery {
         PrincipalId(self.call.principal)
     }
 
-    /// The session whose grant limits the call, while it is open.
-    pub(in crate::directory) fn session(&self) -> Option<Arc<Peer>> {
-        self.session.as_ref().and_then(Weak::upgrade)
+    /// The session that made the call, while it is open.
+    pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
+        self.maker.as_ref().and_then(Weak::upgrade)
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
-    /// changed. A session whose grant limits the call limits the rule too.
-    pub(in crate::directory) fn cause(&self, session: Option<&Arc<Peer>>) -> RuleCause {
-        match session {
+    /// changed. The session that made the call loads what the rule reads, and
+    /// its grant limits the rule too.
+    pub(in crate::directory) fn cause(&self, maker: Option<&Arc<Peer>>) -> RuleCause {
+        match maker {
             Some(peer) => RuleCause::session(peer),
             None => RuleCause::detached(RuleWriter {
                 actor: self.principal(),
@@ -362,6 +363,7 @@ impl Execution<'_> {
         run: &Run,
         given: &Given,
         world: &World,
+        home_inputs: &BTreeMap<InputId, Datum>,
         known: &BTreeMap<Id, ExternalInstance>,
         plain: bool,
         labels: &mut LabelDictionary,
@@ -424,7 +426,10 @@ impl Execution<'_> {
         let lock = installed.lock.as_deref();
         let lock = lock.and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
         let exports = lock.iter().flat_map(|lock| lock.exports.active.iter());
-        let places = world.inputs.iter().map(|(&input, (row, field))| {
+        // Another instance decides the values in `home_inputs`.
+        let own = |input: &InputId| !home_inputs.contains_key(input);
+        let places = world.inputs.iter().filter(|(input, _)| own(input));
+        let places = places.map(|(&input, (row, field))| {
             let relation = row.relation;
             let field = *field;
             (input, FieldUse { relation, field })
@@ -432,7 +437,10 @@ impl Execution<'_> {
         let inputs = Inputs {
             places: places.collect(),
             owners: Inputs::owners(exports.map(|(path, &id)| (path.as_str(), id))),
-            bound: bound.into_keys().collect(),
+            bound: bound
+                .into_keys()
+                .chain(home_inputs.keys().copied())
+                .collect(),
         };
         let page = page(plan, &inputs, handler);
         // The page can also show the exports of other instances and send them.
@@ -981,11 +989,9 @@ impl Live {
         self.application.receipts.wait(record.retry());
         let calls = &mut self.application.calls;
         calls.routes.insert((space, cause.principal));
-        if record.limited {
-            calls
-                .limited
-                .insert(sequence, self.application.writer.clone());
-        }
+        calls
+            .makers
+            .insert(sequence, self.application.writer.clone());
         calls.callers.insert(
             sequence,
             vec![Caller {
@@ -1026,10 +1032,10 @@ impl Live {
             sequence: pending.sequence,
             key,
             program: self.program(PlanHash(call.plan))?,
-            session: self
+            maker: self
                 .application
                 .calls
-                .limited
+                .makers
                 .get(&pending.sequence)
                 .cloned(),
             call,
@@ -1123,8 +1129,8 @@ impl Live {
         // From here on the event passes the checks of a direct call.
         let handler = export.handler;
         let required = verb_role(provider.plan.executable(), handler);
-        let session = delivery.session();
-        let session = session.as_deref();
+        let maker = delivery.maker();
+        let session = maker.as_deref().filter(|_| call.limited);
         if call.limited && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
         }
@@ -1317,12 +1323,17 @@ impl Live {
             self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
         let marked = effects.destination.as_ref().map(|(id, _)| *id);
-        let mut issues =
-            self.stage_issues(&queued, session, call.instance, &installed, &mut overlay)?;
+        let mut issues = self.stage_issues(
+            &queued,
+            maker.as_deref(),
+            call.instance,
+            &installed,
+            &mut overlay,
+        )?;
         if let Some((target, plan)) = &effects.destination {
-            issues |= self.stage_issues(&queued, session, *target, plan, &mut overlay)?;
+            issues |= self.stage_issues(&queued, maker.as_deref(), *target, plan, &mut overlay)?;
         }
-        issues |= self.stage_created_issues(&queued, session, &effects, &mut overlay)?;
+        issues |= self.stage_created_issues(&queued, maker.as_deref(), &effects, &mut overlay)?;
         let report;
         (self, report) = self.commit_alone(
             Some(&installed.plan),
@@ -1340,7 +1351,7 @@ impl Live {
             }
         }
         if issues {
-            (self, _) = self.drain_issues(session, settings)?;
+            (self, _) = self.drain_issues(maker.as_deref(), settings)?;
         }
         let Some((_, EventOutcome::Invocation { receipt, .. })) =
             report.outcomes.into_iter().last()
@@ -1459,7 +1470,7 @@ impl Live {
             return Err("Missing call receipt".into());
         };
         self.application.receipts.settled(&retry);
-        self.application.calls.limited.remove(&sequence);
+        self.application.calls.makers.remove(&sequence);
         let routes = self.reader.borrow_mut().read(table::routes)?;
         self.application.calls.routes = routes.into_iter().collect();
         let committed = matches!(receipt.disposition, Disposition::Committed { .. });

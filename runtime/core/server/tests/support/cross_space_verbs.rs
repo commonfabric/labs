@@ -1153,7 +1153,8 @@ async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
 }
 
 /// A rule in a third space runs as the person whose call changed what the rule
-/// reads. The grant of an agent that made the call limits the rule too.
+/// reads. The grant of an agent that made the call limits the rule too, and
+/// here it does not cover the third space.
 #[tokio::test]
 async fn a_rule_after_a_call_by_an_agent_has_the_limits_of_its_grant() {
     use commonfabric_core_store::log::EventOutcome;
@@ -1186,7 +1187,8 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     assert_eq!(refused(&connected), None, "{connected:?}");
     // The watcher stores the count where more people can read it.
     spaces.restart(|s| s.open(s.board)).await;
-    // The board's space wakes the rule once somebody has read its call.
+    // A change of the board wakes this rule only if somebody has read its call.
+    // What arms a rule is not the subject of this test.
     let server = spaces.server.as_ref().unwrap();
     let (mut waiting, mut reader) = (server.connect(1).await, server.connect(1).await);
     let [pending, seen] = ["pending", "seen"].map(|name| export(&shape, name).id);
@@ -1201,10 +1203,13 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
 
-    while !contains_value(
-        &rows(&mut spaces.owner, watcher, seen, None).await,
-        Value::Number(2f64.to_bits()),
-    ) {
+    loop {
+        let shown = rows(&mut spaces.owner, watcher, seen, None).await;
+        let shows = |n: f64| contains_value(&shown, Value::Number(n.to_bits()));
+        assert!(!shows(1.0), "the rule ran after the agent's call");
+        if shows(2.0) {
+            break;
+        }
         receive(&mut reader).await;
     }
     spaces.stop().await;
@@ -1213,11 +1218,12 @@ export const Watcher = pattern((s:PatternState<State>)=>{
         .prepare("SELECT outcome FROM events WHERE outcome IS NOT NULL")
         .unwrap();
     let outcomes = outcomes.query_map([], |row| row.get::<_, Vec<u8>>(0));
-    let refusals = outcomes.unwrap().filter(|outcome| {
-        let outcome = EventOutcome::decode(outcome.as_ref().unwrap());
-        matches!(outcome, Ok(EventOutcome::Refused(_)))
-    });
-    assert_eq!(refusals.count(), 1, "the rule after the agent's call");
+    // The scans for rules have outcomes of another form.
+    let outcomes = outcomes
+        .unwrap()
+        .filter_map(|outcome| EventOutcome::decode(&outcome.unwrap()).ok());
+    let applied = outcomes.filter(|outcome| !matches!(outcome, EventOutcome::Refused(_)));
+    assert_eq!(applied.count(), 2, "the connection and one run of the rule");
 }
 
 /// The grant ends with the session, and the server does not store it.

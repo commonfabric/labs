@@ -10,14 +10,16 @@ use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
-    type PerSession,myRole,UI} from "@commonfabric/pattern-language";
+    type PerSession,type Text,myRole,UI} from "@commonfabric/pattern-language";
 type Room = InstanceRef<{n:number;join:Verb<{by:number}>}>;
-type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:{room:Room}[];
+type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:{room:Room;id:number}[];
     page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
 type State = {
     main:Board; board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
     note:Default<string,"">; items:Default<number[],[]>; boards:Default<{board:Board}[],[]>;
     draft:PerSession<Default<string,"">>; tab:PerSession<Default<string,"a">>;
+    pick?:PerSession<string>; marks:PerSession<Default<string[],[]>>;
+    pad:PerSession<Default<Text,"">>;
 };
 "#;
 
@@ -35,12 +37,17 @@ impl View {
 
     /// Compiles a view that also has the statements in `body`.
     fn with(declarations: &str, body: &str, markup: &str) -> Self {
+        Self::exporting(declarations, body, "", markup)
+    }
+
+    /// Compiles a view that also has the given exports.
+    fn exporting(declarations: &str, body: &str, exports: &str, markup: &str) -> Self {
         let source = format!(
             "{DECLARATIONS}{declarations}
 export const View = pattern((s:PatternState<State>)=>{{
     const {{board,other,main}}=s;
     {body}
-    return {{[UI]:<div>{markup}</div>}};
+    return {{{exports}[UI]:<div>{markup}</div>}};
 }});"
         );
         let response = compile_in_process(&CompileRequest {
@@ -168,6 +175,8 @@ const SEND: &str = r#"const send = handler<void,State>((_,s)=>{
     s.board.post({text:s.draft});
     s.draft="";
 });"#;
+/// A handler that makes the view name another board.
+const CONNECT: &str = "const connect = handler<{to:Board},State>(({to},s)=>{s.board=to;});";
 /// A control for the draft and a button that sends it.
 const DRAFT: &str = "<cf-input value={s.draft} oncf-input={edit(s)}/>
     <button onClick={send(s)}>Send</button>";
@@ -232,6 +241,18 @@ fn a_button_beside_each_row_of_the_called_instance_sends_its_exports() {
         ("main.items.filter(i=>i.id>1)", "main.add({by:i.id})", false),
         ("main.items.slice(0,3)", "main.add({by:i.id})", false),
         ("main.rooms", "i.room.join({by:1})", false),
+        // The reference in each row does not decide which rows there are.
+        ("main.rooms.slice(0,3)", "main.add({by:i.id})", false),
+        (
+            "main.rooms.toSorted((a,b)=>a.id-b.id)",
+            "main.add({by:i.id})",
+            false,
+        ),
+        (
+            "main.rooms.toSorted((a,b)=>a.room.n-b.room.n)",
+            "main.add({by:i.id})",
+            true,
+        ),
         ("main.items", "main.add({by:i.id+s.saved})", true),
         ("main.items", "main.add({by:s.saved})", true),
         // Which rows have a button depends on stored data.
@@ -287,6 +308,7 @@ fn the_number_of_rows_depends_on_what_made_them() {
     };
     assert!(press("s.boards", "rows.length"));
     assert!(press("main.items.filter(i=>i.id>s.saved)", "rows.length"));
+    assert!(!press("main.items", "rows.length"));
     assert!(!press("main.items", "r.v"));
     assert!(!press("s.boards", "r.v"));
 }
@@ -495,20 +517,113 @@ fn a_draft_can_hold_an_export_of_an_instance_that_the_view_named_before() {
         if (s.board===undefined) throw new Error("Not connected.");
         s.draft=s.board.title;
     });"#;
-    let connect = "const connect = handler<{to:Board},State>(({to},s)=>{s.board=to;});";
     let markup = format!(
         "{DRAFT}<button onClick={{start(s)}}>Edit</button>
         {{other!==undefined && <button onClick={{()=>connect(s)({{to:other}})}}>Switch</button>}}"
     );
-    assert!(draft(&format!("{EDIT}{SEND}{start}{connect}"), &markup));
+    assert!(draft(&format!("{EDIT}{SEND}{start}{CONNECT}"), &markup));
     let typed = markup.replace("<button onClick={start(s)}>Edit</button>", "");
-    assert!(!draft(&format!("{EDIT}{SEND}{connect}"), &typed));
+    assert!(!draft(&format!("{EDIT}{SEND}{CONNECT}"), &typed));
     // The handler that clears the draft reads the board, but copies nothing.
     let send = SEND.replace(
         "s.board.post",
         r#"if (s.board.n>9) throw new Error("Full."); s.board.post"#,
     );
-    assert!(!draft(&format!("{EDIT}{send}{connect}"), &typed));
+    assert!(!draft(&format!("{EDIT}{send}{CONNECT}"), &typed));
+}
+
+/// A constant tells what decided that the handler stores it.
+#[test]
+fn a_draft_can_hold_a_constant_that_an_export_chose() {
+    let press = |body: &str, by: &str| {
+        let tag = format!("const tag = handler<{{by:number}},State>(({{by}},s)=>{{{body}}});");
+        let markup = format!("{DRAFT}<button onClick={{()=>tag(s)({{by:{by}}})}}>Tag</button>");
+        draft(&format!("{EDIT}{SEND}{tag}"), &markup)
+    };
+    for (body, stored) in [
+        (
+            r#"if (s.main.n>9) s.draft="full"; else s.draft="open";"#,
+            true,
+        ),
+        (r#"if (s.main.n>9) return; s.draft="open";"#, true),
+        (r#"s.draft=s.main.n>9?"full":"open";"#, true),
+        (
+            r#"if (s.main.n>9) throw new Error("Full."); s.draft="open";"#,
+            false,
+        ),
+        (r#"const n=s.main.n; s.draft="open";"#, false),
+    ] {
+        assert_eq!(press(body, "1"), stored, "{body}");
+    }
+    let body = r#"if (by>9) s.draft="full";"#;
+    assert!(press(body, "main.n"));
+    assert!(!press(body, "1"));
+}
+
+/// Which instance a view named before is data of its space.
+#[test]
+fn a_draft_can_tell_whether_the_view_named_an_instance_before() {
+    let mark = r#"const mark = handler<void,State>((_,s)=>{
+        s.draft=s.board===undefined?"none":"some";
+    });"#;
+    let markup = format!("{DRAFT}<button onClick={{mark(s)}}>Mark</button>");
+    let handlers = format!("{EDIT}{SEND}{mark}");
+    assert!(!draft(&handlers, &markup), "the view has one board");
+    let markup = format!("{markup}<button onClick={{()=>connect(s)({{to:main}})}}>Switch</button>");
+    assert!(draft(&format!("{handlers}{CONNECT}"), &markup));
+}
+
+#[test]
+fn a_handler_that_clears_drafts_puts_nothing_into_them() {
+    let clear = r#"s.draft=""; s.pick=undefined; s.marks=[];"#;
+    for body in [
+        format!("if (s.board===undefined) return; s.board.post({{text:s.draft}}); {clear}"),
+        format!("if (s.board!==undefined) {{ s.board.post({{text:s.draft}}); {clear} }}"),
+    ] {
+        let send = format!("const send = handler<void,State>((_,s)=>{{{body}}});");
+        let markup =
+            format!("{DRAFT}<button onClick={{()=>connect(s)({{to:main}})}}>Switch</button>");
+        let view = View::new(&format!("{EDIT}{send}{CONNECT}"), &markup);
+        assert_eq!(view.page(), Page::default(), "{body}");
+    }
+    // The array is empty only until something is put into it.
+    let add = "const add = handler<void,State>((_,s)=>{
+        const marks:string[]=[]; marks.push(s.note); s.marks=marks;
+    });";
+    let markup = format!("{DRAFT}<button onClick={{add(s)}}>Add</button>");
+    let view = View::new(&format!("{EDIT}{SEND}{add}"), &markup);
+    assert_eq!(view.page().session, [view.field("marks")].into());
+}
+
+/// The instance around this one decides what such an input holds.
+#[test]
+fn an_input_from_outside_can_name_another_instance_later() {
+    let start = r#"const start = handler<void,State>((_,s)=>{
+        if (s.board===undefined) throw new Error("Not connected.");
+        s.draft=s.board.title;
+    });"#;
+    let markup = format!("{DRAFT}<button onClick={{start(s)}}>Edit</button>");
+    let mut view = View::new(&format!("{EDIT}{SEND}{start}"), &markup);
+    let draft = view.field("draft");
+    assert!(!view.page().session.contains(&draft));
+    let board = view.input("board");
+    view.inputs.places.remove(&board);
+    view.inputs.bound.insert(board);
+    assert!(view.page().session.contains(&draft));
+}
+
+#[test]
+fn a_draft_that_other_instances_can_write_is_not_supplied() {
+    let send = r#"const send = handler<void,State>((_,s)=>{
+        if (s.board===undefined) throw new Error("Not connected.");
+        s.board.post({text:s.pad.trim()});
+    });"#;
+    let markup = "<button onClick={send(s)}>Send</button>";
+    for (exports, stored) in [("", false), ("pad:s.pad,", true)] {
+        let view = View::exporting(send, "", exports, markup);
+        let session = view.page().session;
+        assert_eq!(session.contains(&view.field("pad")), stored, "{exports}");
+    }
 }
 
 #[test]

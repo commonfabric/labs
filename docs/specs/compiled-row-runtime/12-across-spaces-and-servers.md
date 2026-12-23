@@ -374,15 +374,18 @@ over authenticated peer connections as follows:
      stored data. An event names its handler and not the control that sent it,
      so the plan's answer covers all controls that send to the handler. A
      constant has no label, also if stored data decides which control the page
-     shows. A session can keep what it copied from an instance after the view
-     names another one. So such a copy counts as stored data if a handler of
-     the view can change which instance that is.
+     shows. A constant that a handler stores in the session can have one,
+     because it tells what decided that the handler stores it. A session can
+     keep what it copied from an instance after the view names another one. So
+     such a copy counts as stored data if a handler of the view, or an
+     instance around it, can change which instance that is.
 
      The label that a stored value or an export declares does not reach the
      event of a page that shows it. That is so for every event of a page, and
      also inside one space. Nor does the event of a page say which instance a
      value came from if the view has named another one since the page showed
-     it. The runtime does not support this yet.
+     it, or if somebody has replaced it with `bind`. The runtime does not support
+     this yet.
   2. The field that receives a value decides whether it admits the label, as
      for any other write. A field without declared confidentiality admits
      public data. Data of a space that everyone can read is public.
@@ -416,9 +419,12 @@ over authenticated peer connections as follows:
   the grant. If the session ends, the server restarts, or the calling space is
   opened again after a failure, before the call runs, the call is refused as
   `unavailable`. A rule in another space that runs because of what the call
-  changed has the limits of the same session (VIEW-90). A session that has all
-  of the person's access adds no limit to a call. The call then depends on the
-  person's access when it runs, and not on that session or its key.
+  changed has the limits of the same session (VIEW-90). A rule that reads the
+  exports of another instance runs only while that session is open, as after a
+  direct call. The runtime does not support it without one yet. A session that
+  has all of the person's access adds no limit to a call. The call then
+  depends on the person's access when it runs, and not on that session or its
+  key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed
