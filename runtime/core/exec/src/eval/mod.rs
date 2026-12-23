@@ -627,7 +627,9 @@ impl<'a> Evaluator<'a> {
         Ok(run)
     }
 
-    /// Preserves observations of unavailable support without publishing partial writes.
+    /// Runs a handler for a caller that can leave the decision to the server. A
+    /// run that failed is returned without its writes, if the session may know
+    /// that it failed.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -638,16 +640,12 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
-            && fault.fault == crate::runtime::RunFault::MissingRow
-            && run.observations.rows.iter().any(|key| {
-                !self.world.rows.contains_key(key)
-                    && !run.observations.allocations.contains_key(&key.id)
-            })
             && [&fault.label, &run.fuel_label]
                 .iter()
                 .all(|label| labels.can_access_id(self.session.clearance(), label) == Ok(true))
         {
             run.observations.allocations.clear();
+            run.changes.clear();
             return Ok(run);
         }
         if let Some(source) = shared {

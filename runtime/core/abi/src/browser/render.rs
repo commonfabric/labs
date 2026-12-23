@@ -205,6 +205,14 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             }
             Ok(())
         }
+        Change::Threw { text } => {
+            write.byte(11)?;
+            write.byte(u8::from(text.is_some()))?;
+            if let Some(text) = text {
+                write.text(&text.to_utf16())?;
+            }
+            Ok(())
+        }
     }
 }
 

@@ -128,6 +128,29 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
     }
 }
 
+#[test]
+fn a_handler_that_only_the_browser_runs_shows_why_it_failed() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<void, List>((_, s) => {
+        s.draft = "Milk";
+        throw new Error("The list is full.");
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <button onClick={edit(s)}>{s.draft}</button>,
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let refused = core.submit_with(click(instance), 2., Ok).unwrap();
+    assert!(refused.event.is_none());
+    let text = Some("The list is full.".into());
+    assert_eq!(refused.render.changes, [Change::Threw { text }]);
+    assert!(core.tick(3.).unwrap().changes.is_empty());
+}
+
 /// Returns the image of a plan's only view and the identity of its only row.
 fn only_view(
     plan: &ExecutablePlan,

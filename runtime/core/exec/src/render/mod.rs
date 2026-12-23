@@ -85,6 +85,11 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// A handler failed that runs only in the browser, so nothing was sent.
+    Threw {
+        /// The message of the handler's own `throw`.
+        text: Option<Text>,
+    },
 }
 
 /// Templates are registered before the DOM changes in the same batch.

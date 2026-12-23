@@ -360,12 +360,13 @@ export class RowClientHost {
             if (result?.event) {
               id = result.event.clientEventId;
               this.#guestCalls.set(id, finish);
-            } else if (
-              !result || result.changes.some((c) => c.kind === "Refused")
-            ) {
+              return;
+            }
+            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            if (!result || refusal) {
               finish({
                 kind: "refused",
-                class: "policy",
+                class: refusal?.reason.class ?? "policy",
                 reason: "Guest call refused",
               });
             } else finish({ kind: "committed" });

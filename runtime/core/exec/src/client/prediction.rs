@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Reference, RowKey,
     eval::{EventOrigin, OutputRow},
-    runtime::Observations,
+    runtime::{Observations, RunFault},
 };
 use commonfabric_core_ir::identity::Id;
 
@@ -238,6 +238,35 @@ pub(super) fn captured(
         return Err(Refusal::Refused);
     }
     Ok(value)
+}
+
+/// What the page shows of a run that failed and that no server repeats. The
+/// person may know of it only if they may read what made the handler fail.
+pub(super) fn failure(
+    run: &crate::runtime::Run,
+    session: &Session,
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<Change, Refusal> {
+    let Err(fault) = &run.result else {
+        return Err(Refusal::InvalidInput);
+    };
+    for label in [&run.branch_label, &fault.label] {
+        for clearance in [session.clearance(), display] {
+            if labels.can_access_id(clearance, label) != Ok(true) {
+                return Err(crate::cfc::Cause::Clearance.refused());
+            }
+        }
+    }
+    match &fault.fault {
+        RunFault::FailedAssertion(text) => Ok(Change::Threw {
+            text: Some(text.clone()),
+        }),
+        RunFault::ReadRefused | RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => {
+            Err(Refusal::Refused)
+        }
+        _ => Ok(Change::Threw { text: None }),
+    }
 }
 
 pub(super) fn resolve(

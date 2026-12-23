@@ -73,6 +73,10 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+A handler refuses an action by throwing, as in
+`if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
+that it wrote is kept, and the page shows the message to the person who acted.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.

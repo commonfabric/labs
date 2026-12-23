@@ -607,6 +607,29 @@ describe("DATA-89", () => {
   });
 });
 
+describe("browserCoreCodec.decodeSubmit", () => {
+  it("gives the reason of a handler that failed in the browser", () => {
+    for (const detail of ["The list is full.", undefined]) {
+      const write = new FrameWriter("payload");
+      write.u32(0);
+      write.u32(1);
+      write.u8(11);
+      write.u8(detail === undefined ? 0 : 1);
+      if (detail !== undefined) write.text(detail);
+      write.u8(0);
+      const { changes, event } = abi.browserCoreCodec.decodeSubmit(
+        write.finish(),
+      );
+      expect(event).toBeUndefined();
+      expect(changes).toEqual([{
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "handler", detail },
+      }]);
+    }
+  });
+});
+
 describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({
