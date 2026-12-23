@@ -314,8 +314,9 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
-            self.operations
-                .retain(|id, _| (id.0 as usize) < entry.functions.len());
+            let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
+            self.operations.retain(|&id, _| kept(id));
+            self.dates.retain(|_, date| kept(date.function));
             self.sinks.truncate(sinks);
             self.notices.truncate(notices);
         };

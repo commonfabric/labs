@@ -1142,7 +1142,7 @@ pub fn language() -> Table {
         );
     }
     let mut standard: Names<Names<Operation>> = Names::new();
-    // Positional signatures use n (number), i (bigint), s (string), b (boolean),
+    // Positional signatures use n (number), i (bigint), s (string), q (boolean),
     // r (string or regex), k (key), t (element), c (concat input),
     // f (callback), N (number or undefined), v (inferred value), b (bytes),
     // o (constant options). A suffix ? or * controls arity.

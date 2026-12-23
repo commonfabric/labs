@@ -442,6 +442,9 @@ texts that you wrote yourself.
 
 - A pattern cannot ask for the present time. A handler gets the time of its event
   in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
+  since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
+  date.
 - Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
   `if (date)` are compile errors. Test a date that can be absent with
   `date !== undefined`.

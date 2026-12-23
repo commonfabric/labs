@@ -239,10 +239,12 @@ impl<'a> Checker<'a, '_> {
         for (x, ty) in args.iter().zip(&parameters) {
             let found = self.checked(x, ty)?;
             // `Temporal` reads every unit of a duration, so none can be lost.
-            if let (Some(units), Some(found)) = (ty.fields(), found.fields()) {
-                let wrong = match found.keys().find(|unit| !units.contains_key(*unit)) {
+            if let Some(units) = ty.fields() {
+                let mut names = found.fields().into_iter().flat_map(|found| found.keys());
+                let wrong = match names.clone().find(|unit| !units.contains_key(*unit)) {
                     Some(unit) => format!("`{unit}` has no effect here"),
-                    None if found.is_empty() => "This duration is empty".into(),
+                    None if found.fields().is_none() => "Write one duration, not a choice".into(),
+                    None if names.next().is_none() => "This duration is empty".into(),
                     None => continue,
                 };
                 let units: Vec<_> = units.keys().map(String::as_str).collect();

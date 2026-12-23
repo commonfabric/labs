@@ -174,6 +174,10 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
             "const by = { hours: 1, days: 1 }; s.next = at.add(by);",
             "`days` has no effect here",
         ),
+        (
+            "const by: { is: \"a\"; hours: number } | { is: \"b\" } = days > 1 ? { is: \"a\", hours: 1 } : { is: \"b\" }; s.next = at.add(by);",
+            "Write one duration, not a choice",
+        ),
         ("s.n = day.until(day, 1).days;", "wrong number of arguments"),
         (
             "const x: Temporal.Duration = { days: 1 }; s.n = x.days;",
@@ -198,9 +202,12 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
 fn a_view_shows_the_text_of_a_date_and_not_its_number() {
     let view = |child: &str| {
         request(&format!(
-            r#"import {{pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
+            r#"import {{handler, pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string; due: Temporal.Instant }}
-export default pattern((s: PatternState<{{ tasks: Default<Task[], []>; day?: Temporal.PlainDate; days: Temporal.PlainDate[] }}>) => ({{
+type State = {{ tasks: Default<Task[], []>; day?: Temporal.PlainDate; days: Temporal.PlainDate[] }};
+const clear = handler<void, State>((_, s) => {{ s.day = undefined; }});
+export default pattern((s: PatternState<State>) => ({{
+  clear: clear(s),
   [UI]: <p>{{{child}}}</p>,
 }}));"#
         ))
@@ -212,6 +219,12 @@ export default pattern((s: PatternState<{{ tasks: Default<Task[], []>; day?: Tem
     ] {
         accepted(&view(shown));
     }
+    let CompileResponse::Rejected(errors) = parity(&view(
+        "<button onClick={s.day ? clear(s) : undefined}>Clear</button>",
+    )) else {
+        panic!("accepted a date as a condition");
+    };
+    assert!(errors[0].message.contains("is always true"), "{errors:?}");
     for refused in [
         "s.day",
         "s.days",

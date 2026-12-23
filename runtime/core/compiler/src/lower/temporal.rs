@@ -11,7 +11,7 @@ use crate::{
 /// A function of `dates.ts` in the plan.
 #[derive(Clone, Copy)]
 pub(super) struct SharedDate {
-    function: FunctionId,
+    pub(super) function: FunctionId,
     result: TypeId,
     /// Whether the function can throw, depending on its arguments.
     decides: bool,
@@ -86,13 +86,15 @@ impl<'a> Lower<'a, '_> {
             return Ok(given);
         }
         let given = self.present(f, given)?;
-        let names = self.names.get(&given.ty).cloned().unwrap_or_default();
+        // A stored row can be the duration too.
+        let checked = self.graph.checked(&f.file, inner.span())?.present();
+        let names = checked.fields().ok_or_else(|| f.fail("invalid duration"))?;
         let number = self.ty(TypeDef::Number);
         let optional = self.optional(number);
         let mut units = vec![];
         for unit in self.names[&ty].clone() {
-            units.push(if names.contains(&unit) {
-                let value = self.member(f, given.clone(), &unit, inner.span())?;
+            units.push(if names.contains_key(&unit) {
+                let value = self.held_member(f, given.clone(), &unit, inner.span())?;
                 self.convert_value(f, value, optional)?
             } else {
                 f.push(optional, Operation::OptionalNone, Trace::new())

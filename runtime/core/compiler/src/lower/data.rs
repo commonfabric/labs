@@ -527,6 +527,17 @@ impl<'a> Lower<'a, '_> {
         if let Some(value) = self.date_property(f, &v, span)? {
             return Ok(value);
         }
+        self.held_member(f, v, name, span)
+    }
+
+    /// Reads a member that the value itself holds.
+    pub(super) fn held_member(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<Value> {
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
                 let (ty, operation) = match name {

@@ -223,3 +223,55 @@ fn what_decode_gives_is_as_private_as_the_text() {
     assert_eq!(app.output("last"), text("2026-12-23T10:00:00Z"));
     assert_eq!(app.output("reason"), text(NO_DATE));
 }
+
+// A loop that changes an outer value is lowered until its facts are stable.
+#[test]
+fn a_date_is_read_first_inside_a_loop() {
+    let mut app = pattern(
+        r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+        type State = { last: Default<number, 0>; latest: Default<number, 0>; year: Default<number, 0>; next: Default<number, 0> };
+        const next = (year: number): number => year + 1;
+        const read = handler<{ texts: string[]; days: Temporal.PlainDate[] }, State>(({ texts, days }, s) => {
+            let last = 0;
+            for (const text of texts) last = Date.parse(text);
+            s.last = last;
+            s.latest = texts.reduce((most, text) => Math.max(most, Temporal.Instant.from(text).epochMilliseconds), 0);
+            let year = 0;
+            for (const day of days) year = Math.max(year, day.year);
+            s.year = year;
+            s.next = next(year);
+        });
+        export default pattern((s: PatternState<State>) => ({ read: read(s), last: s.last, latest: s.latest, year: s.year, next: s.next }));"#,
+    );
+    let texts = ["1970-01-01T00:00:02Z", "1970-01-01T00:00:01Z"].map(text);
+    let days = [366.0, 0.0].map(number);
+    let texts = Value::Array(texts.into_iter().map(|t| app.value(t)).collect());
+    let days = Value::Array(days.into_iter().map(|day| app.value(day)).collect());
+    app.send("read", vec![days, texts]);
+    for (name, value) in [
+        ("last", 1e3),
+        ("latest", 2e3),
+        ("year", 1971.0),
+        ("next", 1972.0),
+    ] {
+        assert_eq!(app.output(name), number(value), "{name}");
+    }
+}
+
+#[test]
+fn a_duration_can_be_a_result_or_a_stored_row() {
+    let mut app = pattern(
+        r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+        interface Step { days: number; months: number }
+        type State = { day: Temporal.PlainDate; steps: Default<Step[], []> };
+        const move = handler<{ to: Temporal.PlainDate }, State>(({ to }, s) => {
+            for (const days of [1, 2]) s.steps.push({ days, months: days - 1 });
+            s.day = s.day.add(s.day.until(to));
+            for (const step of s.steps) s.day = s.day.add(step);
+        });
+        export default pattern((s: PatternState<State>) => ({ move: move(s), day: s.day.toString() }));"#,
+    );
+    app.set_input("day", number(5.0));
+    app.send("move", vec![number(31.0)]);
+    assert_eq!(app.output("day"), text("1970-03-04"));
+}
