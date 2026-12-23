@@ -22,7 +22,12 @@ async fn t_read_9_and_t_effect_18() {
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     let app = Inbox::bind(&mut owner, home, lock).await;
     let panel = include_str!("../../../../shell/src/row/proposals.ts");
-    assert!(panel.contains(&lock.lineage) && panel.contains(&hex::encode(PROPOSALS.hash().0)));
+    assert!(panel.contains(&lock.lineage));
+    let hash = hex::encode(PROPOSALS.hash().0);
+    assert!(
+        panel.contains(&hash),
+        "The reviewed proposals plan must be {hash}"
+    );
     assert_eq!(app.description.plan_hash, PROPOSALS.hash());
     for e in &app.description.exports {
         if e.callable.is_some() {

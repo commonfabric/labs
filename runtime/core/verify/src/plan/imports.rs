@@ -529,6 +529,16 @@ impl VerifiedPlan<'_> {
                                 && self.accepts_export(f.ty.ty, provider, field.ty.ty)
                         })
                 })
+        }) && contract.queries.values().all(|query| {
+            // Row contracts belong to template mounts and durable queries.
+            // Only a value-returning method calls an output on the provider.
+            matches!(self.types[query.row_type.0 as usize], TypeDef::Row { .. })
+                || forwarded(&query.name).is_some_and(|m| {
+                    m.queries
+                        .values()
+                        .any(|q| self.inherits_query(query, provider, q))
+                })
+                || self.member_query(query, provider).is_some()
         }) && contract.verbs.values().all(|v| {
             forwarded(&v.name).is_some_and(|m| m.verbs.values().any(|p| p.name.accepts(&v.name)))
                 || provider
