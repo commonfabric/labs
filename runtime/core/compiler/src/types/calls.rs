@@ -1,5 +1,6 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
+use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
     fn args(&self, args: &'a [Argument<'a>]) -> Result<Vec<&'a Expression<'a>>> {
@@ -132,7 +133,10 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        let mut callee = self.expr(&call.callee, None)?;
+        let mut callee = match self.optional_header(call)? {
+            Some(callee) => callee,
+            None => self.expr(&call.callee, None)?,
+        };
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
         let mut decorated_result = false;
@@ -167,6 +171,10 @@ impl<'a> Checker<'a, '_> {
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {
+            self.facts.calls.insert(
+                (self.file.clone(), s.start, s.end),
+                (call, (**target).clone(), vec![]),
+            );
             return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
         }
         if let T::Generic(k) = callee {
@@ -287,7 +295,7 @@ impl<'a> Checker<'a, '_> {
                         if self.symbol(id).is_some_and(|k| self.defining.contains(&k))
                 );
                 if !recursive {
-                    self.change(effect, s);
+                    self.called(effect, s);
                 }
                 Ok((*r).clone())
             }
@@ -446,7 +454,7 @@ impl<'a> Checker<'a, '_> {
             self.require(&r, &t, e.span())?
         }
         let write = write.unwrap_or((w, e.span()));
-        Ok(((*r).clone(), (w != Effect::Pure).then_some(write)))
+        Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
@@ -456,6 +464,33 @@ impl<'a> Checker<'a, '_> {
             "EFFECT-21",
             message,
         )
+    }
+
+    /// The type of `get` in `response?.headers.get(name)`. No other method can
+    /// be called in an optional chain.
+    fn optional_header(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
+        let Some(m) = call.callee.as_member_expression() else {
+            return Ok(None);
+        };
+        if m.static_property_name() != Some("get") || !crate::frontend::chain_links(m)[0].optional()
+        {
+            return Ok(None);
+        }
+        let callee = self.chain(m)?;
+        let headers = matches!(&callee, T::Optional(get)
+            if matches!(&**get, T::Method(owner, _) if matches!(**owner, T::Headers(_))));
+        if !headers {
+            return Ok(None);
+        }
+        self.save(m.span(), &callee)?;
+        Ok(Some(callee))
+    }
+
+    fn header_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            rule: "EFFECT-75".into(),
+            ..self.effect_error(span, message)
+        }
     }
 
     fn non_repeatable(&self, span: Span, name: &str) -> Diagnostic {
@@ -470,6 +505,56 @@ impl<'a> Checker<'a, '_> {
 
     fn invalid_fetch_method(&self, span: Span) -> Diagnostic {
         self.effect_error(span, "Use a literal `fetch()` method. Use GET in a derived expression or POST, PUT, DELETE, or PATCH in a handler.")
+    }
+
+    /// The type of the headers that a request asks for.
+    fn response_headers(&mut self, e: &Expression) -> Result<Ty> {
+        let Expression::ArrayExpression(names) = e.get_inner_expression() else {
+            return Err(self.header_error(
+                e.span(),
+                "List the response headers in the request, as in `responseHeaders: [\"Link\"]`.",
+            ));
+        };
+        if names.elements.len() > MAX_RESPONSE_HEADERS {
+            return Err(self.header_error(
+                e.span(),
+                format!("A request can ask for at most {MAX_RESPONSE_HEADERS} response headers."),
+            ));
+        }
+        let mut fields = Fields::new();
+        let mut seen = Set::new();
+        for name in &names.elements {
+            let Some(Expression::StringLiteral(name)) =
+                name.as_expression().map(|e| e.get_inner_expression())
+            else {
+                return Err(self.header_error(
+                    name.span(),
+                    "Write each response header as a literal name, such as `\"Link\"`.",
+                ));
+            };
+            let lower = name.value.to_ascii_lowercase();
+            if let Some(reason) = refused_response_header(&lower) {
+                return Err(self.header_error(
+                    name.span,
+                    format!(
+                        "A pattern cannot read the response header `{}`. {reason}",
+                        name.value
+                    ),
+                ));
+            }
+            if !seen.insert(lower) {
+                return Err(self.header_error(
+                    name.span,
+                    format!(
+                        "The response header `{}` is listed twice. Case does not matter in \
+                         the name of a header.",
+                        name.value
+                    ),
+                ));
+            }
+            fields.insert(name.value.to_string(), Field::new(T::String.optional()));
+        }
+        Ok(T::Headers(fields.into()))
     }
 
     pub(super) fn mutation_error(&self, member: Span, obj: &Ty, name: &str) -> Diagnostic {
@@ -525,7 +610,7 @@ impl<'a> Checker<'a, '_> {
                 .calls
                 .get(&(self.file.clone(), site.start, site.end))
         else {
-            if effect != Effect::State {
+            if !effect.has(Effect::STATE) {
                 return local();
             }
             return self.error(
@@ -546,7 +631,7 @@ impl<'a> Checker<'a, '_> {
                 site,
                 "A view or derived expression cannot invoke a verb. Call it from a handler.",
             ),
-            _ if effect != Effect::State => local(),
+            _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
                 "A view or derived value cannot call a function that writes state. \
@@ -607,6 +692,17 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
+                let params = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
+                    Expression::FunctionExpression(f) => Some(&f.params),
+                    _ => None,
+                };
+                if let Some(first) = params.and_then(|params| params.items.first()) {
+                    for id in first.pattern.get_binding_identifiers() {
+                        let key = self.key(id)?;
+                        self.events.insert(key);
+                    }
+                }
                 let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
                 let opened =
                     direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
@@ -827,6 +923,7 @@ impl<'a> Checker<'a, '_> {
                 };
                 let mut method = "GET";
                 let mut demand = true;
+                let mut headers = T::Headers(Fields::new().into());
                 for p in &options.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(self.error(s, "name each request field"));
@@ -838,6 +935,9 @@ impl<'a> Checker<'a, '_> {
                                 return Err(self.invalid_fetch_method(s));
                             };
                             method = m.value.as_str();
+                        }
+                        Some("responseHeaders") if n == "fetch" => {
+                            headers = self.response_headers(&p.value)?;
                         }
                         Some("repeatable" | "allow_demand") => {
                             demand &= matches!(p.value.get_inner_expression(),Expression::BooleanLiteral(b) if b.value)
@@ -908,11 +1008,22 @@ impl<'a> Checker<'a, '_> {
                 if !demand {
                     return Err(self.non_repeatable(s, n));
                 }
-                let data = ts.first().cloned().unwrap_or(T::String);
-                self.stored(&data, s, "model response")?;
-                if (n == "generateObject" && !matches!(data, T::Record(_) | T::Row(..)))
-                    || !decodable(&data)
-                    || matches!(data, T::Optional(_))
+                let data = if n == "fetch" {
+                    T::record([
+                        ("headers", headers),
+                        ("ok", T::Bool),
+                        ("status", T::Number),
+                        ("text", T::String),
+                    ])
+                } else {
+                    let data = ts.first().cloned().unwrap_or(T::String);
+                    self.stored(&data, s, "model response")?;
+                    data
+                };
+                if n != "fetch"
+                    && ((n == "generateObject" && !matches!(data, T::Record(_) | T::Row(..)))
+                        || !decodable(&data)
+                        || matches!(data, T::Optional(_)))
                 {
                     return Err(
                         self.error(s, "EFFECT-41 requires plain JSON data without references")
@@ -1042,6 +1153,29 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (T::Writable(t), "get", []) => (**t).clone(),
+            (T::Headers(fields), "get", [name]) => {
+                let ty = self.expr(name, None)?;
+                let field = match &ty {
+                    T::Literal(name) => fields.get(&String::from_utf16_lossy(&name.to_utf16())),
+                    _ => None,
+                };
+                let Some(field) = field else {
+                    let names: Vec<_> = fields.keys().map(|name| format!("\"{name}\"")).collect();
+                    return Err(self.header_error(
+                        name.span(),
+                        format!(
+                            "`headers.get` takes a literal name from the `responseHeaders` of \
+                             the request, written the same way. This request lists {}.",
+                            if names.is_empty() {
+                                "none".into()
+                            } else {
+                                names.join(", ")
+                            }
+                        ),
+                    ));
+                };
+                field.ty.clone()
+            }
             (T::Writable(t), "set", [x]) => {
                 self.checked(x, t)?;
                 T::Void
@@ -1095,7 +1229,7 @@ impl<'a> Checker<'a, '_> {
         if writes {
             let effect = match (obj, call.callee.as_member_expression()) {
                 (T::Array(_, Mode::Mutable), Some(m)) => self.changed_array(m.object()),
-                _ => Effect::State,
+                _ => Effect::STATE,
             };
             self.change(effect, s)
         }
@@ -1171,12 +1305,6 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
-                        if obj.owner() == "JSON" && n == "stringify" && holds_null(&t) {
-                            return Err(self.error(
-                                s,
-                                "JSON.stringify cannot write a null. Leave the field out of the record",
-                            ));
-                        }
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
@@ -1284,18 +1412,22 @@ impl<'a> Checker<'a, '_> {
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;
-                        if n == "forEach" {
-                            self.flow.facts.retain(|(key, _), _| {
-                                self.sources[key.0.as_str()].stable.contains(&key.1)
-                            });
-                        }
                         if let Some((effect, site)) = write {
-                            if effect == Effect::State {
+                            if effect.has(Effect::STATE) {
                                 self.facts
                                     .writes
                                     .insert((self.file.clone(), x.span().start));
                             }
-                            self.change(effect, site)
+                            if matches!(
+                                x.without_parentheses(),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                self.change(effect, site);
+                                self.forget_changed(x.span());
+                            } else {
+                                self.called(effect, site);
+                            }
                         }
                         mapped = Some(t);
                     }
@@ -1376,12 +1508,6 @@ impl<'a> Checker<'a, '_> {
                 let decoded = expected
                     .cloned()
                     .ok_or_else(|| self.bad(s, "write the decoded type"))?;
-                if holds_null(&decoded) {
-                    return Err(self.error(
-                        s,
-                        "JSON.parse cannot give a null. Leave the field out of the declared type, and JSON.parse ignores it",
-                    ));
-                }
                 if !json_input(&decoded) {
                     return Err(self.error(
                         s,
@@ -1473,7 +1599,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
-            let ty = c.function(f)?;
+            let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
             // Only a local alias can capture these parameters. Recursive
@@ -1539,27 +1665,18 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// Reports whether a value of the type can hold a null, which no plan type has.
-fn holds_null(t: &Ty) -> bool {
-    match t {
-        T::Null | T::Nullable(_) => true,
-        T::Record(fields) | T::Row(_, fields) => fields.values().any(|f| holds_null(&f.ty)),
-        T::Tuple(items) | T::Union(items) => items.iter().any(holds_null),
-        T::Optional(t) | T::Array(t, _) => holds_null(t),
-        _ => false,
-    }
-}
-
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
-        // An absent field is left out.
-        T::Undefined => true,
+        // An absent field is left out. A `null` is written.
+        T::Undefined | T::Null => true,
         T::Record(fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_value),
-        T::Optional(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => json_value(t),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_value(t)
+        }
         _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
     }
 }
@@ -1572,7 +1689,10 @@ fn json_input(t: &Ty) -> bool {
             .values()
             .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
-        T::Optional(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => json_input(t),
+        T::Null => true,
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_input(t)
+        }
         _ => decodable(t) && !matches!(t, T::Array(..)),
     }
 }

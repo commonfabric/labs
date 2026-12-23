@@ -377,11 +377,12 @@ bounded (CORE-111), so the time one batch can take is bounded.
   (STORE-87), policy and grant records, outbox rows, and the new positions.
   It is one transaction with one sync. Space-partition rows and
   user-partition rows of one event never commit apart. Wherever these
-  modules count one sync for a transaction, one case may add a second. When
+  modules count one sync for a transaction, two cases add more. When
   a checkpoint (STORE-52) has copied the whole write-ahead log into the
   database, the next transaction restarts the log, and SQLite may sync the
-  log's new header before it syncs the transaction's own frames. The binding
-  counts both syncs (STORE-54).
+  log's new header before it syncs the transaction's own frames. A
+  transaction that follows a refused or failed one can add two syncs
+  (STORE-91). The binding counts every sync (STORE-54).
 - **STORE-83.** The size of one commit is bounded, and the bound is set
   from the largest event: a batch that holds one event of the largest
   size, whose handler stores what the event carries, commits. Its bytes
@@ -764,7 +765,7 @@ around it.
 | Crash point | State after reopening |
 | --- | --- |
 | After admission, before the batch's transaction | Nothing of the batch is durable. Its ingress identifiers are not reused. Senders send again. |
-| Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. |
+| Inside the batch's transaction | The store discards the unfinished transaction, including frames of the write-ahead log that are missing, partly written, or complete and damaged. Every earlier commit is readable. The synced record of STORE-62 tells such a transaction from damage to a commit that was acknowledged. The same holds after a refused transaction: its frames are removed from the log before the next transaction writes there, or when the space opens. |
 | After the sync, before the acknowledgment | The outcome is recorded. A redelivery with the retry key returns it. |
 | After the sync, before a rule's event ran | The event is in `events` with no outcome and is queued again in ingress order. |
 | After the sync, before deliveries | A subscriber resumes from its cursor ([07](07-queries-views-and-rules.md#output-deltas)). |
@@ -779,8 +780,44 @@ around it.
   checks that every acknowledged event is present, that no unacknowledged
   event is partly applied, and that the next event gets an unused ingress
   identifier.
-- **STORE-62.** A corrupted complete frame is an error and is not skipped.
-  An incomplete last frame is discarded.
+- **STORE-62.** Damage to a commit that was synced is an error and is not
+  skipped. A damaged or incomplete last commit that nothing shows to have
+  been synced is discarded, and every earlier commit stays readable. Either
+  of two things shows that a commit's sync returned:
+  - The _synced record_ covers it. This is a small checksummed file beside
+    the database, named with the suffix `-synced`. It holds the salts of the
+    write-ahead log's current cycle and the end of the last synced commit.
+    The store writes it after each commit's sync returns and before the
+    acknowledgment. A log that has a header and ends before the recorded
+    position is damaged too.
+  - A later frame of the same cycle follows the commit's last frame in the
+    log. The store syncs each commit before it writes the next.
+
+  When the synced record is missing or fails its checksum, a complete damaged
+  frame in a commit is an error. An incomplete last frame is discarded, and so
+  is everything from a zero page number on, which is how the store marks a
+  failed commit that it cannot cut from the log. A record that cannot be read
+  is an error. A writer creates the record, and syncs it and its directory
+  entry, before its first commit.
+
+  A copy of a space's files holds the database, its log and the record from
+  one moment. A log copied before a commit that the record covers looks
+  damaged, and the store refuses it. Removing the record accepts such a log,
+  without the commits it lacks.
+- **STORE-91.** A commit writes the synced record without syncing it, so a
+  commit still performs one sync. A checkpoint syncs the record after it has
+  chosen the frames to copy and before it copies any of them, so the database
+  file never holds part of a commit that recovery could discard. A commit
+  whose record cannot be written has an unknown outcome, and reopening the
+  store recovers it. When a refused or failed transaction has left frames in
+  the log, the next transaction first moves the record back to the end of the
+  last commit and syncs it, then cuts the frames and syncs the log. Two losses
+  remain unreported:
+  - Power fails before the operating system writes out the record, and the
+    frames of the newest synced commits are damaged in a way that leaves no
+    later frame as evidence or hides where a commit ended.
+  - The log is missing or empty, or nothing of its last cycle can be
+    recognized. A checkpoint also leaves the log empty.
 - **STORE-63.** On open the store checks that the positions in `meta` and
   `partitions` equal those of the last record in `batch_log`. A full
   integrity check of the file runs on a schedule and not on a wake, because
@@ -847,6 +884,8 @@ Every table that only grows has a rule that shortens it.
 | The store assumes one process and does not detect a second writer, and no test injects a fault | STORE-49, STORE-61 | T-STORE-13, T-STORE-16 | C-117 |
 | A reported byte count is an estimate | STORE-54 | T-STORE-2 | C-118 |
 | An incomplete last log frame makes every earlier commit unreadable | STORE-62 | T-STORE-13 | B-079 |
+| A power loss during a commit's sync leaves a complete but damaged last frame, and the space cannot be opened | STORE-62 | T-STORE-13 | |
+| Recovery drops an acknowledged commit because its damaged frames look like an unfinished write | STORE-62, STORE-91 | T-STORE-13 | |
 | A hand-built hash, keystream cipher, or witness check is added to the store. A witness with no key is counted on a digest anyone can compute. | STORE-2 | Review of any change to STORE-2 | B-080, B-085, B-086, B-087, C-116 |
 | An encoder writes a field at its position while the decoder looks it up by identifier, or truncates a sequence number that does not fit its field | STORE-9, STORE-10 | T-STORE-17 | B-081, B-082 |
 | Every decode failure reports the same message | STORE-11 | T-STORE-17 | B-083 |
@@ -926,7 +965,11 @@ after the database is closed and reopened.
 - **T-STORE-13. Crashes.** The process is killed at each fault point of
   STORE-61 and the conditions there are checked. The write-ahead log is cut
   at every byte offset of its last frame, and every earlier commit is
-  readable.
+  readable. Each frame of the last commit is damaged in turn. With the synced
+  record from before that commit's sync returned, the commit is discarded and
+  every earlier commit is readable. The open is refused, and the log is
+  unchanged, with the record from after the sync, with a later commit in the
+  log, and with no readable record.
 - **T-STORE-14. The log rebuilds.** Applying prior values backward from
   the head to a position gives the rows and labels a snapshot taken at that
   position holds. Running the logged events forward from that position

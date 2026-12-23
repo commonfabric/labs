@@ -169,12 +169,25 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
-with progress enabled, the worker sends the latest `report_progress` message in
-each interval. A refused progress write leaves the run in flight. The worker
-intersects the profile's read bound with the request's `readCeiling` before
-opening the run and writing to the queue. A structured request supplies the
-schema that `submit_result` must satisfy.
+exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
+request with progress enabled, the worker sends the latest `report_progress`
+message in each interval. A refused progress write leaves the run in flight. The
+worker intersects the profile's read bound with the request's `readCeiling`
+before opening the run and writing to the queue. A structured request supplies
+the schema that `submit_result` must satisfy.
+
+The requester can stop a request with the pattern's `cancel` verb or
+[`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
+worker reads the canceled row, stops the model request, tool calls and child
+runs, and ends the run as `cancelled`. It never claims a canceled request. A
+worker that was stopped with the run in flight and reads the canceled row after
+it restarts sends no model request. It asks each provider to cancel the calls
+that were sent and for their outcomes. If the session cannot be restored, or
+another worker claimed the request since, it asks no provider and the record
+says that the effect of each such call is unknown. A worker that follows Home
+and is stopped at that moment does not see the row again after it restarts,
+because it follows Home's `agentNotices` view, which lists only active requests.
+The stored run then stays in flight and does nothing.
 
 ## A Fabric provider
 
@@ -304,10 +317,11 @@ names the session tries again.
 `cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
-run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait. One that arrives while the
-session is being opened waits for at most ten seconds for the harness to open
-it, and closes it.
+run or starts its next turn. Without a prompt it prints how the resumed run
+ended, however soon that was, and a session with no run in flight is an error.
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it.
 
 | Status | Means                                                                                                  |
 | ------ | ------------------------------------------------------------------------------------------------------ |

@@ -405,13 +405,23 @@ an `Apply`.
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and
   compare them.
+- **PLAN-106.** Where a callback over rows does work that does not depend
+  on the row, and that work reads or walks a collection, the plan
+  calculates it once for each use of the operator, when the first row
+  arrives. An operator that receives no row does none of it. Each row
+  gets the same values as if it did the work itself, and every value
+  keeps the evidence it would have there. A row's label joins the label
+  of everything the shared work read. If that work fails, so does the
+  operator, and it reports this failure before one in a row. In a view, only
+  the values that use the failed work are unavailable (VIEW-79). Work under a
+  condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
   | What reads it | The index's key, after its visibility class |
   | --- | --- |
   | A window | The fields its filters compare for equality, then its order keys |
-  | A filter or a `find` by equality that no order follows, in a view or in a handler | The fields compared |
+  | A filter, a `find` or a `some` by equality that no order follows, in a view or in a handler | The fields compared |
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
@@ -861,7 +871,8 @@ know about a plan without reading its body.
 ### Diagnostics
 
 A diagnostic is an error or a notice. An error stops the build. A notice
-reports a cost or a possible flow refusal and allows the build to proceed.
+reports a cost, a possible flow refusal, or an event that waits for the server,
+and allows the build to proceed.
 
 | Class | Reported when | Kind |
 | --- | --- | --- |
@@ -884,10 +895,12 @@ reports a cost or a possible flow refusal and allows the build to proceed.
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
+| Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
+| Event without a prediction | The client cannot predict the handler of an event binding ([CLIENT-50](09-client-and-rendering.md)) | Notice |
 
 - **PLAN-61.** Every path through the compiler's lowering ends in an emitted
   node or in an error with a location. No path returns a placeholder: not
@@ -902,10 +915,11 @@ reports a cost or a possible flow refusal and allows the build to proceed.
   column, and where one exists gives the typed rewrite that is in the
   language.
 - **PLAN-64.** The plan's interface records cost notices as counts of
-  work. Flow notices appear in the compiler response and the corresponding
-  plan's debug section (PLAN-60). The compiler manifest records their
-  bundle count in `flowNotices` when nonzero. A replayed installation
-  receipt need not reproduce compiler notices.
+  work. Every notice of a build appears once in the compiler response and in
+  the corresponding plan's debug section (PLAN-60), in the order of their
+  places in the source. The compiler manifest records the bundle's count of
+  flow notices in `flowNotices` when nonzero. A replayed installation receipt
+  need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than
   a click, and a handler with a block body are each lowered completely or

@@ -412,10 +412,20 @@ impl<'a> Schema<'a> {
         self.function_signature(id)
     }
 
+    /// A query whose rows a function may count. A listing leaves out rows that
+    /// its reader may not see, so only a view may show its result.
+    pub fn strict_query(&self, id: QueryId) -> Check<&'a QueryDef> {
+        require(
+            !self.plan.interface.listing_reads.contains_key(&id),
+            QueryRowSetMode,
+        )?;
+        self.query(id)
+    }
+
     /// Only client projections and session-local events can consume room snapshots.
     pub fn durable_query(&self, id: QueryId) -> Check<&'a QueryDef> {
         require(!self.reads_room(id)?, InvalidBinding)?;
-        self.query(id)
+        self.strict_query(id)
     }
 
     /// Charges for comparing each entry of a table, or for reading that many
@@ -585,6 +595,36 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
+            (
+                TypeDef::FunctionLocal {
+                    ty: FunctionType::Null,
+                },
+                JsonShape::Scalar,
+            ) => Ok(()),
+            (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
+                numbered(types, 2)?;
+                require(
+                    matches!(
+                        self.ty(types[&0])?,
+                        TypeDef::FunctionLocal {
+                            ty: FunctionType::Null
+                        }
+                    ),
+                    InvalidConstant,
+                )?;
+                child(*value, types[&1])?;
+                // A `null` in the text has one reading.
+                require(
+                    !matches!(
+                        self.constant(*value)?,
+                        Constant::Json {
+                            shape: JsonShape::Nullable { .. },
+                            ..
+                        }
+                    ),
+                    InvalidConstant,
+                )
+            }
             (TypeDef::Bool | TypeDef::Number | TypeDef::String, JsonShape::Literals { values }) => {
                 require(!values.is_empty(), InvalidConstant)?;
                 values.iter().try_for_each(|value| self.literal(ty, value))
@@ -1211,7 +1251,7 @@ impl<'a> Schema<'a> {
         }
         for index in relation.indexes.values() {
             match index {
-                IndexDef::Ordered { keys } => self.order(relation.row_type, keys)?,
+                IndexDef::Ordered { keys } => self.index_key(relation.row_type, keys)?,
                 IndexDef::Text { fields, filter, .. } => {
                     for field in fields {
                         require(

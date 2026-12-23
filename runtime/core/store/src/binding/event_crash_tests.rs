@@ -134,6 +134,9 @@ fn kill_child_at(dir: &Path, point: &str) {
         .stdout(process::Stdio::piped())
         .spawn()
         .unwrap();
+    // `wait()` would close this pipe first. A killed child that is still
+    // running would read the end of the file, and its commit would go through.
+    let _control = child.stdin.take().unwrap();
     let reached = BufReader::new(child.stdout.take().unwrap())
         .lines()
         .any(|line| line.unwrap().ends_with(CRASH_READY));

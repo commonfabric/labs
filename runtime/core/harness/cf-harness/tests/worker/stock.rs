@@ -4,11 +4,11 @@ use super::support::{LIMIT, World, calls, held, says};
 #[allow(dead_code)]
 #[path = "../../../../server/tests/support/installed.rs"]
 mod installed;
+#[path = "../../../../server/tests/support/request_queue.rs"]
+mod request_queue;
 
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 use commonfabric_core_exec::outbox::SinkSpec;
-use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
-use commonfabric_core_identity::SigningKey;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::IntegrityAtom;
@@ -16,113 +16,16 @@ use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::Auth,
     connectors::{Harness, Registry, SinkBinding},
-    directory::{
-        Directory,
-        system::{REQUESTS, REQUESTS_SOURCE},
-    },
+    directory::Directory,
     http::serve,
 };
-use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
-use commonfabric_core_store::{
-    binding::Store,
-    events::PrincipalId,
-    labels::{Grant, LabelStore},
-};
+use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use request_queue::*;
 use serde_json::Value as Json;
 use serde_json::json;
 use std::sync::Arc;
 use std::{fs, net::SocketAddr, path::Path};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
-
-const SINK: [u8; 32] = [8; 32];
-const GRANT: [u8; 32] = [9; 32];
-const SITE: SiteId = SiteId([10; 32]);
-
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_seed(&[n; 32])
-}
-
-fn principal() -> PrincipalId {
-    PrincipalId(key(1).did().to_bytes())
-}
-
-fn install_grant(store: &mut Store, grant: bool) {
-    LabelStore::open(store)
-        .unwrap()
-        .write(store, |tx| {
-            tx.intern_class(Label::default())?;
-            if grant {
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    resource: SINK,
-                    kind: "send".into(),
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn spec() -> SinkSpec {
-    SinkSpec {
-        sink_id: SINK,
-        ceiling: vec![],
-        integrity: vec![],
-        response_confidentiality: vec![],
-        repeatable: true,
-        idempotent: true,
-        max_retries: 0,
-        max_response_bytes: 4096,
-    }
-}
-
-fn install_queue(dir: &Path) -> [u8; 32] {
-    let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    install_grant(&mut store, true);
-    let files = SourceFiles {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),
-        lock: REQUESTS
-            .compiled
-            .updated_lock
-            .to_json()
-            .unwrap()
-            .into_bytes(),
-    };
-    store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &REQUESTS.plan,
-                entry: "main.tsx",
-                export: "HarnessRequests",
-                debug: Some(&REQUESTS.compiled.debug_frame),
-            }],
-            &files.record("test").unwrap(),
-            Some(&files),
-        )
-        .unwrap();
-    let mut core = SpaceInstance::open(store, false).unwrap();
-    let session = Session {
-        principal: principal(),
-        session_signing_key: principal().0,
-        acts_for: false,
-    };
-    let target = core
-        .instantiate(
-            session,
-            REQUESTS.plan.header.lineage,
-            &Default::default(),
-            false,
-            9,
-        )
-        .unwrap();
-    core.into_store().unwrap().park().unwrap();
-    // Both issuers can write. The workers have access only by delegation.
-    installed::writer(dir, 10, 4);
-    *target.instance_id.as_bytes()
-}
 
 fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
     Address::new(
@@ -212,90 +115,6 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
-fn home(dir: &Path) {
-    use commonfabric_core_server::directory::system::HOME_ROOT;
-    let plan = &HOME_ROOT.plan;
-    installed::create(dir, 1, &key(1), plan);
-    let mut store = Store::open(installed::path(dir, 1)).unwrap();
-    for link in &HOME_ROOT.compiled.links {
-        store
-            .install_plan(&decode_executable(&link.plan_bytes).unwrap())
-            .unwrap();
-    }
-    let modules = HOME_ROOT
-        .request
-        .modules
-        .iter()
-        .map(|(name, text)| (name.clone(), text.as_bytes().to_vec()))
-        .collect();
-    let files = SourceFiles {
-        entry: "main.tsx".into(),
-        modules,
-        lock: HOME_ROOT
-            .compiled
-            .updated_lock
-            .to_json()
-            .unwrap()
-            .into_bytes(),
-    };
-    store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan,
-                entry: "main.tsx",
-                export: "Home",
-                debug: Some(&HOME_ROOT.compiled.debug_frame),
-            }],
-            &files.record("test").unwrap(),
-            Some(&files),
-        )
-        .unwrap();
-    store.park().unwrap();
-}
-
-fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
-    let compilation = compile_in_process(&CompileRequest {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = compilation
-    else {
-        panic!("{compilation:?}")
-    };
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    installed::create(dir, 10, &key(1), &plan);
-    let files = SourceFiles {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.as_bytes().to_vec())].into(),
-        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
-    };
-    let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &plan,
-                entry: "main.ts",
-                export: "Work",
-                debug: Some(&compiled.debug_frame),
-            }],
-            &files.record("test").unwrap(),
-            Some(&files),
-        )
-        .unwrap();
-    store.park().unwrap();
-    (plan, compiled.updated_lock.lineage)
-}
-
 #[tokio::test]
 async fn t_effect_21() {
     run_stock(Scenario::Direct).await;
@@ -316,6 +135,13 @@ enum Scenario {
     PerUser,
     Fired,
     PassedOn,
+    Canceled,
+}
+
+/// The held step can only be awaited while another thread serves the space.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_run_17_the_requester_stops_and_removes_a_running_request() {
+    run_stock(Scenario::Canceled).await;
 }
 
 #[tokio::test]
@@ -887,6 +713,81 @@ export const Work=pattern((s:PatternState<State>)=>{
         task.await.unwrap().unwrap();
         return;
     }
+    if scenario == Scenario::Canceled {
+        assert!(tokio::task::block_in_place(|| world
+            .gateway
+            .wait_for_step(1, LIMIT)));
+        let runs = commonfabric_core_client::at(
+            &owner.home_address().unwrap(),
+            Entity::Root,
+            vec!["agentRuns".into()],
+        )
+        .unwrap();
+        let mut listed = owner.follow_handle(&runs, Read::default()).await.unwrap();
+        // The record's fields are queue, requestId, space and status.
+        let mut status = async |expected: Option<&str>| {
+            timeout(LIMIT, async {
+                loop {
+                    let delivery = listed.next().await.unwrap();
+                    for edit in delivery.changes.into_values().flatten() {
+                        let TypedEdit::Update(row) = edit else {
+                            continue;
+                        };
+                        let Some(V::Array(rows)) = &row.fields[0].value else {
+                            continue;
+                        };
+                        let status = rows.first().map(|run| match run {
+                            Some(V::Record(run)) => run[&3].clone(),
+                            _ => panic!("{run:?}"),
+                        });
+                        const STATUSES: [&str; 4] = ["canceled", "claimed", "completed", "pending"];
+                        let status = status.map(|status| match status {
+                            V::Enum(status) => STATUSES[status as usize],
+                            _ => panic!("{status:?}"),
+                        });
+                        if status == expected {
+                            return;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Home never listed {expected:?}"));
+        };
+        status(Some("claimed")).await;
+        let request = json!({"requestId":id});
+        // The agent that works for the requester cannot end its own run.
+        let agent = call(
+            &mut worker,
+            address(addr, instance, "cancel"),
+            request.clone(),
+            90,
+        )
+        .await;
+        assert_eq!(agent["class"], "policy", "{agent}");
+        let canceled = call(
+            &mut owner,
+            address(addr, instance, "cancel"),
+            request.clone(),
+            91,
+        )
+        .await;
+        assert_eq!(canceled["status"], "committed", "{canceled}");
+        assert!(tokio::task::block_in_place(|| world
+            .gateway
+            .wait_for_close(1, LIMIT)));
+        status(Some("canceled")).await;
+        let removed = call(&mut owner, address(addr, instance, "remove"), request, 92).await;
+        assert_eq!(removed["status"], "committed", "{removed}");
+        status(None).await;
+        let settled = owner.read(&run, Read::default()).await.unwrap();
+        assert!(fields(&settled)["0"].is_string(), "{settled}");
+        assert_eq!(fields(&settled)["1"], false, "{settled}");
+        drop((listed, stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     let mut outsider = connect(dir, addr, 4, 4, &[]).await;
     for (index, expected) in ["started", "reading", "working", "done"]
         .into_iter()
@@ -985,12 +886,22 @@ export const Work=pattern((s:PatternState<State>)=>{
         );
     }
     if scenario != Scenario::Private {
-        let other = outsider.read(&run, Read::default()).await.unwrap();
+        let mut other = outsider.read(&run, Read::default()).await.unwrap();
         let public = !per_user;
         assert_eq!(other.to_string().contains("done"), public, "{other}");
         assert_eq!(other.to_string().contains("working"), public, "{other}");
-        if !public {
+        if scenario == Scenario::PerUser {
+            // The reply to a first read is built before the read sends this
+            // person's own request, and delivered once that has settled.
             assert_eq!(fields(&other)["1"], true, "{other}");
+            other = outsider.read(&run, Read::default()).await.unwrap();
+        }
+        if !public {
+            // Only the owner has a grant to send to the harness (LANG-136).
+            assert_eq!(fields(&other)["0"], "policy", "{other}");
+            assert_eq!(fields(&other)["1"], false, "{other}");
+            let queue = worker.read(&requests, Read::default()).await.unwrap();
+            assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
         }
     }
     drop(outsider);

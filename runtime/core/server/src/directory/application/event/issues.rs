@@ -3,15 +3,45 @@
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan},
-    routing::RuleWriter,
+    routing::{HeldBy, RuleWriter},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    issues::{self, Failure},
+    firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
+    issues::{self, Failure, Sent},
     outbox::idempotency_key,
 };
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeSet;
+
+mod settled;
+pub(in crate::directory::application) use settled::{RuleKey, Settled};
+
+/// The identity, row, argument and label of each event, and the rows that failed,
+/// in a form that does not depend on the dictionary that numbered the labels.
+type Comparable = (
+    Vec<(Id, Option<Id>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(Id, Failure)>,
+);
+
+fn comparable(
+    plan: &ExecutablePlan,
+    rule: RuleId,
+    sent: &Result<Sent, Failure>,
+    labels: &LabelDictionary,
+) -> Result<Comparable, Failure> {
+    let argument = plan.handlers[&plan.rules[&rule].handler].argument_row_type;
+    let sent = sent.as_ref().map_err(|&failure| failure)?;
+    let event = |e: &issues::Event| {
+        let value = client::encode_field(plan, argument, &e.value).ok();
+        let label = labels.resolve(&e.value.label).ok().cloned();
+        (e.marker, e.owner, value, label)
+    };
+    let events = sent.events.iter().map(event).collect();
+    Ok((events, sent.failed.clone()))
+}
 
 struct LocalScan {
     batch: u64,
@@ -19,6 +49,18 @@ struct LocalScan {
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+}
+
+/// Why the commit of a rule's event was refused, or none where it applied.
+fn refusal(outcome: &EventOutcome) -> Option<ReasonClass> {
+    match outcome {
+        o if o.applied() => None,
+        EventOutcome::Refused(reason) => match reason.clone().disposition() {
+            Disposition::Refused { reason } => Some(reason.class()),
+            _ => Some(ReasonClass::Policy),
+        },
+        _ => Some(ReasonClass::Policy),
+    }
 }
 
 impl super::super::Subscription {
@@ -114,7 +156,7 @@ impl Live {
             {
                 continue;
             }
-            let retained = self
+            let mut retained = self
                 .core
                 .store()
                 .deferred_scan(ingress)?
@@ -130,6 +172,13 @@ impl Live {
             }
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
+            if let Some(scan) = &mut retained {
+                // The server can stop before a retry has stored the events that
+                // it left. What the commit has pinned and not sent is held too.
+                let pinned = restore::pinned_issues(self.core.store().path(), batch)?;
+                let own = |key: &Vec<u8>| key.starts_with(&target.instance);
+                scan.targets.extend(pinned.into_iter().filter(own));
+            }
             let mut scan = LocalScan {
                 batch,
                 unseen: retained
@@ -145,7 +194,7 @@ impl Live {
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let peer = peer.filter(|p| p.session.principal == actor);
+            let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
             let installed = installation(&mut self.reader.borrow_mut(), key, actor, hash)?;
             let mut outcome = "refused";
@@ -193,7 +242,7 @@ impl Live {
                     if let Some(directory) = self.application.directory.upgrade() {
                         directory.schedule_issue(
                             self.core.space_id(),
-                            ingress,
+                            HeldBy::Commit(ingress),
                             deadline,
                             self.application.writer.clone(),
                         );
@@ -352,6 +401,9 @@ impl Live {
         Ok(self)
     }
 
+    /// Sends the events of the calls that `view` reads, or of every call in the
+    /// space scope. Returns whether any was sent, and when the next event over
+    /// its allowance may be.
     pub(in crate::directory) fn fire_issues(
         self,
         peer: Option<&Peer>,
@@ -360,20 +412,20 @@ impl Live {
         installed: &InstancePlan,
         view: Option<ViewId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, bool)> {
-        let (live, changed, _) = self.evaluate_issues(
+    ) -> HostResult<(Self, bool, Option<u64>)> {
+        self.evaluate_issues(
             peer,
             actor,
             (instance, installed),
             view,
             (None, None),
             settings,
-        )?;
-        Ok((live, changed))
+        )
     }
 
-    /// Tells the operator that a rule did not run for this writer (VIEW-95).
-    /// Later commits evaluate the same query, so only a new cause is logged.
+    /// Tells the operator that a rule, or some rows of its list, did not run for
+    /// this writer (VIEW-95). A later commit can evaluate the same query with
+    /// the same result, so only a new cause is logged.
     fn report_trigger(
         &mut self,
         instance: [u8; 32],
@@ -381,6 +433,7 @@ impl Live {
         rule: RuleId,
         (actor, full): (PrincipalId, bool),
         cause: impl std::fmt::Display,
+        some_rows: bool,
     ) {
         // An author names the modules of the site.
         const SITE: usize = 200;
@@ -401,8 +454,13 @@ impl Live {
             .unwrap_or_else(|| format!("rule {}", rule.0));
         let site = site.chars().take(SITE).collect::<String>();
         let space = crate::auth::redacted_space(&self.core.space_id());
+        let outcome = if some_rows {
+            "Rule left out rows of its list"
+        } else {
+            "Rule did not run"
+        };
         crate::auth::log_error(
-            &format!("Rule did not run for a writer in {space}"),
+            &format!("{outcome} for a writer in {space}"),
             format!(
                 "The trigger query of {site} in plan {} failed: {}",
                 crate::auth::hex(&installed.hash.0),
@@ -410,6 +468,46 @@ impl Live {
             ),
         );
         reported.insert(key, failure);
+    }
+
+    /// The rows that the trigger query of `rule` reads, and what it sends. `whole`
+    /// loads all rows of the instance.
+    fn rule_events(
+        &self,
+        verified: &VerifiedPlan<'_>,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        rule: RuleId,
+        whole: bool,
+    ) -> Option<(Projection, Result<Sent, Failure>)> {
+        let named = (!whole)
+            .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
+            .flatten();
+        let mut projected = match peer {
+            Some(peer) => {
+                let windows = Default::default();
+                self.projection_of(peer, instance, installed, false, named, &windows, None)
+            }
+            None => {
+                let labels = LabelDictionary::new();
+                let execution = self.execution();
+                execution.project_with(actor, None, instance, installed, false, labels, named)
+            }
+        }?;
+        let session = projected
+            .policy
+            .session(&projected.session, 0, &projected.labels);
+        let (caller, _) = session.ok()?;
+        let sent = issues::trigger(
+            verified,
+            &mut projected.world,
+            &caller,
+            &self.application.identity,
+            rule,
+            &mut projected.labels,
+        );
+        Some((projected, sent))
     }
 
     fn evaluate_issues(
@@ -445,11 +543,16 @@ impl Live {
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
+        let writer = RuleWriter::new(actor, peer);
         // Some inputs load only for a session that acts as the writer alone.
         let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
-        const HOP_LIMIT: u32 = 32;
-        for depth in 1..=HOP_LIMIT + 1 {
-            let mut fired = false;
+        let mut batches = settled::Batches::default();
+        let mut passes = if checking_withdrawal {
+            Passes::retry(plan)
+        } else {
+            Passes::new(plan)
+        };
+        loop {
             for (&id, rule) in &plan.rules {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
@@ -462,6 +565,27 @@ impl Live {
                 }) {
                     continue;
                 }
+                // A retry owes the events that it was kept for.
+                let settled = if checking_withdrawal {
+                    None
+                } else {
+                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                };
+                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                    live.report_trigger(instance, installed, id, (actor, full), cause, false);
+                    if let Some(scan) = local.as_mut() {
+                        scan.failed.insert(id.0);
+                    }
+                };
+                if let Some(outcome) = settled
+                    && !crate::exec_core::cursor::check_loads()
+                {
+                    if let Err(failure) = outcome {
+                        failed(&mut self, &failure);
+                    }
+                    continue;
+                }
+                let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing
                 // it must complete on every pass to establish withdrawal.
                 let attempt = checking_withdrawal.then(|| {
@@ -469,23 +593,22 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, (actor, full), cause);
-                    if let Some(scan) = local.as_mut() {
-                        scan.failed.insert(id.0);
+                let time = now() / 1000;
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, sent) = rows.as_ref()?;
+                            Some(comparable(plan, id, sent, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
                     }
-                };
-                let projected = match peer {
-                    Some(peer) => self.projection(peer, instance, installed, false),
-                    None => self
-                        .execution()
-                        .project_for(actor, None, instance, installed, false),
-                };
-                let Some((mut projected, caller)) = projected.and_then(|p| {
-                    let session = p.policy.session(&p.session, 0, &p.labels);
-                    let (caller, _) = session.ok()?;
-                    Some((p, caller))
-                }) else {
+                    rows
+                })?;
+                let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the writer"
                     } else {
@@ -494,24 +617,44 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
-                let events = match issues::trigger(
-                    &verified,
-                    &mut projected.world,
-                    &caller,
-                    &self.application.identity,
-                    id,
-                    &mut projected.labels,
-                ) {
-                    Ok(events) => events,
+                let Sent {
+                    events,
+                    failed: rows,
+                } = match sent {
+                    Ok(sent) => sent,
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
+                        // The rows that the query reads decide what it costs.
+                        if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
+                            let rule = (instance, installed);
+                            self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
+                        }
                         continue;
                     }
                 };
-                self.application
-                    .failed_triggers
-                    .remove(&(instance, id, actor, full));
+                // A person can become able to read a row without a change to it.
+                // What a row costs stays the same until its rows change.
+                let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
+                // A row that failed says nothing about the events of the others.
+                // The bound of a row changes with the length of the list, which
+                // is no new cause.
+                let failures = rows.iter().map(|(_, failure)| failure);
+                let failures = failures.filter(|failure| **failure != Failure::Waiting);
+                let causes = failures.map(|failure| match failure {
+                    Failure::Bound(limit, _) => format!("it passed the {} bound", limit.name()),
+                    failure => failure.to_string(),
+                });
+                let causes = BTreeSet::from_iter(causes);
+                if rows.is_empty() {
+                    self.application
+                        .failed_triggers
+                        .remove(&(instance, id, actor, full));
+                } else if !causes.is_empty() {
+                    let causes = Vec::from_iter(causes).join(", and for others ");
+                    let cause = format!("for some rows, {causes}");
+                    self.report_trigger(instance, installed, id, (actor, full), cause, true);
+                }
                 // A retry considers only the events it was kept for, so it
                 // does not make up for a query that failed in the first run.
                 if let Some(scan) = local.as_mut()
@@ -529,20 +672,10 @@ impl Live {
                 let time = now() as i64;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
-                let interval = rule.budget.interval_seconds.saturating_mul(1000);
-                let window = time as u64 / interval;
+                let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
-                let mut usage = std::collections::HashMap::new();
-                for (key, row) in &projected.world.rows {
-                    if key.relation == relation.relation
-                        && let Some(Value::Int(at)) = row.fields.get(&FieldId(6)).map(|v| &*v.value)
-                        && *at as u64 / interval == window
-                    {
-                        let label = projected.labels.resolve(&row.existence)?.clone();
-                        *usage.entry(label).or_insert(0usize) += 1;
-                    }
-                }
+                let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
                 let mut unmarked = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
@@ -553,12 +686,15 @@ impl Live {
                         owning_row: Some(marker),
                     };
                     // A returned candidate remains present even if admission
-                    // later prevents it from firing.
+                    // later prevents it from firing. The events that follow
+                    // from a retained one appear after it was sent.
                     if let Some(scan) = local.as_mut()
                         && let Some(retained) = &scan.retained
                     {
                         let key = target.encode();
-                        if !retained.targets.contains(&key) {
+                        let held = retained.targets.contains(&key);
+                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
+                        {
                             continue;
                         }
                         scan.unseen.remove(&key);
@@ -580,196 +716,237 @@ impl Live {
                     let shape = projected.labels.resolve(&arg.label)?.clone();
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
+                assert!(
+                    settled.is_none() || unmarked.is_empty(),
+                    "CF_CHECK_LOADS: {id:?} was settled with an event to send"
+                );
                 if unmarked.is_empty() {
+                    if settles && !checking_withdrawal {
+                        let rule = (instance, installed);
+                        self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
+                    }
                     continue;
                 }
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
                     cause,
-                    &RuleWriter::new(actor, peer),
+                    (&writer, passes.depth()),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
-                for ((target, marker, row_owner, arg, shape), (writer, owns)) in
+                for ((target, marker, row_owner, arg, shape), (pinned, owns)) in
                     unmarked.into_iter().zip(writers)
                 {
-                    if !owns || writer != RuleWriter::new(actor, peer) {
+                    if !owns || !pinned.is(&writer) {
+                        continue;
+                    }
+                    let depth = pinned.depth.max(1);
+                    if passes.leaves(depth) {
+                        // An event of an earlier pass can still withdraw it.
+                        if let Some(scan) = local.as_mut()
+                            && let Some(retained) = &scan.retained
+                            && let Some(key) = retained.targets.get(&target.encode())
+                        {
+                            scan.unseen.insert(key.clone());
+                        }
                         continue;
                     }
                     let used = usage.entry(shape.clone()).or_default();
-                    if *used >= rule.budget.effects as usize {
+                    if !allowance.permits(*used) {
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
                         }
-                        let deadline = (window + 1).saturating_mul(interval);
-                        retry = retry.into_iter().chain([deadline]).min();
+                        retry = retry.into_iter().chain([allowance.renews_at()]).min();
                         continue;
                     }
-                    self = self.with_ingress()?;
-                    let Some(Admission::New(entry)) = self.application.reserved()?.admit(
-                        actor,
-                        target,
-                        Some(marker.to_vec()),
-                        time,
-                        time,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
-                    let reviewed = plan.handlers[&rule.handler]
-                        .exported_verb
-                        .is_some_and(|verb| {
-                            settings
-                                .reviewed_actions
-                                .iter()
-                                .any(|s| s.matches_export(installed.hash, verb))
-                        });
-                    let prepared = if reviewed {
-                        Err(ReasonClass::Evidence)
-                    } else if depth > HOP_LIMIT {
-                        Err(ReasonClass::Budget)
-                    } else {
-                        self.execution().run(
-                            Input::Issue(peer, id, marker, &arg, &projected.labels),
-                            installed,
-                            instance,
-                            rule.handler,
-                            &queued,
-                            &self.application.effects,
-                        )
-                    };
-                    *used += 1;
-                    let mut store = self.core.into_store()?;
-                    let class = LabelStore::open(&store)?
-                        .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
-                    let failure = match &prepared {
-                        Ok((_, _, effects)) => effects.issue_failure.unwrap_or(ReasonClass::Policy),
-                        Err(reason) => *reason,
-                    };
-                    let mut prepared = prepared.unwrap_or_else(|reason| {
-                        (
-                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
-                            vec![],
-                            Effects::default(),
-                        )
-                    });
-                    let success = prepared.0.commit_decision.applied();
-                    if !success {
-                        prepared = (
-                            EventOverlay::new(EventOutcome::Accepted(vec![])),
-                            vec![],
-                            Effects::default(),
-                        );
-                    }
-                    let request = prepared.1.first().map(|r| {
-                        idempotency_key(
-                            &self.application.identity,
-                            queued.ingress,
-                            r.site,
-                            r.ordinal,
-                        )
-                    });
-                    let pending = agent && request.is_some();
-                    let mut output = BTreeMap::from([(1, Stored::Bool(pending))]);
-                    let mut result_class = class;
-                    if !success || agent && !pending {
-                        output.insert(0, Stored::text(&failure.name().into()));
-                    } else if let Some((value, result)) = prepared.2.issue_result.take() {
-                        let shape = shape.join(&result);
-                        result_class = LabelStore::open(&store)?
+                    // A refused commit leaves no marker. A second pass records
+                    // the refusal, so the call reads as an error (LANG-136).
+                    let mut refused = None;
+                    let user = did(&actor.0);
+                    loop {
+                        self = self.with_ingress()?;
+                        let first = refused.is_none();
+                        let entry = match self.application.reserved()?.admit(
+                            actor,
+                            target,
+                            first.then(|| marker.to_vec()),
+                            time,
+                            time,
+                        )? {
+                            Some(Admission::New(entry)) => entry,
+                            // The server stopped between the two passes.
+                            Some(Admission::Redelivery { outcome, .. }) if first => {
+                                let Some(reason) = refusal(&EventOutcome::decode(&outcome)?) else {
+                                    break;
+                                };
+                                *used += 1;
+                                refused =
+                                    Some((reason, Used::unknown().refusal(&shape, user.clone())?));
+                                continue;
+                            }
+                            _ => break,
+                        };
+                        if first {
+                            *used += 1;
+                        }
+                        let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
+                        let reviewed =
+                            plan.handlers[&rule.handler]
+                                .exported_verb
+                                .is_some_and(|verb| {
+                                    settings
+                                        .reviewed_actions
+                                        .iter()
+                                        .any(|s| s.matches_export(installed.hash, verb))
+                                });
+                        let mut observed = shape.clone();
+                        let prepared = if let Some((reason, label)) = &refused {
+                            observed = label.clone();
+                            Err(*reason)
+                        } else if reviewed {
+                            Err(ReasonClass::Evidence)
+                        } else if depth > HOP_LIMIT {
+                            Err(ReasonClass::Budget)
+                        } else {
+                            let execution = self.execution();
+                            let prepared = execution.run(
+                                Input::Issue(peer, id, marker, &arg, &projected.labels),
+                                installed,
+                                instance,
+                                rule.handler,
+                                &queued,
+                                &self.application.effects,
+                            );
+                            observed = execution.used.refusal(&shape, user.clone())?;
+                            prepared
+                        };
+                        let mut store = self.core.into_store()?;
+                        let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
-                        output.insert(2, value);
-                    }
-                    let fields = BTreeMap::from([
-                        (0, Stored::Bytes(instance.to_vec())),
-                        (1, Stored::Bytes(marker.to_vec())),
-                        (2, Stored::Bytes(marker.to_vec())),
-                        (3, Stored::Int(i64::from(class))),
-                        (4, Stored::Int(i64::from(depth))),
-                        (
-                            5,
-                            Stored::Bytes(request.map_or_else(Vec::new, |r| r.to_vec())),
-                        ),
-                        (6, Stored::Int(time)),
-                        (7, Stored::Bytes(actor.0.to_vec())),
-                        (8, Stored::Int(i64::from(!pending))),
-                        (11, Stored::Record(output)),
-                    ]);
-                    prepared.0.upserts.push((
-                        relation,
-                        Row {
+                        let failure = match &prepared {
+                            Ok((_, _, effects)) => {
+                                effects.issue_failure.unwrap_or(ReasonClass::Policy)
+                            }
+                            Err(reason) => *reason,
+                        };
+                        let mut prepared = prepared.unwrap_or_else(|reason| {
+                            (
+                                EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                                    reason,
+                                ))),
+                                vec![],
+                                Effects::default(),
+                            )
+                        });
+                        if !prepared.0.commit_decision.applied() {
+                            prepared = (
+                                EventOverlay::new(EventOutcome::Accepted(vec![])),
+                                vec![],
+                                Effects::default(),
+                            );
+                        }
+                        let request = prepared.1.first().map(|r| {
+                            idempotency_key(
+                                &self.application.identity,
+                                queued.ingress,
+                                r.site,
+                                r.ordinal,
+                            )
+                        });
+                        let outcome = match prepared.2.issue_result.take() {
+                            Some((value, result)) => {
+                                let shape = shape.join(&result);
+                                let class = LabelStore::open(&store)?
+                                    .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
+                                Outcome::Returned(value, class)
+                            }
+                            None if agent && request.is_some() => Outcome::Pending,
+                            None => {
+                                let class = LabelStore::open(&store)?
+                                    .write(&mut store, |tx| tx.intern_class_shape(&observed))?;
+                                Outcome::Failed(failure, class)
+                            }
+                        };
+                        let marker = Marker {
                             id: marker,
-                            owner: row_owner.map(|id| *id.as_bytes()).unwrap_or_else(|| {
-                                if projected.configured && scope == Scope::PerUser {
-                                    actor.0
-                                } else {
-                                    owner(instance, actor.0, scope)
-                                }
-                            }),
+                            instance,
+                            owner: row_owner.map_or_else(
+                                || {
+                                    if projected.configured && scope == Scope::PerUser {
+                                        actor.0
+                                    } else {
+                                        owner(instance, actor.0, scope)
+                                    }
+                                },
+                                |id| *id.as_bytes(),
+                            ),
                             partition: if scope == Scope::PerSpace {
                                 0
                             } else {
                                 projected.policy.partition
                             },
-                            issuer: None,
-                            expiry: None,
-                            version: 0,
-                            occurrence: None,
-                            labels: binding::RowLabels {
-                                declared: class,
-                                derived: class,
-                                integrity: class,
-                                existence: class,
-                                link: class,
-                            },
-                            field_labels: fields
-                                .keys()
-                                .map(|&k| (k, if k == 11 { result_class } else { class }))
-                                .collect(),
-                            fields,
-                            reference_labels: Default::default(),
-                            visibility: store
-                                .indexes(relation)?
-                                .into_iter()
-                                .map(|index| (index, class))
-                                .collect(),
-                        },
-                    ));
-                    let report = commit(
-                        &mut store,
-                        &mut self.application.sequencing,
-                        &self.application.effects,
-                        Some(plan),
-                        queued,
-                        prepared,
-                        peer.map(|peer| Caller {
-                            peer,
-                            message: None,
-                            generation: self.generation,
-                            signed: None,
-                            replay: None,
-                        }),
-                    )?;
-                    if report.outcomes.iter().any(|(_, o)| o.applied()) {
-                        crate::directory::restore::materialized_issue(store.path(), target)?;
+                            class,
+                            depth,
+                            actor: actor.0,
+                            time,
+                            request,
+                            outcome,
+                        };
+                        prepared
+                            .0
+                            .upserts
+                            .push((relation, marker.row(store.indexes(relation)?)));
+                        // The host records a refusal itself, because the
+                        // writer's session may have ended.
+                        let caller = peer.filter(|_| first);
+                        if !first {
+                            prepared.2.refused_writer = peer.and_then(Peer::provenance);
+                        }
+                        let report = commit(
+                            &mut store,
+                            &mut self.application.sequencing,
+                            &self.application.effects,
+                            Some(plan),
+                            queued,
+                            prepared,
+                            caller.map(|peer| Caller {
+                                peer,
+                                message: None,
+                                generation: self.generation,
+                                signed: None,
+                                replay: None,
+                            }),
+                        )?;
+                        let applied = report.outcomes.iter().any(|(_, o)| o.applied());
+                        if applied {
+                            crate::directory::restore::materialized_issue(store.path(), target)?;
+                        }
+                        self.application.pending |= !report.outbox.is_empty();
+                        // A refusal counts, because the event of another call
+                        // can depend on the error.
+                        if !report.changed.is_empty() {
+                            passes.fired();
+                            changed = true;
+                        }
+                        let mut store = Self::install_batch(
+                            &mut self.engine,
+                            &mut self.application,
+                            store,
+                            &report,
+                        )?;
+                        self.application.replenish(&mut store)?;
+                        self.core = SpaceInstance::open(store, settings.sender_role)?;
+                        settings.configure(&mut self.core);
+                        if applied || !first {
+                            break;
+                        }
+                        let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
+                        refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
-                    self.application.pending |= !report.outbox.is_empty();
-                    fired |= success && !report.changed.is_empty();
-                    changed |= !report.changed.is_empty();
-                    let mut store = Self::install_batch(
-                        &mut self.engine,
-                        &mut self.application,
-                        store,
-                        &report,
-                    )?;
-                    self.application.replenish(&mut store)?;
-                    self.core = SpaceInstance::open(store, settings.sender_role)?;
-                    settings.configure(&mut self.core);
                 }
             }
-            if !fired {
+            if !passes.advance() {
                 break;
             }
         }
@@ -788,6 +965,8 @@ impl Live {
                     .encode()
                 })
                 .collect();
+            // A row that failed is released too. The commit that mends it
+            // sends its event, as after a failure in the first scan.
             scan.unseen
                 .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
         }
@@ -865,7 +1044,19 @@ impl Live {
             let Some(request) = target.owning_row else {
                 continue;
             };
+            let batch = pending.causing_batch.ok_or("Missing notice batch")?;
+            let notice = |status: String| Notice {
+                requester: e.principal().0,
+                source: self.core.space_id(),
+                queue: target.instance,
+                request,
+                status,
+                ingress: e.ingress(),
+                batch,
+            };
+            // A notice follows its row's insertion, so a missing row was removed.
             let Some(row) = reader.read(|s| s.get(relation, &request))? else {
+                notices.push(notice("removed".into()));
                 continue;
             };
             if row.owner != target.instance
@@ -881,19 +1072,13 @@ impl Live {
             let Some(Stored::Text(state)) = row.fields.get(&fields["status"]) else {
                 continue;
             };
-            notices.push(Notice {
-                requester: e.principal().0,
-                source: self.core.space_id(),
-                queue: target.instance,
-                request,
-                status: if target.handler == crate::connectors::CANCEL_NOTICE {
+            notices.push(notice(
+                if target.handler == crate::connectors::CANCEL_NOTICE {
                     "canceled".into()
                 } else {
                     String::from_utf8(state.clone())?
                 },
-                ingress: e.ingress(),
-                batch: pending.causing_batch.ok_or("Missing notice batch")?,
-            });
+            ));
         }
         Ok(notices)
     }
@@ -1128,43 +1313,31 @@ impl Response {
             marker_row(live, plan, &self.request).ok_or(ReasonClass::Policy)?;
         let task = crate::connectors::AgentPayload::decode(&self.request.payload_bytes)
             .ok_or(ReasonClass::Invalid)?;
-        let TypeDef::Record { fields } = &plan.types[output.0 as usize] else {
-            return Err(ReasonClass::Invalid);
+        let source = task
+            .unbounded
+            .then(|| {
+                live.reader
+                    .borrow_mut()
+                    .read(|s| s.get(crate::connectors::requests(), &self.request.request_id))
+            })
+            .transpose()
+            .map_err(|_| ReasonClass::Invalid)?
+            .flatten();
+        let bytes = match &self.result.response {
+            // An unbounded result takes its label from the request's row.
+            OutboxResponse::Ok(bytes) if !task.unbounded || source.is_some() => {
+                Some(bytes.as_slice())
+            }
+            _ => None,
         };
-        let ty = fields.get(&3).ok_or(ReasonClass::Invalid)?.ty;
-        let Some(Stored::Record(out)) = row.fields.get_mut(&11) else {
-            return Err(ReasonClass::Invalid);
-        };
-        out.insert(1, Stored::Bool(false));
-        let label = commonfabric_core_kernel::LabelDictionary::new().public();
-        let decode = || {
-            let OutboxResponse::Ok(bytes) = &self.result.response else {
-                return None;
-            };
-            let text = Text::from_index_key(bytes).ok()?;
-            let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
-            let value =
-                commonfabric_core_exec::outbox::native::decode(&task.schema, &json, &label)?;
-            client::encode_field(plan, ty, &Datum::new(value, label.clone())).ok()
-        };
-        if let Some(result) = decode() {
-            out.insert(3, result);
-        } else {
-            out.insert(0, Stored::text(&"Agent request failed".into()));
-        }
-        row.fields.insert(8, Stored::Int(1));
+        firing::answer(plan, output, &task.schema, bytes, &mut row)?;
         let mut effects = Effects::default();
         let mut class = self.result.label;
         if task.unbounded {
             use crate::directory::system::REQUESTS;
             let queue = crate::connectors::requests();
             let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
-            if let Some(request) = live
-                .reader
-                .borrow_mut()
-                .read(|s| s.get(queue, &self.request.request_id))
-                .map_err(|_| ReasonClass::Invalid)?
-            {
+            if let Some(request) = source {
                 let labels =
                     LabelStore::open(live.core.store()).map_err(|_| ReasonClass::Policy)?;
                 let actual = *request
