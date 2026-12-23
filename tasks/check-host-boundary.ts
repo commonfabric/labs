@@ -53,7 +53,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:client|(?:lib-)?shell\/src\/row|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
+  /^runtime\/(?:client|(?:lib-)?shell\/src|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
