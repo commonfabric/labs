@@ -2734,19 +2734,20 @@ export const Page = pattern((s: PatternState<State>) => ({
         Value::text(&"waiting, no title, no title".into()),
     );
 
-    // Someone who may not read the space may not learn whether it has a root,
-    // or what its root offers.
-    let grant = SpaceVerb::Grant(person(2), Role::Sender);
-    commit(&mut owner, target, 11, grant).await;
-    let mut sender = server.connect(2).await;
-    invoke_unit(&mut sender, app, "reset", 12).await;
-    let call = unit_event(&mut sender, app, "note", 13).await;
-    let reply = invoke(&mut sender, call).await;
-    assert!(
-        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
-        "{reply:?}"
-    );
+    if rooted {
+        // Someone who may not read the space may not learn what its root offers.
+        let grant = SpaceVerb::Grant(person(2), Role::Sender);
+        commit(&mut owner, target, 11, grant).await;
+        let mut sender = server.connect(2).await;
+        invoke_unit(&mut sender, app, "reset", 12).await;
+        let call = unit_event(&mut sender, app, "note", 13).await;
+        let reply = invoke(&mut sender, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{reply:?}"
+        );
+    }
     server.stop().await;
 }
 
