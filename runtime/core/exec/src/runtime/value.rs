@@ -866,7 +866,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
     })));
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
