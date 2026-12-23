@@ -119,6 +119,7 @@ describe("prose", () => {
       expect(plain("Before.\n\n  <pre>\n  a   b\n  </pre>\n\nAfter."))
         .toEqual(["Before.", "", "  a   b", "", "After."]);
       expect(plain("   <pre>a   b\n</pre>")).toEqual(["a   b"]);
+      expect(plain(" <pre>  a</pre>")).toEqual(["  a"]);
     });
 
     it("cuts a code block's long line into rows rather than reflowing it", () => {

@@ -464,7 +464,8 @@ function renderHtmlBlock(
   if (rawTag) {
     const visibleLines = stripRawHtmlContainer(block, rawTag).split("\n");
     // The indent before the opening tag is the block's, not what it holds.
-    visibleLines[0] = visibleLines[0].replace(/^ {0,3}/, "");
+    const indent = /^ {0,3}/.exec(source[0] ?? "")?.[0].length ?? 0;
+    visibleLines[0] = visibleLines[0].slice(indent);
     return source.map((sourceLine, index) => {
       const visible = visibleLines[index] ?? "";
       const styled = singleStyledLine(
