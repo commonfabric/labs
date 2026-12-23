@@ -411,7 +411,7 @@ an `Apply`.
   | What reads it | The index's key, after its visibility class |
   | --- | --- |
   | A window | The fields its filters compare for equality, then its order keys |
-  | A filter or a `find` by equality that no order follows, in a view or in a handler | The fields compared |
+  | A filter, a `find` or a `some` by equality that no order follows, in a view or in a handler | The fields compared |
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
@@ -902,9 +902,11 @@ reports a cost or a possible flow refusal and allows the build to proceed.
   column, and where one exists gives the typed rewrite that is in the
   language.
 - **PLAN-64.** The plan's interface records cost notices as counts of
-  work. Flow notices appear in the compiler response and the corresponding
-  plan's debug section (PLAN-60). The compiler manifest records their
-  bundle count in `flowNotices` when nonzero. A replayed installation
+  work. Flow notices, and the notices for lookups in handlers that no
+  index serves (LANG-126), appear in the compiler response and the
+  corresponding plan's debug section (PLAN-60). The compiler manifest
+  records the bundle count of the flow notices in `flowNotices` when
+  nonzero. A replayed installation
   receipt need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than

@@ -320,6 +320,11 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             name,
+            "({ key }, s) => s.tasks.filter((t) => t.name === key).find((t) => t.number >= 0) === undefined ? 0 : 1",
+            "name",
+        ),
+        (
+            name,
             "({ key }, s) => s.tasks.filter(({ name }) => name === key).length",
             "name",
         ),
@@ -391,7 +396,7 @@ fn a_lookup_reads_only_the_rows_it_returns() {
             Err(_) => -1.,
         });
         // The people and the tasks refer to rows by half of their number.
-        let lookups = handler.matches("asks.").count();
+        let lookups = handler.matches("tasks.").count();
         let two = ["t.owner", "t.parent"].iter().any(|n| handler.contains(n));
         let expected = if two { 2. } else { 1. };
         if found != [expected; 2]

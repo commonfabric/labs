@@ -546,9 +546,16 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
-- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
-  fields for equality with values the handler holds is a lookup by those
-  values. Its work is the rows it returns, at any size of the collection,
+- **LANG-126.** A `find`, a `filter` or a `some` in a handler whose
+  predicate compares fields for equality with values the handler holds is
+  a lookup by those values. The value can be a constant, the event or one
+  of its fields, a variable, a destructured parameter, a field of a row,
+  the caller's principal, or a reference to a row. The field can be
+  optional: a row without it does not match. The handler reads each value
+  once, before the lookup and also when the collection is empty. The
+  compiler reports a notice at a call that has to read every row. The
+  notice says why no index serves the predicate and what to write instead.
+  A lookup's work is the rows it returns, at any size of the collection,
   so it is not work over a large collection under LANG-39. A handler that
   is sent a thousand records, looks each up by its key, and changes the
   row it finds or creates one does a thousand lookups and reads no other

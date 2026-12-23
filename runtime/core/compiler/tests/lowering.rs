@@ -8022,6 +8022,8 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.name)", None),
         ("s.items.some((r)=>r.next===e.row)", None),
         ("s.items.find((r)=>r===e.row)", None),
+        ("s.items.some((r)=>r===e.row)", None),
+        ("s.items.filter((r)=>r===e.row)", Some(tests)),
         ("s.names.filter((n)=>n===e.name)", None),
         (
             "s.items.toSorted((a,b)=>a.count-b.count).find((r)=>r.done)",

@@ -68,6 +68,14 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+To look up a row in a handler, compare its fields with `===`, as in
+`state.rows.find((row) => row.flavor === flavor)`. An index then answers the
+call, so the call reads only the rows it returns. `filter` and `some` work the
+same way, and `&&` can combine several fields. Put any other test into a second
+call: `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`.
+When a call has to read every row, `cf check` and `cf save` list a notice with
+the rule `LANG-126` that says why.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

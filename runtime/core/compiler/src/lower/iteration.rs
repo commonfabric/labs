@@ -972,7 +972,7 @@ impl<'a> Lower<'a, '_> {
             },
             probe.trace,
         );
-        Ok(Some(if method == "includes" {
+        Ok(Some(if matches!(method, "includes" | "some") {
             f.push(
                 self.ty(TypeDef::Bool),
                 Operation::OptionalIsSome { value: found.id },
@@ -1236,7 +1236,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if !f.pure
-            && matches!(name.as_str(), "find" | "findLast" | "includes")
+            && matches!(name.as_str(), "find" | "findLast" | "includes" | "some")
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
             && self.state.get(&source).is_some_and(|s| s.field.is_none())
             && let Some(value) = self.membership(f, c, &name, &source)?
@@ -1245,7 +1245,7 @@ impl<'a> Lower<'a, '_> {
         }
         if let Some(mut reason) = scan {
             let method = &name;
-            if method == "find"
+            if method != "filter"
                 && let Some(row) = self.probe_target(&f.file, c, method)
             {
                 let ty = self.graph.checked(&f.file, row.span())?;
