@@ -39,7 +39,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | Id | What | Owner | PR | State on 23 December |
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
-| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6); to be run again by the confirmer |
+| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6), and works |
 | SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Merged (1e34dac803) |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
@@ -52,7 +52,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | After #10891 |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | #10909 open, #10911 merged |
-| | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40); to be run again by the confirmer |
+| | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
 | SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Draft in review |
 | SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | | After its work on SIDE-31 |
@@ -597,12 +597,14 @@ same builder as batch 1.
 
 ## Run again by the confirmer
 
-Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browser was Chrome.
+Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browser was Chrome. What was still broken there
+(SHOW-4, 29, 32, 33 in groups and lists, 35, and SHOW-44) was run again at `dec2a34013` and is still broken.
 
 | Id | What | Result |
 | - | - | - |
 | SHOW-4 | A verb that also writes a tab value, pressed in another view | **Still broken.** Item 26 |
-| SHOW-5 | A component that is given a list or an action | An action works. A list still fails with "Core ABI call failed"; #10908 is newer than this build, to be run again |
+| SHOW-5 | A component that is given a list or an action | **Works** at `dec2a34013`, in the browser, also for a page that the older build stored |
+| SHOW-2 | A field added to a record that another page reads | **Works** at `dec2a34013`: in `cf test`, and in a page that was open while the record got wider and narrow again |
 | SHOW-6 | Saving the previous source again is refused | **Works.** Narrow, wide, narrow and wide again were all saved |
 | SHOW-27 | After about 30 installations a save is refused | **Not seen** with 42 installations in one space, and no WAL message in the log |
 | SHOW-28 | `cf save` says only `fault` when compiling takes too long | **Half done.** The server's log now names the deadline. `cf save` still says `"status":"fault"` with no reason |
