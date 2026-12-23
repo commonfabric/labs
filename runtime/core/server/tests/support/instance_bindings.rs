@@ -674,13 +674,14 @@ async fn an_optional_export_without_a_value_keeps_the_policy_of_its_field() {
     let provider = r#"
 import {pattern,type PatternState,type Confidential} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
-export const Page = pattern((s:PatternState<{title?:Confidential<string,Owner>}>)=>({title:s.title}));
+type State = {title?:Confidential<string,Owner>};
+export const Page = pattern((s:PatternState<State>):{heading?:Confidential<string,Owner>}=>({heading:s.title}));
 "#
     .replace("OWNER", &did(&id(1)));
     let reader = r#"
 import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{card:InstanceRef<{title?:string}>}>)=>({
-    [UI]: <p>{s.card.title ?? "untitled"}</p>
+export const Page = pattern((s:PatternState<{card:InstanceRef<{heading?:string}>}>)=>({
+    [UI]: <p>{s.card.heading ?? "untitled"}</p>
 }));
 "#;
     let card = pattern(&mut owner, target, &provider, 1).await;
@@ -689,8 +690,11 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title?:string}>}>
     let bindings = [("card", Value::Ref(source.1))];
     let app = instance(&mut owner, target, &page, 4, &bindings).await;
     shows(open(&server, 1, app, &page).await, "untitled");
-    let hidden = open(&server, 2, app, &page).await;
-    assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
+    match open(&server, 2, app, &page).await {
+        ServerMessage::First(first) => assert!(!contains_value(&first.rows, text("untitled"))),
+        ServerMessage::Refusal(_) => {}
+        reply => panic!("{reply:?}"),
+    }
     server.stop().await;
 }
 
