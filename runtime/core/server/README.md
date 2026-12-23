@@ -462,8 +462,8 @@ A delegation that has expired and is not revoked gets no `closing` either,
 because the router ends the client's session at that time itself.
 
 A client may name only an identifier the server has sent to its session
-([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
-The router splits one client session into a stream for each space, so the server
+([CLIENT-18](../../../docs/specs/runtime/09-client-and-rendering.md)). The
+router splits one client session into a stream for each space, so the server
 keeps those identifiers for the client session: an event on one stream can carry
 a reference the server sent on another. Streams belong to the same session when
 the router's certificate and the header's session identifier, principal, binding
