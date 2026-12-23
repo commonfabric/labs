@@ -50,6 +50,8 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
+    /// Who or what began the chain in which a rule reads them.
+    pub cause: Option<Began>,
 }
 
 impl<'a> Reader<'a> {
@@ -61,6 +63,7 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
+            cause: None,
         })
     }
 
@@ -651,7 +654,7 @@ impl Live {
             && reader.reads()
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
-            let mut unanswered = false;
+            let mut unanswered = BTreeSet::new();
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -670,7 +673,7 @@ impl Live {
                 {
                     continue;
                 }
-                unanswered = true;
+                unanswered.insert(row);
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -682,8 +685,11 @@ impl Live {
                     time as u64,
                 );
             }
-            if unanswered {
+            if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
+                if let Some(began) = reader.cause {
+                    crate::directory::restore::record_causes(&store, &unanswered, began)?;
+                }
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
@@ -753,7 +759,7 @@ pub(crate) struct Requests {
     classes: Classes,
     sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
-    /// The responses that the projection waits for, whoever asked first.
+    /// The stored responses without an answer that the projection reads.
     waiting: RefCell<BTreeSet<[u8; 32]>>,
     /// Whether a request over the rate reads as pending and not as an error.
     waits: Cell<bool>,
@@ -835,8 +841,14 @@ impl Requests {
         expiry
     }
 
+    /// The responses that the projection waits for, whether or not they have a
+    /// request.
     pub(super) fn waiting(&self) -> BTreeSet<[u8; 32]> {
-        self.waiting.borrow().clone()
+        let missing = self.missing.borrow();
+        let missing = missing.keys().map(|id| *id.as_bytes());
+        missing
+            .chain(self.waiting.borrow().iter().copied())
+            .collect()
     }
 
     /// Leaves the requests in `others` to a later projection.
@@ -922,7 +934,6 @@ impl Host for Requests {
         if budget.effects == 0 {
             return admitted;
         }
-        self.waiting.borrow_mut().insert(*asked.response.as_bytes());
         self.missing.borrow_mut().insert(
             asked.response,
             Missing {
@@ -937,7 +948,7 @@ impl Host for Requests {
         admitted.or(over_rate)
     }
 
-    // The connector publishes a response, and a view reads a failure as is.
+    // A failed response gets no other answer.
     fn unsettled(&self, asked: Asked, pending: bool) {
         if pending {
             self.waiting.borrow_mut().insert(*asked.response.as_bytes());

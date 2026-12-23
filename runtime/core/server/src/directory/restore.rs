@@ -1349,8 +1349,9 @@ pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResu
 
 /// Records that a chain waits for the answers to `requests`. `began` says who
 /// began it, and an act of that person counts more than a time that runs as them.
-/// `Store::request_causes` names the identifiers. The record is written before
-/// the commit that makes a request. If that fails, the chain waits for no answer.
+/// A request is named by its stored response, or by the random seed of the event
+/// that made it. The record is written before the commit that makes a request, so
+/// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,

@@ -279,7 +279,7 @@ impl Live {
     ) -> HostResult<(Self, BTreeSet<[u8; 32]>)> {
         let actor = began.person;
         let agent =
-            |rule: &Rule| matches!(rule.principal, RulePrincipal::Writer { agent, .. } if agent);
+            |rule: &RuleDef| matches!(rule.principal, RulePrincipal::Writer { agent, .. } if agent);
         if !installed.plan.rules.values().any(agent)
             || !self.core.role(actor).is_some_and(Role::can_write)
             || !reads_instance(
@@ -1102,8 +1102,9 @@ impl Live {
                         }
                         requests.leave(&before);
                     }
-                    waiting = requests.take_waiting();
-                    restore::record_causes(self.core.store(), &waiting, began)?;
+                    waiting = requests.waiting();
+                    let sent = requests.take_waiting();
+                    restore::record_causes(self.core.store(), &sent, began)?;
                 }
                 let Sent {
                     events,
@@ -1170,6 +1171,7 @@ impl Live {
                         actor,
                         peer,
                         consumer: Consumer::Rule(id.0.into()),
+                        cause: Some(began),
                     };
                     let (sent, held);
                     (self, sent, held) =

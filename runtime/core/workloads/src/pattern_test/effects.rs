@@ -165,8 +165,6 @@ struct Projected {
     absent: bool,
     /// The response is absent, pending or failed.
     unsettled: bool,
-    /// The response is absent or pending, so an answer can come.
-    waits: bool,
 }
 
 /// Collects the requests of one projection. The runner sends them afterward.
@@ -178,6 +176,8 @@ pub(super) struct Requests {
     time: u64,
     refused: Refused,
     asked: RefCell<Map<DerivedRequestKey, Projected>>,
+    /// The stored responses without an answer that the projection reads.
+    pub(super) pending: RefCell<Set<Id>>,
 }
 
 impl Host for Requests {
@@ -201,7 +201,6 @@ impl Host for Requests {
             label: label.clone(),
             absent: false,
             unsettled: false,
-            waits: false,
         });
         Ok(key)
     }
@@ -223,7 +222,6 @@ impl Host for Requests {
             request.owners.push(asked.owner);
             request.absent = true;
             request.unsettled = true;
-            request.waits = true;
         }
         Ok(())
     }
@@ -232,7 +230,10 @@ impl Host for Requests {
         if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
             request.owners.push(asked.owner);
             request.unsettled = true;
-            request.waits |= pending;
+        }
+        if pending {
+            let mut pending = self.pending.borrow_mut();
+            pending.insert(*asked.response.as_bytes());
         }
     }
 }
@@ -382,6 +383,7 @@ impl Runner<'_> {
             time: self.time as u64,
             refused,
             asked: Default::default(),
+            pending: Default::default(),
         })))
     }
 
@@ -422,8 +424,9 @@ impl Runner<'_> {
         projected: &Requests,
     ) -> Result<BTreeSet<Id>> {
         let asked = self.asked(snap, projected)?.into_iter();
-        let waits = asked.filter(|(_, request)| request.waits);
-        Ok(waits.map(|(key, _)| key.row_id(&snap.identity)).collect())
+        let absent = asked.filter(|(_, request)| request.absent);
+        let absent = absent.map(|(key, _)| key.row_id(&snap.identity));
+        Ok(absent.chain(projected.pending.take()).collect())
     }
 
     /// Sends the requests that one projection for `consumer` computed. Returns
@@ -449,10 +452,8 @@ impl Runner<'_> {
         if let Some(before) = self.rules.before.as_ref()
             && matches!(consumer, Consumer::Rule(id) if rules::agent_rule(&plan, id))
         {
-            asked.retain_mut(|(key, request)| {
-                let left = before.contains(&key.row_id(&snap.identity));
-                request.waits &= !left;
-                !(left && request.absent)
+            asked.retain(|(key, request)| {
+                !request.absent || !before.contains(&key.row_id(&snap.identity))
             });
         }
         let demand = |key: &DerivedRequestKey| Demand {
@@ -531,7 +532,7 @@ impl Runner<'_> {
             refused.insert(*key, error);
         }
         if let Some(cause) = cause {
-            let asked = asked.iter().filter(|(_, request)| request.waits);
+            let asked = asked.iter().filter(|(_, request)| request.absent);
             for (key, _) in asked.filter(|(key, _)| !refused.contains_key(key)) {
                 self.rules.wait(key.row_id(&snap.identity), cause);
             }

@@ -575,15 +575,16 @@ and a case that shows it:
   well, because the instances are new (VIEW-63). The next step observes the
   effects of those events. Each rule runs as the principal that VIEW-90 gives
   it: the creator of the instance, or the principal of the step, or, where a
-  response at a wait causes it, the principal whose request is answered. A time
-  that comes at a wait causes it as the principal of the event at that time. It
-  runs under the allowance and the hop limit of [VIEW-69 and
-  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
-  held until a wait reaches the time at which it may be sent, and is then sent
-  as the same principal. A wait stops at each due time that it passes
-  (VIEW-71), in order, and the rules settle there before it goes on. Each
-  principal of the test may send to the harness's sink. The runner grants a
-  sink a public ceiling, so a test does not show that a deployment's sink
+  response at a wait causes it, the first person who may write of those whose
+  chains wait for it, and the principal of the request where only a view reads
+  the response. A time that comes at a wait causes it as the principal of the
+  event at that time. It runs under the allowance and the hop limit of [VIEW-69
+  and VIEW-70](07-queries-views-and-rules.md#rules). An event over the
+  allowance is held until a wait reaches the time at which it may be sent, and
+  is then sent as the same principal. A wait stops at each due time that it
+  passes (VIEW-71), in order, and the rules settle there before it goes on.
+  Each principal of the test may send to the harness's sink. The runner grants
+  a sink a public ceiling, so a test does not show that a deployment's sink
   refuses a request's label. A request of `agent` is pending until a wait,
   which gives it the next reply queued for the harness's sink, and it stays
   pending where none is queued. Requests that one step causes are given replies

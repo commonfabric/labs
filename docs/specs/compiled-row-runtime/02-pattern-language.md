@@ -1404,8 +1404,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   repeatable, so a call in a derived position is issued as `once` issues an
   event (LANG-136), and its scope decides how many runs there are.
   `agent<Result>` is in the space scope: there is one run for each instance,
-  call site, row, and key, started by the write that first gives the request a
-  value, as that writer, and one result that each reader is shown where its
+  call site, row, and key, started when a write first gives the request a value, for the person whose event began the chain that led to the write (VIEW-90), and one result that each reader is shown where its
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later

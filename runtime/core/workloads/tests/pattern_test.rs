@@ -2305,6 +2305,67 @@ export const rules = test("rules", t => {
     }
 }
 
+/// Two people add the same text, so they wait for one answer. The runs work for
+/// the one who may write.
+#[test]
+fn an_answer_starts_an_agent_for_a_writer_who_waits_after_a_sender() {
+    let steps = r#"mock("model", { ok: "fruit" }),
+    eve.sends(app.add, { text: "fig" }),
+    ben.sends(app.add, { text: "fig" }),
+    wait(1),
+    ben.sees(app.runs, ["sorted", "sorted"])"#;
+    answer_test("", steps);
+}
+
+/// Ben's request for the plum is never sent, so the answer to Eve's is only hers.
+#[test]
+fn a_request_that_was_not_sent_starts_no_agent_later() {
+    let steps = r#"mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
+    ben.sends(app.add, { text: "fig" }),
+    ben.sends(app.add, { text: "plum" }),
+    ben.sends(app.remove, { text: "plum" }),
+    eve.sends(app.add, { text: "plum" }),
+    // The limit counts the call's events as well as its requests.
+    wait(1000), wait(1000), wait(1000),
+    ben.sees(app.topics, ["fruit", "fruit"]),
+    ben.sees(app.runs, ["sorted", "none"])"#;
+    answer_test(", maxRequests: 1", steps);
+}
+
+/// Runs `steps` where each added row asks a model, and its answer an agent.
+fn answer_test(options: &str, steps: &str) {
+    let source = r#"import {agent, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string; topic?: string }
+type State = { tasks: Default<Task[], []> };
+const add = handler<AdmitsSender<{ text: string }>, State>(({ text }, s) => { s.tasks.push({ text }); });
+const remove = handler<{ text: string }, State>(({ text }, s) => { for (const task of s.tasks.filter(task => task.text === text)) s.tasks.remove(task); });
+const save = handler<{ task: Task; topic: string }, State>(({ task, topic }) => { task.topic = topic; });
+export default pattern((s: PatternState<State>) => {
+  const setTopic = save(s);
+  return { add: add(s), remove: remove(s), setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
+    asked: s.tasks.map(task => {
+      const topic = generateText({ prompt: task.text OPTIONS }).result;
+      return once(setTopic, topic ? { task, topic } : undefined, task.text).pending;
+    }),
+    runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
+});"#;
+    let source = source.replace(" OPTIONS", options);
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    mock("harness", { ok: '"sorted"' }), mock("harness", { ok: '"sorted"' }),
+    STEPS,
+  ];
+});"#;
+    let report = list_test(&source, &tests.replace("STEPS", steps));
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// The pattern may do as its creator what the member who caused it could not.
 #[test]
 fn another_members_change_reaches_what_only_the_creator_may_do() {

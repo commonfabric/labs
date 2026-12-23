@@ -675,6 +675,16 @@ impl Runner<'_> {
                 rule,
                 &mut self.labels,
             );
+            // The chain waits for these also where the query as a whole waits. A
+            // time's chain leaves the earlier ones of an `agent` call.
+            let before = match agent(&plan, rule) {
+                Some(_) => self.rules.before.clone().unwrap_or_default(),
+                None => Default::default(),
+            };
+            let pending = host.iter().flat_map(|host| host.pending.take());
+            for request in pending.filter(|request| !before.contains(request)) {
+                self.rules.wait(request, cause.0);
+            }
             // A query that failed sends no request, and neither does one that
             // no longer has its principal.
             let (Some(host), Ok(_), Some(actor)) = (host, &sent, runner) else {
