@@ -407,6 +407,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
+        if let Some(value) = self.date_call(f, n.span)? {
+            return Ok(value);
+        }
         let ty = self.scalar(&self.graph.checked(&f.file, n.span)?.clone())?;
         match (&self.plan.types[ty.0 as usize], n.arguments.as_slice()) {
             (TypeDef::Map { .. }, []) => {
@@ -1297,48 +1300,8 @@ impl<'a> Lower<'a, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let target = self.graph.operation(&f.file, c)?.clone();
-        if let Some(&arg) = self
-            .graph
-            .facts
-            .utc
-            .get(&(f.file.clone(), c.span.start, c.span.end))
-        {
-            let Ty::Method(_, name) = target else {
-                return Err(f.fail("expected a Date method"));
-            };
-            let crate::frontend::Origin::Local(module, symbol) =
-                &self.graph.exports[crate::frontend::UTC].names[&name]
-            else {
-                return Err(f.fail("missing UTC helper"));
-            };
-            let key = (module.clone(), *symbol);
-            let body = self
-                .graph
-                .helper(&key)
-                .ok_or_else(|| f.fail("missing UTC helper body"))?;
-            let value = self.expr(f, arg)?;
-            let inner = self.helper_frame(f, &key, c.span)?;
-            let result = self.graph.checked(&f.file, c.span)?.clone();
-            let signature = Ty::Function(
-                vec![
-                    self.graph
-                        .checked(&f.file, arg.get_inner_expression().span())?
-                        .clone(),
-                ]
-                .into(),
-                result.into(),
-                crate::types::Effect::PURE,
-            );
-            return self
-                .invoke_helper(
-                    f,
-                    inner,
-                    key,
-                    body,
-                    vec![Binding::Local(value.into())],
-                    &signature,
-                )?
-                .ok_or_else(|| f.fail("missing UTC result"));
+        if let Some(value) = self.date_call(f, c.span)? {
+            return Ok(value);
         }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
             let value = self.expr(f, args[0])?;
@@ -1420,6 +1383,19 @@ impl<'a> Lower<'a, '_> {
                     .map(|e| self.expr(f, e))
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
+            }
+            (Ty::Builtin(owner), _) if owner == "TimeZone" => {
+                let (op, value) = match name.as_str() {
+                    "name" => (Op::TimeZoneName, TypeDef::String),
+                    "offset" => (Op::TimeZoneOffset, TypeDef::Number),
+                    _ => (Op::TimeZoneInstant, TypeDef::Number),
+                };
+                let values = args
+                    .iter()
+                    .map(|e| self.expr(f, e))
+                    .collect::<Result<_>>()?;
+                let value = self.ty(value);
+                return Ok(self.library(f, op, TypeDef::Optional { value }, values));
             }
             (Ty::Builtin(owner), "parse" | "stringify") if owner == "JSON" => {
                 return self.json(f, c, args[0], name == "parse");

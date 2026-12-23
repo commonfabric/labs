@@ -1099,6 +1099,7 @@ impl Lower<'_, '_> {
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
+            Ty::Temporal(kind) => return self.scalar(&kind.plain()),
             Ty::Null => return Ok(self.null_type()),
             Ty::Nullable(inner) => {
                 let value = self.scalar(inner)?;

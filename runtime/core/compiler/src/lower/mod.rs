@@ -27,6 +27,7 @@ mod null;
 mod query;
 mod removal;
 mod schema;
+mod temporal;
 mod view;
 use crate::LinkedPlan;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};

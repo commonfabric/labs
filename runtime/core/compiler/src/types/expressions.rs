@@ -488,6 +488,31 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "Temporal" => {
+                    return Temporal::named(name)
+                        .map(T::Constructor)
+                        .ok_or_else(|| c.error(s, &temporal::missing(name)));
+                }
+                T::Constructor(kind) => {
+                    return match kind.member(&format!(".{name}")) {
+                        Some(_) if name != "new" => Ok(T::Method(obj.into(), name.into())),
+                        _ => Err(c.error(s, &kind.unknown(name))),
+                    };
+                }
+                T::Temporal(kind) => {
+                    let member = kind
+                        .member(name)
+                        .ok_or_else(|| c.error(s, &kind.unknown(name)))?;
+                    if member.parameters.is_some() {
+                        return Ok(T::Method(obj.into(), name.into()));
+                    }
+                    let result = member.result.clone();
+                    c.facts.dates.insert(
+                        (c.file.clone(), s.start, s.end),
+                        DateUse::property(obj, member),
+                    );
+                    return Ok(result);
+                }
                 T::Headers(_) if name == "get" => {
                     return Ok(T::Method(obj.into(), name.into()));
                 }
@@ -923,6 +948,16 @@ impl<'a> Checker<'a, '_> {
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
+        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
+            return Err(self.error(
+                s,
+                &format!(
+                    "`{op}` cannot compare two values of Temporal.{}. Use `equals` or \
+                     `Temporal.{0}.compare`",
+                    kind.name()
+                ),
+            ));
+        }
         match op {
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" => {

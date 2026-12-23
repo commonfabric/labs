@@ -526,6 +526,9 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let v = self.present(f, v)?;
+        if let Some(value) = self.date_property(f, &v, span)? {
+            return Ok(value);
+        }
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
                 let (ty, operation) = match name {

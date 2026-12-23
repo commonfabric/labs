@@ -57,7 +57,9 @@ impl<'a> Checker<'a, '_> {
         match id.name.as_str() {
             "undefined" => Ok(T::Undefined),
             "NaN" | "Infinity" => Ok(T::Number),
-            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt" => {
+            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt"
+            | "Temporal" => Ok(T::Builtin(id.name.to_string())),
+            "TimeZone" if self.file == crate::frontend::DATES => {
                 Ok(T::Builtin(id.name.to_string()))
             }
             n => Err(self.bad(s, &format!("unresolved name {n}"))),

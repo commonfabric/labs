@@ -1138,7 +1138,7 @@ pub fn language() -> Table {
         );
     }
     let mut standard: Names<Names<Operation>> = Names::new();
-    // Positional signatures use n (number), i (bigint), s (string),
+    // Positional signatures use n (number), i (bigint), s (string), b (boolean),
     // r (string or regex), k (key), t (element), c (concat input),
     // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
@@ -1374,6 +1374,27 @@ pub fn language() -> Table {
             Some(Op::NumberParseInt),
         ),
         ("BigInt", "asIntN", "ni:bigint", false, Some(Op::IntAsInt64)),
+        (
+            "TimeZone",
+            "name",
+            "s:string?",
+            false,
+            Some(Op::TimeZoneName),
+        ),
+        (
+            "TimeZone",
+            "offset",
+            "sn:number?",
+            false,
+            Some(Op::TimeZoneOffset),
+        ),
+        (
+            "TimeZone",
+            "instant",
+            "snb:number?",
+            false,
+            Some(Op::TimeZoneInstant),
+        ),
         ("Math", "abs", "n:number", false, Some(Op::MathAbs)),
         ("Math", "ceil", "n:number", false, Some(Op::MathCeil)),
         ("Math", "floor", "n:number", false, Some(Op::MathFloor)),

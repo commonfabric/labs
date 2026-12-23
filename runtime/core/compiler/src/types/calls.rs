@@ -29,6 +29,14 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Ty>,
     ) -> Result<Ty> {
         let s = n.span;
+        if let Expression::StaticMemberExpression(m) = &n.callee
+            && let T::Builtin(owner) = self.expr(&m.object, None)?
+            && owner == "Temporal"
+            && let Some(kind) = Temporal::named(&m.property.name)
+        {
+            let args = self.args(&n.arguments)?;
+            return self.temporal(kind, ".new", None, &args, s);
+        }
         let Expression::Identifier(id) = &n.callee else {
             return Err(self.bad(s, "unsupported constructor"));
         };
@@ -100,7 +108,7 @@ impl<'a> Checker<'a, '_> {
             && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
             && !m.optional
         {
-            let utc = match (
+            let date = match (
                 m.object.get_inner_expression(),
                 m.property.name.as_str(),
                 args.as_slice(),
@@ -108,7 +116,7 @@ impl<'a> Checker<'a, '_> {
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {
-                    Some((*iso, T::String, T::Number))
+                    Some(("parse", *iso, T::String, T::Number))
                 }
                 (Expression::NewExpression(n), "toISOString", [])
                     if n.type_arguments.is_none()
@@ -117,18 +125,26 @@ impl<'a> Checker<'a, '_> {
                 {
                     n.arguments[0]
                         .as_expression()
-                        .map(|ms| (ms, T::Number, T::String))
+                        .map(|ms| ("toISOString", ms, T::Number, T::String))
                 }
                 _ => None,
             };
-            if let Some((arg, input, result)) = utc {
+            if let Some((function, arg, input, result)) = date {
                 self.checked(arg, &input)?;
                 let key = (self.file.clone(), s.start, s.end);
                 let target = T::Method(
                     T::Builtin("Date".into()).into(),
                     m.property.name.to_string(),
                 );
-                self.facts.utc.insert(key.clone(), arg);
+                self.facts.dates.insert(
+                    key.clone(),
+                    DateUse {
+                        function: function.into(),
+                        arguments: vec![arg],
+                        parameters: vec![input],
+                        result: result.clone(),
+                    },
+                );
                 self.facts.calls.insert(key, (call, target, vec![]));
                 return Ok(result);
             }
@@ -1119,7 +1135,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         obj: &Ty,
         n: &str,
-        call: &CallExpression,
+        call: &'a CallExpression<'a>,
         args: &Args<'a>,
         s: Span,
         expected: Option<&Ty>,
@@ -1153,6 +1169,13 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (T::Writable(t), "get", []) => (**t).clone(),
+            (T::Temporal(kind), _, _) => {
+                let receiver = call.callee.as_member_expression().map(|m| m.object());
+                self.temporal(*kind, n, receiver, args, s)?
+            }
+            (T::Constructor(kind), _, _) => {
+                self.temporal(*kind, &format!(".{n}"), None, args, s)?
+            }
             (T::Headers(fields), "get", [name]) => {
                 let ty = self.expr(name, None)?;
                 let field = match &ty {
@@ -1439,6 +1462,7 @@ impl<'a> Checker<'a, '_> {
                             'n' => T::Number,
                             'i' => T::Int,
                             's' => T::String,
+                            'b' => T::Bool,
                             _ => return Err(self.bad(s, "invalid argument signature")),
                         };
                         self.checked(x, &ty)?;
