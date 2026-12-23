@@ -3,8 +3,8 @@ import { expect } from "@std/expect";
 import type { EventMessage } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { registerProfile } from "../src/row/connection.ts";
-import { DirectoryBusy, type RowDriver } from "../src/row/device-identity.ts";
+import { registerProfile } from "../src/connection.ts";
+import { DirectoryBusy, type RowDriver } from "../src/device-identity.ts";
 
 const homeAddress = "cf://server.invalid/did:key:home/~root";
 const profileAddress = "cf://server.invalid/did:key:profile/~root";

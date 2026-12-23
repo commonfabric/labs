@@ -1,4 +1,4 @@
-/** Compiled-row shell services. */
+/** Shell services. */
 
 export * from "./backoff.ts";
 export * from "./channels.ts";

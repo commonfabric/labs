@@ -1,4 +1,4 @@
-/** Device credentials and the signing operations available to a row shell. */
+/** Device credentials and the signing operations available to a shell. */
 
 import { binaryRecords, recordBytes } from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
@@ -54,10 +54,7 @@ import {
   verifySignature,
   verifyWelcome,
 } from "../../client/src/identity/mod.ts";
-import {
-  confirmAction,
-  type Review,
-} from "../../client/src/trusted/review.ts";
+import { confirmAction, type Review } from "../../client/src/trusted/review.ts";
 import { confirmInShell, reviewedAction } from "./confirmation.ts";
 import { signingKeyFromSeed } from "./recovery-phrase.ts";
 

@@ -8,13 +8,13 @@ import type {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { DirectoryBusy } from "../src/row/device-identity.ts";
+import { DirectoryBusy } from "../src/device-identity.ts";
 import {
   describeSettled,
   invokeSettled,
   lookupSettled,
   resolveSettled,
-} from "../src/row/settle.ts";
+} from "../src/settle.ts";
 
 const clientEventId = "01".repeat(32);
 
