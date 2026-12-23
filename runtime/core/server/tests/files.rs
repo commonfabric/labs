@@ -251,8 +251,13 @@ impl Site {
 impl Site {
     /// Serves a [`BOOKS`] whose shared view shows the picture of its cover.
     async fn shelf(path: &std::path::Path) -> Self {
+        Self::shelf_of(path, BOOKS).await
+    }
+
+    /// Serves an instance of `source` with its shared view.
+    async fn shelf_of(path: &std::path::Path, source: &str) -> Self {
         let mut site = Self::install(path, 60_000, &gesture::compile(HOME)).await;
-        site.page = Page::beside_root(path, site.addr, 7, BOOKS);
+        site.page = Page::beside_root(path, site.addr, 7, source);
         site.view = site.shared;
         site
     }
@@ -893,6 +898,37 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     drop((author, owner, viewer));
     site.stop.send(()).unwrap();
     site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn t_effect_20_a_list_shows_the_files_of_the_instances_that_have_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "s.books.find(()=>true)?.cover.picture";
+    assert!(BOOKS.contains(first));
+    let all = BOOKS.replace(first, "s.books.map(b=>({file:b.cover.picture}))");
+    let cover = gesture::compile(COVER);
+    for space in [8, 9] {
+        seed(dir.path(), space, &cover);
+    }
+    let site = Site::shelf_of(dir.path(), &all).await;
+    let empty = Page::new(dir.path(), site.addr, 9, &cover);
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut owner, ..) = site.connect(1).await;
+    for book in [&empty, &cover] {
+        add_link(&site, &mut owner, book).await;
+    }
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1, "{locations:?}");
+    let at = locations[0].to_string();
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+    drop((author, owner, viewer));
+    site.stop().await;
 }
 
 #[tokio::test]
