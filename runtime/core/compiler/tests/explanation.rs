@@ -907,6 +907,42 @@ fn an_existing_child_and_a_mutation_result_retain_their_inputs() {
 }
 
 #[test]
+fn a_changed_array_keeps_the_inputs_of_its_elements() {
+    let reads = |body: &str| {
+        let r = report(body);
+        let write = r.writes.last().unwrap();
+        assert_eq!(write.paths.len(), 1, "{body}");
+        write.paths[0].value.contains(&0)
+    };
+    // Each body reads the secret first.
+    for body in [
+        "const a=[s.secret,1]; const x=a.pop(); s.visible=x??0;",
+        "const a=[s.secret,1]; const x=a.shift(); s.visible=x??0;",
+        "const a=[1]; a.unshift(2,s.secret); s.visible=a.at(0)??0;",
+        "const a=[1]; const n=a.unshift(s.secret); s.visible=n;",
+        "const a=[1]; a.splice(0,1,2,s.secret); s.visible=a.at(0)??0;",
+        "const a=[1]; a.splice(0,1,s.secret,2); s.visible=a.at(0)??0;",
+        "const a=[1,2]; a.splice(s.secret,1); s.visible=a.at(0)??0;",
+        "const a=[1,s.secret]; const gone=a.splice(0,1); s.visible=gone.at(0)??0;",
+        "const a=[1,2]; a.fill(s.secret); s.visible=a.at(0)??0;",
+        "const a=[1,2]; a.fill(0,s.secret); s.visible=a.at(0)??0;",
+        "const a=[s.secret,2]; const b=a.reverse(); s.visible=b.at(0)??0;",
+        "const a=[s.secret,2]; const b=a.sort((x,y)=>x-y); s.visible=b.at(0)??0;",
+        "const a=[1,2]; const b=a.reverse(); b.push(s.secret); s.visible=a.at(0)??0;",
+        "const a=[1]; const m=[a]; const b=m.pop(); if(b!==undefined) b.push(s.secret); s.visible=a.length;",
+    ] {
+        assert!(reads(body), "{body}");
+    }
+    // A new array of removed elements does not change with its source.
+    for body in [
+        "const secret=s.secret; const a=[1,2]; const gone=a.splice(0,1); a.push(secret); s.visible=gone.length;",
+        "const secret=s.secret; const a=[1,2]; const gone=a.splice(0,1); gone.push(secret); s.visible=a.length;",
+    ] {
+        assert!(!reads(body), "{body}");
+    }
+}
+
+#[test]
 fn a_selected_receiver_names_the_field_chosen_on_that_path() {
     let mut req = request("const target=s.gate?s.a:s.b; target.push({key:s.secret});");
     let source = req.modules.get_mut("main.tsx").unwrap();

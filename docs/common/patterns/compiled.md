@@ -243,6 +243,85 @@ value.
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
 
+## Change a local array
+
+A handler or a function at module scope can change an array that it made. All of
+these give the results of JavaScript: `push`, `pop`, `shift`, `unshift`,
+`splice`, `sort`, `reverse`, `fill` and the assignment `items[i] = value`.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { order: Default<string, "">; most: Default<number, 0> };
+
+/** Takes the names from both ends in turn. */
+function deal(names: readonly string[]): string[] {
+  const left = [...names];
+  const dealt: string[] = [];
+  while (left.length > 0) {
+    const first = left.shift();
+    if (first !== undefined) dealt.push(first);
+    const last = left.pop();
+    if (last !== undefined) dealt.push(last);
+  }
+  return dealt;
+}
+
+/** Counts how many names have each length. */
+function lengths(names: readonly string[]): number[] {
+  const counts = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (const name of names) {
+    const i = Math.min(name.length, counts.length - 1);
+    counts[i] = (counts[i] ?? 0) + 1;
+  }
+  return counts;
+}
+
+const start = handler<{ names: string[] }, State>(({ names }, state) => {
+  state.order = deal(names).join(", ");
+  state.most = lengths(names).reduce((most, n) => Math.max(most, n), 0);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  order: state.order,
+  most: state.most,
+  start: start(state),
+}));
+```
+
+`items[i]` can be `undefined`, so test it or give a fallback. For the same
+reason `items[i] += 1` does not compile. `items[-1]` is always `undefined`. Use
+`items.at(-1)` for the last element.
+
+`items[i] = value` replaces an element, and `items[items.length] = value`
+appends one. Any other index refuses the event, because arrays have no holes.
+
+These methods do not change state directly. For a field that holds a list of
+values, change a copy and assign it:
+
+```tsx
+// Shown at module scope.
+import { handler } from "@commonfabric/pattern-language";
+
+const addTag = handler<{ tag: string }, { tags: string[] }>(
+  ({ tag }, state) => {
+    const tags = [...state.tags, tag];
+    tags.sort();
+    state.tags = tags;
+  },
+);
+```
+
+A collection of rows has `push`, `remove` and the methods that move a row.
+`state.rows.slice(0)` or `.filter()` gives a local array of the rows. Sorting
+or shortening that array leaves the collection as it is.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

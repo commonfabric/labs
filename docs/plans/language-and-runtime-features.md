@@ -296,15 +296,23 @@ result on every target
     _Done when_ each form gives the result that JavaScript gives, a missing case
     of a type with a known list of values is an error, and a write in or after
     a `switch` depends on the values that decided it.
+27. [x] **Methods that change a local array.** `pop`, `shift`, `unshift`,
+    `splice`, `reverse`, `fill` and `sort` change a local array, and an index
+    reads and writes an element ("The standard library" in
+    [Pattern language](../specs/compiled-row-runtime/02-pattern-language.md)).
+    _Done when_ each form gives the result that JavaScript gives, an index that
+    would leave a hole refuses the event, and what follows depends on the index
+    and the elements of each change. _Needs_ step 26.
 
 ## Order
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 24 and 26 can start at once. Step 3
 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
-follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22
-follows 5. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
-the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
-and change the compiler's lowering. Check them before editing the same files.
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows
+5, and step 27 follows 26. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
+composition](https://github.com/commonfabric/labs/pull/10794) and change the
+compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of

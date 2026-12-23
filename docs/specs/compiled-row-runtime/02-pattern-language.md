@@ -1747,6 +1747,25 @@ array which its body extends can also use an index:
 `for (let i = 0; i < queue.length; i++)`. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
+The methods that change a local array give the results of JavaScript. `sort`,
+`reverse` and `fill` return the array itself, `splice` returns a new array of
+the elements it removes, and `pop` and `shift` return `undefined` for an empty
+array. An index follows these rules:
+
+- `a[i]` has the type of the element or `undefined`, so its use needs a test or
+  a fallback. An index that is negative, that is not a whole number or that is
+  past the end reads `undefined`. Only `at` counts from the end.
+- `a[i] = v` replaces an element, and `a[a.length] = v` appends one. Any other
+  index would leave a hole, or a property that is no element, so it refuses the
+  event.
+- The type checker refuses `a[i] += v` and `a[i]++`, because the element can be
+  absent. Write the fallback, as in `counts[i] = (counts[i] ?? 0) + 1`.
+
+The index and the elements of a change count for information flow like any
+other value. After `a[i] = v` with a private `i`, the array has the readers of
+`i`, and so do all writes of the event, because the index decides whether the
+event is refused.
+
 Whether a string is segmented by grapheme, and by which pinned Unicode
 version, is an open question below.
 
