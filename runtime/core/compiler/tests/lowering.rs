@@ -5990,6 +5990,51 @@ fn a_field_can_accept_what_a_delegate_writes_for_its_principal() {
         panic!("Two authorship claims were accepted")
     };
     assert!(!ds.is_empty());
+    let unknown = src.replace(r#"s.text,"authored-for""#, r#"s.text,"written-for""#);
+    let CompileResponse::Rejected(ds) = parity(&request(&unknown)) else {
+        panic!("An unknown claim was accepted")
+    };
+    assert!(
+        ds[0].message.contains("principalOf expects the literal"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_field_with_two_writers_requires_the_authorship_claim_it_declares() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type WriteAuthorizedBy,type CLAIM} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    const clear=handler<void,State>((_,s)=>{s.text="";});
+    type State={text:WriteAuthorizedBy<CLAIM<string>,readonly [typeof set,typeof clear]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),clear:clear(s)}));
+    "#;
+    for (claim, kind) in [
+        ("AuthoredByCurrentUser", atom_kind::AUTHORED_BY),
+        ("AuthoredForCurrentUser", atom_kind::AUTHORED_FOR),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("CLAIM", claim)));
+        let ceiling = plan
+            .relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .find_map(|f| f.write_ceiling)
+            .unwrap();
+        let policy = &plan.policies[&ceiling];
+        let writers = policy.authorized_writers.as_ref().unwrap();
+        assert_eq!(writers.clauses.first().unwrap().alternatives.len(), 2);
+        let IntegrityExpr::Atom { atom } = &policy.integrity else {
+            panic!("{claim}: {:?}", policy.integrity)
+        };
+        assert_eq!(atom.kind, kind);
+        assert_eq!(
+            atom.parameters,
+            [AtomParameter::Context {
+                value: ContextValue::Principal
+            }]
+        );
+    }
 }
 
 #[test]
