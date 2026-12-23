@@ -54,6 +54,36 @@ export const omittedDefaults = defaulted({});
 export const clearedNote = defaulted({ note: undefined });
 // @ts-expect-error A creation input cannot contain null.
 export const nullInput = defaulted({ note: null });
+
+const defaultedRows = pattern<
+  { rows: DefaultedRow[]; tags: string[] },
+  { total: number }
+>(({ rows }) => ({ total: rows.length }));
+export const firstRows = [
+  defaultedRows({ rows: [], tags: [] }),
+  defaultedRows({ rows: [{}, { title: "first" }], tags: ["new"] }),
+  defaultedRows({ rows: ["a", "b"].map((title) => ({ title })), tags: [] }),
+];
+export const nullRow = defaultedRows({
+  // @ts-expect-error A first row cannot contain null.
+  rows: [{ note: null }],
+  tags: [],
+});
+export const unknownColumn = defaultedRows({
+  // @ts-expect-error A first row names only the columns of its collection.
+  rows: [{ titel: "first" }],
+  tags: [],
+});
+// @ts-expect-error A collection without a default needs its rows.
+export const missingRows = defaultedRows({ tags: [] });
+const requiredRows = pattern<{ rows: OrdinaryRow[] }, { total: number }>(
+  ({ rows }) => ({ total: rows.length }),
+);
+export const incompleteRow = requiredRows({
+  // @ts-expect-error A first row must supply every required column.
+  rows: [{ name: "missing issuer" }],
+});
+
 // @ts-expect-error A default has the type of its field.
 export type NullDefaultValue = Default<string | undefined, null>;
 

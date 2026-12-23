@@ -887,7 +887,7 @@ pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error])
         );
     }
     DebugInfo {
-        compiler_version: env!("CARGO_PKG_VERSION").into(),
+        compiler_version: crate::VERSION.to_string(),
         files,
         spans,
         influences,
