@@ -576,8 +576,8 @@ impl BrowserBindings {
         for lineage in omitted {
             // A configured installation always needs its own descriptor in the
             // root graph. All other rows in a directory have an instance as
-            // their owner. Rows can outlive that instance (DATA-54), so a
-            // lineage without one leaves the rest of the space available.
+            // their owner. A space opens whatever rows it holds for a lineage
+            // without an instance (LIFE-72).
             if self.descriptor(store, lineage)?.is_some()
                 || self.directory_instances.is_none()
                     && has_rows(store, lineage)?

@@ -639,11 +639,11 @@ an outcome, a retry key, and a place in the batch log
   owner reads its bundle with `source`, whether or not any subscription
   carries the plan. This adds the owner to those
   [LABEL-96](08-labels-and-policy.md) admits, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows can
-  outlive the instances of their lineage
-  ([DATA-54](05-data-model.md#removal)), and the lineage may be
-  forgotten. Such rows never keep the space, or another instance in it,
-  from opening.
+  [Rulings needed](08-labels-and-policy.md#rulings-needed). A space and
+  its other instances open whatever rows the space holds for a lineage
+  with no instance, also after the lineage is forgotten. A statement
+  about a removed entity can be such a row
+  ([DATA-54](05-data-model.md#removal)).
 - **LIFE-73.** No message writes a field by its address. A tool changes a
   row only through a verb that a pattern or the space instance exports.
   A tool that presents writes through another interface, such as files,
