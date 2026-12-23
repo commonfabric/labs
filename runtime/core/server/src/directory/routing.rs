@@ -5846,6 +5846,8 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod due;
+
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},
@@ -9629,12 +9631,13 @@ export const Work = pattern((s: PatternState<State>) => {
                 handler: 0,
                 owning_row: Some([2; 32]),
             },
+            owner: None,
             rule: 0,
             at,
             digest: [0; 32],
             class: 0,
             writer: vec![],
-            refused: false,
+            armed: true,
         };
         Store::open(data.join("space.sqlite"))?.set_due_events(&[due], &[])?;
 

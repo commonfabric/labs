@@ -1181,6 +1181,23 @@ pub(super) fn issue_writers(
     Ok(writers)
 }
 
+/// Lets the writer who changed an event own it, or removes one that was
+/// withdrawn.
+pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResult<()> {
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    for target in targets {
+        for table in ["issue_writers", "issue_sources", "queued_issues"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE target=?"),
+                [target.encode()],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // A refused commit has no materialized marker. Keep the writer pin so
 // another scan cannot retry the same key under a different principal.
 pub(super) fn materialized_issue(database: &Path, target: EventTarget) -> HostResult<()> {

@@ -17,12 +17,13 @@ use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeSet;
 
 mod settled;
+mod timed;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
-/// The identity, row, argument and label of each event, and the rows that failed,
+/// The identity, row, time, argument and label of each event, and the rows that failed,
 /// in a form that does not depend on the dictionary that numbered the labels.
 type Comparable = (
-    Vec<(Id, Option<Id>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(Id, Option<Id>, Option<i64>, Option<Stored>, Option<FactoredLabel>)>,
     Vec<(Id, Failure)>,
 );
 
@@ -37,14 +38,16 @@ fn comparable(
     let event = |e: &issues::Event| {
         let value = client::encode_field(plan, argument, &e.value).ok();
         let label = labels.resolve(&e.value.label).ok().cloned();
-        (e.marker, e.owner, value, label)
+        (e.marker, e.owner, e.at, value, label)
     };
     let events = sent.events.iter().map(event).collect();
     Ok((events, sent.failed.clone()))
 }
 
 struct LocalScan {
-    batch: u64,
+    /// The commit that caused the scan. A wake has none.
+    batch: Option<u64>,
+    wake: Option<timed::Wake>,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
@@ -180,7 +183,8 @@ impl Live {
                 scan.targets.extend(pinned.into_iter().filter(own));
             }
             let mut scan = LocalScan {
-                batch,
+                batch: Some(batch),
+                wake: None,
                 unseen: retained
                     .as_ref()
                     .map(|s| s.targets.clone())
@@ -519,7 +523,7 @@ impl Live {
         (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
-        let source = local.as_ref().map(|scan| scan.batch);
+        let source = local.as_ref().and_then(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
         // A plan that links others is checked together with them.
@@ -544,6 +548,11 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let writer = RuleWriter::new(actor, peer);
+        let wake = local.as_mut().and_then(|scan| scan.wake.take());
+        let person = match &wake {
+            Some(wake) => wake.person.clone(),
+            None => timed::person(actor, peer)?,
+        };
         // Some inputs load only for a session that acts as the writer alone.
         let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
         let mut batches = settled::Batches::default();
@@ -557,7 +566,7 @@ impl Live {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
                 };
-                if view.is_none() && source.is_none() && scope != Scope::PerSpace {
+                if view.is_none() && local.is_none() && scope != Scope::PerSpace {
                     continue;
                 }
                 if view.is_some_and(|v| {
@@ -672,10 +681,13 @@ impl Live {
                 let time = now() as i64;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
+                let time = wake.as_ref().map_or(time, |wake| wake.time);
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                let returned = events.iter().map(|event| *event.marker.as_bytes()).collect();
+                let failed = rows.iter().map(|(row, _)| *row.as_bytes()).collect();
                 let mut unmarked = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
@@ -688,16 +700,21 @@ impl Live {
                     // A returned candidate remains present even if admission
                     // later prevents it from firing. The events that follow
                     // from a retained one appear after it was sent.
+                    let mut excluded = false;
                     if let Some(scan) = local.as_mut()
                         && let Some(retained) = &scan.retained
                     {
                         let key = target.encode();
                         let held = retained.targets.contains(&key);
-                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
-                        {
+                        excluded = passes.excludes(marker, held)
+                            || !held && retained.failed.contains(&id.0);
+                        // What the retry sent can change an event that waits.
+                        if excluded && event.at.is_none() {
                             continue;
                         }
-                        scan.unseen.remove(&key);
+                        if !excluded {
+                            scan.unseen.remove(&key);
+                        }
                     }
                     if self
                         .reader
@@ -714,8 +731,28 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, event.owner, arg, shape));
+                    unmarked.push(timed::Unsent {
+                        target,
+                        marker,
+                        owner: event.owner,
+                        at: event.at,
+                        excluded,
+                        arg,
+                        shape,
+                    });
                 }
+                let found = timed::Found {
+                    place: (instance, installed),
+                    rule: id,
+                    actor,
+                    returned,
+                    failed,
+                    person: &person,
+                    due: wake.as_ref().map(|wake| &wake.targets),
+                    time,
+                };
+                (self, unmarked) =
+                    self.wait_for_time(found, unmarked, &mut projected, settings)?;
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
@@ -732,11 +769,17 @@ impl Live {
                     source,
                     cause,
                     (&writer, passes.depth()),
-                    unmarked.iter().map(|(target, ..)| *target),
+                    unmarked.iter().map(|event| event.target),
                 )?;
-                for ((target, marker, row_owner, arg, shape), (pinned, owns)) in
-                    unmarked.into_iter().zip(writers)
-                {
+                for (event, (pinned, owns)) in unmarked.into_iter().zip(writers) {
+                    let timed::Unsent {
+                        target,
+                        marker,
+                        owner: row_owner,
+                        arg,
+                        shape,
+                        ..
+                    } = event;
                     if !owns || !pinned.is(&writer) {
                         continue;
                     }

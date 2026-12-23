@@ -25,7 +25,7 @@ pub enum Step {
 pub fn step(now: i64, at: Option<i64>, digest: [u8; 32], recorded: Option<&DueEvent>) -> Step {
     let Some(at) = at else { return Step::Send };
     match recorded.filter(|due| due.digest == digest) {
-        Some(due) if due.refused => Step::Keep,
+        Some(due) if !due.armed => Step::Keep,
         Some(_) if at <= now => Step::SendAsRecorded,
         Some(_) => Step::Keep,
         None if at <= now => Step::Send,
@@ -36,8 +36,8 @@ pub fn step(now: i64, at: Option<i64>, digest: [u8; 32], recorded: Option<&DueEv
 /// Returns the recorded events that an evaluation shows to be withdrawn.
 /// `returned` says whether it returned the event. `visible` says whether it
 /// would have returned an event that is still there. A query leaves out the
-/// rows that its reader may not see, and in the user scope it returns the
-/// events of one person.
+/// rows that its reader may not see and those that fail, and in the user scope
+/// it returns the events of one person.
 pub fn withdrawn(
     recorded: &[DueEvent],
     returned: impl Fn(&DueEvent) -> bool,
@@ -84,25 +84,26 @@ mod tests {
 
     const NOW: i64 = 1_000;
 
-    fn due(marker: u8, digest: u8, refused: bool) -> DueEvent {
+    fn due(marker: u8, digest: u8, armed: bool) -> DueEvent {
         DueEvent {
             target: EventTarget {
                 instance: [1; 32],
                 handler: 2,
                 owning_row: Some([marker; 32]),
             },
+            owner: None,
             rule: 3,
             at: NOW + 1,
             digest: [digest; 32],
             class: 0,
             writer: vec![],
-            refused,
+            armed,
         }
     }
 
     #[test]
     fn a_recorded_time_keeps_its_person_until_the_event_or_the_time_changes() {
-        let recorded = due(1, 1, false);
+        let recorded = due(1, 1, true);
         let same = |now| step(now, Some(NOW), [1; 32], Some(&recorded));
         assert_eq!(same(NOW - 1), Step::Keep);
         assert_eq!(same(NOW), Step::SendAsRecorded);
@@ -120,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_refused_event_is_sent_only_after_a_change() {
-        let recorded = due(1, 1, true);
+        let recorded = due(1, 1, false);
         let at = |digest| step(NOW, Some(NOW), [digest; 32], Some(&recorded));
         assert_eq!(at(1), Step::Keep);
         assert_eq!(at(2), Step::Send);
@@ -128,7 +129,7 @@ mod tests {
 
     #[test]
     fn an_event_that_the_reader_could_not_see_is_not_withdrawn() {
-        let recorded = [due(1, 1, false), due(2, 1, false), due(3, 1, false)];
+        let recorded = [due(1, 1, true), due(2, 1, true), due(3, 1, true)];
         let marker = |due: &DueEvent| due.target.owning_row.unwrap()[0];
         let gone: Vec<_> = withdrawn(&recorded, |d| marker(d) == 1, |d| marker(d) != 3)
             .map(marker)

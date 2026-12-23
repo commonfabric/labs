@@ -351,6 +351,14 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// The shortest delay that a fenced space asks of its clients, which covers
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
+/// The milliseconds since the start of 1970.
+fn millis(time: SystemTime) -> i64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// How long events that are due wait after a failure of the space.
+const RESEND_MS: i64 = 1_000;
 
 /// A space has at most one pending turn. More work after dequeue goes
 /// behind all spaces that were waiting when that turn started.
@@ -898,6 +906,8 @@ pub(crate) struct Shared {
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
+    /// Decides whether a delegation still holds when no session is open.
+    pub(super) delegations: std::sync::OnceLock<crate::lifecycle::chain::Policy>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
@@ -1210,6 +1220,7 @@ impl Directory {
             commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
+            delegations: Default::default(),
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
@@ -1277,6 +1288,7 @@ impl Directory {
             .shared
             .catalog
             .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
+        let _ = self.shared.delegations.set(policy.clone());
         Ok(())
     }
 
@@ -1389,7 +1401,7 @@ fn reconcile(
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
                 // The server can stop after a commit and before it armed the wake.
-                if let Some(at) = live.core.store().next_due_event()? {
+                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
                     catalog.wake_by(id, at)?;
                 }
                 let pending = live.application.pending;
@@ -1690,6 +1702,10 @@ impl SpaceSlot {
                 let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                // An event that could not be sent at its time is tried again.
+                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
+                    directory.wake_by(id, at)?;
+                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -1957,7 +1973,7 @@ impl Shared {
         Ok(turn)
     }
 
-    fn wake_due(&self, now: SystemTime) -> HostResult<usize> {
+    fn wake_due(self: &Arc<Self>, now: SystemTime) -> HostResult<usize> {
         let mut count = 0;
         let mut failure = None;
         for id in self.catalog.due(now)? {
@@ -1972,13 +1988,65 @@ impl Shared {
                 failure.get_or_insert(error);
                 continue;
             }
+            self.catalog.schedule(id, None)?;
             if turn.slot.live.is_some() {
                 turn.slot.last_activity = Instant::now();
                 count += 1;
+                if let Err(error) = self.send_due(turn, millis(now)) {
+                    failure.get_or_insert(error);
+                }
             }
-            self.catalog.schedule(id, None)?;
         }
         failure.map_or(Ok(count), Err)
+    }
+
+    /// Sends the events of `turn`'s space whose time has come by `now`.
+    fn send_due(self: &Arc<Self>, mut turn: Turn, now: i64) -> HostResult<()> {
+        let id = turn.id;
+        let live = turn.slot.live.as_ref().ok_or("Missing live space")?;
+        if live.core.store().events_due_by(now)?.is_empty() {
+            return self.wake_at_next(id, live.core.store().next_due_event(now)?);
+        }
+        // A directory can open before its host has a runtime for the tasks.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return self.wake_by(id, now + RESEND_MS);
+        }
+        let mut next = None;
+        let sent = {
+            let _use = self.authority.read().expect("authority turn");
+            turn.slot.update(|live| {
+                let (mut live, at) =
+                    live.send_due_events(now, self.delegations.get(), &self.policy)?;
+                next = at;
+                self.finish_sources(&mut live)?;
+                Ok(live)
+            })
+        };
+        if let Err(error) = sent {
+            // The space opens again, and its events are still stored.
+            self.wake_at_next(id, Some(now + RESEND_MS))?;
+            return Err(error);
+        }
+        self.wake_at_next(id, next)?;
+        let live = turn.slot.live.as_ref();
+        if live.is_some_and(|live| live.application.pending) {
+            self.deliver(turn);
+        }
+        Ok(())
+    }
+
+    fn wake_at_next(&self, id: SpaceId, at: Option<i64>) -> HostResult<()> {
+        at.map_or(Ok(()), |at| self.wake_by(id, at))
+    }
+
+    /// Wakes the space at `at`, in milliseconds since the start of 1970, or
+    /// earlier.
+    pub(super) fn wake_by(&self, id: SpaceId, at: i64) -> HostResult<()> {
+        self.catalog.wake_by(id, at)?;
+        if let Some(signal) = self.parking_signal() {
+            let _ = signal.try_send(());
+        }
+        Ok(())
     }
 
     fn sweep(&self, idle: Duration) -> HostResult<usize> {

@@ -565,6 +565,72 @@ the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
+## Send an event at a time
+
+`once(verb, event, { at })` sends the event when the time `at` has come, in
+milliseconds since the start of 1970. Nobody has to have the page open. An event
+whose time passed while no server ran is sent once, when one runs:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Task {
+  title: string;
+  due?: number;
+}
+
+interface State {
+  tasks: Default<Task[], []>;
+  reminders: Default<{ text: string }[], []>;
+}
+
+const remind = handler<{ task: Task }, State>(({ task }, s) => {
+  s.reminders.push({ text: task.title });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const send = remind(s);
+  return {
+    send,
+    reminders: s.reminders,
+    waiting: s.tasks.map((task) =>
+      once(send, { task }, { at: task.due, key: task.due }).pending
+    ),
+  };
+});
+```
+
+- **The event and its time stay live until the event is sent.** A changed
+  `task.due` replaces the time, and a removed one, or a removed task, sends
+  nothing. A time that has passed sends the event at once. The reminder has the
+  title that the task has at that time.
+- **A call sends one event for each key.** With `key: task.due`, a new due date
+  after the reminder sends another one.
+- **It runs as the person who last changed the event or its time.** If that
+  person may no longer write in the space, the event is not sent, and the call
+  reads as an error.
+- **A row that the event refers to is not part of the event.** Suppose Ada sets
+  the due date and Ben then changes the title. The reminder still runs as Ada,
+  and shows Ben's title. That matters where the handler acts on such a field,
+  for example by giving `task.assignee` access. Then do one of three things:
+  limit who may write the field, put the value in the event, as
+  `{ who: task.assignee }`, so that Ben's change makes it Ben's event, or check
+  in the handler who wrote it.
+- **The handler reads only its own instance.** No session of the person is open
+  at that time, so a handler that reads a member of another instance, such as
+  `s.board.count`, is refused. Store the value in the state of this instance
+  earlier.
+- **A call that reads the date starts with the next change.** A call whose event
+  depends on today's date is evaluated after a change in the space, and not at
+  midnight.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,

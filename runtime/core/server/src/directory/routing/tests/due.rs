@@ -1,0 +1,233 @@
+//! Events that are sent at a time (LANG-145, VIEW-71, VIEW-96).
+
+use super::*;
+use commonfabric_core_store::{members::Subject, schema::Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The time that `add` sets, in the year 2096.
+const AT: u64 = 4_000_000_000_000;
+
+const REMINDERS: &str = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Task {text:string; list:string; due?:number}
+interface State {tasks:Default<Task[],[]>; told:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"a",list:"home",due:4000000000000});});
+const past=handler<void,State>((_,s)=>{s.tasks.push({text:"past",list:"home",due:1000});});
+const rename=handler<void,State>((_,s)=>{for(const task of s.tasks) task.text="b";});
+const move=handler<void,State>((_,s)=>{for(const task of s.tasks) task.list="work";});
+const later=handler<void,State>((_,s)=>{for(const task of s.tasks) task.due=4000000001000;});
+const clear=handler<void,State>((_,s)=>{for(const task of s.tasks) task.due=undefined;});
+const remove=handler<void,State>((_,s)=>{for(const task of s.tasks) s.tasks.remove(task);});
+const remind=handler<{task:Task;list:string},State>(({task,list},s)=>{s.told.push({note:list+" "+task.text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=remind(s);
+ return {add:add(s),past:past(s),rename:rename(s),move:move(s),later:later(s),clear:clear(s),remove:remove(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{task,list:task.list},{at:task.due}).pending}))};
+});"#;
+
+fn time(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
+}
+
+struct Reminders {
+    _dir: tempfile::TempDir,
+    _host: Arc<Deployment>,
+    /// None only while a test starts the server again.
+    directory: Option<super::super::super::Directory>,
+    space: RuleSpace,
+    first: Arc<Peer>,
+    second: Arc<Peer>,
+    submitted: std::cell::Cell<u8>,
+}
+
+impl Reminders {
+    async fn new() -> HostResult<Self> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (lease, first, out) = connect(&host);
+        let (other, second, other_out) = connect_as(&host, AuthorityCase::Direct, 5);
+        // The sessions stay open only so that their verbs can be called. The
+        // space is parked before each wake.
+        std::mem::forget((lease, out, other, other_out));
+        let dir = tempfile::tempdir()?;
+        let directory = Self::open(dir.path())?;
+        let space = RuleSpace::install(&directory, &first, REMINDERS, |_| ()).await?;
+        let this = Self {
+            _dir: dir,
+            _host: host,
+            directory: Some(directory),
+            space,
+            first,
+            second,
+            submitted: Default::default(),
+        };
+        this.set_role(&this.second, Some(Role::Writer))?;
+        Ok(this)
+    }
+
+    fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
+        let policy = super::super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        super::super::super::Directory::open(path, policy)
+    }
+
+    fn directory(&self) -> &super::super::super::Directory {
+        self.directory.as_ref().unwrap()
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        super::super::super::sharded_path(&self._dir.path().join("data"), self.space.id)
+            .join("space.sqlite")
+    }
+
+    /// Changes the role of a person while the space is parked.
+    fn set_role(&self, peer: &Peer, role: Option<Role>) -> HostResult<()> {
+        self.directory().park_idle(Duration::ZERO)?;
+        let mut store = Store::open(self.path())?;
+        store.set_member(Subject::Principal(peer.session.principal), role)?;
+        store.park()?;
+        Ok(())
+    }
+
+    /// Calls a verb as `peer` and parks the space.
+    async fn call(&self, peer: &Arc<Peer>, verb: &str) -> HostResult<()> {
+        let shared = &self.directory().shared;
+        self.submitted.set(self.submitted.get() + 1);
+        let mut turn = shared.turn(self.space.id).await.unwrap();
+        turn.slot.wake(shared, self.space.id)?;
+        self.space
+            .submit(shared, &mut turn, self.submitted.get(), peer, verb)?;
+        drop(turn);
+        self.directory().park_idle(Duration::ZERO)?;
+        Ok(())
+    }
+
+    fn earliest(&self) -> HostResult<Option<SystemTime>> {
+        self.directory().shared.catalog.earliest()
+    }
+
+    /// Moves the timer to `ms` and parks the space again.
+    fn wake(&self, ms: u64) -> HostResult<()> {
+        self.directory().wake_due(time(ms))?;
+        self.directory().park_idle(Duration::ZERO)?;
+        Ok(())
+    }
+
+    /// What the handler was sent.
+    fn told(&self) -> HostResult<Vec<String>> {
+        let store = Store::open(self.path())?;
+        let rows = store.read(|s| s.scan_relation(self.space.relation("note")))?;
+        let note = self.space.lock.fields[&self.space.relation("note").relation.0].active["note"];
+        let mut told: Vec<_> = rows
+            .iter()
+            .map(|row| match &row.fields[&note] {
+                Value::String(text) => text.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        told.sort();
+        Ok(told)
+    }
+
+    /// The people whose events have a marker, and whether each was refused.
+    fn sent_by(&self) -> HostResult<Vec<(Vec<u8>, bool)>> {
+        let store = Store::open(self.path())?;
+        let markers = self.space.key(self.space.plan.rules.keys().next().unwrap().0);
+        let rows = store.read(|s| s.scan_relation(markers))?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let Value::Bytes(actor) = &row.fields[&7] else {
+                    panic!("{row:?}")
+                };
+                (actor.to_vec(), row.fields[&11] == Value::Null)
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is() -> HostResult<()> {
+    let r = Reminders::new().await?;
+    r.call(&r.first, "add").await?;
+    assert_eq!(r.earliest()?, Some(time(AT)));
+    r.call(&r.second, "rename").await?;
+    r.wake(AT - 1)?;
+    assert!(r.told()?.is_empty());
+    assert_eq!(r.directory().open_spaces(), 0);
+    r.wake(AT)?;
+    assert_eq!(r.told()?, ["home b"]);
+    // A change of the row that the event refers to is not one of the event.
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.sent_by()?[0].0, first);
+    assert_eq!(r.earliest()?, None);
+    r.wake(AT + 1)?;
+    r.call(&r.second, "rename").await?;
+    assert_eq!(r.told()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_person_who_changed_the_time_or_the_event_sends_it() -> HostResult<()> {
+    for (verb, at, text) in [("later", AT + 1_000, "home a"), ("move", AT, "work a")] {
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        r.call(&r.second, verb).await?;
+        r.wake(at - 1)?;
+        assert!(r.told()?.is_empty(), "{verb}");
+        r.wake(at)?;
+        assert_eq!(r.told()?, [text]);
+        let second = r.second.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?[0].0, second, "{verb}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removed_time_or_row_sends_nothing_and_a_past_time_sends_at_once() -> HostResult<()> {
+    for verb in ["clear", "remove"] {
+        let r = Reminders::new().await?;
+        r.call(&r.first, "add").await?;
+        r.call(&r.second, verb).await?;
+        r.wake(AT)?;
+        assert!(r.told()?.is_empty(), "{verb}");
+        let store = Store::open(r.path())?;
+        assert_eq!(store.next_due_event(i64::MIN)?, None, "{verb}");
+    }
+    let r = Reminders::new().await?;
+    r.call(&r.first, "past").await?;
+    assert_eq!(r.told()?, ["home past"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_missed_while_no_server_ran_is_sent_once() -> HostResult<()> {
+    let mut r = Reminders::new().await?;
+    r.call(&r.first, "add").await?;
+    let path = r._dir.path().to_owned();
+    for _ in 0..2 {
+        r.directory().shutdown().await;
+        r.directory = None;
+        r.directory = Some(Reminders::open(&path)?);
+        r.wake(AT + 86_400_000)?;
+        assert_eq!(r.told()?, ["home a"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_person_who_lost_access_sends_nothing() -> HostResult<()> {
+    let r = Reminders::new().await?;
+    r.call(&r.second, "add").await?;
+    r.set_role(&r.second, None)?;
+    r.wake(AT)?;
+    assert!(r.told()?.is_empty());
+    let second = r.second.session.principal.0.to_vec();
+    assert_eq!(r.sent_by()?, [(second, true)]);
+    // Nobody else sends it later.
+    r.call(&r.first, "rename").await?;
+    r.wake(AT + 1)?;
+    assert!(r.told()?.is_empty());
+    Ok(())
+}

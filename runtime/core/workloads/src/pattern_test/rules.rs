@@ -459,13 +459,13 @@ impl Runner<'_> {
         let allowed = !plan.interface.trusted_actions.contains_key(&handler)
             && !plan.interface.reviewed_writers.contains(&handler);
         let relation = relation(&plan, rule);
-        self.withdraw_timed((actor, index), rule, &events, &snap)?;
+        self.withdraw_timed((actor, index), rule, (&events, &failed), &snap)?;
         for mut event in events {
             let marker = *event.marker.as_bytes();
-            if !self.time_came((actor, index, view), rule, &mut event)? {
+            let excluded = held.is_some_and(|due| passes.excludes(marker, due.contains(&marker)));
+            if !self.time_came((actor, index, view), rule, excluded, &mut event)? {
                 continue;
             }
-            let excluded = held.is_some_and(|due| passes.excludes(marker, due.contains(&marker)));
             let waiting = self.rules.held.get(&(index, marker));
             let depth = waiting.map_or(passes.depth().max(1), |held| held.depth);
             let firing = Firing {
@@ -545,16 +545,18 @@ impl Runner<'_> {
     }
 
     /// Forgets the timed events of `rule` that `actor` could have seen and that
-    /// the trigger query no longer returns.
+    /// the trigger query no longer returns. A row that failed says nothing about
+    /// its events.
     fn withdraw_timed(
         &mut self,
         (actor, index): (usize, usize),
         rule: RuleId,
-        events: &[Event],
+        (events, failed): (&[Event], &[(commonfabric_core_ir::identity::Id, Failure)]),
         snap: &Snapshot,
     ) -> Result<()> {
         let person = self.session_principals[actor];
         let shared = scope(&self.instances[index].plan.verified(), rule) == Some(Scope::PerSpace);
+        let failed: BTreeSet<Id> = failed.iter().map(|(row, _)| *row.as_bytes()).collect();
         let mut recorded = vec![];
         let mut hidden = BTreeSet::new();
         for (&(at, marker), timed) in &self.rules.timed {
@@ -567,7 +569,8 @@ impl Runner<'_> {
                         .labels
                         .can_access_id(snap.session.clearance(), &timed.label)
                         .map_err(debug)?;
-            if !visible {
+            let unknown = timed.event.owner.is_some_and(|row| failed.contains(&row));
+            if !visible || unknown {
                 hidden.insert(marker);
             }
             recorded.push(timed.event.clone());
@@ -587,11 +590,13 @@ impl Runner<'_> {
     }
 
     /// Whether `event` may be sent now for `actor`. An event with a later time
-    /// is recorded for the member who last changed the event or its time.
+    /// is recorded for the member who last changed the event or its time. So is
+    /// one that this evaluation excludes, which the next wait sends.
     fn time_came(
         &mut self,
         (actor, index, view): (usize, usize, Option<ViewId>),
         rule: RuleId,
+        excluded: bool,
         event: &mut Event,
     ) -> Result<bool> {
         let Some(at) = event.at else { return Ok(true) };
@@ -641,14 +646,15 @@ impl Runner<'_> {
                 self.rules.held.remove(&key);
                 let event = DueEvent {
                     target,
+                    owner: event.owner.map(|row| *row.as_bytes()),
                     rule: rule.0,
                     at,
                     digest,
                     class: 0,
                     writer: vec![],
-                    refused: false,
+                    armed: true,
                 };
-                let send = step == Step::Send;
+                let send = step == Step::Send && !excluded;
                 let timed = Timed {
                     event,
                     actor,

@@ -54,6 +54,14 @@ impl Standing {
         })
     }
 
+    /// The standing of a person who acts with their own key.
+    pub fn own() -> Option<Self> {
+        Some(Self {
+            links: vec![],
+            scope: Scope::ALL.encode().ok()?,
+        })
+    }
+
     /// Decides at `now` for a person with `role` in the space. The end of a
     /// device's access ends its sessions and not what the person asked for,
     /// but an agent's delegation has to hold when the event is sent.
