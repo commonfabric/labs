@@ -3,7 +3,7 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
-import { parseAddressStrict, rowPath } from "../address/mod.ts";
+import { parseAddressStrict, readRowPath, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { safeUrl, scalarText } from "../render/sinks.ts";
 
@@ -37,7 +37,7 @@ export function linkPath(value: unknown, spaceName: string, page: URL) {
     } else if (/^(?:cfrow1:)?[0-9a-f]{64}$/.test(address)) {
       let space = field(value, "space") || spaceName;
       if (!space) {
-        const current = decodeURIComponent(page.pathname.split("/").at(-1)!);
+        const current = readRowPath(page.pathname, page.host).address;
         if (!current.startsWith(base)) return;
         space = parseAddressStrict(current).space ?? "";
       }
@@ -50,7 +50,7 @@ export function linkPath(value: unknown, spaceName: string, page: URL) {
     if (!address.startsWith(base)) return;
     const target = parseAddressStrict(address);
     if (!target.entity || target.tokens.length) return;
-    return rowPath(address, embed);
+    return rowPath(address, embed, page.host);
   } catch (error) {
     if (!(error instanceof TypeError || error instanceof URIError)) throw error;
   }

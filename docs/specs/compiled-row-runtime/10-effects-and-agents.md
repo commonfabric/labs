@@ -239,11 +239,12 @@ declares one.
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
   pauses.
-- **EFFECT-27.** A call site can declare a freshness interval. The key then
-  includes the time divided by the interval, and that bucket is an input of
-  the view. When the bucket changes while the value has a consumer, the rule
-  fires again. With no declared interval a response is reused until it is
-  removed by retention.
+- **EFFECT-27.** A call site can declare a freshness interval of at least one
+  minute. The key then includes the time divided by the interval, and that
+  bucket is an input of the view. When the bucket changes while the value has
+  a consumer, the rule fires again. An installed plan can state a shorter
+  interval, which counts as one minute. With no declared interval a response
+  is reused until it is removed by retention.
 - **EFFECT-28.** A request applied per row, as in a `map` over a list, is
   one rule over the collection of request values. One firing enqueues the
   requests of every row that lacks a response, in one commit. No instance and
@@ -351,7 +352,7 @@ leaves from a handler's commit.
   profile's name, whether progress is asked for, the result's type, the
   ceiling, and the requester, which is the firing's acting principal. Each
   part carries the firing's confidentiality (VIEW-68) and retains its own
-  authorship (AGENT-50). The connector writes the request as a row of the
+  integrity (AGENT-50). The connector writes the request as a row of the
   `HarnessRequests` instance of the space the call is in (EFFECT-55).
   The request, what the run reads through its inputs, the progress, and
   the result are all rows of that space. The
@@ -378,11 +379,13 @@ leaves from a handler's commit.
   progress carry the label of what the run read. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
-  fails the run before its first model request. A part of the prompt is the
-  requester's direct command only where its value carries the requester's
-  authorship unchanged (LABEL-108). Every other part is context, including
-  one that an agent wrote for the requester (LABEL-112), and a run
-  with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
+  fails the run before its first model request. No part of the prompt is a
+  direct command: a label's authorship states who wrote a value and not what
+  it was written for. A part whose label names another person or an outside
+  source is quoted material. Every other part is context, including one the
+  requester wrote and one an agent wrote for them (LABEL-108, LABEL-112). The
+  request gives its run no authority to change anything
+  ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no
   harness holds the requester's chain, the request waits and the call reads as
@@ -533,7 +536,14 @@ declared input and result types.
   it `approved`, `rejected` or `expired`. The decision stores its
   settlement reference and reaches subscribers through the same view.
   Approval records the decision. The target verb still checks its own
-  authority and evidence.
+  authority and evidence. The shell finds the instance by its lineage and
+  offers a decision only where the server's description says that it supplies
+  the plan ([READ-4](19-interface-and-reads.md#describing)). The evidence
+  names the plan and the instance that the person was shown. These verbs have
+  no template. The verb's number is the action node of the evidence, the
+  proposal ID and the settlement reference are its inputs, and it discloses
+  no binding. The server accepts it only from a delivery of the `proposals`
+  view.
 
 ### The agent harness
 
@@ -554,7 +564,8 @@ and the server treats its events as it treats any session's.
   outbox request and inserts it once by request ID in a local instance of
   the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
   A prompt taken directly from a person's authenticated event keeps that
-  person's authorship. Generated text gains no such witness.
+  person's authorship. Generated text gains no such witness. Neither is a
+  direct command to the run (RUN-15).
   The row's `requester` is the outbox principal in both cases. Workers
   follow `requests` in a session for the requester (RUN-15). A configured
   signing key can `claim` a pending row or one whose lease has expired.
@@ -784,12 +795,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   with no view open: one request row is written with Ana as its requester. A
   harness that holds Ana's chain claims it, and one that holds only Ben's does
   not. The run's result is the call's value for every reader who may read it.
-  The task's text, which Ana authored, is a direct command, and a changing
-  call the run makes on it commits with Ana as the acting principal and the
-  harness's key as the delegate. With the same words composed into one string
-  with other text, the run's changing call is refused and its result is still
-  written. Ben marks Ana's task ready: the run is Ben's, Ana's text is context
-  to it, and it changes nothing. Editing the text starts no second run, and
+  The task's text, which Ana authored, is context, and so are the same words
+  composed into one string with other text. A changing call the run makes on
+  either is refused, and its result is still written. Ben marks Ana's task
+  ready: the run is Ben's, Ana's text is quoted material to it, and it
+  changes nothing. Editing the text starts no second run, and
   changing the key starts one. With no harness holding the requester's chain,
   the call reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
@@ -840,7 +850,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
   them. An unsigned owner decision fails. Signed approval, rejection and
-  expiration by ID each reach the agent's open subscription.
+  expiration by ID each reach the agent's open subscription. The shell signs
+  each decision together with its event. Evidence for another proposal, for
+  another verb, or from another view is refused. So is a decision by an
+  agent whose scope admits the verb, and a second use of the same evidence,
+  before and after a restart.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

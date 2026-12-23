@@ -467,6 +467,35 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const add = page.getByRole("button", { name: "Add item" });
+        await add.waitFor();
+        const { href, origin, host, pathname } = new URL(page.url());
+        expect(pathname).toMatch(/^\/did:peer:[^/]+\/cfrow1:[0-9a-f]{64}$/);
+        const response = await page.reload();
+        expect(response?.status()).toBe(200);
+        await add.waitFor();
+        expect(page.url()).toBe(href);
+
+        const full = encodeURIComponent("cf://" + host + pathname);
+        const more = "?panel=history#topic=1";
+        const entries = await page.evaluate(() => history.length);
+        await page.goto(origin + "/" + full + more);
+        await add.waitFor();
+        expect(page.url()).toBe(href + more);
+        expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+
+        await page.goto(origin + "/.embed/" + full);
+        await add.waitFor();
+        expect(page.url()).toBe(origin + "/.embed" + pathname);
+        await page.reload();
+        await add.waitFor();
+      },
+    );
+  });
   it("shares the open topic with the page's URL in both directions (T-CLIENT-36)", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),

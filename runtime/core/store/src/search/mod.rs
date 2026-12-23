@@ -7,6 +7,7 @@ pub use index::FORMAT;
 pub(crate) use index::SEGMENT_PRESSURE;
 pub use query::{Ranked, RankedCursor};
 
+use commonfabric_core_ir::plan::{LineageId, PlanHash, QueryId};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{search, text::Text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +17,45 @@ use crate::{LabelClassId, binding};
 /// The SQLite version used by the native text index.
 pub fn sqlite_version() -> &'static str {
     rusqlite::version()
+}
+
+/// Directory indexes take their numbers from here up. Installed roots number
+/// theirs from zero.
+pub const DIRECTORY_BASE: u32 = 1 << 31;
+
+/// How an index divides the rows of its relation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layout {
+    /// All of the relation's rows together.
+    Root,
+    /// Each instance's shared rows apart from those of the others.
+    Directory,
+}
+
+impl Layout {
+    pub fn of(id: u32) -> Self {
+        if id < DIRECTORY_BASE {
+            Self::Root
+        } else {
+            Self::Directory
+        }
+    }
+
+    /// Names a published index by the search it serves and by its storage
+    /// format. A read finds an index only under the running executable's
+    /// name. An upgrade renames each index whose postings it keeps.
+    pub fn definition(self, lineage: LineageId, plan: PlanHash, query: QueryId) -> Vec<u8> {
+        let mut bytes = lineage.0.to_vec();
+        bytes.extend(plan.0);
+        bytes.extend(query.0.to_le_bytes());
+        bytes.extend(FORMAT.to_le_bytes());
+        bytes.extend(sqlite_version().as_bytes());
+        if self == Self::Directory {
+            // Names both the owner partition and the class layout.
+            bytes.extend(b"owner:existence+searched-fields");
+        }
+        bytes
+    }
 }
 
 /// One call site's durable index ID and ordered field count.
