@@ -3083,6 +3083,40 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
 }
 
 #[test]
+fn rows_share_a_variable_that_no_row_changes() {
+    use commonfabric_core_ir::plan::{Operation, Operator, QueryArgument};
+    let source = r#"
+import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface Item { n:number }
+interface Input { xs:Item[]; parts:Item[] }
+export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
+    VARIABLE
+    return <li>{x.n>1 ? total : 0}</li>;
+})}</ul>}));"#;
+    for (variable, passed) in [
+        ("let total=s.parts.filter(p=>p.n>1).length;", true),
+        (
+            "let own=x.n; let total=s.parts.filter(p=>p.n>own).length;",
+            false,
+        ),
+        ("let total=s.parts.filter(p=>p.n>x.n).length;", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("VARIABLE", variable)));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        let shared = nodes.filter_map(|node| match &node.operator {
+            Operator::Project { arguments, .. } => QueryArgument::shared_function(arguments),
+            _ => None,
+        });
+        // The shared function returns the variable to every row.
+        let returned = shared.map(|id| &plan.functions[id.0 as usize].body.instructions);
+        let returned = returned
+            .flatten()
+            .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
+        assert_eq!(returned, passed, "{variable}");
+    }
+}
+
+#[test]
 fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument};
     let (_, plan) = accepted(&request(
@@ -8337,21 +8371,148 @@ export default pattern((s:PatternState<State>)=>{
 }
 
 #[test]
-fn keyed_filters_keep_state_and_row_reads_inside_the_predicate() {
+fn a_lookup_reads_its_key_once_before_it_runs() {
+    use commonfabric_core_ir::plan::Operation;
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface State { items:Default<{a:number,b:number}[],[]>; wanted:Default<number,0> }
-const byState=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.b===s.wanted).length);
-const byRow=handler<void,State>((_,s)=>{
-    for(const other of s.items) {
-        const matches=s.items.filter(r=>r.a===0 && r.b===other.b);
-        if(matches.length>1) throw new Error("duplicate");
-    }
-});
-export default pattern((s:PatternState<State>)=>({byState:byState(s),byRow:byRow(s)}));
+const count=handler<{ row:{a:number,b:number} },State>((e,s)=>s.items.filter(r=>r.a===0 && KEY).length);
+export default pattern((s:PatternState<State>)=>({count:count(s)}));
 "#;
-    let (_, plan) = accepted(&request(source));
-    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+    for (key, seeks) in [
+        ("r.b===s.wanted", true),
+        ("r.b===e.row.b", true),
+        // These would read the row, or do work, for each row that is tested.
+        ("r.b===r.a", false),
+        ("r.b===e.row.b+1", false),
+        ("r.b===s.items.length", false),
+        ("r.b!==s.wanted", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("KEY", key)));
+        let handler = plan.handlers.values().next().unwrap().function;
+        let body = &plan.functions[handler.0 as usize].body.instructions;
+        let at = |wanted: fn(&Operation) -> bool| body.iter().position(|i| wanted(&i.operation));
+        let seek = at(|o| matches!(o, Operation::RowSeek { .. }));
+        assert_eq!(seek.is_some(), seeks, "{key}");
+        let read = at(|o| matches!(o, Operation::RowGet { .. } | Operation::RecordGet { .. }));
+        assert!(!seeks || read < seek, "{key}");
+    }
+}
+
+#[test]
+fn a_lookup_that_reads_every_row_gets_a_notice() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
+interface Other { first:"a"; same:"b"|"a" }
+interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
+interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
+const WANTED='x', FIRST='a';
+const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
+const busy=(rows:Item[])=>rows.some((r)=>!r.done);
+const isOpen=(r:Item)=>!r.done;
+function isNamed(r:Item) { return r.name==='x'; }
+const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
+const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
+const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+export default pattern((s:PatternState<State>)=>({run:run(s)}));
+"#;
+    let tests = "An index serves only fields compared by `===` with a value from outside the row.";
+    let others = "Give those tests a `filter` of their own";
+    let constant = "Assign the value that a field is compared with to a `const`";
+    let missing = "compare it with `undefined` before the call";
+    let absent = "An index does not find the rows that have no value in a field.";
+    let form = "An index serves only a test written as one expression over the row";
+    let copy = "A variable or a parameter holds a copy of the rows.";
+    let own_type = "An index serves only values of the field's own type.";
+    for (call, reason) in [
+        ("s.items.find((r)=>r.name===e.name)", None),
+        ("s.items.some((r)=>r.next===e.row)", None),
+        ("s.items.find((r)=>r===e.row)", None),
+        ("s.items.some((r)=>r===e.row)", None),
+        ("s.items.filter((r)=>r===e.row)", Some(tests)),
+        ("s.names.filter((n)=>n===e.name)", None),
+        (
+            "s.items.toSorted((a,b)=>a.count-b.count).find((r)=>r.done)",
+            None,
+        ),
+        ("s.items.find((r)=>r.name===(e.name))", None),
+        ("s.items.find((r)=>r.name===(e.name as string))", None),
+        ("s.items.find((r)=>r===(e.row))", None),
+        ("s.items.find((r)=>r.count===(1))", None),
+        ("s.items.find((r)=>r.name===WANTED)", None),
+        ("s.items.find((r)=>r.kind===FIRST)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.first)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.same)", None),
+        ("byName(s.items,e.name)", None),
+        ("byName(s.items,'x')", None),
+        ("s.items.filter((r)=>r.done)", Some(tests)),
+        ("s.items.filter((r)=>r.name===r.kind)", Some(tests)),
+        ("s.items.filter((r)=>r.name===r.kind.trim())", Some(tests)),
+        ("s.items.filter((r)=>r.name.trim()===e.name)", Some(tests)),
+        ("s.items.find((r)=>r.next===undefined)", Some(absent)),
+        ("s.items.find((r,i)=>r.name===e.name)", Some(form)),
+        (
+            "s.items.find((r)=>{ const n=r.name; return n===e.name; })",
+            Some(form),
+        ),
+        ("busy(s.items)", Some(tests)),
+        ("s.items.find(isOpen)", Some(form)),
+        ("s.items.find(isNamed)", Some(form)),
+        ("late(s.items,e.name)", Some(copy)),
+        ("outer(s.items,e.name)", Some(copy)),
+        ("s.items.some((r)=>r.count>e.row.count)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name||r.done)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name&&!r.done)", Some(others)),
+        ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
+        ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
+        ("s.items.find((r)=>r===e.other)", Some(missing)),
+        ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
+        ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
+        ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),
+    ] {
+        let response = compile_in_process(&request(&source.replace("CALL", call)));
+        let CompileResponse::Analyzed { diagnostics, .. } = response else {
+            panic!("{call}: {response:?}");
+        };
+        let found: Vec<_> = diagnostics
+            .iter()
+            .map(|d| (&*d.rule, &*d.message))
+            .collect();
+        match reason {
+            None => assert!(found.is_empty(), "{call}: {found:?}"),
+            Some(reason) => {
+                let [("LANG-126", message)] = found[..] else {
+                    panic!("{call}: {found:?}");
+                };
+                assert!(message.contains("reads every row"), "{call}: {message}");
+                assert!(message.contains(reason), "{call}: {message}");
+                assert_eq!(diagnostics[0].severity, Severity::Notice);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lookup_does_not_drop_a_default_of_its_parameter() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { name:string; note?:string }
+interface State { items:Default<Item[],[]>; found:Default<number,0> }
+const run=handler<void,State>((_,s)=>{ s.found=s.items.filter(({PARAM})=>note==='x').length; });
+export default pattern((s:PatternState<State>)=>({run:run(s)}));
+"#;
+    let compile = |param| compile_in_process(&request(&source.replace("PARAM", param)));
+    let response = compile("note");
+    assert!(
+        matches!(&response, CompileResponse::Analyzed { diagnostics, .. } if diagnostics.is_empty()),
+        "{response:?}"
+    );
+    let response = compile("note='x'");
+    assert!(
+        matches!(&response, CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-61"),
+        "{response:?}"
+    );
 }
 
 #[test]
