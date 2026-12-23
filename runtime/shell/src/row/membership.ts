@@ -34,9 +34,10 @@ export async function directoryFor(
   connect: Connect,
   principal: string,
   did = principal,
+  authority = location.host,
 ) {
   const { driver } = await connect(did);
-  const result = await driver.resolve(`cf://${location.host}/${did}/~root`);
+  const result = await driver.resolve(`cf://${authority}/${did}/~root`);
   if (
     result.kind !== "found" || result.target.kind !== "instance" ||
     result.space !== spaceDigest(did)

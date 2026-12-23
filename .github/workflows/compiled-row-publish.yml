@@ -163,6 +163,7 @@ jobs:
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/shell/test/row-shell-browser.test.ts \
             runtime/shell/test/row-host-browser.test.ts \
+            runtime/shell/test/web-weaver.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
 

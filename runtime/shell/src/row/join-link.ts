@@ -5,6 +5,7 @@
 
 import { parseAddressStrict } from "@commonfabric/client/address";
 import type { Bytes } from "@commonfabric/client/protocol";
+import { installBrowserSignOut } from "@commonfabric/lib-shell/row";
 
 type Invitation = {
   address: string;
@@ -79,6 +80,7 @@ function invitation(
   client: InvitationClient,
   keep: (until: number) => void,
   forget: () => void,
+  expiresAt: () => number,
   instance?: string,
 ) {
   let active = true;
@@ -103,6 +105,9 @@ function invitation(
   }
   return {
     address,
+    invitationId,
+    instance,
+    expiresAt,
     cancel,
     release,
     async preview() {
@@ -229,6 +234,7 @@ export function consumeRowJoin(
     client,
     keep,
     () => storage.removeItem(pendingKey),
+    () => until,
     instance ?? undefined,
   );
 }
@@ -237,6 +243,10 @@ export function consumeRowJoin(
 export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
   const link = consumeRowJoin(client, globalThis, initialUrl);
   if (!link) return false;
+  installBrowserSignOut(() => {
+    link.cancel();
+    history.replaceState(null, "", "/");
+  });
   const heading = document.createElement("h1");
   heading.textContent = "Join a space";
   const details = document.createElement("pre");

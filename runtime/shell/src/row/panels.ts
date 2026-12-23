@@ -131,7 +131,7 @@ async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
   }
 }
 
-/** Persona switching and creation callbacks supplied by the shell entry. */
+/** Identity actions supplied by the shell to a top-level page. */
 export interface IdentityControls {
   listPersonas(): Promise<
     {
@@ -142,6 +142,7 @@ export interface IdentityControls {
   >;
   switchIdentity(principal?: string): Promise<void>;
   createPersona(): Promise<void>;
+  signOut(): Promise<void>;
 }
 
 /** Mounts one cross-space view inline inside a host container. */
@@ -373,6 +374,7 @@ export async function displayPanels(
       "New persona profile",
       () => identitiesControl.createPersona(),
     );
+    action(identities, "Sign out", identitiesControl.signOut);
     identitiesControl.listPersonas().then((personas) => {
       if (!personaList.isConnected) return;
       for (const persona of personas) {

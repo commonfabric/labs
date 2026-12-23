@@ -17,6 +17,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
   the Topics transfer and work to finish after the merge.
+- [Web Weaver on the compiled-row runtime](web-weaver-compiled-row.md) tracks
+  browser invitations, space links and the checks before CFS cuts over.
 - [Publish compiled patterns from main](compiled-row-index-publishing.md)
   tracks automatic repository publication after the runtime cutover.
 

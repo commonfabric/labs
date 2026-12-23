@@ -374,10 +374,10 @@ export async function openEnrolledConnection(
 
 /** Queues links during deployment discovery and handles later identity changes. */
 export function deviceLogin(
-  initial: DeviceLinkFragment,
-  report: (error: unknown) => void,
+  initial?: DeviceLinkFragment,
+  report: (error: unknown) => void = reportError,
 ) {
-  let pending = initial;
+  let pending: DeviceLinkFragment = initial ?? { kind: "absent" };
   let active: ReturnType<typeof identityDialog> | undefined;
   let remember: { server: Deployment; record: RecordStatement } | undefined;
   let now = () => BigInt(Date.now());
@@ -405,8 +405,11 @@ export function deviceLogin(
     }
   }
 
-  globalThis.addEventListener("hashchange", changed);
-  globalThis.addEventListener("pagehide", dispose, { once: true });
+  // Only pages that supplied a link state accept subsequent sign-in links.
+  if (initial) {
+    globalThis.addEventListener("hashchange", changed);
+    globalThis.addEventListener("pagehide", dispose, { once: true });
+  }
 
   function dispose() {
     globalThis.removeEventListener("pagehide", dispose);

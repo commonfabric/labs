@@ -50,6 +50,7 @@ const PARTS: readonly {
       "runtime/shell/test/row-host-browser.test.ts",
       "runtime/shell/test/row-shell-browser.test.ts",
       "runtime/shell/test/row-shell-live.test.ts",
+      "runtime/shell/test/web-weaver.test.ts",
     ],
   },
   {
