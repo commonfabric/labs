@@ -8,8 +8,8 @@ use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
-    type PerSession,type Wish,isRefused,isUnavailable,UI} from "@commonfabric/pattern-language";
-type Board = InstanceRef<{n:number;title:string;add:Verb<{by:number}>;post:Verb<{text:string}>}>;
+    type PerSession,type Wish,UI} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;title:string;page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
 type State = {
     board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
     note:Default<string,"">; items:Default<number[],[]>;
@@ -123,6 +123,15 @@ fn a_button_does_not_carry_the_exports_of_another_instance() {
     );
 }
 
+/// The answer to a query depends on the question the view asked.
+#[test]
+fn a_button_does_not_carry_the_answer_to_a_query() {
+    assert_eq!(
+        button("add({by:board.page({at:s.saved}).size})"),
+        Carried::Saved
+    );
+}
+
 #[test]
 fn a_condition_that_only_shows_the_button_is_not_carried() {
     for condition in ["board!==undefined && s.open", "s.open && board!==undefined"] {
@@ -190,7 +199,7 @@ fn a_handler_does_not_carry_required_state() {
     let go = |argument: &str| {
         let go =
             format!("const go = handler<void,State>((_,s)=>{{s.main.add({{by:{argument}}});}});");
-        let state = "main:Board; second:Board; size:number; home:Wish<number,'space','size'>;";
+        let state = "main:Board; second:Board; size:number; home?:Wish<number,'space','size'>;";
         call_with(state, &go, "<button onClick={go(s)}>Go</button>")
     };
     assert_eq!(go("1"), Carried::Nothing);
@@ -198,8 +207,8 @@ fn a_handler_does_not_carry_required_state() {
         "s.second.n",
         "s.main.n",
         "s.size",
-        "isUnavailable(s.home)?1:s.home",
-        "isRefused(s.home)?1:2",
+        "s.home??1",
+        "s.home===undefined?1:2",
     ] {
         assert_eq!(go(argument), Carried::Saved, "{argument}");
     }

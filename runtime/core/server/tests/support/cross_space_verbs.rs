@@ -168,6 +168,9 @@ impl Spaces {
 
     async fn with(board: &str, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        // Two spaces and the Home of person 1.
+        let settings = serde_json::json!({"creators": {(did(&id(1))): 3}});
+        fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (home, board, _) = installed(&server, 10, board).await;
         let (_, view, view_lock) = installed(&server, 11, source).await;
@@ -316,10 +319,14 @@ impl Spaces {
         self.board_shows("n", Value::Number(n.to_bits())).await;
     }
 
+    /// The path of a space's database.
+    fn file(&self, space: Space) -> std::path::PathBuf {
+        sharded_path(&self.dir.path().join("spaces/data"), space.0).join("space.sqlite")
+    }
+
     /// Opens a stopped space's database.
     fn database(&self, space: Space) -> rusqlite::Connection {
-        let data = sharded_path(&self.dir.path().join("directory/data"), space.0);
-        rusqlite::Connection::open(data.join("space.sqlite")).unwrap()
+        rusqlite::Connection::open(self.file(space)).unwrap()
     }
 
     /// Stops the server, changes its files, and starts it again.
@@ -566,23 +573,30 @@ async fn a_call_does_not_show_that_the_person_wrote_its_values() {
     let board = BOARD
         .replace(
             "type Principal,",
-            "type Principal,type AuthoredByCurrentUser,",
+            "type Principal,principalOf,type AuthoredByCurrentUser,type WriteAuthorizedBy,",
         )
         .replace(
             "n:Default<number,0>",
-            "n:AuthoredByCurrentUser<Default<number,0>>",
+            "n:AuthoredByCurrentUser<WriteAuthorizedBy<Default<number,0>,typeof add>>",
         )
         .replace("s.n=s.n+by", "s.n=by")
-        .replace("s.n=100", "s.last=undefined");
+        .replace("s.n=100", "s.last=undefined")
+        .replace(
+            "n:s.n,",
+            r#"n:s.n,signed:principalOf(s.n,"authored-by")!==undefined,"#,
+        );
     let mut spaces = Spaces::with(&board, VIEW).await;
-    let by = || Argument::Number(Number::new(2.0));
-    // The view could have chosen the value, so its board cannot rely on it.
-    let called = spaces.verb("addTyped", [by()]).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
-    spaces.count(0.0).await;
-    let direct = spaces.direct("add", vec![by()]).await;
-    assert_eq!(refused(&direct), None, "{direct:?}");
+    let by = |n| Argument::Number(Number::new(n));
+    // The view could have chosen the value, so the board does not name the
+    // person as its author.
+    let called = spaces.verb("addTyped", [by(2.0)]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(2.0).await;
+    spaces.board_shows("signed", Value::Bool(false)).await;
+    let direct = spaces.direct("add", vec![by(3.0)]).await;
+    assert_eq!(refused(&direct), None, "{direct:?}");
+    spaces.count(3.0).await;
+    spaces.board_shows("signed", Value::Bool(true)).await;
     spaces.stop().await;
 }
 
@@ -711,9 +725,7 @@ async fn a_waiting_call_needs_access_when_it_runs() {
     assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
     let revoked = |s: &Spaces| {
         repair(&s.database(s.board));
-        let data = sharded_path(&s.dir.path().join("directory/data"), s.board.0);
-        let mut store =
-            commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+        let mut store = commonfabric_core_store::binding::Store::open(s.file(s.board)).unwrap();
         store.set_member(person(2), None).unwrap();
     };
     spaces.restart(revoked).await;
