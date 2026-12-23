@@ -95,8 +95,9 @@ dedicated worker.
   separately and sum the sizes. JavaScript includes the shell, browser host,
   components and worker. Count the worker once. Report the combined decoded
   size alongside the compressed total and the actual network transfer.
-  WebAssembly has its own limit of 250,000 gzip bytes. JavaScript has limits
-  of 220,000 gzip bytes and 750,000 decoded bytes. The time from fetching
+  WebAssembly has its own limit of 250,000 gzip bytes, and CORE-17 states the
+  higher ceiling that fails a build. JavaScript has limits of 220,000 gzip
+  bytes and 750,000 decoded bytes. The time from fetching
   WebAssembly to first entry has a separate budget. The build is loaded
   with the shell, compiled while it streams, and cached under its hash.
   Fault codes are static identifiers, and the build carries no formatting

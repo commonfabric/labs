@@ -280,11 +280,12 @@ waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module
-(`runtime/core/wasm-size-ceiling.txt`), and CORE-17 does not allow a raise.
-Steps 3, 11 and 18 add code that the browser needs, and steps 12 and 14 may.
-Every step keeps code that only the server runs out of the browser build, and
-measures what it adds.
+Continuous integration enforces a size limit for the browser module, 655,360
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
+these steps together, and CORE-17 does not allow a raise for a single change.
+Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
+Every step keeps code that only the server runs out of the browser build,
+measures what it adds, and states both sizes in its pull request.
 
 ## After the cutover
 
