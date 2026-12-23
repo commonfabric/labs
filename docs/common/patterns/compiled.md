@@ -624,8 +624,9 @@ elements inside it and `aria-labelledby` are not read.
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
-`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint. A
-coordinate is a number, as in `cx={6}`, or a text, as in `width="50%"`.
+`rect` and `line` elements. Use a literal `viewBox`, coordinates, sizes and
+paint. A coordinate or a size is a number, as in `cx={6}`, or a text, as in
+`width="50%"`.
 For example, a dot can be drawn with
 `<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
