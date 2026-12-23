@@ -532,31 +532,35 @@ mod tests {
         let property = SinkClass::ComponentProperty {
             property: "label".into(),
         };
+        // The row client's build wraps a template so that plans can share it.
+        #[allow(clippy::useless_conversion)]
+        let definition: PlanTemplate = TemplateDef {
+            view: ViewId(5),
+            root: TemplateNode::Component {
+                component: "cf-chip".into(),
+                properties: [(
+                    "label".into(),
+                    Attribute::Named {
+                        hole: HoleId(0),
+                        shape: Box::new(colors),
+                    },
+                )]
+                .into(),
+                events: Default::default(),
+                children: vec![TemplateNode::Hole { hole: HoleId(1) }],
+            },
+            holes: [
+                (HoleId(0), hole(7, property)),
+                (HoleId(1), hole(8, SinkClass::Text)),
+            ]
+            .into(),
+        }
+        .into();
         let batch = RenderBatch {
             templates: vec![Registration {
                 plan: PlanHash([3; 32]),
                 id: TemplateId(4),
-                definition: TemplateDef {
-                    view: ViewId(5),
-                    root: TemplateNode::Component {
-                        component: "cf-chip".into(),
-                        properties: [(
-                            "label".into(),
-                            Attribute::Named {
-                                hole: HoleId(0),
-                                shape: Box::new(colors),
-                            },
-                        )]
-                        .into(),
-                        events: Default::default(),
-                        children: vec![TemplateNode::Hole { hole: HoleId(1) }],
-                    },
-                    holes: [
-                        (HoleId(0), hole(7, property)),
-                        (HoleId(1), hole(8, SinkClass::Text)),
-                    ]
-                    .into(),
-                },
+                definition,
                 list_windows: vec![],
                 constants: Default::default(),
                 cases: vec![
