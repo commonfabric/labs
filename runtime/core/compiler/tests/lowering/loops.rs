@@ -65,6 +65,58 @@ fn an_unsupported_loop_form_names_its_line_and_a_replacement() {
     assert_eq!(d.message, "use const or let instead of var");
 }
 
+/// The compiler recommends this loop in place of `for … in`.
+#[test]
+fn the_names_of_a_record_replace_a_loop_over_its_properties() {
+    let types = "type Rec = { a: number; b?: number }; function list(record: Rec): string { let t = ''; for (const key of Object.keys(record)) t += key; return t; }";
+    for record in ["constant", "event.record", "s.record"] {
+        let source = format!(
+            "import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ record: Rec; out: Default<string, ''> }}; {types}
+const run = handler<{{ record: Rec }}, State>((event, s) => {{
+const constant: Rec = {{ a: 1 }};
+for (const key of Object.keys({record})) s.out += key;
+s.out += list({record});
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), names: list(s.record) }}));"
+        );
+        accepted(&request(&source));
+    }
+    let d = refused(
+        &request(
+            "import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+interface Item { name: string }
+type State = { items: Item[]; out: Default<string, ''> };
+const run = handler<void, State>((_, s) => { for (const item of s.items) {
+for (const key of Object.keys(item)) s.out += key; } });
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));",
+        ),
+        "PLAN-61",
+    );
+    assert_eq!(d.line, 5, "{d:?}");
+    assert!(d.message.contains("Copy the fields of a row"), "{d:?}");
+}
+
+/// Whether an optional field has a value is part of the record.
+#[test]
+fn the_names_of_a_secret_record_are_secret() {
+    let source = |to: &str, record: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Rec = {{ a: number; b?: number }}; type State = {{ secret: Confidential<Rec, Alice>; visible: Rec; open: number; hidden: Confidential<number, Alice> }};
+const run = handler<void, State>((_, s) => {{
+s.{to} = Object.keys(s.{record}).length; }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"#
+        ))
+    };
+    let d = refused(&source("open", "secret"), "D18");
+    assert_eq!(d.line, 5, "{d:?}");
+    assert!(d.message.contains("reads secret"), "{d:?}");
+    accepted(&source("open", "visible"));
+    accepted(&source("hidden", "secret"));
+}
+
 #[test]
 fn a_callback_cannot_leave_the_loop_around_it() {
     for (jump, message) in [

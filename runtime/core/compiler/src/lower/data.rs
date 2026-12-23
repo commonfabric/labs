@@ -1355,6 +1355,69 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Lowers `Object.keys`. The type of a record names its fields, and an
+    /// optional field contributes its name if it has a value. The order is that
+    /// of `JSON.stringify`. The names depend on the read of the record even if
+    /// it has no optional field, because the call evaluates its argument.
+    pub(super) fn record_keys(
+        &mut self,
+        f: &mut Frame,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let Ty::Record(fields) = self.graph.checked(&f.file, argument.span())?.clone() else {
+            return Err(self.plan_error(
+                &f.file,
+                argument.span(),
+                "`Object.keys` lists the fields of a record. Copy the fields of a row into one",
+            ));
+        };
+        self.graph.budget.charge(&f.file, 64 * fields.len())?;
+        let record = self.expr(f, argument)?;
+        let index = |name: &str| {
+            let index = name.parse::<u32>().ok().filter(|i| i.to_string() == name);
+            index.unwrap_or(u32::MAX)
+        };
+        let mut names: Vec<_> = fields
+            .iter()
+            .filter(|(_, field)| !matches!(field.ty, Ty::Undefined))
+            .collect();
+        names.sort_by_key(|(name, _)| index(name));
+        let (int, string) = (self.ty(TypeDef::Int), self.ty(TypeDef::String));
+        let array = self.ty(TypeDef::Array { element: string });
+        let empty = Operation::ArrayNew { elements: vec![] };
+        let mut keys = f.push(array, empty, record.trace.clone());
+        for (name, field) in names {
+            let value = Literal::String {
+                value: name.as_str().into(),
+            };
+            let key = self.literal(f, TypeDef::String, value);
+            let append = Operation::ArrayPush {
+                array: keys.id,
+                value: key.id,
+            };
+            if !matches!(field.ty, Ty::Optional(_)) {
+                f.push(int, append, record.trace.clone());
+                continue;
+            }
+            let value = self.member(f, record.clone(), name, argument.span())?;
+            let present = Operation::OptionalIsSome { value: value.id };
+            let present = f.push(self.ty(TypeDef::Bool), present, value.trace);
+            let mut yes = self.branch_frame(f, 0)?;
+            yes.push(int, append, present.trace.clone());
+            let no = self.branch_frame(f, 1)?;
+            f.effect(Operation::If {
+                condition: present.id,
+                yes: Box::new(yes.into_arm()),
+                no: Box::new(no.into_arm()),
+            });
+            if !f.pure {
+                f.branch.extend(present.trace.iter().cloned());
+            }
+            keys.trace.extend(present.trace);
+        }
+        Ok(keys)
+    }
+
     pub(super) fn dispatch(
         &mut self,
         f: &mut Frame,

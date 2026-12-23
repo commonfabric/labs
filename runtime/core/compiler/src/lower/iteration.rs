@@ -1314,6 +1314,9 @@ impl<'a> Lower<'a, '_> {
             (Ty::Builtin(owner), "parse" | "stringify") if owner == "JSON" => {
                 return self.json(f, c, args[0], name == "parse");
             }
+            (Ty::Builtin(owner), "keys") if owner == "Object" => {
+                return self.record_keys(f, args[0]);
+            }
             (Ty::Builtin(owner), "isFinite" | "isInteger" | "isNaN" | "isSafeInteger")
                 if owner == "Number" =>
             {
