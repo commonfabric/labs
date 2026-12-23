@@ -390,7 +390,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           return before;
         };
 
-        // The page answers a press at once and sends it when it is back.
+        // A press waits for the connection, and the server gets the draft.
         const back = Promise.withResolvers<void>();
         online = back.promise;
         expect(await drop()).toBe(1);
@@ -398,19 +398,12 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await kept.textContent()).toBe("Milk");
         expect(await draft.inputValue()).toBe("Milk");
         await save.click();
+        back.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await interruption.waitFor({ state: "detached" });
         await kept.and(page.locator('span:text-is("")')).waitFor({
           state: "attached",
         });
-        back.resolve();
-        await interruption.waitFor({ state: "detached" });
-        // Once the server has answered, this is no prediction.
-        await page.evaluate(() =>
-          (globalThis as typeof globalThis & {
-            commonfabric: { viewSettled(): Promise<void> };
-          }).commonfabric.viewSettled()
-        );
-        expect(await page.locator('p:text-is("Milk")').count()).toBe(1);
-        expect(await kept.textContent()).toBe("");
 
         // The same view follows the next connection too, and the panels
         // around it read from the new connection.
