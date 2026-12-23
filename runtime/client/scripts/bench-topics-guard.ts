@@ -19,8 +19,8 @@ const usage =
   [--bytes-limit PERCENT] [--iterations 5] [--output FILE] [--report-only]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
-version is built and run once untimed, then runs twice, in mirrored order, and
-its faster run counts.
+version is built and run once untimed, then runs twice, in mirrored order. Its
+lowest time and its lowest byte count are compared.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
 growth in socket bytes that does. With --report-only either one is printed and
 the run passes.`;
@@ -77,6 +77,18 @@ export interface Limits {
   bytes: number;
 }
 
+/** Throws when a variable makes both versions run the same prebuilt programs. */
+export function checkEnvironment(names: string[]) {
+  const shared = ["CF_RELEASE_DIR", "CF_TEST_BIN_DIR"]
+    .filter((name) => names.includes(name));
+  if (shared.length) {
+    throw new Error(
+      "Unset " + shared.join(" and ") +
+        ", so that each version runs its own programs",
+    );
+  }
+}
+
 /** Compares the runs of two versions that timed the same generated board. */
 export function compareRuns(
   before: Run[],
@@ -95,7 +107,7 @@ export function compareRuns(
   }
   return (Object.keys(actions) as Action[]).map((action) => {
     const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
-    // Other work on the machine slows a run, so the lowest one is compared.
+    // Other work on the machine only adds to a value, so the lowest is compared.
     const growth = (
       field: "medianMs" | "payloadBytes",
       limit: number,
@@ -177,6 +189,7 @@ async function main() {
     !/^[0-9a-f]{40}$/.test(commit) || !(limits.ms > 0) || !(limits.bytes > 0) ||
     !Number.isSafeInteger(iterations) || iterations < 1 || flags.output === ""
   ) throw new Error(usage);
+  checkEnvironment(Object.keys(Deno.env.toObject()));
   const root = resolve(fromFileUrl(import.meta.url), "../../../..");
   const temp = await Deno.makeTempDir({ prefix: "topics-guard-" });
   const old = join(temp, "baseline");

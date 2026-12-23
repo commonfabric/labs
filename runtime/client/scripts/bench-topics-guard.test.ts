@@ -2,7 +2,12 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { compareRuns, type Run, table } from "./bench-topics-guard.ts";
+import {
+  checkEnvironment,
+  compareRuns,
+  type Run,
+  table,
+} from "./bench-topics-guard.ts";
 
 describe("bench-topics-guard", () => {
   /** A run in which each action takes the given time. */
@@ -28,6 +33,19 @@ describe("bench-topics-guard", () => {
 
   const limits = { ms: 15, bytes: 2 };
 
+  describe("checkEnvironment()", () => {
+    it("throws for a variable that makes both versions share programs", () => {
+      for (const name of ["CF_RELEASE_DIR", "CF_TEST_BIN_DIR"]) {
+        expect(() => checkEnvironment(["HOME", name])).toThrow(name);
+      }
+    });
+
+    it("accepts other variables", () => {
+      expect(() => checkEnvironment(["HOME", "CARGO_TARGET_DIR"])).not
+        .toThrow();
+    });
+  });
+
   describe("compareRuns()", () => {
     it("returns the change between the fastest runs of each version", () => {
       const [cold] = compareRuns(
@@ -38,6 +56,15 @@ describe("bench-topics-guard", () => {
       expect(cold.action).toBe("cold");
       expect(cold.ms).toMatchObject({ before: 1000, after: 1100, over: false });
       expect(cold.ms.percent).toBeCloseTo(10);
+    });
+
+    it("takes the lowest bytes from any run of a version", () => {
+      const [cold] = compareRuns(
+        [timed(1000, 100, "a", 1010), timed(1100, 100, "a", 1000)],
+        [timed(1000, 100, "a", 1015)],
+        limits,
+      );
+      expect(cold.bytes).toMatchObject({ before: 1000, after: 1015 });
     });
 
     it("marks only the actions that slowed by more than the limit", () => {
