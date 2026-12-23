@@ -3,6 +3,7 @@ use std::{cell::RefCell, collections::BTreeSet};
 use super::{reasons::*, *};
 
 mod charges;
+mod members;
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
@@ -4245,6 +4246,187 @@ fn rejects_oversized_structured_depth() {
             .body
             .instructions
             .push(instruction(None, operation));
+    });
+}
+
+#[test]
+fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
+    let mut plan = query_fixture();
+    let ty = |plan: &mut ExecutablePlan, ty| {
+        plan.types.push(ty);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let fields = PlanTable::from([(0, field(INT)), (1, field(BOOL))]);
+    let record = ty(&mut plan, TypeDef::Record { fields });
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![INT],
+            result: record,
+        },
+    );
+    let mut once = function(signature, vec![INT], FunctionKind::Pure);
+    once.body.instructions = vec![
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(0),
+                right: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(record),
+            Operation::RecordNew {
+                fields: vec![
+                    RecordEntry {
+                        field: 0,
+                        value: ValueId(0),
+                    },
+                    RecordEntry {
+                        field: 1,
+                        value: ValueId(1),
+                    },
+                ],
+            },
+        ),
+    ];
+    once.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let shared = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(once);
+    let parameters = vec![INT, INT, BOOL, ROW];
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: BOOL,
+        },
+    );
+    let mut row = function(signature, parameters, FunctionKind::Pure);
+    row.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let row_function = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(row);
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.evaluation = Evaluation::Recompute;
+    query.nodes[1].operator = Operator::Project {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        sources: vec![],
+        arguments: vec![
+            QueryArgument::Constant { id: ConstantId(0) },
+            QueryArgument::Shared {
+                function: shared,
+                field: 0,
+            },
+            QueryArgument::Shared {
+                function: shared,
+                field: 1,
+            },
+        ],
+        function: row_function,
+        filter: true,
+        first: false,
+    };
+    fn arguments(plan: &mut ExecutablePlan) -> &mut Vec<QueryArgument> {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        let Operator::Project { arguments, .. } = &mut query.nodes[1].operator else {
+            unreachable!()
+        };
+        arguments
+    }
+    // Every shared value comes from the same function.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: row_function,
+            field: 1,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 9,
+        };
+    });
+    // Nothing that varies by position may follow a shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[1] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+        arguments(plan)[2] = QueryArgument::Constant { id: ConstantId(0) };
+    });
+    // The function takes exactly the arguments before the first shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[0] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    // The evaluator takes the values from the function's last instruction.
+    mutation(&plan, FunctionSignature, |plan| {
+        let body = &mut plan.functions[shared.0 as usize].body;
+        let Exit::Return {
+            value: Some(record),
+        } = body.exit
+        else {
+            unreachable!()
+        };
+        let result = body.instructions.last().unwrap().result;
+        body.instructions.push(Instruction {
+            result,
+            operation: Operation::Copy { value: record },
+        });
+        body.exit = Exit::Return {
+            value: Some(ValueId(record.0 + 1)),
+        };
+    });
+    // A function without inputs or results has no last value at all.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan).remove(0);
+        for id in [shared, row_function] {
+            let function = &mut plan.functions[id.0 as usize];
+            function.body.parameters.remove(0);
+            function.body.instructions.clear();
+            function.body.exit = Exit::InvalidValue;
+            let signature = function.signature.0 as usize;
+            let TypeDef::Signature { parameters, .. } = &mut plan.types[signature] else {
+                unreachable!()
+            };
+            parameters.remove(0);
+        }
+    });
+    // An operator without rows has nothing to share between them.
+    mutation(&plan, QueryOperatorType, |plan| {
+        let arguments = arguments(plan).clone();
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.nodes[1].operator = Operator::Window {
+            from: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            spec: Window {
+                order: vec![OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    direction: Direction::Ascending,
+                }],
+                anchor: WindowAnchor::Slice,
+                count: arguments[1].clone(),
+                offset: None,
+                direction: Direction::Ascending,
+            },
+        };
     });
 }
 

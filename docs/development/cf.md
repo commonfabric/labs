@@ -104,6 +104,14 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+`max_response_bytes` limits a response twice: the body as the destination
+sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
+more of these are the status and the kept headers, so the largest body is
+that much smaller than the limit. A larger response fails the request.
+A response is delivered as one event, so the limit itself has a maximum of
+about 9 MiB. The server does not start with a larger one, and names the
+largest.
+
 Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
 The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
@@ -240,11 +248,17 @@ cf read "$app/count"
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
   `check` never changes the recorded revision.
-- A successful `check` or `save` can include a `D18` notice in
-  `diagnostics`. It identifies a path on which a handler write can be
+- A successful `check` or `save` can include notices in `diagnostics`. A
+  `D18` notice identifies a path on which a handler write can be
   refused. Another path can reach the same write without that refusal.
-  The runtime checks the actual execution. A replay can return the
-  recorded installation without compiling again or repeating the notices.
+  The runtime checks the actual execution. A `CLIENT-50` notice names an
+  event binding that the browser cannot predict, so the page shows the result
+  only when the server answers. The pattern can
+  [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
+  until then, and the notice remains. A `VIEW-11` notice names a read that
+  scans or searches a collection. A `PLAN-104` notice says which values and
+  grants a guest receives. A replay can return the recorded installation
+  without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
   revision returns the same class and status without one. An upgrade
@@ -546,6 +560,16 @@ can be sent back unchanged. The Rust client returns such text as
   An `update` carries decoded `fields` keyed by numeric field ID and a
   `removed` list of field IDs. References appear as canonical addresses.
   A delta contains only changes. Use `describe` to look up field names.
+  Add `--named` to `read` or `follow` to use declared names in `fields`,
+  nested records and `removed`, and to print string literal unions such
+  as `"open"` by name. A tagged record prints as an object with its case
+  name, such as `{"closed":{"by":"Ada"}}`, which is the form `call` takes.
+  Undescribed fields keep their IDs. If nested
+  names would put the combined description over the frame limit, the
+  server uses numeric nested fields for that description. This changes
+  only the decoded edits. Projection requests still take numeric IDs
+  and the hex bytes keep their ABI encoding. Omit the flag for scripts
+  that use field IDs and enum ordinals.
   For a described `[UI]` view, `cf read "$app/%5BUI%5D"` returns the
   outer view's rows. Nested windows participate in projection checks. The
   reply excludes the browser template, handlers and nested window data.
@@ -556,7 +580,7 @@ can be sent back unchanged. The Rust client returns such text as
   Each output line contains that `id` and a `reply` in
   the corresponding command's JSON format. Replies can interleave.
   - `read` and `follow` take an `address` and optional `parameters`, `count`
-    and `after` as for `read`. For example,
+    and `after` as for `read`. Set `"named":true` for named edits. For example,
     `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
     a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
     Ignore any replies already in flight for that ID.
@@ -570,6 +594,12 @@ can be sent back unchanged. The Rust client returns such text as
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
+  Names also work inside arrays of records when the installed plan
+  describes them. For example, file a topic with
+  `cf call "$board/file" '{"rows":[{"author":"Ada","title":"Lunch","body":"Where?","continuation":[]}]}'`.
+  Supply each field once. A name and its ID in the same record are
+  duplicate arguments. A declared numeric name takes precedence over a
+  different field's ID.
   Decimals use `{"coefficient":125,"scale":2}`. On the
   main line, pass a full same-space row address from a view or creation
   receipt for a row reference. This works both for top-level fields and

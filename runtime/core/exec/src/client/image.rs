@@ -20,6 +20,17 @@ pub struct ConfirmedRow {
     pub row: image::Row,
 }
 
+impl ConfirmedRow {
+    /// Whether the row has expired and no longer belongs to its collection.
+    pub fn expired(&self, time: u64) -> bool {
+        self.row.expiry.is_some_and(|end| expired(end, time))
+    }
+}
+
+fn expired(end: i64, time: u64) -> bool {
+    end < 0 || (end as u64) < time
+}
+
 /// Checks a session field supplied by a client against its declared type.
 pub fn valid_input(plan: &ExecutablePlan, field: &FieldType, value: &Datum) -> bool {
     (field.optional && matches!(*value.value, Value::Undefined))
@@ -503,7 +514,7 @@ impl Decoded {
 impl RowIndex {
     fn expire(&self, world: &mut World, time: u64) {
         for &(id, end) in self.expiry.iter() {
-            if end < 0 || (end as u64) < time {
+            if expired(end, time) {
                 let key = RowKey {
                     relation: self.references[id.as_bytes()],
                     id,
@@ -617,13 +628,11 @@ pub fn update_rows(
             classes.get(&class).cloned().ok_or(Refusal::Refused)
         }
     };
-    for ConfirmedRow { relation, row } in rows {
-        if row
-            .expiry
-            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
-        {
+    for confirmed in rows {
+        if confirmed.expired(policy.time) {
             continue;
         }
+        let ConfirmedRow { relation, row } = confirmed;
         let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
         let existence = label(row.labels.existence)?;
         let key = RowKey {

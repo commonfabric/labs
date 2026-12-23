@@ -1133,7 +1133,13 @@ impl Runner<'_> {
         row_type: TypeId,
         expr: &Expr,
     ) -> Result<Datum> {
-        let Expr::Index(list, position) = expr else {
+        let mut row = expr;
+        let mut path = Vec::new();
+        while let Expr::Field(source, name) = row {
+            path.push(name);
+            row = source;
+        }
+        let Expr::Index(list, position) = row else {
             return Err("expected a row from read".into());
         };
         let Expr::Read(target, parameters) = &**list else {
@@ -1158,6 +1164,86 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
+        // A keyed view can explicitly export a row handle alongside its
+        // display columns. Only a delivered reference to this row type fits.
+        if !path.is_empty() {
+            let sequence = plan.interface.sequences.contains(&view);
+            let column = if sequence {
+                let name = path.pop().unwrap();
+                out.fields
+                    .values()
+                    .find(|column| text(&column.name.current) == *name)
+            } else {
+                out.fields
+                    .values()
+                    .find(|column| column.name.current == out.name.current)
+            }
+            .ok_or("expected an exported column")?;
+            let field = column.field;
+            let mut ty = column.ty.ty;
+            if !sequence {
+                let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+                    return Err("expected an array export".into());
+                };
+                ty = element;
+            }
+            let mut indices = Vec::new();
+            for name in path.into_iter().rev() {
+                let TypeDef::Record { fields } = &plan.types[ty.0 as usize] else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                let id = plan
+                    .interface
+                    .record_names
+                    .get(&ty)
+                    .and_then(|names| names.iter().position(|n| text(n) == *name))
+                    .ok_or("missing row reference field")? as u32;
+                indices.push(id);
+                ty = fields[&id].ty;
+            }
+            if !matches!(plan.types[ty.0 as usize], TypeDef::Reference {
+                kind: RefKind::RowRef{row_type:ty}
+            } if ty == row_type)
+            {
+                return Err("expected an exported row reference".into());
+            }
+            let (output, _) = self.query(actor, index, view, params)?;
+            let row = output
+                .rows
+                .get(if sequence { i } else { 0 })
+                .ok_or("missing row")?;
+            let mut value = row.field(field).map_err(debug)?;
+            let mut membership = self
+                .labels
+                .join_ids(&output.existence, &row.record.label)
+                .map_err(debug)?;
+            if !sequence {
+                let Value::Array(items) = &*value.value else {
+                    return Err("expected an array export".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = items.get(i).ok_or("missing row")?;
+            }
+            for id in indices {
+                let Value::Record(fields) = &*value.value else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = fields.get(&id).ok_or("missing row reference field")?;
+            }
+            let mut reference = value.clone();
+            reference.label = self
+                .labels
+                .observe(&reference.label, &membership)
+                .map_err(debug)?;
+            return Ok(reference);
+        }
         let view_def = &plan.views[&view];
         let scanned = (view_def.row_type == row_type).then(|| {
             let query = &plan.queries[&view_def.query];
@@ -2991,4 +3077,50 @@ fn repeated_sibling_references_share_one_projection_budget() {
         recursive_entries(&body, &format!("{steps} ada.sees(app.entries, [])")).unwrap_err(),
         "projection node limit exceeded"
     );
+}
+
+// Creating the list passes no rows, and must accept that the row captured by
+// `open` has no value yet. A test cannot supply a stored pattern, so it does
+// not call `open`.
+#[test]
+fn a_pattern_with_a_captured_row_starts_from_its_defaults() {
+    let plan = compile_scenario(
+        r#"import {
+  handler, pattern, type Default, type InstanceRef, type PatternRef, type PatternState, type Verb,
+} from "@commonfabric/pattern-language";
+interface Kind { finish: Verb<void> }
+interface Item { name: string; done: boolean }
+interface Entry { kind: PatternRef<Kind, {}> }
+interface Made { one: InstanceRef<{}> }
+type State = {
+  items: Default<Item[], []>;
+  entries: Default<Entry[], []>;
+  made: Default<Made[], []>;
+};
+const finish = handler<void, { row: Item }>((_, s) => { s.row.done = true; });
+const open = handler<{ entry: Entry }, State>(({ entry }, s) => {
+  s.items.push({ name: "new", done: false });
+  const row = s.items.at(-1);
+  if (row === undefined) throw new Error("Missing row.");
+  s.made.push({ one: entry.kind({ finish: finish({ row }) }) });
+});
+const add = handler<{ name: string }, State>(({ name }, s) => {
+  s.items.push({ name, done: false });
+});
+export default pattern((s: PatternState<State>) => ({
+  count: s.items.length, open: open(s), add: add(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("add an item", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [ada.sends(app.add, {name: "first"}), ada.sees(app.count, 1)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
 }

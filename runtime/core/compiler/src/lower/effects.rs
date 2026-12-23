@@ -608,7 +608,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     .ok_or_else(|| f.fail("bind an exported view or verb for each tool"))?;
                     let (arg, ret) = match signature {
-                        Ty::Function(args, ret, crate::types::Effect::Pure) if args.len() == 1 => {
+                        Ty::Function(args, ret, crate::types::Effect::PURE) if args.len() == 1 => {
                             (&args[0], ret.as_ref())
                         }
                         other => (&Ty::record([]), other),

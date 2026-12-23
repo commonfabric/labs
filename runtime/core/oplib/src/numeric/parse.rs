@@ -185,7 +185,12 @@ crate::select_build! {
         use compact_decimal as decimal_magnitude;
     }
     full {
-        fn decimal_magnitude(bytes: &[u8], _: usize, _: usize) -> f64 {
+        fn decimal_magnitude(bytes: &[u8], front: usize, after: usize) -> f64 {
+            // The standard parser misreads an exponent of 655,360 or more. A
+            // long row of zeros can cancel one.
+            if bytes.len() - front - after > "e99999".len() {
+                return compact_decimal(bytes, front, after);
+            }
             std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|ascii| ascii.parse::<f64>().ok())
@@ -198,7 +203,6 @@ crate::select_build! {
 /// 800 significant digits spans every binary64 rounding boundary. Even the
 /// smallest midpoints have at most 54 bits times 5^1075 as their decimal
 /// coefficient (under 770 digits). Later digits can only break an exact tie.
-#[cfg(any(test, all(feature = "browser", not(feature = "server"))))]
 fn compact_decimal(bytes: &[u8], front: usize, after: usize) -> f64 {
     let Some(number) = Scientific::new(bytes, front, after) else {
         return 0.0;
@@ -407,6 +411,28 @@ fn decimal_rounding_matches_binary64_across_the_exponent_range() {
         "1e-99999999999999999999",
     ] {
         check(text);
+    }
+}
+
+/// A text whose zeros cancel a large exponent keeps its value.
+#[test]
+fn a_large_exponent_that_zeros_cancel_keeps_the_value() {
+    let zeros = "0".repeat(655_360);
+    for (text, value) in [
+        (format!("1{zeros}e-655360"), 1.0),
+        (format!("-25{zeros}E-655361"), -2.5),
+        (format!("0.{zeros}1e+655361"), 1.0),
+        (format!("0.{zeros}15e655363"), 150.0),
+        (format!("1{zeros}e-700000"), 0.0),
+        (format!("1{zeros}.e-655050"), f64::INFINITY),
+        ("1e655360".into(), f64::INFINITY),
+        ("1e-0000000000000001".into(), 0.1),
+    ] {
+        let text = Text::from(text.as_str());
+        let shown = format!("{} units", text.to_utf16().len());
+        let mut fuel = Fuel::new(1 << 24);
+        assert_eq!(number_from_text(&text, &mut fuel), Ok(value), "{shown}");
+        assert_eq!(parse_float(&text, &mut fuel), Ok(value), "{shown}");
     }
 }
 

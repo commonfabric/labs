@@ -264,11 +264,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "links": links,
         "lock": "root.lock",
     });
-    if !notices.is_empty() {
-        manifest["flowNotices"] = json!(notices.len());
-        for notice in notices {
-            eprintln!("{}", diagnostic(&notice));
-        }
+    let flows = notices.iter().filter(|notice| notice.rule == "D18").count();
+    if flows > 0 {
+        manifest["flowNotices"] = json!(flows);
+    }
+    for notice in &notices {
+        eprintln!("{}", diagnostic(notice));
     }
     publish(
         &out.join("manifest.json"),

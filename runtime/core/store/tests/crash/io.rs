@@ -8,6 +8,9 @@ use rusqlite::{Connection, ffi};
 
 use crate::park::fault;
 
+/// SQLite has written the header of a commit's last frame and not its page.
+pub(crate) const COMMIT_HEADER: &str = "after a commit's WAL header";
+
 static WAL: OnceLock<Methods> = OnceLock::new();
 static DATABASE: OnceLock<Methods> = OnceLock::new();
 
@@ -21,7 +24,8 @@ pub(crate) struct Trace(Option<(*mut ffi::sqlite3_file, *const ffi::sqlite3_io_m
 
 impl Trace {
     pub(crate) fn writer(connection: &Connection) -> Self {
-        if fault::selected("during WAL write") || fault::selected("during WAL sync") {
+        let points = ["during WAL write", COMMIT_HEADER, "during WAL sync"];
+        if points.into_iter().any(fault::selected) {
             return Self::install(
                 connection,
                 ffi::SQLITE_FCNTL_JOURNAL_POINTER,
@@ -124,6 +128,12 @@ unsafe extern "C" fn wal_write(
     let rc = unsafe { (WAL.get().unwrap().original.xWrite.unwrap())(file, bytes, len, offset) };
     if rc == ffi::SQLITE_OK && offset >= 32 && len == 24 {
         fault::crash("during WAL write");
+        // SQLite passes the 24 bytes of a frame header. The database size in
+        // it is zero except in the last frame of a commit.
+        let header = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), 24) };
+        if header[4..8] != [0; 4] {
+            fault::crash(COMMIT_HEADER);
+        }
     }
     rc
 }

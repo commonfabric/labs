@@ -8,6 +8,7 @@ mod guest;
 mod list;
 mod presence;
 mod selection;
+mod shared;
 mod style;
 
 const COLLECTION_MUTATION: &str =
@@ -212,6 +213,16 @@ impl<'a> Lower<'a, '_> {
             session_reads: Set::new(),
             prediction: Prediction::ConfirmedOnly,
         })
+    }
+
+    /// Reports an event that changes the view only once the server answers.
+    fn unpredicted(&mut self, f: &Frame, span: Span) {
+        self.notice(
+            &f.file,
+            span,
+            "CLIENT-50",
+            "The server confirms this event before the view updates.",
+        );
     }
 
     fn reviewable(&self, id: HandlerId) -> bool {
@@ -560,6 +571,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
                 }
+                self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -577,6 +589,7 @@ impl<'a> Lower<'a, '_> {
                     Ty::Instance(_)
                 )
             {
+                self.unpredicted(f, e.span());
                 return self.member_event(f, p, m, invocation.map(|v| &**v));
             }
         }
@@ -671,12 +684,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if prediction == Prediction::ConfirmedOnly {
-            self.notice(
-                &f.file,
-                e.span(),
-                "CLIENT-50",
-                "The server confirms this event before the view updates.",
-            );
+            self.unpredicted(f, e.span());
         }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },
@@ -1078,6 +1086,15 @@ impl<'a> Lower<'a, '_> {
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        // An instance member can be unavailable while the arm that reads it
+        // is inactive.
+        if self.projections.keys().any(|(name, label)| {
+            f.slots
+                .get(&format!("{name}.{label}"))
+                .is_some_and(|slot| slot.id == value.id)
+        }) {
+            return true;
+        }
         let ty = match self.plan.types[value.ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => value.ty,
@@ -1785,7 +1802,7 @@ impl<'a> Lower<'a, '_> {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
             {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
+                for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let input =
@@ -1826,6 +1843,15 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
+                    if !self.entry {
+                        self.plan.interface.member_inputs.insert(
+                            input,
+                            MemberInput {
+                                instance: slot.input,
+                                export,
+                            },
+                        );
+                    }
                     self.projections.insert((name.clone(), label), input);
                 }
             }
@@ -1938,27 +1964,25 @@ impl<'a> Lower<'a, '_> {
             });
             f.slots.insert(format!("?{name}"), v);
         }
-        for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
-            if let TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } = self.plan.types[ty.0 as usize]
-            {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
-                    let label = String::from_utf16(&field.name.current.to_utf16())
-                        .map_err(|_| f.fail("invalid output name"))?;
-                    let input = self.projections[&(name.clone(), label.clone())];
-                    let ty = self.plan.inputs[&input].ty;
-                    let value = f.param(ty);
-                    f.slots.insert(format!("{name}.{label}"), value.clone());
-                    parameters.push(Parameter {
-                        id: ParameterId(value.id.0),
-                        source: ParameterSource::Input { input },
-                        ty,
-                    });
-                    inputs.insert(ViewInput::Binding { input });
-                }
+        for ((name, label), input) in self.projections.clone() {
+            if !self.state.contains_key(&name) {
+                continue;
             }
+            let ty = self.plan.inputs[&input].ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let value = f.param(ty);
+            let wrapper = f.param(available);
+            for id in [value.id, wrapper.id] {
+                parameters.push(Parameter {
+                    id: ParameterId(id.0),
+                    source: ParameterSource::Input { input },
+                    ty,
+                });
+            }
+            inputs.insert(ViewInput::Binding { input });
+            guard_slots.insert(input, wrapper.id);
+            f.slots.insert(format!("?{name}.{label}"), wrapper);
+            f.slots.insert(format!("{name}.{label}"), value);
         }
         if let Some(param) = body.params.items.first() {
             if param.initializer.is_some() {
@@ -2024,7 +2048,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::PURE) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
@@ -2948,6 +2972,7 @@ struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
     check_writes: bool,
+    check_faults: bool,
 }
 
 impl<'a> ProjectionEffects<'a> {
@@ -2956,6 +2981,15 @@ impl<'a> ProjectionEffects<'a> {
             functions,
             visiting: Set::new(),
             check_writes: true,
+            check_faults: true,
+        }
+    }
+
+    /// Reports only writes, for a computation that still runs elsewhere.
+    fn writes(functions: &'a [Function]) -> Self {
+        Self {
+            check_faults: false,
+            ..Self::new(functions)
         }
     }
 
@@ -2983,7 +3017,7 @@ impl<'a> ProjectionEffects<'a> {
         block: &Block,
         mut private: Set<ValueId>,
     ) -> std::ops::ControlFlow<(), bool> {
-        if matches!(block.exit, Exit::Fault { .. }) {
+        if self.check_faults && matches!(block.exit, Exit::Fault { .. }) {
             return std::ops::ControlFlow::Break(());
         }
         let mut next = block.parameters.len() as u32;
@@ -3085,13 +3119,29 @@ fn needs_iteration(block: &Block) -> bool {
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
-    keep: Option<ValueId>,
+    keep: impl IntoIterator<Item = ValueId>,
 ) -> Result<Map<ValueId, ValueId>> {
-    compact_slots(
-        Compaction::Projection(functions),
-        block,
-        Set::from_iter(keep),
-    )
+    let mode = Compaction::Projection {
+        functions,
+        callback: None,
+    };
+    compact_slots(mode, block, Set::from_iter(keep))
+}
+
+/// Also moves the position where the callback begins in the outer block.
+fn compact_callback(
+    functions: &[Function],
+    block: &mut Block,
+    item: ValueId,
+    callback: usize,
+) -> Result<(Map<ValueId, ValueId>, usize)> {
+    let position = std::cell::Cell::new(callback);
+    let mode = Compaction::Projection {
+        functions,
+        callback: Some(&position),
+    };
+    let ids = compact_slots(mode, block, Set::from([item]))?;
+    Ok((ids, position.get()))
 }
 
 /// Keeps every instruction and its site in a handler or helper. A read
@@ -3189,7 +3239,10 @@ fn visit_frames(
 
 #[derive(Clone, Copy)]
 enum Compaction<'a> {
-    Projection(&'a [Function]),
+    Projection {
+        functions: &'a [Function],
+        callback: Option<&'a std::cell::Cell<usize>>,
+    },
     Arguments(&'a Set<ValueId>),
 }
 
@@ -3221,18 +3274,34 @@ fn compact_slots(
             ));
         }
     }
+    let inner = match mode {
+        Compaction::Projection { functions, .. } => Compaction::Projection {
+            functions,
+            callback: None,
+        },
+        mode => mode,
+    };
     for ins in &mut block.instructions {
         // An arm or loop initially forwards every slot. Prune those
         // arguments before counting uses so unused forwarding does not
         // make a fresh accumulator look shared.
         visit_frames(&mut ins.operation, |args, body| {
-            let ids = compact_slots(mode, body, Set::new())?;
+            let ids = compact_slots(inner, body, Set::new())?;
             prune(args, &ids);
             Ok(())
         })?;
     }
     match mode {
-        Compaction::Projection(functions) => retain_projection(functions, block, &mut live)?,
+        Compaction::Projection {
+            functions,
+            callback,
+        } => {
+            let kept = retain_projection(functions, block, &mut live)?;
+            if let Some(callback) = callback {
+                let before = &kept[..callback.get()];
+                callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
         Compaction::Arguments(unused) => {
             let results = block
                 .instructions
@@ -3257,7 +3326,7 @@ fn compact_slots(
     for ins in &mut block.instructions {
         block_operands(
             &mut ins.operation,
-            matches!(mode, Compaction::Projection(_)),
+            matches!(mode, Compaction::Projection { .. }),
             rename,
         )?
     }
@@ -3276,11 +3345,12 @@ fn compact_slots(
     Ok(ids)
 }
 
+/// Reports which instructions remain.
 fn retain_projection(
     functions: &[Function],
     block: &mut Block,
     live: &mut Set<ValueId>,
-) -> Result<()> {
+) -> Result<Vec<bool>> {
     // A dead slot can alias a live collection. A fresh allocation is
     // private at its first use if no later operation reads it. An earlier
     // use could have stored it in a record or another collection.
@@ -3328,8 +3398,10 @@ fn retain_projection(
             live.insert(*v);
         })?;
     }
-    block.instructions.retain(|_| retained.pop().unwrap());
-    Ok(())
+    retained.reverse();
+    let mut kept = retained.iter();
+    block.instructions.retain(|_| *kept.next().unwrap());
+    Ok(retained)
 }
 
 pub(super) fn compact_helper(

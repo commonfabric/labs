@@ -24,28 +24,7 @@ pub use query::*;
 
 /// Reports whether a schema type can carry an instance handle.
 pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
-    fn walk(plan: &ExecutablePlan, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
-        if !seen.insert(ty) {
-            return false;
-        }
-        match plan.types.get(ty.0 as usize) {
-            Some(TypeDef::Reference {
-                kind: RefKind::Instance { .. },
-            }) => true,
-            Some(TypeDef::Row { fields }) => fields.values().any(|f| walk(plan, f.ty, seen)),
-            Some(TypeDef::Record { fields }) => fields.values().any(|f| walk(plan, f.ty, seen)),
-            Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
-                walk(plan, *element, seen)
-            }
-            Some(TypeDef::Map { key, value }) => walk(plan, *key, seen) || walk(plan, *value, seen),
-            Some(TypeDef::Optional { value } | TypeDef::Available { value }) => {
-                walk(plan, *value, seen)
-            }
-            Some(TypeDef::Union { cases }) => cases.values().any(|&t| walk(plan, t, seen)),
-            _ => false,
-        }
-    }
-    walk(plan, ty, &mut BTreeSet::new())
+    plan.holds_instance(ty, None)
 }
 
 /// Visits instance handles with the interface from their declared slot and

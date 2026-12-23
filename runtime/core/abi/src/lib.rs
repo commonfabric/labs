@@ -319,3 +319,6 @@ mod tests {
 
 #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 pub mod material;
+
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub mod peer;

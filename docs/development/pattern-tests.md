@@ -100,21 +100,21 @@ It uses the core's admission, handler, commit, and labeled read paths.
   field that holds `null`. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a
   condition. A query takes `ada.sees(query, expected).given(parameters)`.
-- `fills`, `presses`, and `lacks` select controls by role and accessible
-  name in the principal's rendered template. Use `field(name)`,
-  `button(name)`, or `control(role, name)`. With several instances, pass
-  the instance last, as in `button("Add flavor", poll)`. The runner
-  evaluates bindings. Pressing an enabled paired control signs the event
-  for its template, action, row and projected disclosures. Use
-  `ada.reviews(button("Reserve"), "Reserve", "Bakery", ["Bakery"])`
-  to assert the exact declaration before signing. A control bound to the
-  same handler without an action and a direct `sends` supply no evidence.
-  Layout, focus, styles, and host element behavior are outside the test.
-  When a template maps an array field to controls, the runner reads the array
-  for the acting principal at each step. Each occurrence keeps its own event
-  arguments, even for repeated values. An empty array requires the same read
-  access as a populated one. Controls in nested list projections need separate
-  support.
+- `fills`, `presses`, and `lacks` select controls by role and accessible name
+  in the principal's rendered template. Use `field(name)`, `button(name)`, or
+  `control(role, name)`. With several instances, pass the instance last, as in
+  `button("Add flavor", poll)`. The runner evaluates bindings. Filling a
+  `cf-input` or `cf-textarea` sends its `oncf-input` event and then its
+  `onInput` event, if it binds both. Pressing an enabled paired control signs
+  the event for its template, action, row and projected disclosures. Use
+  `ada.reviews(button("Reserve"), "Reserve", "Bakery", ["Bakery"])` to assert
+  the exact declaration before signing. A control bound to the same handler
+  without an action and a direct `sends` supply no evidence. Layout, focus,
+  styles, and host element behavior are outside the test. When a template maps
+  an array field to controls, the runner reads the array for the acting
+  principal at each step. Each occurrence keeps its own event arguments, even
+  for repeated values. An empty array requires the same read access as a
+  populated one. Controls in nested list projections need separate support.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.

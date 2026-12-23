@@ -9,6 +9,7 @@ import {
   boxOutOfService,
   buildBoard,
   compareTuples,
+  copySteadiness,
   type ControllerReport,
   isSystemLabel,
   type LargerRunner,
@@ -552,7 +553,7 @@ describe("runner-board", () => {
     });
 
     describe("GitHub-hosted runners", () => {
-      it("gives GitHub's runners one pool, with a box for each set of labels, in order", () => {
+      it("gives GitHub's runners one pool, with a box for each set of labels, in order of their titles, whatever their case", () => {
         const built = board([
           hosted(1, ["ubuntu-latest"]),
           hosted(2, ["macos-latest"], { runnerGroup: null }),
@@ -568,10 +569,10 @@ describe("runner-board", () => {
         ]);
         expect(pool.boxes.map((box) => [box.id, box.title, box.jobs.map((token) => token.id)]))
           .toEqual([
-            ["windows-latest", "Windows-Latest", [3]],
             ["any runner", "any runner", [4]],
             ["macos-latest", "macos-latest", [2]],
             ["ubuntu-latest", "ubuntu-latest", [1]],
+            ["windows-latest", "Windows-Latest", [3]],
           ]);
         expect(poolIds(built)).toEqual(["github-hosted"]);
       });
@@ -780,6 +781,47 @@ describe("runner-board", () => {
         const built = board([], macRunners(), [LARGE], { "ci-mac-01": 3, [LARGE.name]: 9, "cf-spot": 300 });
 
         expect(built.pools.map((pool) => pool.id)).toEqual([MAC_POOL, "labelled cf-spot", LARGE_POOL]);
+      });
+
+      it("lists the pools by the kind of their runners, then by title, whatever its case", () => {
+        const built = board(
+          [hosted(1, ["ubuntu-latest"])],
+          [...macRunners(), runner("x-1", ["self-hosted", "Bravo", "shared"]), runner("y-1", ["self-hosted", "alpha", "shared"])],
+          [LARGE],
+          { "cf-spot": 300 },
+        );
+
+        expect(built.pools.map((pool) => pool.title)).toEqual([
+          "ci-mac-01",
+          "alpha, shared",
+          "Bravo, shared",
+          "cf-spot",
+          "ubuntu-24.04-32-core",
+          "GitHub-hosted",
+        ]);
+      });
+
+      it("lists the machines of a pool by name, whatever its case", () => {
+        const machines = (first: string, second: string) =>
+          board([], [
+            runner(`${first}-1`, ["self-hosted", first, "ci-shared"]),
+            runner(`${second}-1`, ["self-hosted", second, "ci-shared"]),
+          ]).pools[0].boxes.map((box) => box.title);
+
+        expect(machines("Mac-b", "mac-a")).toEqual(["mac-a", "Mac-b"]);
+        expect(machines("mac-a", "Mac-b")).toEqual(["mac-a", "Mac-b"]);
+      });
+
+      it("queues a job that runners of two pools of one kind can take in the pool whose title sorts first, whatever its case", () => {
+        const runners = (first: string, second: string) => [
+          runner("x-1", ["self-hosted", first, "shared"]),
+          runner("y-1", ["self-hosted", second, "shared"]),
+        ];
+        const queued = job(1, { labels: ["self-hosted", "shared"] });
+
+        expect(poolHolding(board([queued], runners("Bravo", "alpha")), 1)).toBe("labelled alpha, shared");
+        expect(poolHolding(board([queued], runners("alpha", "Bravo")), 1)).toBe("labelled alpha, shared");
+        expect(poolHolding(board([queued], runners("Alpha", "bravo")), 1)).toBe("labelled alpha, shared");
       });
     });
 
@@ -1014,7 +1056,6 @@ describe("runner-board", () => {
     it("returns a memory of nothing", () => {
       const memory = newSteadiness();
 
-      expect(memory.pools).toEqual([]);
       expect(memory.places.size).toBe(0);
       expect(memory.requested.size).toBe(0);
       expect(memory.counts.size).toBe(0);
@@ -1099,6 +1140,23 @@ describe("runner-board", () => {
       expect(steadied([]).slots?.map((slot) => [slot.occupant, slot.name]))
         .toEqual([["runner", first], ["runner", second]]);
       expect(boxOf(steadyBoard(board([], offline), newSteadiness()), AUTOSCALED_POOL, BOX).slots).toBeNull();
+    });
+
+    it("changes a copy of its memory without changing the memory it was copied from", () => {
+      const remembering = () => {
+        const memory = newSteadiness();
+        steadied([on(1, first), on(2, second)], memory);
+        return memory;
+      };
+      const withThird = [on(2, second), on(3, third)];
+
+      const memory = remembering();
+      expect(slotJobs(steadied(withThird, copySteadiness(memory)))).toEqual([null, 2, 3]);
+      expect(slotJobs(steadied([], memory))).toEqual([null, null]);
+
+      const changed = remembering();
+      steadied(withThird, changed);
+      expect(slotJobs(steadied([], changed))).toEqual([null, null, null]);
     });
 
     it("keeps a job's place when another leaves, and gives the empty place to the next job", () => {
@@ -1512,7 +1570,7 @@ describe("runner-board", () => {
     });
 
     describe("pools and boxes that leave the board", () => {
-      it("forgets a pool the board no longer has, and puts it after the others when it comes back", () => {
+      it("shows only the pools the board has, and puts a pool in its place when it comes back", () => {
         const memory = newSteadiness();
         steadyBoard(
           board([running(7, "ci-mac-01-2"), hosted(8, ["ubuntu-latest"])], macRunners()),
@@ -1520,9 +1578,8 @@ describe("runner-board", () => {
         );
 
         expect(poolIds(steadyBoard(board([hosted(9, ["ubuntu-latest"])]), memory))).toEqual(["github-hosted"]);
-        expect(memory.pools.map((pool) => pool.id)).toEqual(["github-hosted"]);
         expect(poolIds(steadyBoard(board([hosted(9, ["ubuntu-latest"])], macRunners()), memory)))
-          .toEqual(["github-hosted", MAC_POOL]);
+          .toEqual([MAC_POOL, "github-hosted"]);
       });
 
       it("keeps the places of a box the board still has, and forgets those of one it no longer has", () => {
@@ -1543,13 +1600,15 @@ describe("runner-board", () => {
         expect(boxOf(kept, "github-hosted", "ubuntu-latest").slots?.length).toBe(120);
       });
 
-      it("puts pools that come onto the board after those it has shown", () => {
+      it("keeps the pools and boxes in the board's order, whatever order it first showed them in", () => {
         const memory = newSteadiness();
         steadyBoard(board([hosted(1, ["ubuntu-latest"])]), memory);
-        const later = board([hosted(1, ["ubuntu-latest"])], macRunners());
+        const later = board([hosted(1, ["ubuntu-latest"]), hosted(2, ["macos-latest"])], macRunners());
+        const steadied = steadyBoard(later, memory);
 
-        expect(poolIds(later)).toEqual([MAC_POOL, "github-hosted"]);
-        expect(poolIds(steadyBoard(later, memory))).toEqual(["github-hosted", MAC_POOL]);
+        expect(poolIds(steadied)).toEqual([MAC_POOL, "github-hosted"]);
+        expect(steadied.pools[1].boxes.map((box) => box.id)).toEqual(["macos-latest", "ubuntu-latest"]);
+        expect(steadied).toEqual(steadyBoard(later, newSteadiness()));
       });
     });
   });

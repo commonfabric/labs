@@ -116,6 +116,9 @@ pub struct View {
     pub after: Option<String>,
     #[arg(long, value_delimiter = ',')]
     pub projection: Option<Vec<u32>>,
+    /// Print declared field names and string literal values in edits
+    #[arg(long)]
+    pub named: bool,
     /// ABI view parameters in hex
     #[arg(long)]
     pub parameters: Option<String>,
@@ -208,14 +211,14 @@ pub struct Follow {
     #[command(flatten)]
     pub view: View,
     /// Release lineage in hex. Omit for view streaming or --standing
-    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters"])]
+    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters","named"])]
     pub lineage: Option<String>,
     #[arg(long, requires = "lineage")]
     pub source: Option<String>,
     #[arg(long, requires = "lineage")]
     pub publisher: Option<String>,
     /// Follow patterns brought in by reference
-    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters"])]
+    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters","named"])]
     pub standing: bool,
     #[arg(long)]
     pub mode: Option<Mode>,
