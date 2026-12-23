@@ -243,7 +243,11 @@ impl<'a> Lower<'a, '_> {
             || h.state.values().any(|id| {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
+                    || self.projections.values().any(|member| member == id)
             })
+            || !self
+                .member_operations(&self.plan.functions[h.function.0 as usize].body)
+                .is_empty()
         {
             return Prediction::ConfirmedOnly;
         }

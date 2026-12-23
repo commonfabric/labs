@@ -1809,43 +1809,66 @@ fn child_verb_captures_only_the_compacted_handler_arguments() {
 
 /// XSPACE-56. A handler that only stores the reference reads no member.
 #[test]
-fn a_handler_takes_only_the_instance_members_that_it_reads() {
+fn a_handler_takes_only_the_instance_members_that_it_needs() {
     use commonfabric_core_ir::plan::InputId;
     let (app, plan) = linked(&request(
         r#"
-        import {pattern,handler,type Default,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
-        type Board={note:string;count:number};
+        import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type JSX,
+            type PatternState,type RequiresIntegrity} from '@commonfabric/pattern-language';
+        type Review=readonly [{type:"https://commonfabric.org/cfc/atom/PolicyCertified";policy:"review"}];
+        type Board={note:string;count:number;score:RequiresIntegrity<number,Review>;[UI]:JSX.Element};
         type State={board:InstanceRef<Board>;total:Default<number,0>;kept:Default<{board:InstanceRef<Board>}[],[]>};
         function record(s:PatternState<State>,extra:number):void { s.total=s.board.count+extra; }
+        function size(board:InstanceRef<Board>):number { return board.count; }
+        function hidden(board:InstanceRef<Board>):boolean { return isUnavailable(board.count); }
+        function closed(board:InstanceRef<Board>):boolean { return hidden(board); }
         const touch=handler<{},State>((_,s)=>{s.total+=1;});
         const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
         const copy=handler<{},State>((_,s)=>{if(s.total===0) s.total=s.board.count;});
         const add=handler<{extra:number},State>(({extra},s)=>{record(s,extra);});
         const both=handler<{},State>((_,s)=>{s.total=s.board.count+s.board.note.length;});
+        const vetted=handler<{},State>((_,s)=>{s.total=s.board.score;});
+        const helped=handler<{},State>((_,s)=>{s.total=size(s.board);});
+        const ask=handler<{},State>((_,s)=>{if(s.total===0&&isUnavailable(s.board.note)) s.total=1;});
+        const asked=handler<{},State>((_,s)=>{if(closed(s.board)) s.total=1;});
+        const filtered=handler<{},State>((_,s)=>{s.total=s.kept.filter(row=>row.board===s.board&&hidden(s.board)).length;});
+        const each=handler<{},State>((_,s)=>{for(const row of s.kept) if(isUnavailable(row.board.count)) s.total=1;});
+        const seen=handler<{},State>((_,s)=>{if(!isUnavailable(s.board[UI])) s.total=1;});
         export const App=pattern((s:PatternState<State>)=>({
-            touch:touch(s), keep:keep(s), copy:copy(s), add:add(s), both:both(s)
+            touch:touch(s), keep:keep(s), copy:copy(s), add:add(s), both:both(s), vetted:vetted(s),
+            helped:helped(s), ask:ask(s), asked:asked(s), filtered:filtered(s), each:each(s), seen:seen(s)
         }));
     "#,
     ));
-    let member = |name: &str| {
-        InputId(app.updated_lock.exports.active[&format!("member:entry#App.board.{name}")])
-    };
+    let members = ["note", "count", "score"].map(|name| {
+        let key = format!("member:entry#App.board.{name}");
+        (name, InputId(app.updated_lock.exports.active[&key]))
+    });
     for (verb, expected) in [
         ("touch", vec![]),
         ("keep", vec![]),
         ("copy", vec!["count"]),
         ("add", vec!["count"]),
         ("both", vec!["note", "count"]),
+        ("vetted", vec!["score"]),
+        // The helper reads the member when it runs, through the reference.
+        ("helped", vec![]),
+        ("ask", vec!["note"]),
+        ("asked", vec!["count"]),
+        ("filtered", vec!["count"]),
+        ("each", vec!["count"]),
+        // A view can read every member.
+        ("seen", vec!["note", "count", "score"]),
     ] {
-        let verbs = plan.interface.verbs.values();
-        let export = verbs
-            .clone()
-            .find(|v| v.name.current == verb.into())
-            .unwrap();
+        let mut verbs = plan.interface.verbs.values();
+        let export = verbs.find(|v| v.name.current == verb.into()).unwrap();
         let state = &plan.handlers[&export.handler].state;
-        let read = ["note", "count"].map(|name| state.values().any(|&id| id == member(name)));
-        let expected = ["note", "count"].map(|name| expected.contains(&name));
-        assert_eq!(read, expected, "{verb}");
+        let taken: Vec<_> = members
+            .iter()
+            .filter(|(_, input)| state.values().any(|id| id == input))
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(taken, expected, "{verb}");
     }
 }
 
@@ -5778,6 +5801,42 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
         .replace("VALUE", "1")
         .replace("onClick={set(s)}", "onClick={()=>set(s)({n:1})}");
     assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
+}
+
+/// CLIENT-50. The browser does not hold the members of another instance.
+#[test]
+fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from '@commonfabric/pattern-language';
+    type Board=InstanceRef<{count:number}>;
+    type S={board:PerSession<Board>; total:Default<number,0>; draft:PerSession<Default<number,0>>};
+    const size=(board:Board):number=>board.count;
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, confirmed) in [
+        ("s.total=1;", false),
+        ("s.draft=1;", false),
+        ("s.total=s.board.count;", true),
+        ("s.draft=s.board.count;", true),
+        ("s.total=size(s.board);", true),
+        ("s.draft=size(s.board);", true),
+        ("if(isUnavailable(s.board.count)) s.total=1;", true),
+        ("if(isUnavailable(s.board.count)) s.draft=1;", true),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        assert_eq!(
+            *prediction == Prediction::ConfirmedOnly,
+            confirmed,
+            "{body}: {prediction:?}"
+        );
+    }
 }
 
 #[test]

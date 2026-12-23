@@ -127,7 +127,16 @@ member, or when the board is on another server. A handler that only stores or
 passes the reference does not need that access. When the board is in another
 space on the same server, the handler can use the value, but the runtime
 refuses to store it in a field that everyone in the handler's own space can
-read.
+read, unless everyone can read the board's space.
+
+A handler that asks `isUnavailable` about a member needs access to it, so
+`isUnavailable(state.board.count) ? 0 : state.board.count` does not help in a
+handler: without access, the event is refused.
+
+A handler cannot read members yet when it runs without a live session of the
+person that it acts for. This is the case for the answer of a connector, for
+`onInsert(members(), handler)`, and for a call of `once` for a person who is
+offline.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space

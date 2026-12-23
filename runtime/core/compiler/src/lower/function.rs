@@ -620,11 +620,36 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
+    /// The kind, contract and field of every member operation in `block` and in
+    /// the functions that it calls.
+    pub(super) fn member_operations(&self, block: &Block) -> Set<(u8, TypeId, ExportFieldId)> {
+        let mut found = Set::new();
+        let mut called = Set::new();
+        let mut pending = vec![block];
+        while let Some(block) = pending.pop() {
+            block.contains_op(|operation| {
+                match operation {
+                    Operation::Library { op, .. } => found.extend(op.member_parts()),
+                    Operation::Call { function, .. }
+                    | Operation::ArraySort {
+                        compare: function, ..
+                    } if called.insert(*function) => {
+                        pending.push(&self.plan.functions[function.0 as usize].body);
+                    }
+                    _ => {}
+                }
+                false
+            });
+        }
+        found
+    }
+
     /// Keeps the event, authored arguments and explicit bindings. Only an
     /// implicit reference to an initialized state column, or a member of a
     /// referenced instance, can be omitted. An event is refused when one of
     /// its handler's inputs is unavailable, so a handler that does not read a
-    /// member must not take it (XSPACE-56).
+    /// member must not take it (XSPACE-56). A handler that asks `isUnavailable`
+    /// about a member needs access to it.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
         let mut candidates = Set::new();
         for (name, value) in &f.slots {
@@ -648,14 +673,41 @@ impl<'a> Lower<'a, '_> {
                 candidates.insert(value.id);
             }
         }
-        for ((source, label), input) in &self.projections {
-            if self.plan.inputs[input].requires_integrity.is_none()
-                && let Some(value) = f.slots.get(&format!("{source}.{label}"))
-            {
-                candidates.insert(value.id);
+        if !self.projections.is_empty() {
+            let asked = self.member_operations(&f.block);
+            for (source, label) in self.projections.keys() {
+                if let Some(value) = f.slots.get(&format!("{source}.{label}"))
+                    && !self.asks_about(&asked, source, label)
+                {
+                    candidates.insert(value.id);
+                }
             }
         }
         view::compact_arguments(&mut f.block, candidates)
+    }
+
+    /// Whether `operations` ask if member `label` of the instance in the state
+    /// field `source` is available.
+    fn asks_about(
+        &self,
+        operations: &Set<(u8, TypeId, ExportFieldId)>,
+        source: &str,
+        label: &str,
+    ) -> bool {
+        let instance = self.plan.inputs[&self.state[source].input].ty;
+        let instance = &self.plan.types[instance.0 as usize];
+        operations.iter().any(|&(kind, ty, field)| {
+            let ty = &self.plan.types[ty.0 as usize];
+            matches!(ty, TypeDef::Reference { kind: RefKind::Instance { interface } }
+                if ty == instance
+                    && (kind == LibraryOpId::VIEW_UNAVAILABLE
+                        || kind == LibraryOpId::MEMBER_UNAVAILABLE
+                            && self.plan.interface.requires[interface].outputs[&field]
+                                .name
+                                .current
+                                .index_key()
+                                == label.as_bytes()))
+        })
     }
 
     pub(super) fn handler(
