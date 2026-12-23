@@ -26,10 +26,24 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// Records what the call of a function changes. The body is elsewhere, so
+    /// the call can change every field and every captured variable.
+    pub(super) fn called(&mut self, effect: Effect, span: Span) {
+        if effect == Effect::Pure {
+            return;
+        }
+        self.change(effect, span);
+        self.forget_fields(span);
+        self.changes.insert((self.file.clone(), span.start), true);
+        self.forget_captured();
+    }
+
     /// Ends the narrowing of fields. Two names can hold the same row, so a
     /// change to a field can change the field that a test read.
     fn forget_fields(&mut self, span: Span) {
-        self.changes.insert((self.file.clone(), span.start));
+        self.changes
+            .entry((self.file.clone(), span.start))
+            .or_default();
         let mut facts = std::mem::take(&mut self.flow.facts);
         facts.retain(|path, _| path.1.is_empty() || self.in_event(path));
         self.flow.facts = facts;
@@ -42,6 +56,32 @@ impl<'a> Checker<'a, '_> {
             facts.retain(|((file, root), _), _| *file != self.file || root != symbol);
         }
         self.flow.facts = facts;
+    }
+
+    fn forget_captured(&mut self) {
+        let captured = &self.sources[self.file.as_str()].captured;
+        self.flow
+            .facts
+            .retain(|((file, root), _), _| *file != self.file || !captured.contains(root));
+    }
+
+    /// The changes to fields in `span`, and whether one is a call.
+    fn changes_in(&self, span: Span) -> Option<bool> {
+        let place = |position| (self.file.clone(), position);
+        let changes = self.changes.range(place(span.start)..place(span.end));
+        changes.map(|(_, call)| *call).max()
+    }
+
+    /// Ends the narrowing of what the code in `span` changes.
+    pub(super) fn forget_changed(&mut self, span: Span) {
+        self.forget_assigned(span);
+        let changes = self.changes_in(span);
+        if changes.is_some() {
+            self.forget_fields(span);
+        }
+        if changes == Some(true) {
+            self.forget_captured();
+        }
     }
 
     /// Whether the field belongs to the event itself and not to a row that the
@@ -150,7 +190,10 @@ impl<'a> Checker<'a, '_> {
         });
         let rest = &line[start.unwrap_or(line.len())..];
         let assigned = source.assigned.range(span.start..span.end);
-        let assigned: Set<_> = assigned.map(|(_, symbol)| symbol).collect();
+        let mut assigned: Set<_> = assigned.map(|(_, symbol)| symbol).collect();
+        if self.changes_in(span) == Some(true) {
+            assigned.extend(&source.captured);
+        }
         // The error starts at the expression, so the first name in it counts.
         let changed = dropped
             .keys()
@@ -271,17 +314,7 @@ impl<'a> Checker<'a, '_> {
                 self.narrow(&l.left, yes)?;
                 // The right side runs after the left test and can change what
                 // that test read.
-                let span = l.right.span();
-                self.forget_assigned(span);
-                let place = |position| (self.file.clone(), position);
-                if self
-                    .changes
-                    .range(place(span.start)..place(span.end))
-                    .next()
-                    .is_some()
-                {
-                    self.forget_fields(span);
-                }
+                self.forget_changed(l.right.span());
                 self.narrow(&l.right, yes)?
             }
             Expression::BinaryExpression(b) if matches!(b.operator.as_str(), "===" | "!==") => {

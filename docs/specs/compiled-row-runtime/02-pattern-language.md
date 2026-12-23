@@ -1538,13 +1538,14 @@ declarations. Compiling a pattern requires no TypeScript type check.
   variable, a parameter, or a field read from one of these through constant
   property names. An assignment to the binding ends its narrowing, unless
   the assigned value has the narrowed type too. A function expression that
-  assigns the binding ends its narrowing also. Inside a function
+  assigns the binding ends its narrowing also, and so does each later call of
+  a function that changes a variable outside it. Inside a function
   expression, only what is never assigned keeps its narrowing. Inside a
   function declaration, nothing from outside is narrowed, because a call
   can come before the test. The narrowing of a field ends at the next
   write, at the next assignment to any field, and at the next call of a
-  function that writes (LANG-73), because the field may then hold another
-  value. A field of an event keeps its narrowing, because nothing can
+  function that writes (LANG-73) or changes a variable or a record outside it,
+  because the field may then hold another value. A field of an event keeps its narrowing, because nothing can
   change an event. The right side of `&&` or `||` runs after the test on
   its left, so a change there ends the narrowing by that test. Comparing
   distinct literal types by `===` or `!==` is a type error even where both

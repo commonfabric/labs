@@ -287,7 +287,7 @@ impl<'a> Checker<'a, '_> {
                         if self.symbol(id).is_some_and(|k| self.defining.contains(&k))
                 );
                 if !recursive {
-                    self.change(effect, s);
+                    self.called(effect, s);
                 }
                 Ok((*r).clone())
             }
@@ -1301,7 +1301,16 @@ impl<'a> Checker<'a, '_> {
                                     .writes
                                     .insert((self.file.clone(), x.span().start));
                             }
-                            self.change(effect, site)
+                            if matches!(
+                                x.without_parentheses(),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                self.change(effect, site);
+                                self.forget_changed(x.span());
+                            } else {
+                                self.called(effect, site);
+                            }
                         }
                         mapped = Some(t);
                     }

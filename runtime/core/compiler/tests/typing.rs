@@ -512,6 +512,64 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
 }
 
 #[test]
+fn a_call_ends_the_narrowing_of_what_the_function_can_change() {
+    let source = |body: &str| {
+        format!(
+            "function run(given: string | undefined, list: string[]): number {{
+                let x = given;
+                let y = given;
+                const a: {{ x?: string }} = {{ x: given }};
+                const clear = (): void => {{ x = undefined; }};
+                const each = (s: string): void => {{ x = undefined; }};
+                const empty = (): void => {{ a.x = undefined; }};
+                const read = (): string => a.x ?? '';
+                if (x === undefined || y === undefined || a.x === undefined) return 0;
+                {body}
+            }}"
+        )
+    };
+    for (body, accepted) in [
+        ("return x.length + y.length + a.x.length;", true),
+        ("read(); return x.length + a.x.length;", true),
+        ("clear(); return y.length;", true),
+        ("clear(); return x.length;", false),
+        ("list.forEach(each); return x.length;", false),
+        ("list.forEach((s) => { clear(); }); return x.length;", false),
+        ("list.forEach((s) => { x = s; }); return y.length;", true),
+        ("const g = clear; g(); return x.length;", false),
+        ("if (list.length > 1) { clear(); } return x.length;", false),
+        ("for (const s of list) { clear(); } return x.length;", false),
+        ("empty(); return a.x.length;", false),
+        ("list.forEach((s) => empty()); return a.x.length;", false),
+        (
+            "list.forEach((s) => { a.x = undefined; }); return a.x.length;",
+            false,
+        ),
+        (
+            "list.map((s) => { y = s; return s; }); return a.x.length;",
+            true,
+        ),
+    ] {
+        let response = check(&source(body));
+        assert_eq!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {response:?}"
+        );
+    }
+    // The error says that the call in the loop is the reason.
+    let CompileResponse::Rejected(errors) = check(&source(
+        "let n = 0; for (const s of list) { n += x.length; clear(); } return n;",
+    )) else {
+        panic!("the loop reads what the call has changed");
+    };
+    assert!(
+        errors[0].message.contains("The loop changes `x`"),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn a_helper_first_checked_inside_a_loop_reports_only_its_own_errors() {
     let main = r#"
         const run = (list: string[]): string => {

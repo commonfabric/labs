@@ -410,6 +410,8 @@ pub(crate) struct Source<'a> {
     stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
+    /// The variables that a function inside their own function assigns.
+    captured: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -433,6 +435,7 @@ impl<'a> Source<'a> {
             early_read: None,
             stable: Set::new(),
             assigned: Map::new(),
+            captured: Set::new(),
             forbidden: vec![],
             calls: Map::new(),
         }
@@ -466,6 +469,14 @@ impl<'a> Source<'a> {
                     self.refs.insert(id.span.start, s);
                     if reference.is_write() {
                         self.assigned.insert(id.span.start, s);
+                        let declared = scopes.symbol_scope_id(s);
+                        if scopes
+                            .scope_ancestors(reference.scope_id())
+                            .take_while(|scope| *scope != declared)
+                            .any(|scope| scopes.scope_flags(scope).is_function())
+                        {
+                            self.captured.insert(s);
+                        }
                     }
                 }
                 None
@@ -622,8 +633,9 @@ struct Checker<'a, 'b> {
     /// Comparisons in a loop that can only have one result. Checking the loop
     /// again removes those that depend on what a round does not keep.
     comparisons: Vec<Diagnostic>,
-    /// The places that change a field.
-    changes: Set<(String, u32)>,
+    /// The places that change a field, and whether each is a call of a function
+    /// that can also assign captured variables.
+    changes: Map<(String, u32), bool>,
     /// The parameters that hold the event of a handler.
     events: Set<Key>,
     // A request depends on the reads of its options and the branch that selects it.
@@ -669,7 +681,7 @@ pub(crate) fn check<'a>(
         breaks: None,
         dropped: Map::new(),
         comparisons: vec![],
-        changes: Set::new(),
+        changes: Map::new(),
         events: Set::new(),
         session_reads: 0,
         session_bindings: Set::new(),
