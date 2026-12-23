@@ -34,7 +34,7 @@ permissions:
 # bound. GitHub's own is six hours. See "Step And Job Timeouts" in
 # docs/development/CI_PERFORMANCE.md for how the bounds relate.
 env:
-  BROWSER_INSTALL_TIMEOUT_MINUTES: &browser-install-timeout 10
+  INSTALL_TIMEOUT_MINUTES: &install-timeout 10
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
 
@@ -58,6 +58,7 @@ jobs:
 
       - &toolchain
         name: 🔧 Install the workspace toolchain and browser build tools
+        timeout-minutes: *install-timeout
         working-directory: runtime/core
         run: |
           rustup show
@@ -144,7 +145,7 @@ jobs:
       - *toolchain
 
       - name: 🔧 Verify Playwright and its stable Chrome channel
-        timeout-minutes: *browser-install-timeout
+        timeout-minutes: *install-timeout
         working-directory: runtime/client
         run: |
           deno run -A --frozen playwright-core --version
