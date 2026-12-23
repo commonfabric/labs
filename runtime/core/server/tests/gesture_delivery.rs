@@ -2222,7 +2222,7 @@ async fn subscribed_answer(
     root: &std::path::Path,
     source: &str,
     connector: serde_json::Value,
-    response: &[u8],
+    peer_response: &[u8],
     expected: &str,
 ) {
     use commonfabric_core_server::{launch, protocol::ServerMessage};
@@ -2283,7 +2283,7 @@ async fn subscribed_answer(
         let hash = commonfabric_core_ir::plan::PlanHash(compiled.plan_hash);
         let (mut browser, mounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert!(has_text(&mounted.rows, "pending"));
-        stream.write_all(response).await.unwrap();
+        stream.write_all(peer_response).await.unwrap();
         drop(stream);
         let mut position = first.positions.space;
         while position < first.positions.space + 2 {

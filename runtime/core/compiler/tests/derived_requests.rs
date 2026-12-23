@@ -280,8 +280,12 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
         assert!(errors[0].message.contains(message), "{errors:?}");
     }
     // The headers are not a value of their own that a row or an export holds.
-    let source =
-        page(listed, "page.result?.headers").replace("pattern<{}, { out: string }>", "pattern");
+    let source = page(listed, "page.result?.headers")
+        .replace("fetchText }", "fetchText, type PatternState }")
+        .replace(
+            "pattern<{}, { out: string }>(()",
+            "pattern((_: PatternState<{}>)",
+        );
     let CompileResponse::Rejected(errors) = compile(&source) else {
         panic!("{source}")
     };

@@ -401,14 +401,9 @@ impl OutboxDispatcher {
             } else {
                 active.frames.try_recv()
             };
-            // A complete end frame repeats the chunks.
-            let received = match frame {
-                Ok(Frame::End(_)) if active.complete_end_frame => 0,
-                _ => active.bytes.len(),
-            };
             match frame {
                 Ok(Frame::Chunk(bytes) | Frame::End(Ok(bytes)))
-                    if bytes.len() > active.limit.saturating_sub(received) =>
+                    if bytes.len() > active.limit.saturating_sub(active.bytes.len()) =>
                 {
                     active.cancellation.cancel();
                     Err(Failure::Decode)
