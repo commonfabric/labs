@@ -198,7 +198,7 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
     let mut distinct_ids = std::collections::BTreeSet::new();
     for ((name, cause), fixture) in cases.into_iter().zip(expected) {
         assert_eq!(fixture["name"], name);
-        let mut message = Vec::new();
+        let mut message = DOMAIN.to_vec();
         encode(&cause, |bytes| message.extend_from_slice(bytes));
         assert_eq!(fixture["messageHex"], hex(&message), "{name} cause");
         let id = mint(&space, &cause);
@@ -208,6 +208,45 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
         assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
         assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
     }
+}
+
+// DATA-17, DATA-20. The time that starts the identifier is also hashed.
+#[test]
+fn matches_independent_vectors_of_what_an_event_creates() {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../vectors/identity/event.json")).unwrap();
+    let space = SpaceIdentity::new(&std::array::from_fn(|i| i as u8));
+    let created = |ingress, ordinal| Cause::Created {
+        ingress,
+        site: SiteId([0xa0; 32]),
+        ordinal,
+    };
+    let occurrence = Cause::Occurrence {
+        collection: Id([0x11; 32]),
+        ingress: 12,
+        ordinal: 1,
+    };
+    let causes = [
+        created(12, 1),
+        created(12, 2),
+        created(13, 1),
+        created(12, 1),
+        created(12, 1),
+        occurrence,
+    ];
+    let expected = fixtures["cases"].as_array().unwrap();
+    assert_eq!(causes.len(), expected.len());
+    let mut ids = std::collections::BTreeSet::new();
+    for (cause, fixture) in causes.iter().zip(expected) {
+        let seconds = fixture["seconds"].as_i64().unwrap();
+        let id = mint_in_event(&space, seconds, cause);
+        assert_eq!(fixture["id"], id.to_string(), "{}", fixture["name"]);
+        assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
+        assert_ne!(id, mint(&space, cause));
+        assert!(ids.insert(id));
+    }
+    let id = |seconds, ordinal| mint_in_event(&space, seconds, &created(12, ordinal));
+    assert!((0..64).all(|n| id(1_790_000_000, n) < id(1_790_000_001, 64 - n)));
 }
 
 #[test]

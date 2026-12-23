@@ -333,6 +333,10 @@ impl Fixture {
             ),
         };
         let world = World {
+            context: BTreeMap::from([(
+                ContextValue::Time,
+                Datum::new(Value::Time(0), public.clone()),
+            )]),
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
             destinations: [

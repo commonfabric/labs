@@ -21,7 +21,10 @@ use commonfabric_core_reference::plan_exec::{
 };
 
 fn oracle_world(world: &World) -> oracle::World {
+    let public = LabelDictionary::new().public();
+    let time = oracle::Datum::new(oracle::Value::Time(0), public);
     let mut result = oracle::World {
+        context: [(ContextValue::Time, time)].into(),
         existence: BTreeMap::clone(&world.existence),
         policies: world
             .policies

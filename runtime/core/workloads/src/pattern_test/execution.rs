@@ -2225,7 +2225,9 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Datum::new(reference::Value::Time(0), public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
