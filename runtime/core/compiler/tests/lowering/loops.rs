@@ -211,3 +211,132 @@ fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
         assert!(d.message.contains(message), "{body} {d:?}");
     }
 }
+
+/// A pattern with the outputs `total` for alice and `open` for bob.
+fn view(helpers: &str, total: &str, open: &str) -> CompileRequest {
+    request(&format!(
+        r#"import {{pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Bob = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "bob" }}];
+type State = {{ secret: Confidential<number, Alice>; visible: Confidential<number, Bob> }};
+type Out = {{ total: Confidential<number, Alice>; open: Confidential<number, Bob> }}; {helpers}
+export default pattern<State, Out>((s: PatternState<State>) => {{
+const total = {total};
+return {{ total,
+open: {open} }}; }});"#
+    ))
+}
+
+/// The body of a function whose number `limit` decides how its loop ends.
+const LIMITED: [&str; 7] = [
+    "let n = 0; while (true) { if (limit > n) break; n++; } return 0;",
+    "let n = 0; do { if (limit > n) break; n++; } while (n < 3); return 0;",
+    "let n = 0; do { n++; } while (n < limit); return 0;",
+    "let n = 0; for (let i = 0; i < 3; i++) { if (i > limit) continue; n = 1; } return n;",
+    "for (const x of [1, 2]) { if (x > limit) break; } return 0;",
+    "for (const x of [1, 2]) { if (x > limit) return 1; } return 0;",
+    "const a: number[] = []; do { a.push(1); } while (a.length < limit); return a.length;",
+];
+
+fn open_reads(request: &CompileRequest) -> Vec<String> {
+    let (compiled, _) = accepted(request);
+    let open = compiled.flows.iter().find(|f| f.sink == "output open");
+    let open = open.expect("the flow of the output");
+    assert_eq!(open.decision, flow::Decision::Allowed);
+    let reads = open.value.iter().chain(&open.branch);
+    let mut reads: Vec<_> = reads.map(|read| read.read.clone()).collect();
+    reads.dedup();
+    reads
+}
+
+#[test]
+fn a_loop_in_a_function_decides_only_the_outputs_that_use_its_result() {
+    for body in LIMITED {
+        let helpers = format!("function f(limit: number): number {{ {body} }}");
+        assert_eq!(
+            open_reads(&view(&helpers, "f(s.secret)", "s.visible")),
+            ["visible"],
+            "{body}"
+        );
+    }
+    let sum = "function sum(limit: number): number { let t = 0; for (const x of [limit]) t += x; return t; }";
+    for total in ["sum(s.secret)", "sum(s.secret) + sum(1)"] {
+        let reads = open_reads(&view(sum, total, "s.visible"));
+        assert_eq!(reads, ["visible"], "{total}");
+    }
+}
+
+#[test]
+fn an_output_depends_on_the_jumps_in_the_functions_it_calls() {
+    let uses = [
+        "f(ARG)",
+        "s.visible > 1 ? f(ARG) : 0",
+        "s.visible > 1 && f(ARG) > 0 ? 1 : 0",
+        "[1, 2].reduce((a, b) => a + f(ARG), 0)",
+        "[1, 2].find((x) => f(ARG) > x) ?? 0",
+        "[1, 2].map((x) => x + f(ARG)).at(0) ?? 0",
+        "[1, 2].some((x) => f(ARG) > x) ? 1 : 0",
+        // The function that calls `f` uses its result, or runs on after it.
+        "inArm(ARG, s.visible)",
+        "inLoop(ARG, s.visible)",
+        "inCallback(ARG, s.visible)",
+        "unused(ARG, s.visible)",
+    ];
+    for body in LIMITED {
+        let helpers = format!(
+            "function f(limit: number): number {{ {body} }} \
+             function inArm(limit: number, n: number): number {{ return n > 1 ? f(limit) : 0; }} \
+             function inLoop(limit: number, n: number): number {{ for (const x of [1, 2]) {{ if (f(limit) > x) break; }} return n; }} \
+             function inCallback(limit: number, n: number): number {{ return [n].map((x) => f(limit) + x).at(0) ?? 0; }} \
+             function unused(limit: number, n: number): number {{ const m = f(limit); return n; }}"
+        );
+        for site in uses {
+            let open = |argument: &str| view(&helpers, "0", &site.replace("ARG", argument));
+            let d = refused(&open("s.secret"), "D18");
+            assert_eq!(d.line, 9, "{body} {site} {d:?}");
+            assert!(d.message.contains("value reads secret"), "{body} {d:?}");
+            assert_eq!(open_reads(&open("s.visible")), ["visible"], "{body} {site}");
+        }
+    }
+}
+
+#[test]
+fn an_output_depends_on_the_loops_in_its_callbacks() {
+    for looped in [
+        "let n = 0; while (true) { if (limit > n) break; n++; }",
+        "let n = 0; do { n++; } while (n < limit);",
+        "for (const y of [1, 2]) { if (y > limit) break; }",
+    ] {
+        for result in [
+            format!("return [1, 2].map((x) => {{ {looped} return x; }}).length;"),
+            format!("return [1, 2].flatMap((x) => {{ {looped} return [x]; }}).at(0) ?? 0;"),
+            format!("return [1, 2].filter((x) => {{ {looped} return x > 1; }}).length;"),
+            format!("return [1, 2].find((x) => {{ {looped} return x > 1; }}) ?? 0;"),
+            format!("return [1, 2].reduce((a, x) => {{ {looped} return a + x; }}, 0);"),
+            format!(
+                "return [2, 1].toSorted((a, b) => {{ {looped_a} return a - b; }}).at(0) ?? 0;",
+                looped_a = looped.replace("limit", "a")
+            ),
+            format!("let t = 0; [1, 2].forEach((x) => {{ t += x; {looped} }}); return t;"),
+        ] {
+            let captured = !result.contains("toSorted");
+            let helpers = format!("function g(limit: number): number {{ {result} }}");
+            if captured {
+                let d = refused(&view(&helpers, "0", "g(s.secret)"), "D18");
+                assert!(d.message.contains("value reads secret"), "{result} {d:?}");
+            }
+            let reads = open_reads(&view(&helpers, "g(s.secret)", "g(s.visible)"));
+            assert_eq!(reads.is_empty(), !captured, "{result} {reads:?}");
+        }
+    }
+    // The callback of a view can have a loop that changes no local variable.
+    let open = |limit: &str| {
+        let site = format!(
+            "[1].map((x) => {{ for (const y of [1, 2]) {{ if (y > {limit}) break; }} return x; }}).at(0) ?? 0"
+        );
+        view("", "0", &site)
+    };
+    let d = refused(&open("s.secret"), "D18");
+    assert!(d.message.contains("value reads secret"), "{d:?}");
+    assert_eq!(open_reads(&open("s.visible")), ["visible"]);
+}

@@ -244,7 +244,8 @@ impl<'a> Lower<'a, '_> {
             trace.extend(v.trace.iter().cloned());
         }
         f.merge_bindings(&inner, self.graph.budget)?;
-        if !f.pure || statement {
+        // The passes decide what follows a loop that yields no value.
+        if !f.pure || carried.is_none() {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
         }
@@ -610,13 +611,24 @@ impl<'a> Lower<'a, '_> {
         let result = body
             .returned()
             .ok_or_else(|| f.fail("return a callback value"))?;
+        self.graph
+            .budget
+            .charge(&f.file, flow::TRACE_ENTRY_WORK * f.branch.len())?;
+        let entry = f.pure.then(|| f.branch.clone());
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(f, st)?
         }
-        match want {
-            Some(ty) => self.expected(f, result, ty),
-            None => self.expr(f, result),
+        let mut value = match want {
+            Some(ty) => self.expected(f, result, ty)?,
+            None => self.expr(f, result)?,
+        };
+        // The caller of a pure callback uses only the value. It exists only
+        // where the statements before it let the callback return.
+        if let Some(entry) = entry {
+            let decided = f.branch.difference(&entry).cloned().collect();
+            value.trace = flow::control(&value.trace, &decided);
         }
+        Ok(value)
     }
 
     pub(super) fn bind_callback(
@@ -687,6 +699,7 @@ impl<'a> Lower<'a, '_> {
             }
         };
         let mut f = self.frame(&module, true);
+        f.in_turn = true;
         let mut elements = function::Allocations::default();
         if let Some(ComparatorArray { caller, array, .. }) = &mut source {
             f.branch.clone_from(&caller.branch);
