@@ -697,7 +697,7 @@ fn merge_release(delegated: bool) {
     );
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.wake(&s.address(&source), lineage, &json!({"staged":1}));
+    s.wake(&s.address(&source), lineage, &json!({"current":1}));
     assert_eq!(fields(&s, &space)["16"], live["16"]);
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
     drop(s);
@@ -814,9 +814,12 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     s.call(1, &["publish", &source, lineage, "--base", "1"]);
     let open = |app: &str| s.call(3, &["describe", &s.address(app)])["plan_hash"].clone();
     // Opening a space need not wait for the release. Drain the host work
-    // before asserting which plan it installed (FOLLOW-18).
-    open(&auto.1);
-    open(&review.1);
+    // before asserting which plan it installed (FOLLOW-18). The release can
+    // replace the plan while the command describes it, which it then refuses.
+    for app in [&auto.1, &review.1] {
+        let describe = ["describe", &s.address(app)];
+        s.command(3, &describe).output().unwrap();
+    }
     s.wake(&source, lineage, &json!({"current":1,"staged":1}));
     assert_eq!(open(&auto.1), next["plan_hash"]);
     assert_eq!(open(&review.1), first["plan_hash"]);

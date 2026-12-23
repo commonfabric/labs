@@ -85,7 +85,7 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
 
 /// Publishes a list, and returns its source space, a space that follows it,
 /// and the reply that saved it.
-fn follower(s: &Server, root: &Path) -> (String, String, Value) {
+fn follower(s: &Server, root: &Path, audience: &str) -> (String, String, Value) {
     let create = || {
         s.call(1, &["create"])["address"]
             .as_str()
@@ -98,7 +98,7 @@ fn follower(s: &Server, root: &Path) -> (String, String, Value) {
     let first = s.call(1, &["save", &source, "main.tsx", "--first"]);
     let lineage = first["lineage"].as_str().unwrap();
     fs::write(root.join("lock"), first["lock"].as_str().unwrap()).unwrap();
-    s.call(1, &["publish", &source, lineage, "--audience", "everyone"]);
+    s.call(1, &["publish", &source, lineage, "--audience", audience]);
     follow(s, 1, &source, &space, lineage);
     (source, space, first)
 }
@@ -173,7 +173,7 @@ fn t_follow_5_idle_limit_does_not_interrupt_upgrades() {
     let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
     fs::write(root.join("spaces/parking.json"), parking).unwrap();
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root);
+    let (source, space, first) = follower(&s, root, "everyone");
     let lineage = first["lineage"].as_str().unwrap();
     let current = json!({"current":1});
     s.wake(&source, lineage, &current);
@@ -215,24 +215,15 @@ fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
     let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
     fs::write(root.join("spaces/parking.json"), parking).unwrap();
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root);
+    let (source, space, first) = follower(&s, root, "members");
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
-    // An owner who is no member of the source cannot read a publication for
-    // its members alone.
+    // Another owner follows as a member of the source, and then leaves it.
     s.call(1, &["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    s.call(1, &["grant", &source, &did(2), "reader", "--confirm-stdin"]);
     follow(&s, 2, &source, &space, lineage);
     s.wake(&source, lineage, &json!({"current":1}));
-    let members = [
-        "publish",
-        &source,
-        lineage,
-        "--base",
-        "1",
-        "--audience",
-        "members",
-    ];
-    s.call(1, &members);
+    s.call(1, &["revoke", &source, &did(2), "--confirm-stdin"]);
     s.wake(&source, lineage, &json!({"unavailable":1}));
     parks(&database(root, &space));
 }
@@ -243,7 +234,7 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
     let root = dir.path();
     let cli = setup(root);
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root);
+    let (source, space, first) = follower(&s, root, "everyone");
     let path = database(root, &space);
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
