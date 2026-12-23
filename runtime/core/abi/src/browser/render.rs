@@ -250,6 +250,12 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
         let value = constant(value, &label)?;
         output_value(write, &value.value, 0)?;
     }
+    super::count(write, registration.cases.len())?;
+    for (hole, tag, name) in &registration.cases {
+        write.u32(hole.0)?;
+        write.u32(*tag)?;
+        write.text(&name.to_utf16())?;
+    }
     Ok(())
 }
 
@@ -290,6 +296,11 @@ fn node(
                         write.byte(1)?;
                         write.u32(hole.0)?;
                     }
+                    Attribute::Named { hole, shape } => {
+                        write.byte(2)?;
+                        write.u32(hole.0)?;
+                        value_shape(write, shape)?;
+                    }
                 }
             }
             super::count(write, events.len())?;
@@ -318,7 +329,7 @@ fn node(
                 write.text(&b.kind.to_utf16())?;
                 write.text(&b.name.to_utf16())?;
                 optional_number(write, b.hole.map(|h| h.0))?;
-                guest_shape(write, &b.shape)?;
+                value_shape(write, &b.shape)?;
             }
             super::count(write, events.len())?;
             for (name, binding) in events {
@@ -385,12 +396,12 @@ fn guest_file(write: &mut Writer, file: &GuestFile) -> Result<()> {
     write.text(&file.media_type.to_utf16())
 }
 
-fn guest_shape(write: &mut Writer, shape: &GuestShape) -> Result<()> {
+fn value_shape(write: &mut Writer, shape: &ValueShape) -> Result<()> {
     write.text(&shape.name.to_utf16())?;
     write.text(&shape.kind.to_utf16())?;
     super::count(write, shape.fields.len())?;
     for field in &shape.fields {
-        guest_shape(write, field)?;
+        value_shape(write, field)?;
     }
     Ok(())
 }
@@ -492,4 +503,123 @@ fn arguments<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registration_carries_the_names_of_literal_cases() {
+        let shape = |name: &str, kind: &str, fields| ValueShape {
+            name: name.into(),
+            kind: kind.into(),
+            fields,
+        };
+        let colors = shape(
+            "",
+            "literal",
+            vec![
+                shape("green", "string", vec![]),
+                shape("yellow", "string", vec![]),
+            ],
+        );
+        let hole = |field, sink| Hole {
+            field: FieldId(field),
+            ty: TypeId(6),
+            sink,
+        };
+        let property = SinkClass::ComponentProperty {
+            property: "label".into(),
+        };
+        // The row client's build wraps a template so that plans can share it.
+        #[allow(clippy::useless_conversion)]
+        let definition: PlanTemplate = TemplateDef {
+            view: ViewId(5),
+            root: TemplateNode::Component {
+                component: "cf-chip".into(),
+                properties: [(
+                    "label".into(),
+                    Attribute::Named {
+                        hole: HoleId(0),
+                        shape: Box::new(colors),
+                    },
+                )]
+                .into(),
+                events: Default::default(),
+                children: vec![TemplateNode::Hole { hole: HoleId(1) }],
+            },
+            holes: [
+                (HoleId(0), hole(7, property)),
+                (HoleId(1), hole(8, SinkClass::Text)),
+            ]
+            .into(),
+        }
+        .into();
+        let batch = RenderBatch {
+            templates: vec![Registration {
+                plan: PlanHash([3; 32]),
+                id: TemplateId(4),
+                definition,
+                list_windows: vec![],
+                constants: Default::default(),
+                cases: vec![
+                    (HoleId(0), 0, "green".into()),
+                    (HoleId(0), 1, "yellow".into()),
+                    (HoleId(1), 1, "yellow".into()),
+                ],
+            }],
+            changes: vec![],
+        };
+        let mut output = Writer::payload();
+        plain(&mut output, &batch).unwrap();
+
+        // The layout is the one that `browser-wire.md` gives.
+        let mut expected = Writer::payload();
+        let number = |w: &mut Writer, n: u32| w.u32(n).unwrap();
+        let text = |w: &mut Writer, s: &str| w.text(&Text::from(s).to_utf16()).unwrap();
+        let w = &mut expected;
+        number(w, 1);
+        w.bytes(&[3; 32]).unwrap();
+        number(w, 4);
+        number(w, 5);
+        w.byte(7).unwrap();
+        text(w, "cf-chip");
+        number(w, 1);
+        text(w, "label");
+        w.byte(2).unwrap();
+        number(w, 0);
+        for (name, kind, children) in [
+            ("", "literal", 2),
+            ("green", "string", 0),
+            ("yellow", "string", 0),
+        ] {
+            text(w, name);
+            text(w, kind);
+            number(w, children);
+        }
+        number(w, 0);
+        number(w, 1);
+        w.byte(2).unwrap();
+        number(w, 1);
+        number(w, 2);
+        for n in [0, 7, 6] {
+            number(w, n);
+        }
+        w.byte(5).unwrap();
+        text(w, "label");
+        for n in [1, 8, 6] {
+            number(w, n);
+        }
+        w.byte(0).unwrap();
+        number(w, 0);
+        number(w, 3);
+        for (hole, tag, name) in [(0, 0, "green"), (0, 1, "yellow"), (1, 1, "yellow")] {
+            number(w, hole);
+            number(w, tag);
+            text(w, name);
+        }
+        number(w, 0);
+        assert_eq!(output.finish(), expected.finish());
+    }
 }

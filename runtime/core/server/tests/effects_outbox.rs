@@ -557,7 +557,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
     assert_eq!(response.request_id, id);
     let labels = LabelStore::open(d.outbox().store()).unwrap();
     let floor = Clearance::new(
-        &make_principal(1010, &[]),
+        &make_principal(1, &[]),
         &[IntegrityPattern::AuthoredBy {
             sender: Some(did(&WRITER.0)),
             message_id: None,

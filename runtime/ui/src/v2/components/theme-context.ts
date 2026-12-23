@@ -421,6 +421,16 @@ function selfContainedColor(value: unknown): boolean {
     : selfContainedText(value);
 }
 
+/** The words that each property with a fixed set of them accepts. */
+const THEME_WORDS: ReadonlyMap<string, readonly unknown[]> = new Map([
+  ["density", Object.keys(DENSITY_SCALES)],
+  ["colorScheme", ["auto", "light", "dark"] satisfies ColorScheme[]],
+  [
+    "animationSpeed",
+    ["none", "slow", "normal", "fast"] satisfies CFTheme["animationSpeed"][],
+  ],
+]);
+
 /** Copies the entries of `theme` whose value passes `check`. */
 function checkedEntries(
   theme: object,
@@ -434,8 +444,8 @@ function checkedEntries(
 /**
  * Merge a partial theme with the default theme, supporting pattern-style partial objects.
  * A pattern can compute any part of `partialTheme`, and both component styles
- * and a pattern's inline styles use the result, so an entry that is not
- * self-contained is treated as absent.
+ * and a pattern's inline styles use the result, so an entry is treated as absent
+ * when it is not self-contained or is a word that its property does not accept.
  * @param partialTheme - Partial theme object that may contain pattern-style properties
  * @param baseTheme - Base theme to merge with (defaults to defaultTheme)
  * @returns Full CFTheme with merged properties
@@ -454,7 +464,8 @@ export function mergeWithDefaultTheme(
     (value, name) =>
       name === "accentColor"
         ? selfContainedColor(value)
-        : typeof value === "number" || selfContainedText(value),
+        : THEME_WORDS.get(name)?.includes(value) ??
+          (typeof value === "number" || selfContainedText(value)),
   );
   if (colors) partialTheme.colors = checkedEntries(colors, selfContainedColor);
 

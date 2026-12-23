@@ -2900,3 +2900,48 @@ fn repeated_sibling_references_share_one_projection_budget() {
         "projection node limit exceeded"
     );
 }
+
+// The list has its default, so creation receives no rows and must accept
+// that the captured row has no value yet.
+#[test]
+fn a_pattern_with_a_captured_row_starts_from_its_defaults() {
+    let plan = compile_scenario(
+        r#"import {
+  handler, pattern, type Default, type InstanceRef, type PatternRef, type PatternState, type Verb,
+} from "@commonfabric/pattern-language";
+interface Kind { finish: Verb<void> }
+interface Item { name: string; done: boolean }
+interface Entry { kind: PatternRef<Kind, {}> }
+interface Made { one: InstanceRef<{}> }
+type State = {
+  items: Default<Item[], []>;
+  entries: Default<Entry[], []>;
+  made: Default<Made[], []>;
+};
+const finish = handler<void, { row: Item }>((_, s) => { s.row.done = true; });
+const open = handler<{ entry: Entry }, State>(({ entry }, s) => {
+  s.items.push({ name: "new", done: false });
+  const row = s.items.at(-1);
+  if (row === undefined) throw new Error("Missing row.");
+  s.made.push({ one: entry.kind({ finish: finish({ row }) }) });
+});
+const add = handler<{ name: string }, State>(({ name }, s) => {
+  s.items.push({ name, done: false });
+});
+export default pattern((s: PatternState<State>) => ({
+  count: s.items.length, open: open(s), add: add(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("add an item", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [ada.sends(app.add, {name: "first"}), ada.sees(app.count, 1)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}

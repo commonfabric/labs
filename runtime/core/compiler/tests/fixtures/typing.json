@@ -218,7 +218,7 @@
     ],
     [
       "ok",
-      "function decode(raw:string){const x:{price:number|null}=JSON.parse(raw);return x.price??undefined}"
+      "function read(x:{price:number|null}){return x.price??undefined}"
     ],
     [
       "Unresolved type",

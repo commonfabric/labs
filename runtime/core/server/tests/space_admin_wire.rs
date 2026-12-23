@@ -251,6 +251,16 @@ async fn read_bytes(
     exchange(s, bytes).await
 }
 
+fn preview_parameters(id: [u8; 16], secret: Option<[u8; 32]>) -> Vec<u8> {
+    let mut parameters = one(id);
+    parameters.drain(4..8);
+    if let Some(secret) = secret {
+        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
+        parameters.extend_from_slice(&one(secret)[8..]);
+    }
+    parameters
+}
+
 // A fresh socket puts every refusal at the same sequence number (T-SHARE-4).
 async fn refused_preview(
     server: &Server,
@@ -258,12 +268,7 @@ async fn refused_preview(
     id: [u8; 16],
     secret: Option<[u8; 32]>,
 ) -> Vec<u8> {
-    let mut parameters = one(id);
-    parameters.drain(4..8);
-    if let Some(secret) = secret {
-        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
-        parameters.extend_from_slice(&one(secret)[8..]);
-    }
+    let parameters = preview_parameters(id, secret);
     let mut outsider = server.connect(5).await;
     let bytes = read_bytes(&mut outsider, target, 5, parameters, None).await;
     assert!(matches!(
@@ -409,6 +414,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -633,7 +639,33 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         refused_preview(&server, target, [12; 16], Some([42; 32])).await,
         expected
     );
+    // Only the one-shot invitation view can find the instance before membership.
+    let ClientMessage::Subscribe(mut preview) =
+        ClientMessage::decode(&subscription(target.0, target.1, 5)).unwrap()
+    else {
+        unreachable!()
+    };
+    preview.instance.clear();
+    preview.parameters = preview_parameters([12; 16], Some(secret));
+    let once = ReadOptions {
+        once: true,
+        ..Default::default()
+    };
     let mut stranger = server.connect(4).await;
+    let response = exchange(&mut stranger, preview.encode_read(&once).unwrap()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&response).unwrap() else {
+        panic!("Expected a preview without an instance")
+    };
+    assert_eq!(&first.dictionaries.identifiers[4..36], &target.1);
+    let mut invalid = preview.clone();
+    invalid.parameters = preview_parameters([12; 16], Some([42; 32]));
+    for request in [
+        invalid.encode_read(&once).unwrap(),
+        preview.encode_read(&ReadOptions::default()).unwrap(),
+    ] {
+        let mut outsider = server.connect(5).await;
+        assert_eq!(exchange(&mut outsider, request).await, expected);
+    }
     for offered in [None, Some([42; 32])] {
         let args = invitation_arguments(SpaceVerb::Redeem(
             [12; 16],
@@ -865,6 +897,7 @@ async fn authority_is_rechecked_for_every_directory_request() {
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -2006,6 +2039,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
     let link = Delegation::issue(
         &key(1),
         key(4).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         scope,
         start,
@@ -2752,6 +2786,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -2974,6 +3009,7 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3236,6 +3272,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3988,6 +4025,7 @@ async fn t_conn_13_one_form() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -5564,6 +5602,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,

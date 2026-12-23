@@ -13,7 +13,7 @@ import type {
   RenderBatch,
   SubmitResult,
 } from "../../client/src/host/core-codec.ts";
-import type { GuestShape } from "../../client/src/render/ir.ts";
+import type { ValueShape } from "../../client/src/render/ir.ts";
 import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -308,6 +308,8 @@ function attribute(read: FrameReader): Attribute {
       return { kind: "Constant", value: read.u32() };
     case 1:
       return { kind: "Hole", hole: read.u32() };
+    case 2:
+      return { kind: "Hole", hole: read.u32(), shape: valueShape(read) };
     default:
       throw new TypeError("Invalid attribute tag");
   }
@@ -391,12 +393,12 @@ function binding(read: FrameReader): EventBinding {
   };
 }
 
-function guestShape(read: FrameReader, depth = 0): GuestShape {
-  if (depth >= 32) throw new RangeError("Guest type too deep");
+function valueShape(read: FrameReader, depth = 0): ValueShape {
+  if (depth >= 32) throw new RangeError("Value type too deep");
   return {
     name: read.text(),
     kind: read.text(),
-    fields: read.list(() => guestShape(read, depth + 1)),
+    fields: read.list(() => valueShape(read, depth + 1)),
   };
 }
 
@@ -492,7 +494,7 @@ function node(read: FrameReader, depth = 0): TemplateNode {
         kind: read.text(),
         name: read.text(),
         hole: optional(read, () => read.u32()),
-        shape: guestShape(read),
+        shape: valueShape(read),
       }));
       const events = entries(read, () => read.text(), () => binding(read));
       return {
@@ -557,6 +559,13 @@ function batch(read: FrameReader): RenderBatch {
     const root = node(read);
     const holes = entries(read, () => read.u32(), () => hole(read));
     const constants = entries(read, () => read.u32(), () => value(read));
+    for (let left = read.u32(); left > 0; left--) {
+      const id = read.u32();
+      const hole = holes.get(id);
+      if (!hole) throw new TypeError("Unknown hole");
+      const cases = new Map(hole.cases).set(read.u32(), read.text());
+      holes.set(id, { ...hole, cases });
+    }
     return { key, definition: { view, root, holes }, constants };
   });
   return { templates, changes: read.list(() => change(read)) };
