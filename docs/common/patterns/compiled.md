@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+A loop, search or lookup table above a list runs once for the list, however many
+rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
+compares with the row, runs for each row.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.
@@ -67,6 +71,48 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
+
+## Read another instance's rows
+
+Use the same array type for an ordered view and a single array value.
+For example, declare `InstanceRef<{ activity: { title: string }[] }>` and
+read `state.board.activity.slice(0, 3)` for the first three titles. A direct
+JSX map over `state.board.activity` follows the provider's row identities
+when the provider exports keyed rows. The values can repeat. A readable
+board with no activity returns an empty array. An optional field can be
+absent. A list of keyed rows is unavailable when its provider is on another
+server. Export a single array value for a reader there.
+
+Match record fields by name. A provider can export more fields than the
+reader uses. To publish records from a stored collection, select their
+fields, for example with `state.items.map(item => ({ title: item.title }))`.
+A raw stored row reference and a record containing its title have different
+types. Recompile the provider to publish names and keyed result shapes.
+
+A direct prefix slice with a literal bound can run at the provider. A
+simple string equality before the slice can run there too, preserving
+the order of the two operations. This limits the data that crosses the
+binding. The provider can still scan the source to evaluate the filter.
+Use a query for a changing selection.
+
+Any other read of the list, such as `.length`, a JSX map or a guard, transfers
+the whole list. So does passing the instance to a child pattern whose view
+reads the list. A whole list can hold 4,096 records. A longer one is
+unavailable, while the provider's other members and a direct prefix slice
+stay readable. Publish a count or a query from a provider whose collection
+can grow past that.
+
+Test a member with `isUnavailable` before you read it, to show something else
+when the reader has no access to it or the provider fails. For example,
+`isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
+rest of the page. Without the test, the whole page is unavailable to that
+reader.
+
+A provider can itself read an instance in another space. Such a chain can
+pass through 16 spaces. An instance beyond that, or one that lies in a space
+the chain already passed through, is unavailable to its reader. For example,
+when two pages in different spaces read each other, each page shows the
+other's own fields, and what the other reads back from it is unavailable.
 
 ## Read another instance's query
 

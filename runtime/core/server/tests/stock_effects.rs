@@ -1243,6 +1243,147 @@ async fn branch_effect(granted: bool) {
     let row = verify(&data, &sink, 0, true);
     assert!(delta.windows(32).any(|v| v == row));
 }
+
+/// One request receives a response at the sink's limit, and one a byte more.
+/// The third waits behind both, and a fourth follows a restart. Another person
+/// has the space open all the while.
+#[tokio::test]
+async fn a_response_larger_than_a_write_holds_back_no_other() {
+    // A write by the server alone has room for 2 MiB.
+    const LIMIT_BYTES: usize = 3 << 20;
+    timeout(LIMIT * 4, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let path = root.join("server.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let config_sink = &mut config["sinks"][0];
+        config_sink["max_response_bytes"] = json!(LIMIT_BYTES);
+        // All requests are sent before the first response arrives.
+        config_sink["timeout_ms"] = json!(600_000);
+        config_sink["bindings"][0]["lifetime_ms"] = json!(600_000);
+        fs::write(path, config.to_string()).unwrap();
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        drop(child);
+        let data = sharded_path(&root.join("spaces/data"), space);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        let reader = PrincipalId(key(2).did().digest());
+        store
+            .set_member(Subject::Principal(reader), Some(Role::Writer))
+            .unwrap();
+        store.park().unwrap();
+
+        let (child, addr) = binary(root).await;
+        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let event = |socket: &Socket, n: u8| {
+            let mut event = browser_event(socket, 1, hash, &[n; 32]);
+            event.space = space.to_vec();
+            commonfabric_core_abi::Core::encode_event(&event).unwrap()
+        };
+        let mut streams = vec![sink.accept().await];
+        for n in [8, 9] {
+            let bytes = event(&owner, n);
+            exchange(&mut owner, bytes).await;
+            streams.push(sink.accept().await);
+        }
+        let open = |addr, signer| async move {
+            let socket = signed_socket(addr, signer).await;
+            let instance = entity.to_vec();
+            subscription(socket, space.to_vec(), instance, false, fixture::VIEW.0)
+                .await
+                .0
+        };
+        let mut other = open(addr, 2).await;
+        let head = HttpResponse {
+            status: 200,
+            headers: Default::default(),
+        };
+        let framing = serde_json::to_vec(&head).unwrap().len() + 1;
+        let largest = LIMIT_BYTES - framing;
+        for (mut stream, size) in streams.into_iter().zip([largest, largest + 1, 4]) {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&vec![b'a'; size]).await.unwrap();
+            settled(&mut owner).await;
+            settled(&mut other).await;
+        }
+        // The space still answers. Only the owner has the grant to send.
+        let bytes = event(&other, 11);
+        let bytes = exchange(&mut other, bytes).await;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Missing event receipt")
+        };
+        assert!(matches!(
+            &frame.outcomes[0].kind,
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Policy
+        ));
+        drop((owner, other, child));
+
+        let (child, addr) = binary(root).await;
+        let mut owner = open(addr, 1).await;
+        let bytes = event(&owner, 10);
+        exchange(&mut owner, bytes).await;
+        Sink::reply(sink.accept().await).await;
+        settled(&mut owner).await;
+        drop((owner, child));
+        assert_eq!(sink.attempts.len(), 4);
+
+        let store = Store::open(data.join("space.sqlite")).unwrap();
+        let mut reader = store.reader().unwrap();
+        assert!(reader.read(pending_internal).unwrap().is_empty());
+        let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+        let outbox = dispatcher.outbox();
+        assert!(outbox.ready().unwrap().is_empty());
+        let sizes = sink.attempts.iter().map(|key| {
+            let byte = |i| u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap();
+            let key = std::array::from_fn(byte);
+            match outbox.response(key).unwrap().unwrap().response {
+                OutboxResponse::Ok(bytes) => Ok(bytes.len()),
+                OutboxResponse::Error(failure) => Err(failure),
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(
+            sizes.collect::<Vec<_>>(),
+            [
+                Ok(LIMIT_BYTES),
+                Err(Failure::Decode),
+                Ok(framing + 4),
+                Ok(framing + 4)
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn serve_refuses_a_response_limit_that_no_event_can_carry() {
+    use commonfabric_core_store::outbox::largest_response;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sink = Sink::new().await;
+    directory_config(root, &sink);
+    let addr = sink.listener.local_addr().unwrap();
+    let mut sinks = effect_config(addr, PlanHash([1; 32]), None);
+    sinks[0]["max_response_bytes"] = json!(largest_response() + 1);
+    let options = connectors::deployment(root, sinks);
+    let (ready, _started) = oneshot::channel();
+    let error = timeout(
+        LIMIT,
+        commonfabric_core_server::launch::serve(root.join("server.json"), options, Some(ready)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(&largest_response().to_string()), "{error}");
+}
+
 async fn settled(socket: &mut Socket) -> Vec<u8> {
     let ServerMessage::Frame(frame) = receive(socket).await else {
         panic!("Missing receiver frame")

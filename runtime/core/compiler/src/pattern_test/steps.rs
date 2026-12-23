@@ -430,6 +430,10 @@ impl Context<'_> {
                         let Some(value) = values.get(field) else {
                             continue;
                         };
+                        let mut value = value;
+                        while let Expr::Field(parent, _) = value {
+                            value = parent;
+                        }
                         if !matches!(value,Expr::Index(list,_) if matches!(&**list,Expr::Read(source,_) if source.instance==target.instance))
                         {
                             return Err(m.error(

@@ -13,7 +13,10 @@ describe("cargo", () => {
       const [suite] = await loadCargoSuites(ROOT);
       expect(suite?.id).toBe("ci-cargo");
       expect(suite?.needs).toEqual(["deno", "cargo"]);
-      expect(suite?.units).toEqual(["base/ci/test/cargo/cargo-suite.test.ts"]);
+      expect(suite?.units).toEqual([
+        "base/ci/test/cargo/cargo-suite.test.ts",
+        "base/ci/test/cargo/modules.test.ts",
+      ]);
     });
 
     it("returns the runtime's suites, each crate measured by its own targets", async () => {
