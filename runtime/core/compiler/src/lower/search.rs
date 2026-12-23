@@ -382,20 +382,15 @@ impl<'a> Lower<'a, '_> {
                 true,
             ));
             let reference = if let [arg] = args {
-                match self.binding(f, arg) {
-                    Some(Binding::Row(_, id)) => Some(id),
-                    _ => {
-                        let value = self.expr(f, arg)?;
-                        let value = self.present(f, value)?;
-                        let value = if self.is_instance(value.ty) {
-                            self.instance(f, value)?.0
-                        } else {
-                            value
-                        };
-                        trace.extend(value.trace);
-                        Some(value.id)
-                    }
-                }
+                let value = self.expr(f, arg)?;
+                let value = self.present(f, value)?;
+                let value = if self.is_instance(value.ty) {
+                    self.instance(f, value)?.0
+                } else {
+                    value
+                };
+                trace.extend(value.trace);
+                Some(value.id)
             } else {
                 None
             };
@@ -421,15 +416,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
         if name == "principalOf" {
-            let source = match self.binding(f, args[0]) {
-                Some(Binding::Row(relation, id)) => Value {
-                    id,
-                    ty: self.plan.relations[&relation].row_type,
-                    trace: Trace::new(),
-                    allocations: Default::default(),
-                },
-                _ => self.expr(f, args[0])?,
-            };
+            let source = self.expr(f, args[0])?;
             let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
                 return Err(f.fail("expected a literal principal kind"));
             };
@@ -470,7 +457,6 @@ impl<'a> Lower<'a, '_> {
                 self.graph.checked(&f.file, member.object().span()),
                 Ok(Ty::Row(..) | Ty::Ref(_))
             )
-            && !matches!(self.binding(f, member.object()), Some(Binding::Row(..)))
         {
             let link = self.expr(f, member.object())?;
             let relation = self.relation(link.ty)?;

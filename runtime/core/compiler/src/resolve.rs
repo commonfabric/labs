@@ -398,6 +398,16 @@ impl<'a> Graph<'a, '_> {
         self.free(&key.0, span, BTreeSet::from([key.clone()]))
     }
 
+    /// The names that the code at `span` uses, without the bodies of helpers.
+    pub fn references<'s>(
+        &'s self,
+        file: &'s str,
+        span: std::ops::Range<u32>,
+    ) -> impl Iterator<Item = Key> + 's {
+        let refs = self.sources[file].refs.range(span);
+        refs.map(|(_, symbol)| (file.to_owned(), *symbol))
+    }
+
     /// Finds each symbol that a callback, or a helper it calls, refers to.
     pub fn callback_symbols(&mut self, file: &str, span: Span) -> Result<BTreeSet<Key>> {
         self.free(file, span, BTreeSet::new())

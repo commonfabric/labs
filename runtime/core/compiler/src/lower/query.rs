@@ -72,6 +72,17 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// The influence of each stored column on a result that is the whole row.
+    pub(super) fn row_influences(&self, f: &Frame, relation: RelationId, span: Span) -> Trace {
+        let rel = &self.plan.relations[&relation];
+        let active = &self.lock.fields[&relation.0].active;
+        let influence = |(name, id): (&String, &u32)| {
+            let column = &rel.fields[&FieldId(*id)];
+            self.influence(f, name, span, column.floor, column.write_ceiling.is_some())
+        };
+        active.iter().map(influence).collect()
+    }
+
     /// Resolves the bounds of one `slice`. Returns `None` where the query
     /// cannot take one of them as an argument.
     fn slice_bounds(
@@ -183,20 +194,28 @@ impl<'a> Lower<'a, '_> {
         let helpers = symbols
             .iter()
             .filter_map(|key| Some((key.0.as_str(), self.graph.helper(key)?.body.span)));
-        // Only the frame knows the viewer and the state of a wish.
-        let reads_frame = std::iter::once((file, span))
-            .chain(helpers)
-            .any(|(file, span)| {
-                let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-                self.graph.facts.calls.range(calls).any(|(_, (_, callee, _))| {
-                matches!(callee, Ty::Author(name) if matches!(
-                    name.as_str(),
-                    "members" | "myRole" | "isReady" | "isRefused" | "isSyncing" | "isUnavailable"
-                ))
-            })
-            });
-        if reads_frame {
-            return Ok(Captures::Computed);
+        let wished = self.plan.inputs.values().any(|input| input.wish.is_some());
+        let mut captures = Captures::Nothing;
+        for (file, span) in std::iter::once((file, span)).chain(helpers) {
+            let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+            for ((_, start, end), (_, callee, _)) in self.graph.facts.calls.range(calls) {
+                let Ty::Author(name) = callee else { continue };
+                captures = captures.max(match name.as_str() {
+                    "members" | "myRole" => Captures::Inputs,
+                    // Only the function evaluator tests a wish where the
+                    // callback names it.
+                    "isReady" | "isRefused" | "isSyncing" | "isUnavailable"
+                        if wished
+                            && self
+                                .graph
+                                .references(file, *start..*end)
+                                .any(|key| f.env.contains_key(&key)) =>
+                    {
+                        Captures::Computed
+                    }
+                    _ => Captures::Nothing,
+                });
+            }
         }
         Ok(symbols
             .iter()
@@ -213,8 +232,7 @@ impl<'a> Lower<'a, '_> {
             })
             .filter_map(|key| f.env.get(key))
             .map(|binding| f.captures(binding))
-            .max()
-            .unwrap_or(Captures::Nothing))
+            .fold(captures, Captures::max))
     }
 
     pub(super) fn collection_output(
@@ -305,7 +323,7 @@ impl<'a> Lower<'a, '_> {
             if *kind == "sort" && parameters.len() != 2 {
                 return Err(refuse("use a comparator with two parameters"));
             }
-            if parameters.len() != if *kind == "sort" { 2 } else { 1 }
+            if parameters.len() > if *kind == "sort" { 2 } else { 1 }
                 || body.body.statements.len() != 1
                 || body.returned().is_none()
             {
@@ -335,13 +353,12 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.declared_floor != rel.policies.write_ceiling,
         );
-        // A count takes references, because an array holds fewer rows by value.
-        let row_type = match rel.row_type {
-            row_type if reduction => self.ty(TypeDef::Reference {
-                kind: RefKind::RowRef { row_type },
-            }),
-            row_type => row_type,
-        };
+        // A function takes at most 4,096 rows by value. It reads a longer list
+        // of references from the store.
+        let row_type = rel.row_type;
+        let row_type = self.ty(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        });
         let query = QueryId(id);
         let mut nodes = vec![QueryNode {
             row_type,
@@ -386,13 +403,12 @@ impl<'a> Lower<'a, '_> {
             }
             let (module, body) = self.graph.resolved_callback(&file, c)?;
             let mut stage = Frame::empty(&module, id_for_stage, true);
-            for p in &body.params.items {
-                let row = stage.param(row_type);
-                if reduction {
-                    self.bind_value(&mut stage, &p.pattern, row)?;
-                } else {
-                    stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
-                }
+            // A callback may leave out a row that it does not use.
+            let count = if kind == "sort" { 2 } else { 1 };
+            let rows = Vec::from_iter((0..count).map(|_| stage.param(row_type)));
+            for (p, row) in body.params.items.iter().zip(rows) {
+                self.bind_value(&mut stage, &p.pattern, row)
+                    .map_err(|error| self.locate(&module, p.span, error))?;
             }
             let result = body
                 .returned()
@@ -422,6 +438,13 @@ impl<'a> Lower<'a, '_> {
                 edge = QueryEdge { node, row_type };
                 id_for_stage = self.frame(&file, true).id;
             } else {
+                // A field that holds a reference exports only that reference.
+                if value.ty == row_type
+                    && !matches!(stage.definition(value.id), Some(Operation::FieldGet { .. }))
+                {
+                    let whole = self.row_influences(&stage, relation, result.span());
+                    value.trace.extend(whole);
+                }
                 frame = stage;
                 projected_value = Some(value);
                 break;

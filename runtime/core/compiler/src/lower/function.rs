@@ -49,8 +49,6 @@ impl Value {
 pub(super) enum Binding {
     State,
     Field(String),
-    Row(RelationId, ValueId),
-    Column(RelationId, ValueId, String),
     Context,
     ContextField(String),
     Event,
@@ -544,7 +542,6 @@ impl Frame {
                             .cloned()
                             .ok_or_else(|| self.fail("unknown dialog output"))?,
                         Binding::State => Binding::Field(name),
-                        Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
                         Binding::Context => Binding::ContextField(name),
                         Binding::Event => Binding::EventField(name),
                         Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name]),
@@ -970,9 +967,6 @@ impl<'a> Lower<'a, '_> {
                 Binding::State => Some(Binding::Field(m.property.name.to_string())),
                 Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
                 Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
-                Binding::Row(rel, row) => {
-                    Some(Binding::Column(rel, row, m.property.name.to_string()))
-                }
                 _ => None,
             },
             _ => None,
@@ -1315,23 +1309,6 @@ impl<'a> Lower<'a, '_> {
                         value = self.member(f, value, &name, s)?
                     }
                     Ok(value)
-                }
-                Binding::Column(relation, row, name) => {
-                    let field = FieldId(
-                        *self.lock.fields[&relation.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("unknown row column"))?,
-                    );
-                    let def = &self.plan.relations[&relation].fields[&field];
-                    let trace =
-                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
-                            .into();
-                    Ok(f.push(
-                        self.read_type(&def.ty.clone()),
-                        Operation::RowGet { row, field },
-                        trace,
-                    ))
                 }
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
@@ -2614,9 +2591,6 @@ impl<'a> Lower<'a, '_> {
         };
         for k in captures {
             if let Some(b) = f.env.get(&k) {
-                if matches!(b, Binding::Row(..) | Binding::Column(..)) {
-                    return Err(f.fail("pass the projected field as a scalar helper argument"));
-                }
                 let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
                         .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
