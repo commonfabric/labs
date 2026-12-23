@@ -2047,6 +2047,17 @@ impl<'a> Lower<'a, '_> {
                 if pipe.skip.replace(edge.node).is_some() {
                     return Err(self.plan_error(&file, site, "request skip once per listing"));
                 }
+                let permitted = pipe.inputs.iter().all(|input| match input {
+                    ViewInput::Relation { relation } => self.plan.relations[relation].allow_skip,
+                    _ => true,
+                });
+                if !permitted {
+                    return Err(self.plan_error(
+                        &file,
+                        site,
+                        "declare the collection `AllowListingSkip<T>` before using listWithSkip",
+                    ));
+                }
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {

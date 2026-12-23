@@ -106,6 +106,29 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 }
 
 #[test]
+fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
+    let source = |collection: &str| {
+        request(&format!(
+            r#"
+import {{listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ names: {collection} }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
+  listWithSkip(s.names).toSorted((a, b) => a.rank - b.rank).map(n => <li>{{n.rank}}</li>)
+}}</ul> }}));"#
+        ))
+    };
+    let rows = "Default<{ rank: number }[], []>";
+    let error = refused(&source(rows), "PLAN-61");
+    assert!(error.message.contains("AllowListingSkip<T>"), "{error:?}");
+    assert_eq!(error.line, 5, "{error:?}");
+    let compiled = parity(&source(&format!("AllowListingSkip<{rows}>")));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+}
+
+#[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {
         let error = refused(

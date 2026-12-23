@@ -669,6 +669,7 @@ impl Schema<'_> {
                                 | Operator::Project { .. }
                                 | Operator::Map { .. }
                                 | Operator::Filter { .. }
+                                | Operator::Sort { .. }
                         )
                     })
                     && query.nodes.get(node.0 as usize).is_some_and(|n| {

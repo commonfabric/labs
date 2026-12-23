@@ -497,3 +497,70 @@ export const items = test("items", t => {
     let report = run_test_plan(&test_plan, 42, None);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn a_listing_leaves_out_the_rows_a_member_may_not_see() {
+    let main = r#"import {type AllowListingSkip, type Confidential, type CurrentPrincipal,
+  type Default, handler, listWithSkip, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Review { text: string; stars: number }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
+type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
+const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
+export default pattern((s: PatternState<State>) => ({
+  add: add(s),
+  [UI]: <ul>{SOURCE.map(r => <li role="note" aria-label="Review">{r.text}</li>)}</ul>,
+}));"#;
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, {text: "Dry", stars: 2}),
+    ada.sends(app.add, {text: "Fresh", stars: 5}),
+    ben.sends(app.add, {text: "Stale", stars: 1}),
+    ada.sees(control("note", "Review").all.textContent, ["Dry", "Fresh"]),
+    ben.sees(control("note", "Review").all.textContent, ["Stale"]),
+  ];
+});"#;
+    for (source, expected) in [
+        ("listWithSkip(s.reviews)", r#"["Dry", "Fresh"]"#),
+        (
+            "listWithSkip(s.reviews).toReversed()",
+            r#"["Fresh", "Dry"]"#,
+        ),
+        (
+            "listWithSkip(s.reviews).toSorted((a, b) => b.stars - a.stars)",
+            r#"["Fresh", "Dry"]"#,
+        ),
+        (
+            "listWithSkip(s.reviews).filter(r => r.stars > 2)",
+            r#"["Fresh"]"#,
+        ),
+        // Ben's later row does not take the last place in Ada's window.
+        ("listWithSkip(s.reviews).slice(-1)", r#"["Fresh"]"#),
+    ] {
+        let tests = tests.replace(r#"["Dry", "Fresh"]"#, expected);
+        let tests = if source.contains("filter") {
+            tests.replace(r#"["Stale"]"#, "[]")
+        } else {
+            tests
+        };
+        let report = list_test(&main.replace("SOURCE", source), &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{source}: {report}");
+    }
+    // Permission alone omits nothing. A window ahead of the request counts
+    // every row, so a withheld one refuses it.
+    for source in ["s.reviews", "listWithSkip(s.reviews.slice(-3))"] {
+        let report = list_test(&main.replace("SOURCE", source), tests);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{source}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(failure.step.starts_with("ada.sees"), "{source}: {report}");
+        assert_eq!(
+            failure.detail, "projection refused: Refused",
+            "{source}: {report}"
+        );
+    }
+}
