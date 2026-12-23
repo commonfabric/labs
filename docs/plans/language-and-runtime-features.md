@@ -312,17 +312,13 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   `s.tasks.map((t) => ({ v: t.text }))`, the evaluator gives the row the label
   of `text`, and the reference interpreter labels only the field `v`. The
   evaluator is the stricter one. The two have to agree (T-CORE-4).
-- **Totals on some pages.** The server drops the withheld rows of an
-  `AllowListingSkip` collection before it evaluates some pages: a page that waits
-  for a generated answer, a page that reads the exports of members, and a page of
-  an instance that does not run the current plan of its lineage. A total there
-  may be too small where LABEL-39 wants a refusal. This comes from reading
-  `directory/application/mod.rs` and still needs a test.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
 - **A lasting record of omitted rows.** The server prints how many rows a list
-  left out. LABEL-84 wants a record that is written with the read.
+  left out, except on a page that it loads without those rows, such as a page
+  that waits for a generated answer. LABEL-84 wants a record that is written with
+  the read.
 
 ## Not in this plan
 

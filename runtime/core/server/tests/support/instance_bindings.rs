@@ -1208,6 +1208,54 @@ fn contains(rows: &commonfabric_core_client::TypedDelivery, expected: &str) -> b
 }
 
 #[tokio::test]
+async fn delegated_and_local_exports_keep_repeated_record_names() {
+    use commonfabric_core_abi::describe::Type;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let provider = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, original:[{message:s.title}]
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type State={source:InstanceRef<{title:string}>};
+export const Page = pattern(({source}:PatternState<State>)=>({
+    ...source, local:[{message:source.title}]
+}));
+"#;
+    let board = pattern(&mut owner, space, provider, 1).await;
+    let original = instance(&mut owner, space, &board, 2, &[("title", text("A"))]).await;
+    let page = pattern(&mut owner, space, wrapper, 3).await;
+    let app = instance(
+        &mut owner,
+        space,
+        &page,
+        4,
+        &[("source", Value::Ref(original.1))],
+    )
+    .await;
+    let description = describe_app(&mut owner, app).await;
+    assert_eq!(description.origin("original").unwrap().instance, original.1);
+    for key in ["original", "local"] {
+        let export = description.exports.iter().find(|e| e.name == key).unwrap();
+        let Some(Type::Record(fields)) = &export.rows else {
+            panic!("{export:?}")
+        };
+        let Type::Array(item) = &fields[0].ty else {
+            panic!("{fields:?}")
+        };
+        let Type::Record(row) = item.as_ref() else {
+            panic!("{item:?}")
+        };
+        assert_eq!(row[0].name, "message");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn instance_spread_preserves_live_provider_exports_across_upgrades() {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, TypedEdit, parse_lenient};
     use serde_json::json;
@@ -3497,6 +3545,44 @@ async fn an_upgrade_that_removes_a_field_a_bound_reader_declares_is_refused() {
             "{reply:?}"
         );
         shows(open(&server, 2, app, &lock).await, "1 Bosch 7");
+    }
+    server.stop().await;
+}
+
+// A sender may call a verb that admits senders. The addresses of the other
+// exports must not tell a sender that they exist.
+#[tokio::test]
+async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let inbox = Inbox::install(&mut owner, space).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Sender);
+    commit(&mut owner, space, 30, grant).await;
+    let mut sender = server.connect(3).await;
+    let instance = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&inbox.app.0),
+        hex::encode(inbox.app.1)
+    );
+    for (name, admitted) in [
+        ("deliver", true),
+        ("record", false),
+        ("summary", false),
+        ("missing", false),
+    ] {
+        let export = format!("{instance}/{name}");
+        let resolved = lookup_address(&mut sender, export.clone()).await;
+        assert_eq!(
+            matches!(resolved, Resolved::Found { .. }),
+            admitted,
+            "{name}: {resolved:?}"
+        );
+        let resolved = lookup_address(&mut owner, export).await;
+        assert_eq!(
+            matches!(resolved, Resolved::Found { .. }),
+            name != "missing",
+            "{name}: {resolved:?}"
+        );
     }
     server.stop().await;
 }
