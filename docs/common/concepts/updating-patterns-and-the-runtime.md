@@ -189,7 +189,9 @@ a browser gets the new build when it reloads.
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to later code is not settled |
 | Recompiling an installed pattern on the server's own decision | Not built. An operation exists, and no command or message calls it |
-| Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
+| Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A save is still refused where stored rows would have to be rewritten, which includes a label that the compiler tightened |
+| Installing a release that a follow brings, over such a plan | The upgrade check refuses every loosened label, whether the source or the compiler caused it |
+| Relaxing a label in a runtime update without a save | Not built |
 | Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until

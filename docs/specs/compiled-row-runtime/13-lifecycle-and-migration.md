@@ -178,9 +178,35 @@ source with the plan.
   the bundle does not compile, the space keeps the plan it runs. No person
   is prompted in either case. The succession (LIFE-62) records the host as
   what admitted the upgrade, with the list of changes, and owners can read
-  it. Where an upgrade brings new source, the server compares its plan
-  with the stored bundle compiled by the same compiler, so that LIFE-12
-  judges what the source changed and not what the compiler changed.
+  it.
+- **LIFE-96.** Where a save brings new source, LIFE-12 refuses what the
+  source loosens and not what only the compiler loosened. This covers
+  labels, writers, required gestures, and integrity floors. The new plan is
+  compared with the plan the space runs. Where a relation or one of its
+  fields is looser in the new plan, the server compiles the stored bundle
+  again with its stored lock, and compares the new plan with that result.
+  The relation is accepted where neither it nor a field that both plans
+  have is looser than there. One relation and its fields are always judged
+  against one plan, because a compiler may move a restriction from a field
+  to its relation, or replace a limit on readers by a limit on writers.
+
+  The second comparison applies only to a version that a save installed,
+  and only where the compiler's version is higher than the one that the
+  plan's source record names (PLAN-96). A release brings its plan and
+  bundle separately, so nothing shows that one came from the other. An
+  older compiler, as after a rollback, would undo what the newer one
+  tightened. In every other case, and where the stored bundle no longer
+  compiles, the plan the space runs is the only basis, and the refusal says
+  so. The server takes the bundle from its own record and never from the
+  client.
+
+  Which rows need work follows from the plan the space runs alone, so a
+  label that the compiler tightened still needs its rows rewritten. A
+  looser declaration applies to stored rows too, and no row is rewritten
+  for it. A label that a row stores with its value stays. A check, a
+  rehearsal on a branch, and a merge decide as the save does, and the
+  report of a check or a rehearsal marks the changes that the compiler
+  made.
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
   that a runtime update never loosens a label. Such an update is then not
   installed in that space until an owner admits it. Because all instances
@@ -202,8 +228,8 @@ source with the plan.
   the runtime, and its format is a declared release of information about
   sources that may be private.
 
-  LIFE-90 to LIFE-93 are proposed and not built. The owner has ruled on
-  the direction, which
+  LIFE-90 to LIFE-93 are proposed and not built. LIFE-96 is built for
+  saves. The owner has ruled on the direction, which
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states. What LIFE-90 may do about labels, protected fields, and
   endorsements is a row of
@@ -886,6 +912,15 @@ an outcome, a retry key, and a place in the batch log
   states LIFE-91. A plan that breaks a bound consumer is not installed, and
   the space keeps serving the old one while the core runs it. A save of
   new source that loosens a label is refused under that same compiler.
+- **T-LIFE-28. A save after the compiler changed.** A space runs a plan
+  that another build of the compiler made from the stored bundle. Where
+  that build gave a stricter label, a save that leaves the label's source
+  alone is admitted, and its check, its rehearsal, and its merge agree. A
+  field of a row written before the save is then readable under the looser
+  declaration, and a field whose stored value carries a label of its own is
+  not. A save whose source loosens a label is refused, whether or not the
+  compiler also changed it. Where that build gave a looser label, a save
+  that would tighten it is refused until its rows can be rewritten.
 - **T-LIFE-27. A blind run.** A run over bundles whose names, literals, and
   identifiers are marked installs nothing, and no mark and no hash of a
   bundle or a plan is in its report. Two bundles that differ only in names

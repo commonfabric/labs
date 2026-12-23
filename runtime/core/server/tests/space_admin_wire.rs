@@ -24,7 +24,10 @@ use commonfabric_core_exec::space_instance::{
     space_review_signing_bytes,
 };
 use commonfabric_core_identity::{Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target};
-use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{AtomParameter, ExecutablePlan, PolicyAtom, PolicyClause},
+};
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
     HostResult,
@@ -37,6 +40,7 @@ use commonfabric_core_server::{
         open_proof,
     },
     protocol::*,
+    source::other_compiler,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -6238,4 +6242,354 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
             .to_string()
             .contains(first["plan_hash"].as_str().unwrap())
     );
+}
+
+/// A space where an older compiler installed `Notes`. Two stored fields name a
+/// reader, person 3. `note` receives a constant, and `copy` a value that only
+/// the owner may read.
+struct Notes {
+    server: Server,
+    owner: Socket,
+    target: Space,
+    app: Space,
+    /// The batch that made the instance.
+    position: u64,
+    lock: commonfabric_core_compiler::PlanLock,
+    _dir: tempfile::TempDir,
+}
+
+const NOTES: &str = r#"
+import {handler, pattern, type PatternState, type Default, type Confidential}
+    from '@commonfabric/pattern-language';
+type User<S> = {type: "https://commonfabric.org/cfc/atom/User"; subject: S};
+type Reader = readonly [User<"READER">];
+type Owner = readonly [User<"OWNER">];
+type State = {
+    note: Confidential<Default<string,"empty">, Reader>;
+    copy: Confidential<Default<string,"empty">, Reader>;
+    secret: Confidential<Default<string,"of the owner">, Owner>;
+};
+const write = handler<void, State>((_, s) => { s.note = "a constant"; });
+const take = handler<void, State>((_, s) => { s.copy = s.secret; });
+export const Notes = pattern((s: PatternState<State>) => ({
+    note: s.note, copy: s.copy, write: write(s), take: take(s),
+}));
+"#;
+
+impl Notes {
+    /// `lineage` separates the compilers of tests that run in parallel.
+    async fn install(
+        lineage: u8,
+        source: &str,
+        older: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) -> Self {
+        use commonfabric_core_compiler::PlanLock;
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        commit(
+            &mut owner,
+            target,
+            3,
+            SpaceVerb::Grant(person(3), Role::Reader),
+        )
+        .await;
+        let lineage = [lineage; 32];
+        let name = hex::encode(lineage);
+        other_compiler::select(&name, "0.0.0", older);
+        let mut notes = Self {
+            server,
+            owner,
+            target,
+            app: target,
+            position: 0,
+            lock: PlanLock::new(name.clone()).unwrap(),
+            _dir: dir,
+        };
+        let (saved, _) = notes.save(source, options(1, Condition::First)).await;
+        other_compiler::clear(&name);
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        notes.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+        let args = arguments(
+            &[
+                (1, Value::Bytes(lineage.to_vec())),
+                (2, Value::Record(Default::default())),
+                (3, Value::Bool(false)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let frame = invoke(
+            &mut notes.owner,
+            event(target, 2, SpaceVerbId::Instantiate, args, None),
+        )
+        .await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        notes.app = (target.0, instance.as_slice().try_into().unwrap());
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("{frame:?}")
+        };
+        let Disposition::Committed { positions, .. } = &receipt.disposition else {
+            panic!("{receipt:?}")
+        };
+        notes.position = positions.space;
+        notes
+    }
+
+    async fn save(&mut self, source: &str, options: Options) -> (SaveResult, Options) {
+        let source = source
+            .replace("OWNER", &did(&id(1)))
+            .replace("READER", &did(&id(3)));
+        let message = SourceMessage::SavePattern {
+            request_id: 4,
+            space: self.target.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source)].into(),
+                lock: Some(self.lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        save_message(&mut self.owner, message, options).await
+    }
+
+    /// Checks the source, then saves it. Returns the message of the refusal,
+    /// which has to be the same for both, or the changes that the check lists.
+    async fn update(&mut self, source: &str) -> Result<Vec<String>, String> {
+        let first = Condition::ExpectedRevision(1);
+        let mut check = options(20, first);
+        check.check = true;
+        let (checked, report) = self.save(source, check).await;
+        let (saved, _) = self.save(source, options(21, first)).await;
+        match (checked, saved) {
+            (SaveResult::Refused, SaveResult::Accepted { .. }) => {
+                assert!(report.checked());
+                Ok(report.report.unwrap().changes)
+            }
+            (SaveResult::Rejected { diagnostics }, saved) => {
+                let message = diagnostics[0].message.clone();
+                assert_eq!(saved, SaveResult::Rejected { diagnostics });
+                Err(message)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn view(&self, name: &str) -> u32 {
+        self.lock.views.active[&format!("entry#Notes.{name}")]
+    }
+}
+
+/// The older compiler also required the owner wherever the source names the
+/// reader, so nobody could read either field.
+fn stricter(plan: &mut ExecutablePlan) {
+    let (owner, reader) = (did(&id(1)), did(&id(3)));
+    let mut changed = 0;
+    for policy in plan.policies.values_mut() {
+        let clauses = &mut policy.confidentiality.clauses;
+        if let Some(clause) = clauses.iter().find(|c| names(c, &reader)).cloned() {
+            let clause = PolicyClause {
+                alternatives: clause
+                    .alternatives
+                    .into_iter()
+                    .map(|mut atom| {
+                        atom.parameters = vec![AtomParameter::Principal {
+                            value: owner.as_str().into(),
+                        }];
+                        atom
+                    })
+                    .collect(),
+            };
+            clauses.insert(clause);
+            changed += 1;
+        }
+    }
+    assert_ne!(changed, 0);
+}
+
+/// The older compiler dropped the reader, so everybody could read both fields.
+fn looser(plan: &mut ExecutablePlan) {
+    let reader = did(&id(3));
+    let mut changed = 0;
+    for policy in plan.policies.values_mut() {
+        let clauses = &mut policy.confidentiality.clauses;
+        let before = clauses.len();
+        clauses.retain(|clause| !names(clause, &reader));
+        changed += before - clauses.len();
+    }
+    assert_ne!(changed, 0);
+}
+
+fn names(clause: &PolicyClause, person: &str) -> bool {
+    clause.alternatives.iter().any(|atom| named(atom, person))
+}
+
+fn named(atom: &PolicyAtom, person: &str) -> bool {
+    atom.parameters
+        .iter()
+        .any(|parameter| matches!(parameter, AtomParameter::Principal { value } if *value == person.into()))
+}
+
+const PUBLIC_NOTE: (&str, &str) = (
+    r#"note: Confidential<Default<string,"empty">, Reader>"#,
+    r#"note: Default<string,"empty">"#,
+);
+
+#[tokio::test]
+async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carried_labels() {
+    let mut notes = Notes::install(81, NOTES, stricter).await;
+    let (note, copy) = (notes.view("note"), notes.view("copy"));
+    let app = notes.app;
+    invoke_unit(&mut notes.owner, app, "write", 5).await;
+    invoke_unit(&mut notes.owner, app, "take", 6).await;
+    let mut reader = notes.server.connect(3).await;
+    for view in [note, copy] {
+        assert_hidden(&mut reader, app, view).await;
+    }
+
+    let edited = format!("{NOTES}// edited\n");
+    let changes = notes.update(&edited).await.unwrap();
+    assert!(!changes.is_empty());
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.contains("LoosenedConfidentiality") && c.ends_with("(runtime update)")),
+        "{changes:?}"
+    );
+
+    // Both rows were written before the save. The constant has no label of its
+    // own. The copy carries the label of the owner's secret.
+    let mut reader = notes.server.connect(3).await;
+    assert_value(
+        &rows(&mut reader, app, note, None).await,
+        Value::text(&"a constant".into()),
+    );
+    assert_hidden(&mut reader, app, copy).await;
+    notes.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_save_that_loosens_a_label_in_its_source_is_refused_after_a_runtime_update_too() {
+    let public = NOTES.replace(PUBLIC_NOTE.0, PUBLIC_NOTE.1);
+    let mut same = Notes::install(82, NOTES, |_| {}).await;
+    let mut both = Notes::install(83, NOTES, stricter).await;
+    for notes in [&mut same, &mut both] {
+        let message = notes.update(&public).await.unwrap_err();
+        assert!(
+            message.starts_with("LoosenedConfidentiality(Field("),
+            "{message}"
+        );
+        assert!(!message.contains("runtime update"), "{message}");
+    }
+    same.server.stop().await;
+    both.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_label_that_the_runtime_tightened_still_needs_a_row_rewrite() {
+    let mut notes = Notes::install(84, NOTES, looser).await;
+    let refused = notes.update(&format!("{NOTES}// edited\n")).await;
+    assert!(refused.unwrap_err().contains("requires a migration"));
+
+    // Source that undoes what the compiler tightened changes no row.
+    let public = NOTES.replace(", Reader>;", ", readonly []>;");
+    notes.update(&public).await.unwrap();
+    notes.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_rehearsal_and_its_merge_judge_a_label_as_a_save_does() {
+    let public = NOTES.replace(PUBLIC_NOTE.0, PUBLIC_NOTE.1);
+    let mut notes = Notes::install(85, NOTES, stricter).await;
+    let (app, target) = (notes.app, notes.target);
+    let base = one(notes.position.to_le_bytes());
+    let fork = event(target, 3, SpaceVerbId::Branch, base, None);
+    let Value::Bytes(branch) = result(&invoke(&mut notes.owner, fork).await).clone() else {
+        panic!()
+    };
+    let on_branch = |n, revision| {
+        let mut options = options(n, Condition::ExpectedRevision(revision));
+        options.branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
+        options
+    };
+    let (refused, _) = notes.save(&public, on_branch(4, 1)).await;
+    assert!(
+        matches!(refused, SaveResult::Rejected { .. }),
+        "{refused:?}"
+    );
+    let edited = format!("{NOTES}// edited\n");
+    let (_, options) = notes.save(&edited, on_branch(5, 1)).await;
+    let changes = options.report.unwrap().changes;
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|c| c.ends_with("(runtime update)")));
+
+    // The branch now holds a version of its own. Both of its plans come from
+    // this compiler, so a second edit needs no other basis.
+    let again = format!("{NOTES}// edited twice\n");
+    let (rehearsed, options) = notes.save(&again, on_branch(6, 2)).await;
+    assert!(
+        matches!(rehearsed, SaveResult::Accepted { .. }),
+        "{rehearsed:?}"
+    );
+    assert_eq!(options.report.unwrap().changes, [] as [String; 0]);
+
+    let merge = event(target, 7, SpaceVerbId::Merge, one(branch.clone()), None);
+    let merged = invoke(&mut notes.owner, merge).await;
+    assert_merge(result(&merged), &[None, None]);
+    invoke_unit(&mut notes.owner, app, "write", 8).await;
+    let mut reader = notes.server.connect(3).await;
+    assert_value(
+        &rows(&mut reader, app, notes.view("note"), None).await,
+        Value::text(&"a constant".into()),
+    );
+    notes.server.stop().await;
+}
+
+const TASK: &str = r#"
+import {handler, pattern, type AnyOf, type PatternState, type Default, type Confidential}
+    from '@commonfabric/pattern-language';
+type User<S> = {type: "https://commonfabric.org/cfc/atom/User"; subject: S};
+type State = {
+    done: Confidential<Default<boolean, false>,
+        readonly [AnyOf<readonly [User<"OWNER">, User<"READER">]>]>;
+};
+const flip = handler<void, State>((_, s) => { s.done = !s.done; });
+export const Notes = pattern((s: PatternState<State>) => ({done: s.done, flip: flip(s)}));
+"#;
+
+#[tokio::test]
+async fn a_handler_that_reads_and_writes_a_field_still_runs_after_the_runtime_opens_it() {
+    // The older compiler left only the owner as a reader.
+    let mut notes = Notes::install(86, TASK, |plan| {
+        let reader = did(&id(3));
+        let mut changed = 0;
+        for policy in plan.policies.values_mut() {
+            let clauses = std::mem::take(&mut policy.confidentiality.clauses);
+            for mut clause in clauses {
+                let before = clause.alternatives.len();
+                clause.alternatives.retain(|atom| !named(atom, &reader));
+                changed += before - clause.alternatives.len();
+                policy.confidentiality.clauses.insert(clause);
+            }
+        }
+        assert_ne!(changed, 0);
+    })
+    .await;
+    let (app, done) = (notes.app, notes.view("done"));
+    invoke_unit(&mut notes.owner, app, "flip", 5).await;
+    let changes = notes.update(&format!("{TASK}// edited\n")).await.unwrap();
+    assert!(changes.iter().all(|c| c.ends_with("(runtime update)")));
+    invoke_unit(&mut notes.owner, app, "flip", 6).await;
+    let mut reader = notes.server.connect(3).await;
+    assert_value(
+        &rows(&mut reader, app, done, None).await,
+        Value::Bool(false),
+    );
+    notes.server.stop().await;
 }

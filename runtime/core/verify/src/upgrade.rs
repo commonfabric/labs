@@ -308,12 +308,36 @@ pub struct ConsumerContract<'a> {
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
 }
 
+/// The plan that a loosened label is judged against.
+#[derive(Clone, Copy, Default)]
+pub enum LabelBasis<'a> {
+    /// The installed plan. A label that the candidate loosens is refused,
+    /// whether the source or the compiler loosened it.
+    #[default]
+    Installed,
+
+    /// The installed plan's own source, compiled by the candidate's compiler
+    /// (LIFE-96). A relation whose labels are looser than in the installed plan
+    /// is accepted where none is looser than in this one, because then the
+    /// compiler loosened them and not the new source.
+    ///
+    /// The caller must know that the installed plan is a compile of that
+    /// source. Whoever supplies the two separately could otherwise pair a
+    /// strict plan with source that declares looser labels.
+    Recompiled(&'a PlanSchema<'a>),
+}
+
 /// Inputs captured together for one upgrade event. A same-type change of
 /// meaning or a split/merge is declared by supplying its destination mapping.
 pub struct UpgradeCheckInput<'a> {
     pub current: &'a PlanSchema<'a>,
     pub candidate: &'a VerifiedPlan<'a>,
     pub locks: Option<LockUpgradeInput<'a>>,
+
+    /// Decides only which loosened labels are refused. The work on existing
+    /// rows always follows from `current`, the plan they were written under.
+    pub labels: LabelBasis<'a>,
+
     pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
     pub consumers: &'a [ConsumerContract<'a>],
     pub upgraded_consumers: BTreeSet<LineageId>,
@@ -333,6 +357,7 @@ impl<'a> UpgradeCheckInput<'a> {
             current,
             candidate,
             locks: Some(locks),
+            labels: LabelBasis::Installed,
             migrations: BTreeMap::new(),
             consumers: &[],
             upgraded_consumers: BTreeSet::new(),
@@ -375,6 +400,13 @@ pub enum Change {
     Transform,
     TightenedConfidentiality,
     RaisedIntegrityFloor,
+
+    /// Only a runtime update can loosen a label. The looser declaration also
+    /// applies to existing rows. A label that a row stores with its value,
+    /// because the value came from other data, stays.
+    LoosenedConfidentiality,
+    LoosenedIntegrity,
+
     ReauthorizedWriters {
         before: Vec<WriterBinding>,
         after: Vec<WriterBinding>,
@@ -399,6 +431,8 @@ impl SchemaChange {
             | Change::AddedField { .. }
             | Change::BuildIndexInBackground
             | Change::Renamed
+            | Change::LoosenedConfidentiality
+            | Change::LoosenedIntegrity
             | Change::ReauthorizedWriters { .. }
             | Change::RetiredForMaintenance => RowWork::NoRowRewrite,
         }
@@ -410,6 +444,12 @@ impl SchemaChange {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct UpgradePlan {
     pub changes: Vec<SchemaChange>,
+
+    /// The label changes among `changes` that the compiler made. The source
+    /// made the others. Empty where the basis is the installed plan, which
+    /// does not tell the two apart.
+    pub by_runtime: Vec<SchemaChange>,
+
     pub kept_sites: BTreeSet<SiteId>,
     pub added_sites: BTreeSet<SiteId>,
     pub retired_sites: BTreeSet<SiteId>,
@@ -440,6 +480,10 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
     let locks = input.locks.ok_or(InvalidLock)?;
     locks.candidate.check_extends(locks.current)?;
     locks.current.covers(old)?;
+    if let LabelBasis::Recompiled(recompiled) = input.labels {
+        // The stored lock gives an identifier the same meaning in both plans.
+        locks.current.covers(recompiled)?;
+    }
     locks.candidate.covers(new)?;
     if new.header.format_version > input.max_supported_fn_version {
         return Err(UnsupportedFunctionVersion(new.header.format_version));
@@ -453,6 +497,7 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
     let after: BTreeSet<_> = locks.candidate.sites.values().copied().collect();
     let mut report = UpgradePlan {
         changes: Vec::new(),
+        by_runtime: Vec::new(),
         kept_sites: before.intersection(&after).copied().collect(),
         added_sites: after.difference(&before).copied().collect(),
         retired_sites: before.difference(&after).copied().collect(),
@@ -501,24 +546,9 @@ impl UpgradePlan {
                 return Err(InvalidLock);
             }
             self.rename(locks, Target::Relation(id), LockScope::Relation, id.0)?;
-            let (a, b) = (&base.policies, &relation.policies);
-            self.labels(
-                input,
-                Target::Existence(id),
-                &[(a.existence, b.existence)],
-                None,
-            )?;
-            self.labels(
-                input,
-                Target::Relation(id),
-                &[
-                    (a.declared_floor, b.declared_floor),
-                    (a.write_ceiling, b.write_ceiling),
-                    (a.authorship, b.authorship),
-                    (a.represented_principal, b.represented_principal),
-                ],
-                Some((a.authorized_writers, b.authorized_writers)),
-            )?;
+            judge_labels(input, id)?;
+            self.labels(input, Target::Existence(id));
+            self.labels(input, Target::Relation(id));
             for field in base.fields.keys() {
                 if !relation.fields.contains_key(field) {
                     locks.candidate.retired(field.0)?;
@@ -555,15 +585,7 @@ impl UpgradePlan {
                 if !fixed {
                     self.rename(locks, target, LockScope::Fields(id), field.0)?;
                 }
-                self.labels(
-                    input,
-                    target,
-                    &[
-                        (base.floor, slot.floor),
-                        (base.ty.requires_integrity, slot.ty.requires_integrity),
-                    ],
-                    Some((base.write_ceiling, slot.write_ceiling)),
-                )?;
+                self.labels(input, target);
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
@@ -626,55 +648,192 @@ impl UpgradePlan {
         Ok(())
     }
 
-    fn labels(
-        &mut self,
-        input: &UpgradeCheckInput<'_>,
-        target: Target,
-        pairs: &[(Option<PolicyId>, Option<PolicyId>)],
-        writers: Option<(Option<PolicyId>, Option<PolicyId>)>,
-    ) -> Result<(), UpgradeRejection> {
-        let mut confidentiality = false;
-        let mut integrity = false;
-        let mut compare = |old: Option<&PolicyDef>, new: Option<&PolicyDef>| {
-            if old == new {
-                return Ok(());
-            }
-            let a = old.map(|p| &p.confidentiality);
-            let b = new.map(|p| &p.confidentiality);
-            if !restricts(a, b) {
-                return Err(LoosenedConfidentiality(target));
-            }
-            confidentiality |= !restricts(b, a);
-            if !requires(new, old) {
-                return Err(LoosenedIntegrity(target));
-            }
-            integrity |= !requires(old, new);
-            Ok(())
+    /// Records the changes to the labels of a target that both the installed
+    /// plan and the candidate have.
+    fn labels(&mut self, input: &UpgradeCheckInput<'_>, target: Target) {
+        let total = label_changes(input.current, input.candidate, target);
+        let source = match input.labels {
+            LabelBasis::Installed => None,
+            LabelBasis::Recompiled(plan) => Declared::of(plan, target)
+                .is_some()
+                .then(|| label_changes(plan, input.candidate, target)),
         };
-        for &(from, to) in pairs {
-            compare(policy(input.current, from), policy(input.candidate, to))?;
-        }
-        if let Some((from, to)) = writers {
-            let old = policy(input.current, from);
-            let new = policy(input.candidate, to);
-            if let (Some(a), Some(b)) = (old, new)
-                && let Some(residual) = writers::compare(input, target, a, b)?
+        for change in total {
+            let kind = std::mem::discriminant(&change);
+            if source
+                .as_ref()
+                .is_some_and(|s| s.iter().all(|c| std::mem::discriminant(c) != kind))
             {
-                compare(Some(&residual.before), Some(&residual.after))?;
-                if let Some(change) = residual.change {
-                    self.push(target, change);
-                }
-            } else {
-                compare(old, new)?;
+                self.by_runtime.push(SchemaChange {
+                    target,
+                    change: change.clone(),
+                });
+            }
+            self.push(target, change);
+        }
+    }
+}
+
+/// Refuses a relation whose labels the source loosens. The relation and its
+/// fields are judged together against one plan. A compiler can move a
+/// restriction from a field to its relation, or replace one kind by another,
+/// so a judgment that mixed two plans could accept labels that are weaker than
+/// in both.
+fn judge_labels(input: &UpgradeCheckInput<'_>, id: RelationId) -> Result<(), UpgradeRejection> {
+    let (Some(old), Some(new)) = (
+        input.current.relations.get(&id),
+        input.candidate.relations.get(&id),
+    ) else {
+        return Ok(());
+    };
+    let kept: Vec<_> = old
+        .fields
+        .keys()
+        .copied()
+        .filter(|field| new.fields.contains_key(field))
+        .collect();
+    let loosened = |plan: &ExecutablePlan| {
+        [Target::Existence(id), Target::Relation(id)]
+            .into_iter()
+            .chain(kept.iter().map(|&field| Target::Field(id, field)))
+            .find_map(|target| {
+                label_changes(plan, input.candidate, target)
+                    .into_iter()
+                    .find_map(|change| match change {
+                        Change::LoosenedConfidentiality => Some(LoosenedConfidentiality(target)),
+                        Change::LoosenedIntegrity => Some(LoosenedIntegrity(target)),
+                        _ => None,
+                    })
+            })
+    };
+    let Some(refusal) = loosened(input.current) else {
+        return Ok(());
+    };
+    if let LabelBasis::Recompiled(plan) = input.labels
+        && let Some(relation) = plan.relations.get(&id)
+        && kept.iter().all(|field| relation.fields.contains_key(field))
+    {
+        return loosened(plan).map_or(Ok(()), Err);
+    }
+    Err(refusal)
+}
+
+/// Returns true if the two plans differ in how strict a label of stored rows
+/// is. A host uses it to prepare `LabelBasis::Recompiled` only where the
+/// comparison can depend on it.
+pub fn labels_differ(old: &ExecutablePlan, new: &ExecutablePlan) -> bool {
+    old.relations.iter().any(|(&r, relation)| {
+        [Target::Existence(r), Target::Relation(r)]
+            .into_iter()
+            .chain(relation.fields.keys().map(|&field| Target::Field(r, field)))
+            .any(|target| {
+                label_changes(old, new, target)
+                    .iter()
+                    .any(|change| !matches!(change, Change::ReauthorizedWriters { .. }))
+            })
+    })
+}
+
+/// Lists each kind of change to the labels of one target once. Empty where
+/// either plan lacks the target.
+fn label_changes(old: &ExecutablePlan, new: &ExecutablePlan, target: Target) -> Vec<Change> {
+    Declared::of(old, target)
+        .zip(Declared::of(new, target))
+        .map_or_else(Vec::new, |(old, new)| old.changes(&new, target))
+}
+
+/// The policies that a plan declares for stored rows at one target.
+struct Declared<'a> {
+    plan: &'a ExecutablePlan,
+    policies: Vec<Option<&'a PolicyDef>>,
+
+    /// Compared apart, because an owner may replace one writer by another.
+    writers: Option<&'a PolicyDef>,
+}
+
+impl<'a> Declared<'a> {
+    fn of(plan: &'a ExecutablePlan, target: Target) -> Option<Self> {
+        let (Target::Relation(r)
+        | Target::Existence(r)
+        | Target::Field(r, _)
+        | Target::Index(r, _)) = target;
+        let relation = plan.relations.get(&r)?;
+        let p = &relation.policies;
+        let (policies, writers) = match target {
+            Target::Existence(_) => (vec![p.existence], None),
+            Target::Relation(_) => (
+                vec![
+                    p.declared_floor,
+                    p.write_ceiling,
+                    p.authorship,
+                    p.represented_principal,
+                ],
+                p.authorized_writers,
+            ),
+            Target::Field(_, field) => {
+                let slot = relation.fields.get(&field)?;
+                (
+                    vec![slot.floor, slot.ty.requires_integrity],
+                    slot.write_ceiling,
+                )
+            }
+            Target::Index(..) => return None,
+        };
+        Some(Self {
+            plan,
+            policies: policies.into_iter().map(|id| policy(plan, id)).collect(),
+            writers: policy(plan, writers),
+        })
+    }
+
+    fn changes(&self, next: &Self, target: Target) -> Vec<Change> {
+        let mut pairs: Vec<_> = self
+            .policies
+            .iter()
+            .copied()
+            .zip(next.policies.iter().copied())
+            .collect();
+        let mut changes = Vec::new();
+        let mut unauthorized = false;
+        let residual;
+        if let (Some(old), Some(new)) = (self.writers, next.writers)
+            && let Some(found) = writers::compare(self.plan, next.plan, target, old, new)
+        {
+            changes.extend(found.change);
+            unauthorized = found.unauthorized;
+            residual = (found.before, found.after);
+            pairs.push((Some(&residual.0), Some(&residual.1)));
+        } else {
+            pairs.push((self.writers, next.writers));
+        }
+        pairs.retain(|(old, new)| old != new);
+        fn confidentiality(policy: Option<&PolicyDef>) -> Option<&Confidentiality> {
+            policy.map(|p| &p.confidentiality)
+        }
+        let restricts = |old, new| restricts(confidentiality(old), confidentiality(new));
+        for (found, change) in [
+            (
+                pairs.iter().any(|&(old, new)| !restricts(old, new)),
+                Change::LoosenedConfidentiality,
+            ),
+            (
+                unauthorized || pairs.iter().any(|&(old, new)| !requires(new, old)),
+                Change::LoosenedIntegrity,
+            ),
+            (
+                pairs.iter().any(|&(old, new)| !restricts(new, old)),
+                Change::TightenedConfidentiality,
+            ),
+            (
+                pairs.iter().any(|&(old, new)| !requires(old, new)),
+                Change::RaisedIntegrityFloor,
+            ),
+        ] {
+            if found {
+                changes.push(change);
             }
         }
-        if confidentiality {
-            self.push(target, Change::TightenedConfidentiality);
-        }
-        if integrity {
-            self.push(target, Change::RaisedIntegrityFloor);
-        }
-        Ok(())
+        changes
     }
 }
 

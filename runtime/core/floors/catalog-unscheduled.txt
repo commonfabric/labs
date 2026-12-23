@@ -60,3 +60,8 @@ T-CORE-20
 # LIFE-93), which are proposed and not built.
 T-LIFE-26
 T-LIFE-27
+
+# Lifecycle and migration: a save after the compiler changed (LIFE-96). Run by
+# server/tests/space_admin_wire.rs, exec/tests/space_admin.rs and
+# verify/tests/upgrade.rs.
+T-LIFE-28

@@ -36,8 +36,8 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{
     InstalledPlan, PlanSchema,
     upgrade::{
-        Change as SchemaEdit, ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork,
-        SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+        Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
     },
     verify_plan,
 };
@@ -110,6 +110,11 @@ pub struct CompiledSave<'a> {
     pub compiler_version: &'a str,
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+
+    /// The hash of the installed version's bundle, and the plan that this
+    /// compiler makes of that bundle (LIFE-96).
+    pub recompiled: Option<(Hash, &'a PlanSchema<'a>)>,
+
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
     pub consumers: &'a [ConsumerContract<'a>],
@@ -138,6 +143,10 @@ impl SaveRefusal {
 pub struct SaveCheck {
     pub diagnostics: Vec<String>,
     pub changes: Vec<SchemaChange>,
+
+    /// The label changes among `changes` that the compiler made.
+    pub by_runtime: Vec<SchemaChange>,
+
     pub refusal: Option<SaveRefusal>,
 }
 
@@ -158,7 +167,8 @@ pub struct Saved {
 pub enum SaveResult {
     Saved(Saved),
     Checked(SaveCheck),
-    Rehearsed(Saved, Vec<SchemaChange>),
+    /// The changes, and those among them that the compiler made.
+    Rehearsed(Saved, Vec<SchemaChange>, Vec<SchemaChange>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1192,6 +1202,46 @@ impl SpaceInstance {
             .map_err(AdminError::Save)
     }
 
+    /// The plan and source of the version of `lineage` that was current at
+    /// batch `base`, where a save installed it.
+    ///
+    /// Only then did a server compile the plan from the source. A release
+    /// brings the two separately, and nothing shows that one came from the
+    /// other.
+    pub fn saved_version(
+        &self,
+        lineage: LineageId,
+        base: u64,
+    ) -> binding::Result<Option<(ExecutablePlan, StoredSourceBundle)>> {
+        let Some(saved) = self.admin.version_at(lineage, base) else {
+            return Ok(None);
+        };
+        if !self.was_saved(saved)? {
+            return Ok(None);
+        }
+        let Some(source) = self
+            .store
+            .source_bundle(saved.plan_hash)?
+            .filter(|source| Some(source.bundle_hash) == saved.bundle_id)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((self.plan(saved.plan_hash)?, source)))
+    }
+
+    /// Returns true if a save installed this version. A save leaves a receipt
+    /// that names the plan and the bundle it was compiled from.
+    fn was_saved(&self, saved: Saved) -> binding::Result<bool> {
+        let id = content_hash(&saved.position.to_le_bytes());
+        let Some(row) = projection::get(&self.store, projection::SAVES, id)? else {
+            return Ok(false);
+        };
+        let receipt = SaveIdentity::read(&row)?;
+        Ok(receipt.lineage == saved.lineage
+            && receipt.hash == saved.plan_hash
+            && Some(receipt.bundle) == saved.bundle_id)
+    }
+
     /// Restores the exact lock and linked hashes from a private installation.
     pub fn branch_installation(
         &self,
@@ -1301,6 +1351,7 @@ impl SpaceInstance {
                 return Ok(SaveResult::Checked(SaveCheck {
                     diagnostics,
                     changes: vec![],
+                    by_runtime: vec![],
                     refusal: Some(SaveRefusal::Compile),
                 }));
             }
@@ -1429,6 +1480,18 @@ impl SpaceInstance {
                 .filter(|(bundle, _)| *bundle == saved.bundle_id)
                 .map(|(_, lock)| lock),
         };
+        // A label that only the compiler loosened is no refusal (LIFE-96).
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/162
+        let labels = match (compiled.recompiled, previous) {
+            (Some((bundle, plan)), Some(saved))
+                if saved.bundle_id == Some(bundle)
+                    && !peers.contains_key(&lineage)
+                    && self.was_saved(saved)? =>
+            {
+                LabelBasis::Recompiled(plan)
+            }
+            _ => LabelBasis::Installed,
+        };
         let comparison = prior_lock
             .ok_or(UpgradeRejection::InvalidLock)
             .and_then(|lock| {
@@ -1441,6 +1504,7 @@ impl SpaceInstance {
                     },
                 );
                 input.consumers = compiled.consumers;
+                input.labels = labels;
                 verify_upgrade(&input)
             });
         let broken = if comparison.is_err() || prior.is_none() {
@@ -1463,8 +1527,8 @@ impl SpaceInstance {
             crate::upgrade::broken_binding(&self.store, verified, &candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
-        let (changes, mut refusal) = match comparison {
-            Ok(report) => (report.changes, None),
+        let (changes, by_runtime, mut refusal) = match comparison {
+            Ok(report) => (report.changes, report.by_runtime, None),
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
@@ -1482,7 +1546,7 @@ impl SpaceInstance {
                         },
                     });
                 }
-                (changes, Some(SaveRefusal::Upgrade(reason)))
+                (changes, vec![], Some(SaveRefusal::Upgrade(reason)))
             }
         };
         // A source installation can only apply changes that need no
@@ -1516,6 +1580,7 @@ impl SpaceInstance {
             return Ok(SaveResult::Checked(SaveCheck {
                 diagnostics: compiled.diagnostics,
                 changes,
+                by_runtime,
                 refusal: claim.or(refusal),
             }));
         }
@@ -1611,7 +1676,7 @@ impl SpaceInstance {
                 signer.map(|s| *s),
                 provenance,
             )?;
-            return Ok(SaveResult::Rehearsed(saved, changes));
+            return Ok(SaveResult::Rehearsed(saved, changes, by_runtime));
         }
         let pending = Pending {
             actor,

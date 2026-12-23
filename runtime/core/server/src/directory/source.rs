@@ -19,6 +19,7 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock, Severity,
+    is_older,
 };
 use commonfabric_core_exec::space_instance::{
     self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
@@ -28,7 +29,11 @@ use commonfabric_core_ir::{
     plan::{LineageId, PlanHash, decode_plan, executable_hash},
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
-use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
+use commonfabric_core_verify::{
+    InstalledPlan,
+    upgrade::{SchemaChange, UpgradeRejection, labels_differ},
+    with_plan_imports,
+};
 
 // PLAN-104 reports the verified bindings, including those of linked plans.
 fn guest_inventory(plans: &[SourcePlan<'_>]) -> Vec<String> {
@@ -269,6 +274,29 @@ impl Reply<'_> {
         self.failure(reason.class(), SaveResult::Refused)
     }
 
+    /// Adds to a loosened label why no plan but the installed one judged it.
+    fn save_refusal(
+        &mut self,
+        reason: SaveRefusal,
+        unjudged: Option<&'static str>,
+    ) -> Option<Vec<u8>> {
+        if let SaveRefusal::Upgrade(
+            error @ (UpgradeRejection::LoosenedConfidentiality(_)
+            | UpgradeRejection::LoosenedIntegrity(_)),
+        ) = reason
+            && let Some(why) = unjudged
+        {
+            return self.diagnostic(
+                "upgrade",
+                format!(
+                    "{error:?}. The label was compared with the installed plan, because {why}, \
+                     so a runtime update may have loosened it."
+                ),
+            );
+        }
+        self.refusal(reason)
+    }
+
     fn accepted(
         &mut self,
         saved: Saved,
@@ -439,33 +467,85 @@ fn a_near_limit_receipt_always_leaves_room_for_the_session() {
 }
 
 pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;
-pub(crate) type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileError>;
+pub(crate) type Submitted =
+    Result<tokio::sync::oneshot::Receiver<Result<Finished, CompileError>>, CompileError>;
 
 #[derive(Default)]
 pub(crate) struct Compilations {
     pub save: Option<Compilation>,
     pub branch_len: Option<usize>,
     replays: std::collections::BTreeMap<[u8; 32], Compilation>,
+
+    /// Sources of installed versions, compiled again, by bundle hash.
+    recompiled: std::collections::BTreeMap<[u8; 32], (CompileRequest, CompileResponse)>,
 }
 
 pub(crate) enum Work {
     Save(Submitted),
-    Merge(usize, Vec<commonfabric_core_ir::bundle::SourceBundle>),
+    Merge(
+        usize,
+        Vec<(
+            commonfabric_core_ir::bundle::SourceBundle,
+            Option<Installed>,
+        )>,
+    ),
+}
+
+/// A version that a save replaces, with the source that the server compiled
+/// into its plan.
+pub(crate) struct Installed {
+    pub plan: commonfabric_core_ir::plan::ExecutablePlan,
+    pub source: commonfabric_core_store::binding::StoredSourceBundle,
+}
+
+impl Installed {
+    /// Returns true if the comparison with the compiled candidate can depend on
+    /// what its compiler makes of the installed source (LIFE-96). That needs a
+    /// label that differs, and a compiler newer than the one that made the
+    /// installed plan. An older one would undo what the newer one tightened.
+    fn needs_basis(&self, candidate: &CompileResponse) -> bool {
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = candidate
+        else {
+            return false;
+        };
+        let bytes = [compiled.plan_bytes.as_slice(), &compiled.debug_frame].concat();
+        let Ok(candidate) = decode_plan(&bytes) else {
+            return false;
+        };
+        candidate
+            .debug
+            .is_some_and(|debug| is_older(&self.source.compiler_version, &debug.compiler_version))
+            && labels_differ(&self.plan, &candidate.executable)
+    }
+}
+
+/// One finished compile, and the installed version whose source has to be
+/// compiled again to judge it.
+pub(crate) struct Finished {
+    request: CompileRequest,
+    response: CompileResponse,
+    installed: Option<Installed>,
 }
 
 impl Work {
     pub(crate) async fn finish(self, pool: &CompilePool, peer: &Peer) -> Compilations {
-        async fn wait(submitted: Submitted) -> Compilation {
+        async fn wait(submitted: Submitted) -> Result<Finished, CompileError> {
             submitted?
                 .await
                 .unwrap_or(Err(CompileError::CompilerFailed))
         }
         let mut results = Compilations::default();
         match self {
-            Self::Save(submitted) => results.save = Some(wait(submitted).await),
+            Self::Save(submitted) => {
+                let saved = wait(submitted).await;
+                results.save = Some(results.judge(saved, pool, peer).await);
+            }
             Self::Merge(len, bundles) => {
                 results.branch_len = Some(len);
-                for bundle in bundles {
+                for (bundle, installed) in bundles {
                     let Ok(hash) = bundle.hash() else {
                         continue;
                     };
@@ -477,13 +557,115 @@ impl Work {
                         modules: bundle.modules,
                         lock: bundle.lock,
                     };
-                    let result =
-                        wait(compile(pool, peer, &source, wire::LockMode::Check, &[])).await;
+                    let replayed = wait(compile(
+                        pool,
+                        peer,
+                        &source,
+                        wire::LockMode::Check,
+                        &[],
+                        installed,
+                    ))
+                    .await;
+                    let result = results.judge(replayed, pool, peer).await;
                     results.replays.insert(hash.0, result);
                 }
             }
         }
         results
+    }
+}
+
+impl Compilations {
+    /// Compiles the installed source again where the comparison with
+    /// `finished` can depend on it. A failure of the host fails the save,
+    /// which the owner can send again.
+    async fn judge(
+        &mut self,
+        finished: Result<Finished, CompileError>,
+        pool: &CompilePool,
+        peer: &Peer,
+    ) -> Compilation {
+        let Finished {
+            request,
+            response,
+            installed,
+        } = finished?;
+        if let Some(Installed { source, .. }) = installed
+            && let Ok(again) = crate::source::stored_request(&source)
+        {
+            let bytes = again.encode().map_err(|_| CompileError::InvalidRequest)?;
+            let recompiled = pool
+                .submit_with(
+                    peer.session.principal,
+                    &bytes,
+                    false,
+                    |request, response| Ok((request, response)),
+                )?
+                .await
+                .unwrap_or(Err(CompileError::CompilerFailed))?;
+            self.recompiled.insert(source.bundle_hash, recompiled);
+        }
+        Ok((request, response))
+    }
+
+    /// The plan that this compiler makes of an installed bundle. Returns the
+    /// reason where there is none.
+    fn basis(&self, bundle: Option<[u8; 32]>) -> Result<Prepared, &'static str> {
+        const FAILED: &str = "its source no longer compiles";
+        let (request, response) = bundle
+            .and_then(|hash| self.recompiled.get(&hash))
+            .ok_or("no older compiler made that plan from its stored source")?;
+        let CompileResponse::Analyzed {
+            lineage,
+            analysis,
+            executable,
+            ..
+        } = checked_response(response.clone())
+        else {
+            return Err(FAILED);
+        };
+        let compiled = NativeEmitter
+            .emit(request, &lineage, &analysis, executable)
+            .map_err(|_| FAILED)?;
+        Prepared::new(request, compiled).map_err(|_| FAILED)
+    }
+}
+
+#[test]
+fn an_installed_source_that_no_longer_compiles_gives_no_basis() {
+    let compiled = |source: &str| {
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let response = commonfabric_core_compiler::compile_in_process(&request);
+        (request, response)
+    };
+    let pattern = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export const App = pattern((s: PatternState<{title: string}>) => ({title: s.title}));"#;
+    let (works, fails, unknown) = ([1; 32], [2; 32], [3; 32]);
+    let results = Compilations {
+        recompiled: [
+            (works, compiled(pattern)),
+            (fails, compiled("export const App = missing();")),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    assert!(results.basis(Some(works)).is_ok());
+    assert_eq!(
+        results.basis(Some(fails)).err(),
+        Some("its source no longer compiles")
+    );
+    for bundle in [Some(unknown), None] {
+        assert_eq!(
+            results.basis(bundle).err(),
+            Some("no older compiler made that plan from its stored source")
+        );
     }
 }
 
@@ -493,6 +675,7 @@ pub(super) fn compile(
     bundle: &wire::SourceBundle,
     mode: wire::LockMode,
     decisions: &[commonfabric_core_abi::administration::LockEdit],
+    installed: Option<Installed>,
 ) -> Submitted {
     let lock = bundle
         .lock
@@ -525,9 +708,18 @@ pub(super) fn compile(
         limits: Default::default(),
     };
     let bytes = request.encode().map_err(|_| CompileError::InvalidRequest)?;
-    pool.submit_with(peer.session.principal, &bytes, true, |request, result| {
-        Ok((request, result))
-    })
+    pool.submit_with(
+        peer.session.principal,
+        &bytes,
+        true,
+        move |request, response| {
+            Ok(Finished {
+                installed: installed.filter(|version| version.needs_basis(&response)),
+                request,
+                response,
+            })
+        },
+    )
 }
 
 fn diagnostics(entry: &str, items: Vec<Diagnostic>) -> Vec<wire::Diagnostic> {
@@ -557,7 +749,7 @@ impl Live {
         peer: &Peer,
         message: &SourceMessage,
         o: &Options,
-        compiled: Option<Compilation>,
+        mut compilations: Compilations,
     ) -> HostResult<(Option<Vec<u8>>, bool)> {
         let actor = peer.session.principal;
         let denied = (None, false);
@@ -667,7 +859,11 @@ impl Live {
                 return Ok((reply.accepted(saved, lock, imports, vec![]), false));
             }
         }
-        let (request, response) = match compiled.unwrap_or(Err(CompileError::Forbidden)) {
+        let (request, response) = match compilations
+            .save
+            .take()
+            .unwrap_or(Err(CompileError::Forbidden))
+        {
             Ok(result) => result,
             Err(CompileError::Busy { retry_after_ms }) => {
                 return Ok((
@@ -829,6 +1025,17 @@ impl Live {
             }
         };
         let version = prepared.version.clone();
+        let bundle = current.and_then(|v| v.2);
+        let basis = if image
+            .as_ref()
+            .and_then(|image| image.version(lineage))
+            .is_some_and(|version| version.executable.is_some())
+        {
+            Err("an earlier save on this branch installed it")
+        } else {
+            compilations.basis(bundle)
+        };
+        let recompiled = basis.as_ref().ok().map(|plan| plan.root.verified());
         if peer.access(self) != Some(core::Role::Owner) {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
@@ -855,26 +1062,35 @@ impl Live {
                         files: &files,
                         compiler_version: &version,
                         lock: &lock,
-                        previous_lock: previous.as_ref().map(|p| (current.and_then(|v| v.2), p)),
+                        previous_lock: previous.as_ref().map(|p| (bundle, p)),
+                        recompiled: bundle.zip(recompiled.as_deref()),
                         consumers: &[],
                         diagnostics: vec![],
                     })
                 },
             )
         });
-        let report = |changes: Vec<commonfabric_core_verify::upgrade::SchemaChange>| Report {
+        let report = |changes: Vec<SchemaChange>, by_runtime: Vec<SchemaChange>| Report {
             plan_hash: Some(prepared.hash),
             changes: changes
                 .iter()
-                .map(|c| format!("{:?} {:?}", c.target, c.change))
+                .map(|c| {
+                    let cause = if by_runtime.contains(c) {
+                        " (runtime update)"
+                    } else {
+                        ""
+                    };
+                    format!("{:?} {:?}{cause}", c.target, c.change)
+                })
                 .collect(),
             refusal: None,
         };
+        let unjudged = basis.as_ref().err().copied();
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
-                reply.options.report = Some(report(check.changes));
+                reply.options.report = Some(report(check.changes, check.by_runtime));
                 let bytes = if let Some(r) = check.refusal {
-                    reply.refusal(r)
+                    reply.save_refusal(r, unjudged)
                 } else {
                     reply.options.guests = guest_inventory(&plans);
                     reply.options.check_notices = notices;
@@ -885,8 +1101,8 @@ impl Live {
                 };
                 return Ok((bytes, false));
             }
-            Ok(core::SaveResult::Rehearsed(saved, changes)) => {
-                reply.options.report = Some(report(changes));
+            Ok(core::SaveResult::Rehearsed(saved, changes, by_runtime)) => {
+                reply.options.report = Some(report(changes, by_runtime));
                 saved
             }
             Ok(core::SaveResult::Saved(s)) => s,
@@ -903,7 +1119,7 @@ impl Live {
                     false,
                 ));
             }
-            Err(AdminError::Save(r)) => return Ok((reply.refusal(r), false)),
+            Err(AdminError::Save(r)) => return Ok((reply.save_refusal(r, unjudged), false)),
             Err(AdminError::Refused(ReasonClass::Invalid)) => {
                 return Ok((
                     reply.diagnostic("PLAN-7", "The writer rejected the compiled declarations"),
@@ -948,6 +1164,7 @@ type Declaration = (
 type Imports = std::collections::BTreeMap<PlanHash, InstalledPlan>;
 struct Prepared {
     installed: Imports,
+    root: InstalledPlan,
     declarations: Vec<Declaration>,
     version: String,
     entry: String,
@@ -1011,8 +1228,11 @@ impl Prepared {
             declarations.push((name, decoded.executable, debug, hash));
         }
 
-        installed.remove(&PlanHash(compiled.plan_hash));
+        let root = installed
+            .remove(&PlanHash(compiled.plan_hash))
+            .ok_or("Missing compiled root")?;
         Ok(Self {
+            root,
             installed,
             declarations,
             version: version.ok_or("No compiler version")?,
@@ -1109,7 +1329,7 @@ fn replay_and_system_publication_refuse_analyzed_errors_but_allow_notices() {
 
 pub(super) fn replay(
     save: Box<core::ReplaySave<'_>>,
-    compiled: &Compilations,
+    compilations: &Compilations,
     peer: &Peer,
     previous: &mut Previous,
 ) -> Result<commonfabric_core_store::log::EventOutcome, AdminError> {
@@ -1118,7 +1338,7 @@ pub(super) fn replay(
     let hash = bundle
         .hash()
         .map_err(|_| AdminError::Save(SaveRefusal::Compile))?;
-    let (req, response) = compiled
+    let (req, response) = compilations
         .replays
         .get(&hash.0)
         .cloned()
@@ -1166,6 +1386,9 @@ pub(super) fn replay(
         .lock
         .upgrade_snapshot()
         .map_err(|_| call::ReasonClass::Invalid)?;
+    let bundle_before = previous.get(&lineage).map(|p| p.hash);
+    let basis = compilations.basis(bundle_before).ok();
+    let recompiled = basis.as_ref().map(|plan| plan.root.verified());
     let previous_lock = previous
         .get(&lineage)
         .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
@@ -1181,6 +1404,7 @@ pub(super) fn replay(
                     compiler_version: &compiled.version,
                     lock: &lock,
                     previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
+                    recompiled: bundle_before.zip(recompiled.as_deref()),
                     consumers: &[],
                     diagnostics: vec![],
                 })
@@ -1309,6 +1533,7 @@ impl Live {
                         previous_lock: previous
                             .as_ref()
                             .map(|p| (current.and_then(|s| s.bundle_id), p)),
+                        recompiled: None,
                         consumers: &[],
                         diagnostics: vec![],
                     })
