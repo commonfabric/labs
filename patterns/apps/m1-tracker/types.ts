@@ -118,6 +118,12 @@ export interface GithubStoreView {
   pullRequestItems: GithubStorePr[];
 }
 
+/** Structural interface for a bound `EvalRunStore` instance. */
+export interface EvalRunStoreView {
+  runCount: number;
+  latestSummaryMarkdown: string;
+}
+
 // ---------------------------------------------------------------------------
 // Domain Enums & Value Types
 // ---------------------------------------------------------------------------
@@ -427,11 +433,14 @@ export interface M1TrackerState {
   /** Viewer's Home profile (optional wish). */
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
-  /** Live Watershed Topics board (`patterns/apps/topics/ui.tsx`), bound via `cf instantiate` or `cf bind`. */
+  /** Live Watershed Topics board (`patterns/apps/topics/ui.tsx`), bound via input or `linkTopicsBoard`. */
   topicsBoard?: InstanceRef<TopicsBoardView>;
 
-  /** Live `cf-github-store` instance, bound via `cf instantiate` or `cf bind`. */
+  /** Live `cf-github-store` instance, bound via input or `linkGithubStore`. */
   githubStore?: InstanceRef<GithubStoreView>;
+
+  /** Live `EvalRunStore` instance (`patterns/apps/eval-run-store`), bound via input or `linkEvalRunStore`. */
+  evalRunStore?: InstanceRef<EvalRunStoreView>;
 
   /** Synced GitHub PR snapshot metadata & rows. */
   githubGeneratedAt: PerSpace<Default<string, "">>;

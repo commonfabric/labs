@@ -30,6 +30,7 @@ import {
   addTopicQuestionHandler,
   addWatchedPrHandler,
   annotatePrHandler,
+  linkSourcesHandler,
   publishGitHubSnapshotHandler,
   publishRunScorecardHandler,
   publishTopicsSnapshotHandler,
@@ -61,6 +62,9 @@ import {
   editorWrapStyle,
   formatLiveStoreMarkdown,
   formatLiveTopicsMarkdown,
+  readEvalRunCount,
+  readEvalRunStoreLive,
+  readEvalRunSummaryMarkdown,
   readGithubStoreLive,
   readTopicsLive,
   readTopicsRevision,
@@ -105,6 +109,7 @@ export const M1Tracker = pattern(
     const selectView = selectViewHandler(state);
     const toggleEditor = toggleEditorHandler(state);
     const toggleScorecardHistory = toggleScorecardHistoryHandler(state);
+    const evalRunStoreLive = readEvalRunStoreLive(state.evalRunStore);
 
     return {
       [TITLE]: state.title,
@@ -136,6 +141,8 @@ export const M1Tracker = pattern(
       topicsBoardRevision: readTopicsRevision(state.topicsBoard),
       topicsSnapshotRevision: state.topicsSnapshotRevision,
       githubStoreLive: readGithubStoreLive(state.githubStore),
+      evalRunStoreLive,
+      evalRunCount: readEvalRunCount(state.evalRunStore),
       activeView: state.activeView,
       seedM1Defaults,
       setStepStatus,
@@ -153,6 +160,7 @@ export const M1Tracker = pattern(
       updateDecision,
       toggleEditor,
       toggleScorecardHistory,
+      linkSources: linkSourcesHandler(state),
       expandedScorecardTrack: state.expandedScorecardTrack,
 
       [UI]: (
@@ -455,6 +463,10 @@ export const M1Tracker = pattern(
 
               <div style={editorWrapStyle(state.activeView === "matrix")}>
                 <MatrixView
+                  evalRunStoreLive={evalRunStoreLive}
+                  liveEvalRunsMarkdown={readEvalRunSummaryMarkdown(
+                    state.evalRunStore,
+                  )}
                   steps={state.steps}
                   runScorecards={state.runScorecards}
                   canEdit={myRole() === "owner" || myRole() === "writer"}
