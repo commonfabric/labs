@@ -233,16 +233,20 @@ export function report(
   listed = Infinity,
 ): string {
   const found = groups(compared);
-  const changed = new Set(found.flatMap(({ files }) => [...files.keys()]));
+  const files = new Set(found.flatMap(({ files }) => [...files.keys()]));
+  const changed = compared.filter((entry) => entry.differences.length > 0);
+  const refused = files.size - changed.length;
   const lines = [
     "## Plans of unchanged patterns",
     "",
     `The compilers of \`${base}\` and of this change compiled the ` +
     `${compared.length} entries under \`${ROW_PATTERNS_DIR}/\` as they are ` +
     `at that commit. ${
-      changed.size === 0
+      found.length === 0
         ? "Every plan is the same."
-        : `The plans of ${changed.size} differ.`
+        : `The plans of ${changed.length} differ.`
+    }${
+      refused > 0 ? ` A compiler or the verifier refused ${refused} more.` : ""
     }`,
   ];
   if (found.length === 0) return lines.join("\n") + "\n";

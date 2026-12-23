@@ -84,6 +84,8 @@ describe("cargo", () => {
         .not.toContain("compare-row-plans");
       expect(reached("cargo-checks", "base/pattern-language/src/dom.d.ts"))
         .toContain("compare-row-plans");
+      expect(reached("cargo-checks", "tasks/test-topology/cargo.ts"))
+        .toContain("compare-row-plans");
       expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
         .toEqual([]);
       // A source file changes no lockfile, and a crate's manifest can.

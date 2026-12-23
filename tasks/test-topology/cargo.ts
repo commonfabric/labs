@@ -313,6 +313,7 @@ function cargoChecks(built: Built): Check[] {
         ...compilerInputs(built),
         "tasks/check-row-patterns.ts",
         "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the compiler's sources.
       ],
       ".",
     ),

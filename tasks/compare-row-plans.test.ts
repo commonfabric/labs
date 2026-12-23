@@ -258,6 +258,14 @@ describe("compare-row-plans", () => {
       );
     });
 
+    it("does not count a refused pattern as one that differs", () => {
+      const refused = compared("b/main.ts", [], { failure: "no" });
+      const both = report([compared("a/main.ts", [{}]), refused], "abc");
+      expect(both).toContain("The plans of 1 differ.");
+      expect(both).toContain("A compiler or the verifier refused 1 more.");
+      expect(report([refused], "abc")).not.toContain("Every plan is the same.");
+    });
+
     it("says of code that it was not looked into, and where that is", () => {
       const text = report([
         compared("a/main.ts", [{ kind: "code", part: "page" }, {}]),
