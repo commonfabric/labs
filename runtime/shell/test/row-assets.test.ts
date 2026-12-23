@@ -2304,6 +2304,39 @@ describe("row-assets", () => {
       expect(await topics.allTextContents()).toEqual([
         "#2 Dinner · 0 comments",
       ]);
+      // Entering the text that was left with Activity searches for it again,
+      // whether the viewer types it or composes it with an input method.
+      const composition = (type: string) =>
+        search.evaluate((node, type) => {
+          node.dispatchEvent(
+            new CompositionEvent(type, { bubbles: true, composed: true }),
+          );
+        }, type);
+      const compose = async (text: string) => {
+        await composition("compositionstart");
+        await search.fill(text);
+        await composition("compositionend");
+      };
+      for (
+        const enter of [
+          (text: string) => search.pressSequentially(text),
+          compose,
+        ]
+      ) {
+        await page.getByRole("button", { name: "Activity" }).click();
+        await settled(page);
+        expect(await topics.allTextContents()).toEqual(activity);
+        await search.selectText();
+        await enter("din");
+        await settled(page);
+        await search.selectText();
+        await enter("  SAL  ");
+        await settled(page);
+        expect(await search.inputValue()).toBe("  SAL  ");
+        expect(await topics.allTextContents()).toEqual([
+          "#2 Dinner · 0 comments",
+        ]);
+      }
       await search.fill("missing");
       await settled(page);
       expect(await topics.count()).toBe(0);

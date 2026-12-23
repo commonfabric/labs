@@ -947,9 +947,13 @@ legend goes under the board, and the board is scaled, with everything on it, to
 fill the window's width without growing taller than the window.
 
 The board is split into pools, each a set of runners that the same jobs can run
-on, as a band across the board. A pool's heading names it, says what its runners
-are, and says how many of its jobs are queued and running. Under the heading,
-its queue is on the left and its runners are on the right, in boxes:
+on, as a band across the board. The pools are in the order of the kinds of
+runners listed below, and pools of one kind, and the boxes of each pool, in
+alphabetical order of their names, whatever their case, so every page shows its
+pools and boxes in the same order, however long it has been open. A pool's
+heading names it, says what its runners are, and says how many of its jobs are
+queued and running. Under the heading, its queue is on the left and its runners
+are on the right, in boxes:
 
 - A runner whose name is one of its labels, or one of its labels followed by a
   dash and a word, as `ci-mac-01-3` is, and that has another label saying what
@@ -1108,7 +1112,7 @@ ring.
 
 A queued job waits in the pool of the first runner online and in service that
 has every label it asks for, or, when none of those runners is, of the first of
-them.
+them, taking the runners in the order the board lists their pools.
 Failing that, it waits for the larger runner it names, or in the pool of runners
 with its labels, made for it if it asks for a self-hosted runner, so that a job
 that may never be taken can be seen. Any other job waits for GitHub's runners.
