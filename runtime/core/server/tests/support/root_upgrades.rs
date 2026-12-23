@@ -283,7 +283,7 @@ async fn a_saved_revision_adds_state_to_an_ordinary_instance() {
 
 const LIST: &str = r#"
 import {pattern,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
-type State = {items:Default<{title:string}[],[]>};
+type State = {SCALAR items:Default<{title:string}[],[]>};
 export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.items.length}</p>}));
 "#;
 
@@ -300,13 +300,15 @@ import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]: <p>{s.title}</p>}));
 "#;
 
-/// The optional input is bound while the root has no row for its scalars. The
-/// row that opening the page stores has to keep the bound instance.
-#[tokio::test]
-async fn an_upgraded_root_keeps_an_instance_bound_before_its_page_opens() {
+/// Binds the optional input that the second revision adds, before any page of
+/// that revision opens. A scalar of the first revision already has a row, which
+/// the bind writes. Otherwise opening the page stores the row, which has to
+/// keep the bound instance.
+async fn check_bound(scalar: &str) {
+    let source = LIST.replace("SCALAR", scalar);
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), 99).await;
-    let modules = [("main.tsx", LIST)];
+    let modules = [("main.tsx", source.as_str())];
     let (frame, lock, space) =
         install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
     let Value::Bytes(root) = result(&frame) else {
@@ -331,4 +333,14 @@ async fn an_upgraded_root_keeps_an_instance_bound_before_its_page_opens() {
         server = Server::start(dir.path(), 99).await;
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn an_upgraded_root_keeps_an_instance_bound_before_its_first_scalar_row() {
+    check_bound("").await;
+}
+
+#[tokio::test]
+async fn an_upgraded_root_keeps_an_instance_bound_to_its_existing_scalar_row() {
+    check_bound(r#"note:Default<string,"initial note">;"#).await;
 }
