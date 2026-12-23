@@ -6,15 +6,18 @@
  * built beforehand.
  */
 
+import { cargoCrates } from "@commonfabric/ci/cargo";
 import {
   type Check,
   commandSuite,
   type FilePart,
   fileSuite,
+  reachedByChange,
   type Suite,
 } from "@commonfabric/ci/suite";
 import { shuffleSeed } from "@commonfabric/test-support/shuffle";
 import { repositoryFiles } from "../repository-files.ts";
+import { builtFrom, CORE } from "./cargo.ts";
 import { DENO_TEST_FILE } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
@@ -80,6 +83,12 @@ const WEBKIT = [
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-host-browser.test.ts",
 ];
+
+/**
+ * The test that compiles and runs every fixture of the pattern language. Its
+ * record of what the compiler refuses changes with the compiler.
+ */
+const COMPILED_PROGRAMS = "base/pattern-language/test/harness/compare.test.ts";
 
 /** The test of the harness console, which its own task builds for. */
 const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
@@ -160,12 +169,20 @@ const CHECKS: readonly Check[] = [
 /** Every suite of tests that need the runtime built. */
 export async function loadNativeSuites(root: string): Promise<Suite[]> {
   const files = await repositoryFiles(root);
+  const compiler = [
+    ...builtFrom(await cargoCrates(root, CORE))("commonfabric-core-compiler"),
+    "base/pattern-language/",
+  ];
   return [
-    fileSuite({
-      id: "native",
-      needs: ["deno", "browser", "cargo", "binaryen"],
-      parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
-    }),
+    {
+      ...fileSuite({
+        id: "native",
+        needs: ["deno", "browser", "cargo", "binaryen"],
+        parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
+      }),
+      unitsForChange: (changed) =>
+        reachedByChange(compiler, changed) ? [COMPILED_PROGRAMS] : [],
+    },
     fileSuite({
       id: "native-webkit",
       needs: ["deno", "browser", "cargo", "binaryen", "webkit"],

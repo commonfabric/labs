@@ -67,6 +67,19 @@ describe("native", () => {
       );
     });
 
+    it("reaches the test of the compiled fixtures through the compiler", async () => {
+      const native = (await loadNativeSuites(ROOT))
+        .find(({ id }) => id === "native")!;
+      const compared = "base/pattern-language/test/harness/compare.test.ts";
+      expect(native.units).toContain(compared);
+      const reached = (file: string) => native.unitsForChange!(new Set([file]));
+      expect(reached("runtime/core/compiler/src/types/calls.rs"))
+        .toEqual([compared]);
+      // The compiler is built with the operation library, not with the server.
+      expect(reached("runtime/core/oplib/src/lib.rs")).toEqual([compared]);
+      expect(reached("runtime/core/server/src/lib.rs")).toEqual([]);
+    });
+
     it("runs each pattern test by itself and records it under its path", async () => {
       const patterns = (await loadNativeSuites(ROOT))
         .find(({ id }) => id === "patterns")!;

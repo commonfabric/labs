@@ -103,7 +103,9 @@ no tests, makes none of its tests mandatory. `cargo fmt` and clippy, like `deno
 fmt` and `deno lint`, are reached by no path. A check that builds crates, like
 the type check, is reached through the crates it builds and those they depend on
 by path, and the size budget and the ABI's two builds by the lockfile and the
-toolchain too. Beyond what a change reaches, each is chosen by its history, like
+toolchain too. `compare.test.ts` of the pattern language, which records what
+the compiler refuses, is reached through the compiler's crates as well as by its
+own file. Beyond what a change reaches, each is chosen by its history, like
 any other test. A package's own unit suite leaves out the files `native.ts`
 claims, so a member whose tests all run there has no Deno units to measure,
 independently of the coverage exclusion list.
