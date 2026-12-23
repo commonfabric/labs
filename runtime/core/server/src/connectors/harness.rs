@@ -58,8 +58,9 @@ fn requester(principal: PrincipalId) -> Value {
     )
 }
 
+/// The request of an `agent` call, as the outbox keeps it for the harness.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct AgentPayload {
+pub struct AgentPayload {
     #[serde(default)]
     pub unbounded: bool,
     pub parts: Vec<(String, Label)>,
@@ -76,8 +77,8 @@ impl AgentPayload {
     }
 }
 
-/// Only the connector constructs this envelope from the admitted typed event.
-pub(crate) fn agent_bytes(
+/// Only a host constructs this envelope, from the admitted typed event.
+pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
     space: [u8; 32],
