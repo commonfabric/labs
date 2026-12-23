@@ -562,8 +562,9 @@ impl Host {
     /// Subscribes to an output that shows one file, and returns its place.
     async fn locate(&self, client: &mut Client, output: &str) -> HostResult<Location> {
         self.request(client, self.output(output)).await?;
-        let ServerMessage::First(first) = client.next().await else {
-            panic!("no first delivery")
+        let reply = client.next().await;
+        let ServerMessage::First(first) = reply else {
+            panic!("no first delivery: {reply:?}")
         };
         let mut found = vec![];
         for ((view, _), edits) in decode_projection(&first.rows, false).unwrap() {

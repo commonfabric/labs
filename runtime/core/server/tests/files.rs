@@ -28,7 +28,7 @@ use commonfabric_core_server::{
     protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{SourceFiles, SourcePlan, Store},
     events::PrincipalId,
     members::{Role, Subject},
     schema::{Value, projection::Edit},
@@ -123,6 +123,24 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         },
     );
     let mut store = Store::open(installed::path(path, space)).unwrap();
+    // Another space can read the root only with the lock of its pattern.
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), vec![])].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: &files.entry,
+                export: "default",
+                debug: None,
+            }],
+            &files.record("compiler-1").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
     store
         .set_member(
             Subject::Principal(PrincipalId(installed::id(3))),
@@ -676,49 +694,46 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     site.task.await.unwrap().unwrap();
 }
 
-/// Changes a stored reference from a file of `space` to the same file of
-/// `other`. The store refuses such a write, so this edits its bytes.
+/// Changes the stored references to files of `space` into references to files
+/// of `other`. The store refuses such a write, so it takes the identity of
+/// `other` while it makes this one.
 fn move_file(path: &std::path::Path, space: u8, other: u8) {
-    let name = |space| {
-        let hash = commonfabric_core_ir::bundle::content_hash(b"picture");
-        [installed::id(space), hash].concat()
+    let open = |space| rusqlite::Connection::open(installed::path(path, space)).unwrap();
+    let genesis = |space| -> Vec<u8> {
+        open(space)
+            .query_row("SELECT v FROM meta WHERE k='space_genesis'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
     };
-    let (from, to) = (name(space), name(other));
-    let db = rusqlite::Connection::open(installed::path(path, space)).unwrap();
-    let columns = db
-        .prepare(
-            "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
-             WHERE m.type='table'",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let mut changed = 0;
-    for (table, column) in columns {
-        let held = db
-            .prepare(&format!(
-                "SELECT \"{column}\" FROM \"{table}\" WHERE instr(\"{column}\", ?)>0"
-            ))
-            .unwrap()
-            .query_map([&from], |r| r.get::<_, Vec<u8>>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
+    let become_space = |genesis: &[u8]| {
+        let changed = open(space)
+            .execute("UPDATE meta SET v=? WHERE k='space_genesis'", [genesis])
             .unwrap();
-        for old in held {
-            let mut new = old.clone();
-            let at = old.windows(from.len()).position(|w| w == from).unwrap();
-            new[at..at + to.len()].copy_from_slice(&to);
-            changed += db
-                .execute(
-                    &format!("UPDATE \"{table}\" SET \"{column}\"=? WHERE \"{column}\"=?"),
-                    (new, old),
-                )
-                .unwrap();
+        assert_eq!(changed, 1);
+    };
+    let own = genesis(space);
+    become_space(&genesis(other));
+    let mut store = Store::open(installed::path(path, space)).unwrap();
+    let mut moved = 0;
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for mut row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            let mut found = false;
+            for value in row.fields.values_mut() {
+                if let Value::Blob(file) = value {
+                    file.space = installed::id(other);
+                    found = true;
+                }
+            }
+            if found {
+                store.write(|w| w.upsert(relation, &row)).unwrap();
+                moved += 1;
+            }
         }
     }
-    assert!(changed > 0);
+    store.park().unwrap();
+    become_space(&own);
+    assert_eq!(moved, 1);
 }
 
 #[tokio::test]
