@@ -539,6 +539,106 @@ export const items = test("items", t => {
 }
 
 #[test]
+fn a_stored_field_can_hold_null_beside_every_kind_of_value() {
+    let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Row {
+    only: null;
+    count: number | null;
+    either: "a" | "b" | null;
+    list: (string | null)[];
+    record: { note: string | null } | null;
+    task: Task | null;
+}
+type State = { tasks: Task[]; rows: Row[]; starts: Default<{ title: string; due: string | null; rank?: number | null }[], [{ title: "one", due: null }, { title: "two", due: "today", rank: null }]> };
+const fill = handler<{ full: boolean }, State>(({ full }, s) => {
+    s.rows.push(full
+        ? { only: null, count: 0, either: "b", list: ["", null], record: { note: null }, task: s.tasks.at(0) ?? null }
+        : { only: null, count: null, either: null, list: [], record: null, task: null });
+});
+const empty = handler<void, State>((_, s) => {
+    for (const row of s.rows) {
+        row.count = null;
+        row.record = null;
+        row.task = null;
+    }
+});
+export const App = pattern((s: PatternState<State>) => ({
+    fill: fill(s),
+    empty: empty(s),
+    seen: s.rows.map((row) => ({
+        only: row.only === null,
+        count: row.count === null ? "null" : `${row.count}`,
+        either: row.either === null ? "null" : row.either,
+        list: row.list.map((item) => item === null),
+        record: row.record === null ? "null" : row.record.note === null ? "no note" : row.record.note,
+        task: row.task === null ? "null" : row.task.title,
+    })),
+    starts: s.starts.map((row) => `${row.title} ${row.due === null} ${row.rank === null} ${row.rank === undefined}`),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const kinds = test("each kind of value", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ tasks: [{ title: "task" }], rows: [] });
+    return [
+        ada.sees(app.starts, ["one true false true", "two false true false"]),
+        ada.sends(app.fill, { full: false }),
+        ada.sees(app.seen, [{ only: true, count: "null", either: "null", list: [], record: "null", task: "null" }]),
+        ada.sends(app.empty),
+        ada.sends(app.fill, { full: true }),
+        ada.sees(app.seen, [
+            { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
+            { only: true, count: "0", either: "b", list: [false, true], record: "no note", task: "task" },
+        ]),
+        ada.sends(app.empty),
+        ada.sees(app.seen, [
+            { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
+            { only: true, count: "null", either: "b", list: [false, true], record: "null", task: "null" },
+        ]),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_response_can_hold_null() {
+    let main = r#"import {fetchJson, pattern} from "@commonfabric/pattern-language";
+type Issue = { title: string; closed_at?: string | null; owner: { name: string } | null; rank: number | "none" | null };
+export const App = pattern(() => {
+    const issues = fetchJson<Issue[]>({ url: "/issues" });
+    return {
+        seen: (issues.result ?? []).map((i) => ({
+            closed: i.closed_at === undefined ? "absent" : i.closed_at === null ? "null" : i.closed_at,
+            owner: i.owner === null ? "null" : i.owner.name,
+            rank: i.rank === null ? "null" : `${i.rank}`,
+        })),
+        error: issues.error ?? "",
+    };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const response = test("null in a response", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({});
+    return [
+        mock("http", { ok: '[{"title":"a","owner":null,"rank":null},{"title":"b","closed_at":null,"owner":{"name":"Bo"},"rank":2},{"title":"c","closed_at":"today","owner":null,"rank":"none"}]' }),
+        ada.sees(app.seen, []),
+        wait(1),
+        ada.sees(app.error, ""),
+        ada.sees(app.seen, [
+            { closed: "absent", owner: "null", rank: "null" },
+            { closed: "null", owner: "Bo", rank: "2" },
+            { closed: "today", owner: "null", rank: "none" },
+        ]),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_field_can_have_null_as_its_default() {
     let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
 interface Task { title: string; due: Default<string | null, null>; list: Default<string | null, "inbox"> }

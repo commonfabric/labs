@@ -90,7 +90,7 @@ pub(super) fn indexed(ty: &Type) -> bool {
     nested(ty, false, false)
 }
 
-fn record(
+pub(super) fn record(
     fields: &[Field],
     path: &str,
     refs: &mut Vec<ReferencePosition>,

@@ -2277,6 +2277,30 @@ fn aggregate_values_and_predicates_carry_presence_to_the_view() {
 }
 
 #[test]
+fn a_record_that_groups_rows_has_no_nullable_field() {
+    let mut plan = fixture();
+    let schema = |plan: &ExecutablePlan, ty| {
+        let budget = schema::Budget::default();
+        let schema = Schema::new(plan, vec![], &budget, false).unwrap();
+        schema.groups(ty).unwrap()
+    };
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    let nullable = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Union {
+        cases: [(0, null), (1, INT)].into(),
+    });
+    for (ty, groups) in [(INT, true), (null, false), (nullable, false)] {
+        assert_eq!(schema(&plan, ty), groups, "{ty:?}");
+        let record = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Record {
+            fields: [(0, field(INT)), (1, field(ty))].into(),
+        });
+        assert_eq!(schema(&plan, record), groups, "a record with {ty:?}");
+    }
+}
+
+#[test]
 fn presence_rejects_relation_writer_authority() {
     let plan = presence_fixture();
     mutation(&plan, InvalidPolicy, |plan| {

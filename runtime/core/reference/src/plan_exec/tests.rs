@@ -2033,7 +2033,7 @@ fn collection_append_and_insert_keep_nested_null() {
         for leaf in [Value::Int(9), Value::Null] {
             let value = fixture.public(Value::Record(BTreeMap::from([(
                 0,
-                fixture.public(Value::Array(vec![fixture.public(leaf)])),
+                fixture.public(Value::Array(vec![fixture.public(leaf.clone())])),
             )])));
             let run = fixture.run(
                 &plan,
@@ -2043,6 +2043,7 @@ fn collection_append_and_insert_keep_nested_null() {
             );
             assert!(run.result.is_ok());
             assert_eq!(run.changes.len(), 1);
+            assert!(format!("{:?}", run.changes[0]).contains(&format!("{leaf:?}")));
         }
     }
 }

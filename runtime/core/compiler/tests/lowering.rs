@@ -5674,6 +5674,19 @@ fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
             assert_eq!(event.prediction, Prediction::ConfirmedOnly);
         }
     }
+    let nullable = source.replace("title:string;", "title:string | null;");
+    let message = refused(&request(&nullable), "LANG-122").message;
+    assert!(message.contains("cannot be `null`"), "{message}");
+    let text = nullable
+        .replace(
+            "const commit=",
+            "const shown=s.title === null ? \"none\" : s.title; const commit=",
+        )
+        .replace("[s.title]", "[shown]")
+        .replace("text:s.title", "text:shown")
+        .replace("{s.title}<", "{shown}<");
+    accepted(&request(&text));
+
     let fixed = source
         .replace("discloses={[s.title]}", "")
         .replace("text:s.title", r#"text:"saved""#);
@@ -7283,6 +7296,8 @@ fn t_lang_28_rejects_non_values_and_durable_presence_reads() {
         "Vector<'numbers'>",
         "PatternRef<{name:string},{name:string}>",
         "WriteAuthorizedBy<number,typeof drop>",
+        "number | null",
+        "{ x: number | null }",
         "{ nested: BlobRef }",
         "{ x: string[] }",
     ] {
