@@ -573,11 +573,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed
-        | Scenario::Fired
-        | Scenario::Inputs
-        | Scenario::Delegated
-        | Scenario::Recorded => {
+        Scenario::Composed | Scenario::Fired | Scenario::Delegated | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
