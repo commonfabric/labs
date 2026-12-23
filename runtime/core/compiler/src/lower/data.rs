@@ -352,9 +352,10 @@ impl<'a> Lower<'a, '_> {
             })?;
             return self.convert_value(f, converted, ty);
         }
-        // A union that can be absent takes a value of one of its types.
-        if source != payload
-            && payload != ty
+        // One scalar case, or a union of fewer cases, becomes the union first and
+        // then the optional value.
+        if payload != ty
+            && source != payload
             && matches!(self.plan.types[payload.0 as usize], TypeDef::Union { .. })
             && !self.variants.contains_key(&payload)
         {

@@ -859,6 +859,13 @@ the server and in the browser.
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
   diagnostics, and error text.
+  - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
+    if it is a `PerUser` or `PerSession` text field, and their one edit handler
+    writes the text to that same field and does nothing else. Otherwise they
+    stay blank. The compiler refuses such a control if its `value` is a private
+    field of the pattern's state, with or without a literal for an empty one,
+    and none of its conditional handlers meets this rule. It accepts a value
+    that it cannot trace to one field.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.
