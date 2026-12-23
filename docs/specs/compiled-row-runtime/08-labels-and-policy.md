@@ -661,12 +661,14 @@ timing the engine reports, and an audit record.
   of a `map` leaves only that row's value unavailable (VIEW-79), under the
   label of that row. A strict read (LABEL-39) still refuses the whole list
   when a row of it is withheld. A list that a pattern passes to a child
-  pattern keeps the label of the whole list on each element. So does a request
-  that a row makes: where the list is refused, none of its rows makes a
-  request, so each request depends on all rows. An event that `once` sends from
+  pattern keeps the label of the whole list on each element. A request that a
+  row makes ([LANG-150](02-pattern-language.md#effects-as-derived-values)) has
+  the label of that row. On a page, a refused list makes no requests, and only
+  the label of the whole result covers that. An event that `once` sends from
   inside a `map` has the label of its own row where the rows are evaluated one
   at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
-  the whole list elsewhere.
+  the whole list elsewhere. So has a request that is made for such an event, and
+  a row that fails does not hold back the requests of the others.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -708,7 +710,9 @@ timing the engine reports, and an audit record.
   withheld row has its mode in the plan: filters, projections, windows,
   joins, distinct, and aggregates. The compiler checks the mode against the
   skip policy of the relation whose rows may be withheld, which in a join
-  is the joined relation's.
+  is the joined relation's. The response to a request that a row makes has the
+  label of that row (LABEL-119), so the policy of the row's own relation decides
+  there too.
 - **LABEL-84.** An audit record is written durably with the read it
   describes and is readable only by the audience the policy names.
 - **LABEL-85.** Whether a strict read is refused depends only on rows whose
@@ -1346,7 +1350,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 | Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
-| The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose commit caused it. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
+| The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose commit caused it. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 | Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
 | What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |

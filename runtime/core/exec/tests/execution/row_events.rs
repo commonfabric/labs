@@ -19,12 +19,14 @@ fn only_bob() -> Label {
     }
 }
 
-/// Evaluates the pattern's only rule as `alice`.
-fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
+/// Evaluates the pattern's rule that sends events, as `alice`.
+pub(super) fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
     let verified = verify_plan(&tasks.plan).unwrap();
     let alice = session(&tasks.labels, "alice", 1);
     let identity = SpaceIdentity::new(&[8; 32]);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
+    let mut rules = tasks.plan.rules.iter();
+    let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
+    let rule = *rules.find(|(_, rule)| sends(rule)).unwrap().0;
     let world = &mut tasks.world;
     trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)
 }

@@ -264,7 +264,7 @@ impl Engine {
     ) -> Option<(
         Arc<Peer>,
         commonfabric_core_exec::client::BrowserSubscription,
-        Vec<commonfabric_core_ir::plan::RuleId>,
+        Vec<super::application::Missing>,
     )> {
         let client = self.clients.get(&id)?;
         let session = client.session.acting.id;

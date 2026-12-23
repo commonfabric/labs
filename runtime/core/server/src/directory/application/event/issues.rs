@@ -1,6 +1,7 @@
 //! Evaluates the trigger queries of `once` and `agent` calls, each as the
 //! principal that its events run as. Marker rows and handler writes share the
 //! sequencer transaction.
+use super::super::demand::Reader;
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan, Holder},
@@ -8,6 +9,7 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure, Sent},
     outbox::idempotency_key,
@@ -590,6 +592,9 @@ impl Live {
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
+        if let Some(requests) = &projected.requests {
+            requests.wait_over_rate();
+        }
         let sent = issues::trigger(
             verified,
             &mut projected.world,
@@ -748,6 +753,7 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
+                let requests = projected.requests.take();
                 let Sent {
                     events,
                     failed: rows,
@@ -795,6 +801,20 @@ impl Live {
                 }
                 if let Some(count) = attempt {
                     *count -= 1;
+                }
+                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                // Nothing is asked for a creator who has lost access.
+                if !missing.is_empty() && !runner.stopped {
+                    let reader = Reader {
+                        actor,
+                        peer,
+                        consumer: Consumer::Rule(id.0.into()),
+                    };
+                    let (sent, held);
+                    (self, sent, held) =
+                        self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
+                    changed |= sent;
+                    retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
