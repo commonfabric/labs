@@ -337,6 +337,13 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| frame.fail("expected a collection method"))?
                 .object();
         }
+        // XSPACE-37. An upgrade refuses a new order for an output that another
+        // instance reads. Installed plans calculate an ordered reduction beside
+        // other work of the pattern body in one function, which has no order.
+        let ordered = |(kind, _): &(&str, _)| matches!(*kind, "sort" | "slice" | "reverse");
+        if !frame.block.instructions.is_empty() && stages.iter().any(ordered) {
+            return Ok(false);
+        }
         // Local arrays and computed sources use the function evaluator.
         let Some(Binding::Field(collection)) = self.binding(frame, source) else {
             return Ok(false);
@@ -349,8 +356,10 @@ impl<'a> Lower<'a, '_> {
         }
         // Reading a field by reference costs a lookup in the store. A count
         // takes references all the same, because whole rows would reach the
-        // memory limit of the query after a few thousand wide rows.
-        let mut by_reference = reduction;
+        // memory limit of the query after a few thousand wide rows. A
+        // comparator is part of the order that an upgrade must keep, and
+        // installed plans compare whole rows.
+        let mut by_reference = reduction && stages.iter().all(|(kind, _)| *kind != "sort");
         // A stage holds one expression over its row, or over two for an order.
         // The function evaluator takes a callback with an index, with an
         // optional parameter or with more than one statement.

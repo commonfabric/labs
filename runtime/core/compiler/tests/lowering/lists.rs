@@ -110,7 +110,7 @@ const FUNCTIONS: [&str; 20] = [
 fn build(statement: &str, list: &str) -> CompileResponse {
     let source = format!(
         r#"
-import {{handler,isReady,isRefused,isUnavailable,members,myRole,once,pattern,type Default,type InstanceRef,type PatternState,type Wish}} from '@commonfabric/pattern-language';
+import {{handler,isReady,isRefused,isUnavailable,members,myRole,once,pattern,principalOf,type Default,type InstanceRef,type PatternState,type Wish}} from '@commonfabric/pattern-language';
 type Item={{text:string;done:boolean;at:number;group:string;note?:string;labels:string[];pair:[string,number]}};
 type Tag={{group:string;title:string}};
 type Linked={{name:string;link:Tag}};
@@ -194,16 +194,20 @@ fn an_expression_over_a_collection_is_a_query_where_its_stages_allow_it() {
     }
 }
 
+/// XSPACE-37. An ordered count is one function there, because an upgrade
+/// compares the order of the output that a bound reader has.
 #[test]
-fn a_count_keeps_its_query_beside_a_value_that_it_does_not_use() {
-    for list in COUNTS {
+fn a_count_without_an_order_keeps_its_query_beside_a_value_that_it_does_not_use() {
+    let function = operators(&plan("", FUNCTIONS[0]));
+    let last = COUNTS.into_iter().chain(["s.items.slice(0,3).length"]);
+    for list in last {
+        let ordered = ["toSorted", "slice"].iter().any(|kind| list.contains(kind));
         let alone = operators(&plan("", list));
+        assert_ne!(alone, function, "{list}");
         for statement in BESIDE {
-            assert_eq!(
-                operators(&plan(statement, list)),
-                alone,
-                "{statement} {list}"
-            );
+            let expected = if ordered { &function } else { &alone };
+            let beside = operators(&plan(statement, list));
+            assert_eq!(&beside, expected, "{statement} {list}");
         }
     }
 }
@@ -303,6 +307,9 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(({text,pair:[first]})=>text+first)",
         "s.items.filter(i=>i.at>5).map(i=>i.text)",
         "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=>i.text)",
+        "s.items.toSorted((a,b)=>b.at-a.at).map(i=>principalOf(i,\"authored-by\"))",
+        // An upgrade compares the comparator, and installed plans have this one.
+        "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).length",
     ] {
         assert!(!by_reference(list), "{list}");
     }

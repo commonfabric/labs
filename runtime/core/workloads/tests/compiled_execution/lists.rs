@@ -105,7 +105,8 @@ fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
         "s.items.map((i,n)=>`${n} ${i.text}`)",
         "s.items.filter(i=>{const at=i.at;return at>1;}).map(i=>i.text)",
     ];
-    for list in lists.into_iter().chain(COUNTS) {
+    // An ordered count is a function beside such a value.
+    for list in lists.into_iter().chain(COUNTS[..3].iter().copied()) {
         let read = |statement: &str| {
             let mut app = board(statement, list);
             let private = Label {
@@ -135,12 +136,12 @@ fn a_list_reads_more_rows_than_one_array_holds() {
     let all = ROWS as usize;
     let equal = "s.items.filter(i=>i.group===s.current).map(i=>i.text)";
     let one = [
-        ("s.items.filter(i=>i.at>0).length", number(5_000.)),
-        ("s.items.filter(({at})=>at>0).length", number(5_000.)),
         (
             "s.items.toSorted((a,b)=>b.at-a.at).slice(3).length",
             number(4_997.),
         ),
+        ("s.items.filter(i=>i.at>0).length", number(5_000.)),
+        ("s.items.filter(({at})=>at>0).length", number(5_000.)),
         ("s.items.some(i=>i.at>0)", Value::Bool(true)),
         ("s.items.every(i=>i.at<0)", Value::Bool(false)),
     ];
@@ -153,7 +154,7 @@ fn a_list_reads_more_rows_than_one_array_holds() {
         ("", [lists.to_vec(), one.to_vec()].concat()),
         (
             "const other=s.tags.length;",
-            [lists[1..].to_vec(), one.to_vec()].concat(),
+            [lists[1..].to_vec(), one[1..].to_vec()].concat(),
         ),
     ] {
         for (list, rows, last) in lists {
@@ -181,11 +182,12 @@ fn a_value_that_throws_still_fails_the_list_beside_it() {
         let mut app = board("const other=positive(s.limit);", list);
         app.item(1, "one", 1., "a");
         let output = app.query_output(app.list(), &mut EvalCounters::default());
-        let expected = match only_value(&output) {
+        let value = only_value(&output);
+        let expected = match value {
             Value::Array(items) => items.len() == 1,
             value => *value == number(1.),
         };
-        assert!(expected, "{list} {:?}", output.rows);
+        assert!(expected, "{list} {value:?}");
         app.set_input("limit", number(-1.));
         let refused = app.query_with_budget(app.list(), &mut EvalCounters::default(), 1_000_000);
         assert!(matches!(refused, Err(Refusal::Refused)), "{list}");
@@ -216,8 +218,9 @@ fn a_row_reads_the_length_and_the_elements_of_another_list() {
     let title = app.value(text("violet"));
     app.supply("tags", 2, &[("title", title.clone())]);
     let output = app.query_output(app.list(), &mut EvalCounters::default());
-    let Value::Record(fields) = only_value(&output) else {
-        panic!("{:?}", output.rows)
+    let value = only_value(&output);
+    let Value::Record(fields) = value else {
+        panic!("{value:?}")
     };
     let values = fields.values().map(|field| (*field.value).clone());
     let expected = [number(1.), Value::Array(vec![title])];
@@ -282,7 +285,8 @@ fn a_count_has_the_label_of_the_rows_and_fields_that_decide_it() {
             let query = app.list();
             let mut count = List { app, query };
             count.assert_matches_reference();
-            let parts = count.app.resolved(&count.rows()[0]);
+            let rows = count.rows();
+            let parts = count.app.resolved(&rows[0]);
             let labeled = parts.iter().any(|(_, l)| !l.confidentiality().is_empty());
             assert_eq!(labeled, observed, "{private} {list}");
         }
