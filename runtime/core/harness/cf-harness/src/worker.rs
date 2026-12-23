@@ -672,7 +672,7 @@ impl Worker {
             if row.canceled() {
                 if let Some(session) = session {
                     self.service
-                        .cancel_request(&session)
+                        .cancel_request(&session, row.ours)
                         .await
                         .map_err(problem)?;
                 }

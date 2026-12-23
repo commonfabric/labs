@@ -977,6 +977,49 @@ impl Harness {
         self.end_unrestored(session, Unrestored::Superseded).await
     }
 
+    /// Records a request to cancel the run in flight of a session that this
+    /// process does not hold, so the run is canceled when it is restored and
+    /// is not continued (AGENT-18). A second request stores nothing.
+    pub async fn request_stored_cancel(&self, session: &SessionId) -> Result<(), Failure> {
+        let store = &self.setup().store;
+        let Some(stored) = store.session(session).map_err(failure::store)? else {
+            return Ok(());
+        };
+        let (true, Some(turn), Some(run)) =
+            (stored.in_flight, stored.turn.clone(), stored.run.clone())
+        else {
+            return Ok(());
+        };
+        let requested = store
+            .events(session, stored.run_from, u64::MAX >> 1)
+            .map_err(failure::store)?
+            .iter()
+            .any(|event| matches!(event.body, EventBody::CancelRequested(_)));
+        if requested {
+            return Ok(());
+        }
+        let (conversation, label_assumed) =
+            self.stored_conversation(&stored).map_err(failure::store)?;
+        store
+            .record_in_flight(
+                session,
+                &turn,
+                vec![NewEvent {
+                    time: self.setup().clock.now(),
+                    turn: Some(turn.clone()),
+                    run: Some(run),
+                    body: EventBody::CancelRequested(CancelRequested {}),
+                    labels: Some(EventLabels {
+                        label_assumed,
+                        event: None,
+                        conversation,
+                    }),
+                }],
+            )
+            .map_err(failure::store)?;
+        store.sync().await.map_err(failure::store)
+    }
+
     /// Ends a stored request that its requester canceled as `cancelled`.
     /// No gateway or provider is opened (RUN-27).
     pub async fn cancel_stored(&self, session: &SessionId) -> Result<(), Failure> {

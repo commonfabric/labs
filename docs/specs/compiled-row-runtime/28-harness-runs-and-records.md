@@ -259,10 +259,15 @@ and this section is built on its proposal.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
   claimed (RUN-25), after it has read that its claim still holds. Where the
   requester has canceled the request, the run and its children end `cancelled`
-  and send no model request. A harness learns this from the request's row while
-  the row is within the view it follows. A harness that was stopped when the
-  notice was removed from the home (EFFECT-64) does not visit the request
-  again, and its stored run stays in flight and does nothing. Where another
+  and send no model request. The harness first restores the session and asks
+  its providers about each call that was sent
+  ([AGENT-18](26-agent-harness.md)). Where the session cannot be restored, or
+  another claimant has held the request since, no provider is asked, and the
+  record says that each such call was sent and that its effect is unknown. A
+  harness learns this from the request's row while the row is within the view
+  it follows. A harness that was stopped when the notice was removed from the
+  home (EFFECT-64) does not visit the request again, and its stored run stays
+  in flight and does nothing. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -557,7 +562,10 @@ Each test runs through
   canceled before its claim commits starts no run. A result that reaches the
   row after the cancellation is refused. With the harness killed during a run
   that has a child and restarted after the cancellation, both end `cancelled`
-  with no further model request.
+  with no further model request. With a tool call sent before the kill, the
+  provider is asked to cancel it, and an outcome it holds is recorded. Where the
+  provider holds none, the record says that the effect is unknown, and so it
+  does, without asking, where another worker has claimed the request since.
 
 ## Interfaces to other modules
 

@@ -794,9 +794,16 @@ impl Service {
     }
 
     /// Cancels the run of a request that its requester canceled, waits for
-    /// the run's terminal state, and closes the session. A run in flight at
-    /// shutdown ends without opening any provider (RUN-27).
-    pub(crate) async fn cancel_request(self: &Arc<Self>, session: &SessionId) -> Refused<()> {
+    /// the run's terminal state, and closes the session. `ours` says whether
+    /// no other worker has claimed the request since this one. Then a run in
+    /// flight at shutdown is restored to ask its providers about the calls it
+    /// had sent (AGENT-18). A run that is not ours, or that cannot be
+    /// restored, ends without opening any provider (RUN-27).
+    pub(crate) async fn cancel_request(
+        self: &Arc<Self>,
+        session: &SessionId,
+        ours: bool,
+    ) -> Refused<()> {
         let slot = self.slot(session);
         {
             let _lifecycle = slot.lifecycle.lock().await;
@@ -804,8 +811,28 @@ impl Service {
                 && self.harness.view(session).is_none()
                 && self.stored(session)?.in_flight
             {
-                for id in self.stored_tree(session)?.iter().rev() {
-                    self.harness.cancel_stored(id).await.map_err(refusal)?;
+                // The stored request makes the run end as canceled even
+                // where the restore is refused.
+                self.harness
+                    .request_stored_cancel(session)
+                    .await
+                    .map_err(refusal)?;
+                let restored = ours
+                    && match self.opened(session).await {
+                        Ok(()) => true,
+                        Err(refused) => {
+                            eprintln!(
+                                "cf-harness: the canceled run of {session} was not restored, \
+                                 so no provider was asked about its calls: {}",
+                                refused.message
+                            );
+                            false
+                        }
+                    };
+                if !restored {
+                    for id in self.stored_tree(session)?.iter().rev() {
+                        self.harness.cancel_stored(id).await.map_err(refusal)?;
+                    }
                 }
             }
         }

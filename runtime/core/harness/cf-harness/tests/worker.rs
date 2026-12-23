@@ -605,6 +605,71 @@ fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
 }
 
 #[test]
+fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
+    // The call is still pending, or it took effect while the worker was
+    // down. No provider is asked where another worker has claimed the request
+    // since, or where a changed profile refuses the restore.
+    for (resolved, taken, changed) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let asked = !taken && !changed;
+        let mut pattern = Pattern::new();
+        let mut script = bakery();
+        let order = script.calls.last_mut().unwrap();
+        order.then = Some(order.outcome.clone());
+        order.outcome = serde_json::from_value(json!({
+            "disposition": {"state": "pending", "on": "person"},
+            "label": {"confidentiality": [], "integrity": []},
+        }))
+        .unwrap();
+        let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
+        let worker = run_leased(&mut pattern, &world, LONG_LEASE);
+        if changed {
+            world.profile.loop_tools = vec![harness_records::LoopTool::ReportProgress];
+            world.write_named(&[("main", &world.profile)]);
+        }
+        let endpoint = world.endpoint.as_ref().unwrap();
+        assert!(endpoint.wait_for_calls(1, LIMIT));
+        drop(worker);
+        let id = endpoint.calls().remove(0);
+        if resolved {
+            assert!(endpoint.resolve(&id));
+        }
+        if taken {
+            pattern.history.push((3, commonfabric_core_client::now()));
+        }
+        pattern.canceled = true;
+        let mut restarted = pattern.start(&world, 2, LONG_LEASE);
+        restarted.reports("canceled by its requester");
+        restarted.stop();
+
+        assert_eq!(endpoint.canceled(&id), asked);
+        assert_eq!(endpoint.calls().len(), 1);
+        assert_eq!(in_flight(&world), 0);
+        assert_eq!(events(&world, "cancel-requested"), 1);
+        assert_eq!(events(&world, "run-cancelled"), 1);
+        assert_eq!(world.gateway.recorded().len(), 1);
+        let outcome: String = rusqlite::Connection::open(world.store())
+            .unwrap()
+            .query_row(
+                "SELECT CAST(body AS TEXT) FROM event WHERE kind = 'tool-call-outcome'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = if resolved && asked {
+            "placed"
+        } else {
+            "effect is unknown"
+        };
+        assert!(outcome.contains(expected), "{outcome}");
+    }
+}
+
+#[test]
 fn run_27_a_terminal_turn_closes_without_reopening_providers() {
     let mut pattern = Pattern::new();
     let world = World::with_bakery(vec![says("finished")]);

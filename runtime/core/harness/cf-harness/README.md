@@ -180,10 +180,14 @@ The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
 worker reads the canceled row, stops the model request, tool calls and child
 runs, and ends the run as `cancelled`. It never claims a canceled request. A
-worker that follows Home and is stopped at that moment does not see the row
-again after it restarts, because it follows Home's `agentNotices` view, which
-lists only active requests. The stored run then stays in flight and does
-nothing.
+worker that was stopped with the run in flight and reads the canceled row after
+it restarts sends no model request. It asks each provider to cancel the calls
+that were sent and for their outcomes. If the session cannot be restored, or
+another worker claimed the request since, it asks no provider and the record
+says that the effect of each such call is unknown. A worker that follows Home
+and is stopped at that moment does not see the row again after it restarts,
+because it follows Home's `agentNotices` view, which lists only active requests.
+The stored run then stays in flight and does nothing.
 
 ## A Fabric provider
 
