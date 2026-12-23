@@ -415,6 +415,7 @@ fn a_comparison_with_an_unavailable_value_fails() {
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let env = Environment {
         origin: Default::default(),
+        delegate: None,
         world: &reference,
         clearance: viewer.clearance(),
         reader: None,
