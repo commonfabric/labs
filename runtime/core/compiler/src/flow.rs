@@ -300,8 +300,9 @@ pub(crate) struct PublicProperty {
 }
 
 /// Refuses a value with a read whose declared readers are never everyone. The
-/// server would refuse the whole page that shows it. The server alone decides
-/// on labels known only at run time, and on `partial` reads.
+/// property could never show it: the server refuses the whole page, and in a
+/// nested pattern the browser leaves the property empty. Labels known only at
+/// run time, and `partial` reads, are left to the server and the browser.
 pub(crate) fn check_public(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     properties: Vec<PublicProperty>,

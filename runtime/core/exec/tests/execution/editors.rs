@@ -787,3 +787,125 @@ mod outside_links {
         check_release(&plan, output, "");
     }
 }
+
+#[test]
+fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_viewer() {
+    use commonfabric_core_exec::{
+        InstalledPlan,
+        render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
+    };
+
+    struct Nested<'a>(&'a InstalledPlan, &'a World);
+
+    impl Snapshot for Nested<'_> {
+        fn child(
+            &self,
+            _: &ChildKey,
+            _: &PlanTable<InputId, Datum>,
+        ) -> Result<ChildSnapshot<'_>, Refusal> {
+            Ok(ChildSnapshot {
+                installed: self.0,
+                instance: vec![3],
+                world: self.1,
+                provider: None,
+                view: VIEW,
+            })
+        }
+
+        fn minimum(
+            &self,
+            _: InterfaceId,
+            _: commonfabric_core_ir::identity::Id,
+        ) -> Result<(ExportFieldId, Datum), Refusal> {
+            Err(Refusal::Missing)
+        }
+    }
+
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let text = Value::Text("Ada".into());
+    for (tag, name, secret, shown) in [
+        ("cf-avatar", "name", true, true),
+        ("cf-copy-button", "text", true, false),
+        ("cf-copy-button", "text", false, true),
+    ] {
+        let (mut plan, relation) = display_plan(
+            tag,
+            name,
+            SinkClass::ComponentProperty {
+                property: name.into(),
+            },
+        );
+        plan.header.lineage = LineageId([7; 32]);
+        let hash = executable_hash(&plan).unwrap();
+        let child = InstalledPlan::install(&encode_executable(&plan).unwrap(), hash).unwrap();
+        let mut data = world(&labels);
+        insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            1,
+            [(KEY, text.clone())],
+        );
+        if secret {
+            data.field_labels.insert((relation, KEY), private.clone());
+        }
+
+        let mut parent = fixture();
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site: SiteId([3; 32]),
+                mode: SubPlanMode::Once,
+                target: SubPlanTarget::Plan { hash },
+                bindings: Default::default(),
+            },
+        );
+        parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
+        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        };
+        let parent =
+            commonfabric_core_verify::verify_plan_with_imports(&parent, &[&child]).unwrap();
+        let own = world(&labels);
+        let batch = Composition::default().refresh(
+            &Evaluator::new(
+                &parent,
+                &own,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&parent, viewer.clone()),
+            &Nested(&child, &data),
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        );
+        // The child stays on the page, without the value that it may not send.
+        let commands = batch.unwrap().commands;
+        let mounted = |command: &Command| matches!(command, Command::MountSlot { .. });
+        assert!(commands.iter().any(mounted), "{tag} {name}");
+        assert_eq!(
+            commands.iter().any(|command| matches!(
+                command,
+                Command::Render(Change::SetHole { value, .. }) if *value.value == text
+            )),
+            shown,
+            "{tag} {name}"
+        );
+    }
+}
