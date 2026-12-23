@@ -1391,6 +1391,7 @@ impl<'a> Lower<'a, '_> {
             arm.rows = rows.clone();
             arm.branch.extend(union.trace.clone());
             arm.returns = result;
+            arm.exits.on_break = result.is_none().then_some(arm.path.len());
             let terminated = self.case_body(&mut arm, &case.consequent)?;
             if !terminated && index + 1 < sw.cases.len() {
                 return Err(self.plan_error(
@@ -1446,10 +1447,7 @@ impl<'a> Lower<'a, '_> {
                 Statement::BreakStatement(b) if b.label.is_none() => true,
                 _ => {
                     self.statement(f, st)?;
-                    matches!(
-                        f.block.exit,
-                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
-                    )
+                    f.ended()
                 }
             };
         }

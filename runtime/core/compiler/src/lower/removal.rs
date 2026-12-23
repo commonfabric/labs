@@ -27,8 +27,9 @@ struct Removal {
 #[derive(Clone, Default)]
 pub(super) struct RowUses {
     removals: Vec<Removal>,
-    /// Removals on the paths that have left this function.
-    left: Vec<Removal>,
+    /// Removals on the paths that have left an enclosing block, with the length
+    /// of the path of that block. The function has the length zero.
+    left: Vec<(usize, Removal)>,
     uses: Map<RowPlace, Span>,
     /// The rows a helper received, and the line that called it.
     pub(super) arguments: Vec<Option<RowPlace>>,
@@ -43,27 +44,25 @@ impl RowUses {
     }
 
     /// Adds what a nested block did. `len` counts the slots of this block,
-    /// which cannot name a value of the nested one. `leaves` says that the
-    /// nested block ends the function.
-    pub(super) fn merge(&mut self, inner: &Self, len: usize, leaves: bool) {
+    /// which cannot name a value of the nested one. `path` is the length of the
+    /// nested block's path, and `end` is that of the block its exit leaves. This
+    /// block continues after a path that left the nested block and no other.
+    pub(super) fn merge(&mut self, inner: &Self, len: usize, path: usize, end: usize) {
         let visible =
             |place: &RowPlace| !matches!(place, RowPlace::Value(id) if id.0 as usize >= len);
-        let mut add = |removals: &[Removal], leaves: bool| {
-            let list = if leaves {
-                &mut self.left
-            } else {
-                &mut self.removals
-            };
-            for removal in removals {
-                let mut removal = removal.clone();
-                removal.place = removal.place.filter(visible);
-                if !list.contains(&removal) {
-                    list.push(removal);
+        let ended = inner.removals.iter().map(|removal| (end, removal));
+        let left = inner.left.iter().map(|(end, removal)| (*end, removal));
+        for (end, removal) in ended.chain(left) {
+            let mut removal = removal.clone();
+            removal.place = removal.place.filter(visible);
+            if end == path {
+                if !self.removals.contains(&removal) {
+                    self.removals.push(removal);
                 }
+            } else if !self.left.contains(&(end, removal.clone())) {
+                self.left.push((end, removal));
             }
-        };
-        add(&inner.removals, leaves);
-        add(&inner.left, true);
+        }
         for (place, &at) in &inner.uses {
             if visible(place) {
                 self.uses.entry(place.clone()).or_insert(at);
@@ -74,7 +73,8 @@ impl RowUses {
     /// Forgets a variable that now holds another value.
     pub(super) fn assign(&mut self, local: LocalId) {
         let place = RowPlace::Local(local);
-        for removal in self.removals.iter_mut().chain(&mut self.left) {
+        let left = self.left.iter_mut().map(|(_, removal)| removal);
+        for removal in self.removals.iter_mut().chain(left) {
             if removal.place.as_ref() == Some(&place) {
                 removal.place = None;
             }
@@ -116,7 +116,8 @@ impl RowUses {
                 .find(|(_, place)| place == own)
                 .map(|(place, _)| place.clone())
         };
-        for removal in helper.removals.iter().chain(&helper.left) {
+        let left = helper.left.iter().map(|(_, removal)| removal);
+        for removal in helper.removals.iter().chain(left) {
             let removal = Removal {
                 place: removal.place.as_ref().and_then(outer),
                 relation: removal.relation,
@@ -202,17 +203,17 @@ impl Lower<'_, '_> {
 
     /// Checks that no step of a loop can use a row that an earlier step
     /// removed. `entry` is the frame around the loop and `body` is the frame
-    /// after one step. `item` holds the element that the step visits.
+    /// after one step. `item` holds the element that the step visits, if the
+    /// loop visits the elements of an array.
     pub(super) fn check_loop_rows(
         &self,
         entry: &Frame,
         body: &Frame,
-        item: ValueId,
-        element: TypeId,
+        item: Option<(ValueId, TypeId)>,
     ) -> Result<()> {
         let len = entry.types.len();
-        let item = RowPlace::Value(item);
-        let relation = self.row_relation(element);
+        let relation = item.and_then(|(_, element)| self.row_relation(element));
+        let item = item.map(|(id, _)| RowPlace::Value(id));
         for removal in &body.rows.removals[entry.rows.removals.len()..] {
             let outer = removal.place.as_ref().filter(|place| {
                 matches!(place, RowPlace::Value(id) if (id.0 as usize) < len)
@@ -221,8 +222,8 @@ impl Lower<'_, '_> {
             let used = outer
                 .and_then(|place| body.rows.uses.get(place))
                 .or_else(|| {
-                    (relation == Some(removal.relation) && removal.place.as_ref() != Some(&item))
-                        .then(|| body.rows.uses.get(&item))
+                    (relation == Some(removal.relation) && removal.place != item)
+                        .then(|| body.rows.uses.get(item.as_ref()?))
                         .flatten()
                 });
             if let Some(&span) = used {

@@ -29,7 +29,7 @@ const JSON_PAGE: &str = r#"
 "#;
 
 /// One instance of a compiled pattern whose state fields all hold text.
-struct App {
+pub(super) struct App {
     compiled: Box<CompiledPlan>,
     installed: InstalledPlan,
     labels: LabelDictionary,
@@ -38,7 +38,7 @@ struct App {
 }
 
 impl App {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let compiled = compile_pattern(source);
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
@@ -128,17 +128,87 @@ impl App {
         (run, outcome)
     }
 
+    /// Runs the handler `load` in the engine and in the reference interpreter,
+    /// which must agree. Returns the run of the engine.
+    #[track_caller]
+    pub(super) fn load_as_reference(&mut self, source: &str, fuel: u64) -> Run {
+        let handler = self.handler("load");
+        let verified = self.installed.verified();
+        let sender = session(&self.labels, "alice", 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &sender,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let public = self.labels.public();
+        let event = Datum::new(text(source), public.clone());
+        let mut args = vec![Datum::new(Value::Record([(0, event)].into()), public)];
+        for input in verified.executable().handlers[&handler].state.values() {
+            args.push(eval.input(*input, &mut self.labels).unwrap());
+        }
+        let mut world = oracle_world(&self.world);
+        for (destination, policy) in &self.world.destinations {
+            if let Destination::Field(relation, field) = *destination {
+                world.destinations.insert(
+                    oracle::Destination::Field(relation, field),
+                    oracle::WritePolicy {
+                        ceiling: policy.ceiling.clone(),
+                        integrity: None,
+                    },
+                );
+            }
+        }
+        let expected = oracle::interpret_handler(
+            verified.executable(),
+            handler,
+            args.iter().map(oracle_value).collect(),
+            &Environment {
+                origin: Default::default(),
+                world: &world,
+                clearance: sender.clearance(),
+                reader: None,
+                library: &oracle_library(),
+                identity: &identity,
+                ingress: 1,
+            },
+            &mut self.labels,
+            fuel,
+        )
+        .unwrap();
+        let run = eval
+            .trace_handler(handler, args, 1, &mut self.labels, fuel)
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", run.result),
+            format!("{:?}", expected.result)
+        );
+        assert_eq!(
+            format!("{:?}", run.changes),
+            format!("{:?}", expected.changes)
+        );
+        assert_eq!(run.fuel_used, expected.fuel_used);
+        assert_eq!(run.fuel_label, expected.fuel_label);
+        run
+    }
+
     fn load(&mut self, source: &str) -> Run {
         let event = Datum::new(text(source), self.labels.public());
         self.send("load", Value::Record([(0, event)].into()), "alice")
             .0
     }
 
-    /// The text that a run wrote to a field.
-    fn written(&self, run: &Run, name: &str) -> Value {
+    /// The last text that a run wrote to a field.
+    pub(super) fn written(&self, run: &Run, name: &str) -> Value {
         let field = self.field(name);
         run.changes
             .iter()
+            .rev()
             .find_map(|staged| match &staged.change {
                 Edit::Set(_, id, value) if *id == field => Some((*value.value).clone()),
                 _ => None,
@@ -147,7 +217,7 @@ impl App {
     }
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::Text(value.into())
 }
 

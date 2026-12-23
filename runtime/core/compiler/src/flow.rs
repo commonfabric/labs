@@ -40,6 +40,26 @@ pub(crate) const TRACE_ENTRY_WORK: usize = crate::places::ENTRY_WORK;
 
 pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
+/// Drops a read made on some paths from a trace that also holds the same read
+/// made on every path.
+pub(crate) fn drop_covered(mut trace: Trace) -> Trace {
+    let certain = |read: &Influence| {
+        read.dynamic.then(|| Influence {
+            dynamic: false,
+            ..read.clone()
+        })
+    };
+    let covered = trace
+        .iter()
+        .filter(|read| certain(read).is_some_and(|read| trace.contains(&read)))
+        .cloned()
+        .collect::<Vec<_>>();
+    for read in &covered {
+        trace.remove(read);
+    }
+    trace
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
     pub function: u32,
@@ -105,7 +125,7 @@ impl<'a> Batch<'a> {
         let mut live_admission = writes
             .next()
             .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
-        for read in branch.iter().chain(
+        for read in drop_covered(branch.clone()).iter().chain(
             sinks
                 .iter()
                 .flat_map(|s| s.value.iter().chain(&s.destination).chain(&s.branch)),
@@ -628,6 +648,7 @@ pub(crate) fn derive(
                         );
                     }
                 }
+                Operation::Block { arm } => blocks.push((&arm.body, forward(&arm.arguments))),
                 Operation::Loop { body, initial } => blocks.push((body, forward(initial))),
                 Operation::Switch { arms, default, .. } => {
                     blocks.extend(arms.values().map(|a| (&a.body, forward(&a.arguments))));
@@ -783,6 +804,11 @@ pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error])
         while let Some((path, block)) = todo.pop() {
             for (i, ins) in block.instructions.iter().enumerate() {
                 match &ins.operation {
+                    Operation::Block { arm } => {
+                        let mut nested = path.clone();
+                        nested.extend([i as u32, 0]);
+                        todo.push((nested, &arm.body));
+                    }
                     Operation::Loop { body, .. } => {
                         let mut nested = path.clone();
                         nested.extend([i as u32, 0]);

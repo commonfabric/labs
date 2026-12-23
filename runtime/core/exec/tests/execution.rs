@@ -4703,6 +4703,18 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
                 id: row.id,
             }))
         }
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row,
+            field,
+            writable,
+        }) => oracle::Value::Reference(oracle::Reference::Field {
+            row: oracle::RowKey {
+                relation: row.relation,
+                id: row.id,
+            },
+            field: *field,
+            writable: *writable,
+        }),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
@@ -4722,6 +4734,8 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
+        (StringLength, LibraryOp::String("length")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()
@@ -6373,6 +6387,10 @@ mod session_draft;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
