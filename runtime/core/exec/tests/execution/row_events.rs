@@ -1,0 +1,255 @@
+//! Checks that the event of one row of a list does not depend on another row
+//! (VIEW-110).
+use super::{
+    row_labels::{PUBLIC, Tasks, private, row_id, with_secret},
+    *,
+};
+use commonfabric_core_exec::issues::{Failure, RowSteps, Sent, trigger};
+
+/// Sends the text of each task.
+const EACH: &str = "{ send, list: s.tasks.map((t) => once(send, { note: `${t.text}!` }).pending) }";
+
+/// A task with the text "z" makes this callback fail.
+const FAILS: &str = r#"{ send, list: s.tasks.map((t) => once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending) }"#;
+
+fn only_bob() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User("bob".into())]],
+        ..PUBLIC
+    }
+}
+
+/// Runs the pattern's only rule for the writer `alice`.
+fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let rule = *tasks.plan.rules.keys().next().unwrap();
+    let world = &mut tasks.world;
+    trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)
+}
+
+/// The row and the text of each public event, and the number of the others.
+fn public_events(tasks: &mut Tasks, sent: &Sent) -> (Vec<(u8, String)>, usize) {
+    let public = tasks.labels.public();
+    let (shown, hidden): (Vec<_>, Vec<_>) =
+        (sent.events.iter()).partition(|event| event.value.label == public);
+    let mut shown: Vec<_> = shown
+        .into_iter()
+        .map(|event| {
+            let Value::Record(fields) = &*event.value.value else {
+                panic!("an event is a record");
+            };
+            let Value::Text(note) = &*fields.values().next().unwrap().value else {
+                panic!("a note is a text");
+            };
+            let owner = event.owner.unwrap();
+            (
+                owner.as_bytes()[1],
+                String::from_utf16(&note.to_utf16()).unwrap(),
+            )
+        })
+        .collect();
+    shown.sort();
+    (shown, hidden.len())
+}
+
+fn failures(sent: &Sent) -> Vec<(u8, Failure)> {
+    let failed = sent.failed.iter();
+    failed.map(|(row, why)| (row.as_bytes()[1], *why)).collect()
+}
+
+#[test]
+fn a_private_row_leaves_the_events_of_the_other_rows_public() {
+    for (list, rows) in [
+        (EACH, "b! c! b!"),
+        (FAILS, "x x x"),
+        (
+            r#"{ send, list: s.tasks.filter((t) => t.text !== "c").map((t) => once(send, { note: t.text }).pending) }"#,
+            "b b",
+        ),
+        // A `once` in the filter sends an event for each row that it tests.
+        (
+            r#"{ send, list: s.tasks.filter((t) => once(send, { note: t.text }).pending === true).map((t) => t.rank) }"#,
+            "b c b",
+        ),
+        // The call is inside a loop over the row's own values.
+        (
+            r#"{ send, list: s.tasks.map((t) => ["1", "2"].map((n) => once(send, { note: t.text }, n).pending)) }"#,
+            "b b c c b b",
+        ),
+    ] {
+        for secret in ["a", "z", "c"] {
+            let mut tasks = with_secret(list, secret);
+            let sent = send(&mut tasks).unwrap();
+            let (shown, _) = public_events(&mut tasks, &sent);
+            let texts: Vec<_> = shown.iter().map(|(_, text)| &text[..]).collect();
+            assert_eq!(texts.join(" "), rows, "{list} {secret}");
+        }
+    }
+}
+
+#[test]
+fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
+    let mut tasks = Tasks::new(EACH);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, only_bob(), "b", None);
+    tasks.insert(3, PUBLIC, "c", None);
+    let sent = send(&mut tasks).unwrap();
+    let shown = vec![(1, "a!".into()), (3, "c!".into())];
+    assert_eq!(public_events(&mut tasks, &sent), (shown, 0));
+    assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
+}
+
+#[test]
+fn a_fault_in_one_row_stops_only_its_own_event() {
+    let mut tasks = with_secret(FAILS, "z");
+    let sent = send(&mut tasks).unwrap();
+    let (shown, hidden) = public_events(&mut tasks, &sent);
+    assert_eq!((shown.len(), hidden), (3, 0));
+    assert!(matches!(
+        failures(&sent)[..],
+        [(2, Failure::Refused(_) | Failure::Bound(..))]
+    ));
+}
+
+/// A row that fails after its call has sent nothing.
+#[test]
+fn a_row_that_fails_after_its_call_sends_no_event() {
+    let list = r#"{ send, list: s.tasks.map((t) => { const sent = once(send, { note: t.text }).pending; return { sent, more: "x".repeat(t.text === "z" ? -1 : 1) }; }) }"#;
+    let mut tasks = with_secret(list, "z");
+    let sent = send(&mut tasks).unwrap();
+    let owners: Vec<_> = sent.events.iter().map(|event| event.owner).collect();
+    assert!(!owners.contains(&Some(row_id(2))));
+    assert_eq!((owners.len(), sent.failed.len()), (3, 1));
+}
+
+#[test]
+fn each_row_has_the_fuel_of_the_whole_rule() {
+    let mut tasks = Tasks::new(EACH);
+    for id in 1..=100 {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    tasks.insert(101, private(), &"long ".repeat(200), None);
+    let limit = 300;
+    let rule = tasks.plan.rules.values_mut().next().unwrap();
+    rule.budget.fuel = limit;
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!(public_events(&mut tasks, &sent).0.len(), 100);
+    let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, limit);
+    assert_eq!(failures(&sent), [(101, bound)]);
+}
+
+/// The label inside an optional event is part of the event's label.
+#[test]
+fn an_event_has_the_label_of_the_value_inside_an_option() {
+    let list = "{ send, list: s.tasks.map((t) => once(send, t.rank > 0 ? { note: t.text } : undefined).pending) }";
+    let mut tasks = with_secret(list, "a");
+    let sent = send(&mut tasks).unwrap();
+    let (shown, hidden) = public_events(&mut tasks, &sent);
+    assert_eq!((shown.len(), hidden), (3, 1));
+}
+
+/// The row that `skip` leaves out is no failure.
+#[test]
+fn a_rule_over_a_list_that_skips_withheld_rows_reports_none() {
+    let mut tasks = Tasks::new(EACH);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", None);
+    let bob = tasks.labels.intern(only_bob()).unwrap();
+    let hidden = tasks.world.rows.keys().find(|key| key.id == row_id(2));
+    let hidden = hidden.unwrap().clone();
+    tasks.world.rows.get_mut(&hidden).unwrap().existence = bob;
+    let query = tasks.plan.rules.values().next().unwrap().query;
+    for (mode, expected) in [
+        (RowSetMode::Strict, vec![(2, Failure::Clearance)]),
+        (RowSetMode::Skip, vec![]),
+    ] {
+        let relation = hidden.relation;
+        let skip = mode == RowSetMode::Skip;
+        tasks.plan.relations.get_mut(&relation).unwrap().allow_skip = skip;
+        tasks.plan.queries.get_mut(&query).unwrap().row_set_mode = mode;
+        let sent = send(&mut tasks).unwrap();
+        assert_eq!(sent.events.len(), 1);
+        assert_eq!(failures(&sent), expected);
+    }
+}
+
+/// A value that every row uses is read once, under the fuel of the rule.
+#[test]
+fn rows_can_share_a_single_value() {
+    let list = "{ send, list: s.tasks.filter((t) => t.text !== s.prompt).map((t) => once(send, { note: `${s.prompt} ${t.text}` }).pending) }";
+    let mut tasks = with_secret(list, "a");
+    let query = tasks.plan.rules.values().next().unwrap().query;
+    let parameter = tasks.plan.queries[&query].parameters[0].id;
+    for (label, rows, hidden) in [(PUBLIC, vec![(3, "b c".into())], 1), (private(), vec![], 2)] {
+        let label = tasks.labels.intern(label).unwrap();
+        let prompt = Datum::new(Value::Text("b".into()), label);
+        let parameters = &mut tasks.world.query_parameters;
+        parameters.insert((query, parameter), prompt);
+        let sent = send(&mut tasks).unwrap();
+        assert_eq!(public_events(&mut tasks, &sent), (rows, hidden));
+    }
+    // Without the value no row can be evaluated, so the whole rule waits.
+    let pending = Datum::new(
+        Value::Reason(UnavailableReason::Pending),
+        tasks.labels.public(),
+    );
+    tasks.world.reasons.insert(parameter, pending);
+    assert_eq!(send(&mut tasks).err(), Some(Failure::Waiting));
+}
+
+/// Two rows can send under one key where the call belongs to a row that both of
+/// them refer to.
+#[test]
+fn a_step_that_replaces_the_rows_makes_them_dependent() {
+    let list = "{ send, list: s.tasks.filter((t) => t.rank > 0).map((t) => once(send, { note: t.text }).pending) }";
+    let mut plan = Tasks::new(list).plan;
+    let (&rule, definition) = plan.rules.iter().next().unwrap();
+    assert!(RowSteps::new(&plan, rule).is_some());
+    let query = plan.queries.get_mut(&definition.query).unwrap();
+    let filter = query.nodes.iter_mut().find_map(|node| {
+        let (from, function) = match &node.operator {
+            Operator::Filter { from, predicate } => (from.clone(), *predicate),
+            Operator::Project {
+                from,
+                function,
+                filter: true,
+                ..
+            } => (from.clone(), *function),
+            _ => return None,
+        };
+        Some((&mut node.operator, from, function))
+    });
+    let (operator, from, function) = filter.unwrap();
+    *operator = Operator::Map {
+        from,
+        function,
+        sub_key: None,
+    };
+    assert!(RowSteps::new(&plan, rule).is_none());
+}
+
+/// Where a step looks at several rows, or a callback reads a list, the events
+/// carry the label of the whole list, and one failure stops them all.
+#[test]
+fn rows_that_depend_on_each_other_are_evaluated_together() {
+    for list in [
+        "s.tasks.toSorted((a, b) => a.rank - b.rank).slice(0, 9).map((t) => once(send, { note: t.text }).pending)",
+        "s.tasks.map((t, i) => once(send, { note: `${i} ${t.text}` }).pending)",
+        "s.tasks.map((t) => once(send, { note: `${t.text} ${s.tasks.length}` }).pending)",
+        "s.tasks.map((t) => once(send, { note: `${t.text} ${s.tasks.filter((u) => u.text === t.text).length}` }).pending)",
+        "s.tasks.flatMap((t) => [once(send, { note: t.text }).pending])",
+        "[once(send, { note: s.tasks.map((t) => t.text).join() }).pending]",
+    ] {
+        let mut tasks = with_secret(&format!("{{ send, list: {list} }}"), "a");
+        let sent = send(&mut tasks).unwrap();
+        let (shown, hidden) = public_events(&mut tasks, &sent);
+        assert_eq!(shown, [], "{list}");
+        assert_ne!(hidden, 0, "{list}");
+        assert!(sent.failed.is_empty());
+
+        tasks.insert(5, only_bob(), "a", Some(1));
+        assert_eq!(send(&mut tasks).err(), Some(Failure::Clearance), "{list}");
+    }
+}

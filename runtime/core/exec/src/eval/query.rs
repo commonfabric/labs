@@ -33,6 +33,8 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod slice;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
@@ -925,30 +927,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = vec![
-            NodeUse {
-                uses: 0,
-                windowed: true,
-                fused: None
-            };
-            end + 1
-        ];
-        demand[end].uses = 1;
-        demand[end].windowed = false;
-        for index in (0..=end).rev() {
-            if demand[index].uses != 0 {
-                let op = &query.nodes[index].operator;
-                // A final one-to-one map feeds a paged output directly.
-                let windowed = demand[index].windowed
-                    || matches!(op, Operator::Window { .. })
-                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-                visit_inputs(op, |edge| {
-                    let source = &mut demand[edge.node.0 as usize];
-                    source.uses += 1;
-                    source.windowed &= windowed;
-                });
-            }
-        }
+        let mut demand = node_uses(query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -1983,26 +1962,25 @@ impl Read<'_, '_> {
         })
     }
 
+    /// Reads what every row of a scan depends on.
+    fn membership(&mut self, relation: RelationId, skip: bool) -> Result<(), Refusal> {
+        if !skip {
+            return self.existence(relation);
+        }
+        if !self.evaluator.plan().relations[&relation].allow_skip {
+            return Err(Refusal::Refused);
+        }
+        let label = self.evaluator.world.existence.get(&relation);
+        self.observe(label.ok_or(Refusal::Refused)?)
+    }
+
     fn scan(
         &mut self,
         relation: RelationId,
         skip: bool,
         references: bool,
     ) -> Result<Rows, Refusal> {
-        if skip {
-            if !self.evaluator.plan().relations[&relation].allow_skip {
-                return Err(Refusal::Refused);
-            }
-            self.observe(
-                self.evaluator
-                    .world
-                    .existence
-                    .get(&relation)
-                    .ok_or(Refusal::Refused)?,
-            )?;
-        } else {
-            self.existence(relation)?;
-        }
+        self.membership(relation, skip)?;
         if let Some(trace) = &mut self.counts.observations {
             trace.scans.insert(relation);
         }
@@ -3066,6 +3044,36 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
 }
 
 /// Visits dependencies in declaration order without a per-node allocation.
+/// How the nodes up to the output use each other. The output counts as one use.
+fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+    let end = query.output.node.0 as usize;
+    let mut demand = vec![
+        NodeUse {
+            uses: 0,
+            windowed: true,
+            fused: None
+        };
+        end + 1
+    ];
+    demand[end].uses = 1;
+    demand[end].windowed = false;
+    for index in (0..=end).rev() {
+        if demand[index].uses != 0 {
+            let op = &query.nodes[index].operator;
+            // A final one-to-one map feeds a paged output directly.
+            let windowed = demand[index].windowed
+                || matches!(op, Operator::Window { .. })
+                || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
+            visit_inputs(op, |edge| {
+                let source = &mut demand[edge.node.0 as usize];
+                source.uses += 1;
+                source.windowed &= windowed;
+            });
+        }
+    }
+    demand
+}
+
 fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
     match operator {
         Operator::Project { from, sources, .. } => {
