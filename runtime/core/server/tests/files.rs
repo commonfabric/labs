@@ -26,6 +26,7 @@ use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
+    compile::{CompileConfig, CompileMode},
     directory::{CreationPolicy, measurement::Spaces},
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
@@ -232,7 +233,10 @@ impl Site {
             Auth::new(key(99), Default::default()).unwrap(),
             path.join("spaces"),
             policy,
-            Default::default(),
+            CompileConfig {
+                mode: CompileMode::InProcess,
+                ..Default::default()
+            },
             async {
                 let _ = done.await;
             },
@@ -607,6 +611,39 @@ async fn add_picture(site: &Site, signer: u8, verb: &str) -> (Socket, Json) {
     let mut metadata = reply;
     metadata.as_object_mut().unwrap().remove("receipt");
     (writer, metadata)
+}
+
+/// The event stages a label class for its upload. The new instance has a
+/// policy that names a person, so its creation registers a class as well.
+#[tokio::test]
+async fn an_upload_and_a_created_instance_with_a_policy_commit_together() {
+    let source = SOURCE
+        .replace(
+            "import { BlobRef,",
+            "import { BlobRef, Confidential, InstanceRef,",
+        )
+        .replace(
+            "type State={",
+            r#"type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type AlbumState={ title:string; pages:Default<{text:string}[],[]>; note:Confidential<Default<string,"">,Reader> };
+export const Album=pattern((s:PatternState<AlbumState>)=>({title:s.title, [UI]:<p>{s.note}</p>}));
+type Shown=InstanceRef<{title:string}>;
+type State={ albums:Default<{album:Shown}[],[]>; "#,
+        )
+        .replace(
+            "{s.files.push({file,name:\"picture\"});}",
+            "{const album:Shown=Album({title:\"New\",pages:[{text:\"one\"}]});s.files.push({file,name:\"picture\"});s.albums.push({album});}",
+        )
+        .replace("READER", key(9).did().as_ref());
+    let dir = tempfile::tempdir().unwrap();
+    let compiled = gesture::compile(&source);
+    let site = Site::install(dir.path(), 60_000, &compiled).await;
+    let lock = &compiled.updated_lock;
+    socket::save_pattern(site.addr, installed::id(7), lock, 1, &source).await;
+    let (writer, _) = add_picture(&site, 2, "append").await;
+    drop(writer);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
 }
 
 async fn observe_upload(site: &mut Site) -> (Json, Vec<u8>) {
