@@ -208,7 +208,7 @@ pub fn language() -> Table {
         ("generateObject", "function", &[1][..]),
         ("fetchText", "function", &[0][..]),
         ("fetchJson", "function", &[1][..]),
-        ("fetch", "function", &[0, 0][..]),
+        ("fetch", "function", &[1, 0][..]),
         ("llmDialog", "function", &[0][..]),
         ("embed", "function", &[1][..]),
         ("exchangeRule", "function", &[1][..]),
@@ -337,8 +337,8 @@ pub fn language() -> Table {
         )]),
     );
     let bind = concat!(
-        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound> ",
-        "& StoredTypeCheck<NoInfer<Bound>>, ): PatternRef<Omit<Input, keyof Bound>, Output>;"
+        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
+        "): PatternRef<Omit<Input, keyof Bound>, Output>;"
     );
     members.insert(
         "PatternRef",

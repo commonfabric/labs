@@ -91,21 +91,23 @@ export function open<T extends RowRef | InstanceRef<object>>(
 
 type NonNullValue = NonNullable<unknown> | undefined;
 
-type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
+// The marker admits `undefined` and `null`, so that the intersection keeps
+// them in `T`.
+type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined | null);
 
 /** Reads a named root export when the caller supplies no binding. */
 export type Wish<T, From extends "home" | "space", Name extends string> =
   & T
-  & ({ readonly [wish]?: readonly [From, Name] } | undefined);
+  & ({ readonly [wish]?: readonly [From, Name] } | undefined | null);
 
 /** A field with one value for the space. */
-export type PerSpace<T extends NonNullValue> = Scope<T, "space">;
+export type PerSpace<T> = Scope<T, "space">;
 
 /** A field whose value follows a principal across sessions. */
-export type PerUser<T extends NonNullValue> = Scope<T, "user">;
+export type PerUser<T> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
-export type PerSession<T extends NonNullValue> = Scope<T, "session">;
+export type PerSession<T> = Scope<T, "session">;
 
 /** A session's ephemeral publication, cleared by assigning `undefined`. */
 export type Presence<T extends NonNullValue> = Scope<T, "presence"> | undefined;
@@ -150,13 +152,9 @@ export declare function present<T extends NonNullValue>(
 }[];
 
 /** A field whose value starts at `Value`. */
-export type Default<
-  T extends NonNullValue,
-  Value extends (T extends Text ? string : T) & StoredTypeCheck<T>,
-> =
+export type Default<T, Value extends (T extends Text ? string : T)> =
   & T
-  & StoredTypeCheck<Value>
-  & ({ readonly [defaultValue]?: Value } | undefined);
+  & ({ readonly [defaultValue]?: Value } | undefined | null);
 
 /** The compiler's request to keep a derived collection. */
 export type Kept<T> = T;
@@ -174,51 +172,19 @@ export interface Writable<T> {
   readonly set: (value: T) => void;
 }
 
-/** A non-callable marker for a verb whose event contains `null`. */
-interface InvalidVerb {
-  /** Distinguishes the marker from a bound handler. */
-  readonly [verb]: false;
-}
-
 /** Named keys, excluding the index TypeScript infers for computed symbols. */
 type Explicit<T> = {
   [Key in keyof T as symbol extends Key ? never : Key]: T[Key];
 };
 
-/** Finds explicit nulls in data, including writable fields and verb events. */
-type ContainsNull<T, Seen = never> = unknown extends T ? false
-  : T extends null | InvalidVerb ? true
-  : T extends Seen ? false
-  : T extends { readonly [field]: true; get(): infer Value }
-    ? ContainsNull<Value, Seen | T>
-  : T extends (...args: never[]) => unknown
-    ? T extends { readonly [verb]: unknown }
-      ? ContainsNull<Parameters<T>[0], Seen | T>
-    : false
-  : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
-  : T extends object ?
-      | {
-        [Key in keyof Explicit<T>]-?: Key extends ViewKey | "__ct_cfc__" ? false
-          : ContainsNull<T[Key], Seen | T>;
-      }[keyof Explicit<T>]
-      | (symbol extends keyof T
-        ? ContainsNull<Exclude<T[symbol], JSXElement>, Seen | T>
-        : false)
-  : false;
-
-/** Whether a data type can be stored without admitting `null`. */
-type IsStoredType<T> = true extends ContainsNull<T> ? false : true;
-
-/** Makes a declaration with a nullable data type uncallable. */
-type StoredTypeCheck<T> = IsStoredType<T> extends true ? unknown : never;
-
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
-    : [Row[Key]] extends [never] ? never
+    // A field that can only be null has no place for a marker.
+    : [Row[Key]] extends [null | Writable<null>] ? never
     : Row[Key] extends Writable<infer T>
-      ? typeof defaultValue extends keyof T ? Key : never
-    : typeof wish extends keyof Row[Key] ? Key
-    : typeof defaultValue extends keyof Row[Key] ? Key
+      ? typeof defaultValue extends keyof NonNullable<T> ? Key : never
+    : typeof wish extends keyof NonNullable<Row[Key]> ? Key
+    : typeof defaultValue extends keyof NonNullable<Row[Key]> ? Key
     : never;
 }[keyof Row];
 
@@ -230,7 +196,6 @@ type NewRow<Row> = Row extends InstanceRef<object> ? Row
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
 export type Collection<Row extends object> =
-  & StoredTypeCheck<Row>
   & Array<Row>
   & {
     push(...rows: (Row | NewRow<Row>)[]): number;
@@ -292,9 +257,7 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = IsStoredType<Event> extends true
-  ? ((event: Event) => void) & { readonly [verb]: true }
-  : InvalidVerb;
+export type Verb<Event> = ((event: Event) => void) & { readonly [verb]: true };
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
@@ -345,18 +308,14 @@ export declare function hasIntegrity<
  * context. The return type union also accepts callbacks explicitly typed as void.
  */
 export declare function handler<Event, State extends object>(
-  body:
-    & ((
-      event: Event,
-      state: PatternState<State>,
-      context: HandlerContext,
-    ) => void | PlainData | Opened<RowRef | InstanceRef<object>> | undefined)
-    & StoredTypeCheck<NoInfer<Event>>
-    & StoredTypeCheck<NoInfer<State>>,
+  body: (
+    event: Event,
+    state: PatternState<State>,
+    context: HandlerContext,
+  ) => void | PlainData | Opened<RowRef | InstanceRef<object>> | undefined,
 ): (state: State) => Verb<Event>;
 
 type PatternInput<Input> =
-  & StoredTypeCheck<Input>
   & {
     [Key in keyof Omit<Input, OptionalCreationFields<Input>>]:
       Input[Key] extends Members<object> ? Input[Key] | [] : Input[Key];
@@ -376,7 +335,7 @@ type BoundInputs<Input, Bound> = {
 export interface PatternRef<Input, Output extends object> {
   (input: PatternInput<Input>): InstanceRef<Output>;
   bind<const Bound extends object>(
-    inputs: Bound & BoundInputs<Input, Bound> & StoredTypeCheck<NoInfer<Bound>>,
+    inputs: Bound & BoundInputs<Input, Bound>,
   ): PatternRef<Omit<Input, keyof Bound>, Output>;
 }
 
@@ -392,6 +351,7 @@ type StoredOutputValue =
   | boolean
   | bigint
   | symbol
+  | null
   | undefined
   | (((...args: never[]) => unknown) & { readonly [verb]?: true })
   | { readonly [field]: true; get(): StoredOutputValue }
@@ -447,9 +407,6 @@ export declare function pattern<
       context: PatternContext,
     ) => Output & Presentations & { readonly [TITLE]?: string | undefined })
     & Body
-    & StoredTypeCheck<NoInfer<Input>>
-    & StoredTypeCheck<NoInfer<Output>>
-    & StoredTypeCheck<NoInfer<ReturnType<Body>>>
     & (symbol extends keyof ReturnType<Body>
       ? ReturnType<Body> extends ComputedViews ? unknown : never
       : unknown),
@@ -463,8 +420,6 @@ export declare function pattern<
       input: PatternState<Input>,
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
-    & StoredTypeCheck<NoInfer<Input>>
-    & StoredTypeCheck<NoInfer<Output>>
     & (typeof TITLE extends keyof Explicit<Output> ? never : unknown),
 ): Pattern<Input, Output>;
 
@@ -643,7 +598,7 @@ export declare function once<Event>(
 ): DemandResult<boolean>;
 export declare function once<Result = never>(
   target: ((event: never) => void) & { readonly [verb]: true },
-  event: [Result] extends [never] ? never : NonNullValue,
+  event: [Result] extends [never] ? never : unknown,
   key?: IssueKey,
 ): DemandResult<Result>;
 
@@ -675,11 +630,16 @@ type PlainData =
   | string
   | number
   | boolean
+  | null
   | readonly PlainData[]
   | { readonly [key: string]: PlainData | undefined };
 
-/** Rejects capabilities and nulls in nested replies, including array items. */
-type InvalidReply<T> = T extends string | number | boolean ? false
+/**
+ * Rejects capabilities in nested replies, including array items, and a part
+ * that can only be `null`.
+ */
+type InvalidReply<T> = [T] extends [null] ? true
+  : T extends string | number | boolean | null ? false
   : T extends readonly (infer Item)[] ? InvalidReply<Item>
   : T extends object ? typeof instance extends keyof T ? true
     : typeof field extends keyof T ? true
@@ -728,10 +688,43 @@ export declare function fetchJson<T>(
   request: DemandOptions & { url: string | undefined } & ReplyCheck<T>,
 ): DemandResult<T>;
 
-/** Reads a repeatable GET or enqueues a mutation from a handler. */
-export declare function fetch(
-  request: DemandOptions & { url: string; method?: "GET" },
-): DemandResult<string>;
+/** The requested headers of a response. */
+interface Headers<Name extends string> {
+  /**
+   * Returns a header, or `undefined` if the response has none with this name.
+   * A header that the server sent several times is one text, joined by `, `.
+   */
+  get(name: Name): string | undefined;
+}
+
+/** A response of any status. */
+interface Response<Name extends string> {
+  /** The status code, such as 200 or 404. */
+  readonly status: number;
+
+  /** Whether the status is from 200 to 299. */
+  readonly ok: boolean;
+
+  /** The body as text. */
+  readonly text: string;
+
+  /** The headers that `responseHeaders` lists. */
+  readonly headers: Headers<Name>;
+}
+
+/**
+ * Reads a repeatable GET with its status and headers, or enqueues a mutation
+ * from a handler.
+ */
+export declare function fetch<const Name extends string = never>(
+  request: DemandOptions & {
+    url: string | undefined;
+    method?: "GET";
+
+    /** The headers to return, from those that the destination allows. */
+    responseHeaders?: readonly Name[];
+  },
+): DemandResult<Response<Name>>;
 export declare function fetch(
   request: {
     sink?: string;
