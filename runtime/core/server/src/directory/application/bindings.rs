@@ -1194,10 +1194,10 @@ impl Subscription {
                     dependencies,
                 )?
             } else if browser
-                && plan.inputs.values().any(|input| {
-                    input.wish.is_none()
-                        && matches!(plan.types[input.ty.0 as usize], TypeDef::Array { .. })
-                })
+                && plan
+                    .inputs
+                    .values()
+                    .any(|input| input.wish.is_none() && plan.is_list(input.ty))
             {
                 // A list over an array field reads through an input operator,
                 // even on a root without members. Resolve its rows in the

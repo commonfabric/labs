@@ -38,7 +38,8 @@ impl Writer<'_> {
     /// same postings (SEARCH-17). `prior` is the executable that ran until
     /// this transaction, so every commit wrote its indexes or unpublished
     /// them. No other executable's index has that guarantee, and each one is
-    /// unpublished here. `installed` is the catalog under `plan`.
+    /// unpublished here. `installed` is the catalog under `plan`. `copies`
+    /// tells that a new table holds the values of the one it replaces.
     ///
     /// An index that lacks a row is left to be built again. Stores hold such
     /// indexes from servers that created an instance with starting rows and
@@ -52,6 +53,7 @@ impl Writer<'_> {
         plan: &ExecutablePlan,
         hash: PlanHash,
         installed: &Catalog,
+        copies: bool,
     ) -> Result<()> {
         let lineage = plan.header.lineage;
         self.reset_text(lineage, |site| {
@@ -90,7 +92,7 @@ impl Writer<'_> {
                 };
                 // The definition also names the storage format.
                 if held.definition == layout.definition(lineage, prior, query)
-                    && self.holds_every_row(held, contents.0, lineage, installed)?
+                    && self.holds_every_row(held, contents.0, lineage, installed, copies)?
                 {
                     sites.push(Site {
                         idx: held.idx,
@@ -133,6 +135,7 @@ impl Writer<'_> {
         relation: RelationId,
         lineage: LineageId,
         installed: &Catalog,
+        copies: bool,
     ) -> Result<bool> {
         let key = RelationKey { lineage, relation };
         let (Some(before), Some(after)) =
@@ -143,7 +146,7 @@ impl Writer<'_> {
         // A lifecycle migration rewrites rows into a new generation without
         // writing their postings. Any other schema change leaves the values
         // and the labels of the existing fields as they are.
-        if before.generation != after.generation {
+        if !copies && before.generation != after.generation {
             return Ok(false);
         }
         if !held.ready {
@@ -363,14 +366,19 @@ mod tests {
 
     /// Saves `plan` as the lineage's next revision.
     fn save(store: &mut Store, plan: &ExecutablePlan) {
+        store
+            .install_plan_with_source(plan, Some(&bundle()))
+            .unwrap();
+    }
+
+    fn bundle() -> SourceBundleRecord {
         let bytes = b"source".to_vec();
-        let source = SourceBundleRecord {
+        SourceBundleRecord {
             bundle_hash: content_hash(&bytes),
             entry: "main.tsx".into(),
             compiler_version: "1".into(),
             bytes,
-        };
-        store.install_plan_with_source(plan, Some(&source)).unwrap();
+        }
     }
 
     fn definition(idx: u32, plan: &ExecutablePlan, query: u32) -> Vec<u8> {
@@ -620,6 +628,36 @@ mod tests {
         // The cleanup of the first index still finds it by its lineage.
         let unfinished = store.read(|s| s.unfinished_directory_text_sites(&LINEAGE.0));
         assert_eq!(unfinished.unwrap(), [old]);
+    }
+
+    #[test]
+    fn a_save_keeps_an_index_over_rows_that_it_moves_to_a_new_table() {
+        for idx in LAYOUTS {
+            let (_dir, mut store) = open();
+            let first = plan(&[(3, 0, &[0])]);
+            let next = edited(first.clone());
+            save(&mut store, &first);
+            publish(&mut store, idx, &definition(idx, &first, 3));
+            let relation = RelationId(0);
+            let work = [(relation, [relation].into())].into();
+            let mut stage = ReleaseMigration::begin(&mut store, &next, work).unwrap();
+            let mut copy = |id, mut rows: BTreeMap<_, _>, _: &[crate::binding::Index]| {
+                Ok(rows.remove(&id).unwrap())
+            };
+            while !stage.turn(&mut store, 8, &mut copy).unwrap() {}
+            let plans = [SourcePlan {
+                plan: &next,
+                entry: "main.tsx",
+                export: "default",
+                debug: None,
+            }];
+            let record = bundle();
+            let source = record.validate(&plans, None).unwrap();
+            store
+                .write(|w| w.install(&[], &plans, Some(&source), Some(&stage), true, None))
+                .unwrap();
+            assert!(published(&store, idx, &next, 3));
+        }
     }
 
     #[test]
