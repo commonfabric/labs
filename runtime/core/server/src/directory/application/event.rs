@@ -1755,7 +1755,12 @@ impl Live {
         {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+        installed.ui = Some(Ui::load(
+            self.core.store(),
+            installed.hash,
+            &installed.plan,
+            instance,
+        )?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
@@ -4647,8 +4652,9 @@ impl super::Worker {
             {
                 return Err(ReasonClass::Policy.into());
             }
-            installed.ui =
-                Some(Ui::load(store, &installed.plan, instance).ok_or(ReasonClass::NotFound)?);
+            installed.ui = Some(
+                Ui::load(store, hash, &installed.plan, instance).ok_or(ReasonClass::NotFound)?,
+            );
             (handler, Role::Owner)
         } else {
             verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?

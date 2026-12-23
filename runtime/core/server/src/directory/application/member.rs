@@ -42,7 +42,7 @@ impl Members {
             if instance.plan != hash {
                 continue;
             }
-            let seed = install::local_bindings(store, &plan)?;
+            let seed = install::local_bindings(store, hash, &plan)?;
             for (input, binding) in seed.members {
                 collections.insert((hash, InputId(input)), binding);
             }

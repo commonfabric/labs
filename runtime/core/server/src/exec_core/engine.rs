@@ -603,6 +603,7 @@ impl ExecSpaceCore {
         if descriptor.is_some() {
             let seed = install::bindings(
                 store,
+                root.plan,
                 assets.entries[&root.plan].installed.verified().executable(),
             )?;
             self.configure_directory(assets, vec![PrincipalId(space)], seed);

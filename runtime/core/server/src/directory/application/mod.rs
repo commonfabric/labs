@@ -730,7 +730,7 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+            Some(Ui::load(core.store(), installed.hash, plan, instance)?).filter(Ui::configured)
         } else {
             None
         };
@@ -1310,7 +1310,7 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            crate::exec_core::user_singletons(
+            crate::exec_core::missing_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
@@ -2010,6 +2010,47 @@ pub(crate) fn bind_resolved_inputs(
     bind_columns(plan, &lock, policy, bindings, references, rows, public)
 }
 
+/// Finds the column behind each singleton input and its writable slot.
+pub(crate) fn input_columns(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, FieldUse>> {
+    let mut columns = BTreeMap::new();
+    for (root, number, relation, def) in cursor::singletons(plan, lock) {
+        for (name, &field) in &lock.fields.get(&number)?.active {
+            let field = FieldId(field);
+            def.fields.get(&field)?;
+            let input = slot(lock, "input", root, name)?;
+            if let Some(writable) = slot(lock, "state", root, name) {
+                let state = plan.inputs.get(&writable)?;
+                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, field: f }
+                } if row_type == def.row_type && f == field)
+                {
+                    return None;
+                }
+                columns.insert(writable, FieldUse { relation, field });
+            }
+            // An unbound wish reads the designated root. A synthetic
+            // singleton containing undefined would shadow that lookup.
+            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
+                columns.insert(input, FieldUse { relation, field });
+            }
+        }
+    }
+    Some(columns)
+}
+
+fn slot(lock: &PlanLock, prefix: &str, root: &str, name: &str) -> Option<InputId> {
+    lock.exports
+        .active
+        .get(&format!("{prefix}:{root}.{name}"))
+        .copied()
+        .map(InputId)
+}
+
+#[cfg(test)]
 pub(crate) fn bind_locked_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2038,35 +2079,14 @@ fn bind_columns(
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
+    policy.inputs.extend(input_columns(plan, lock, bindings)?);
     let mut resolved = 0;
     for (root, number, relation, def) in cursor::singletons(plan, lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
-                policy.inputs.insert(writable, FieldUse { relation, field });
-            }
-            // An unbound wish reads the designated root. A synthetic
-            // singleton containing undefined would shadow that lookup.
-            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
-                policy.inputs.insert(input, FieldUse { relation, field });
-            }
+            let input = slot(lock, "input", root, name)?;
             if let Some(binding) = bindings.get(&input) {
                 let (value, label) = match &binding.source {
                     Source::Reference(_) if references.contains_key(&input) => {

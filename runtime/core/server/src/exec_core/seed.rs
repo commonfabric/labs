@@ -174,10 +174,12 @@ fn defaults(
     Ok(())
 }
 
-/// A principal admitted after installation has no initial singleton on disk.
-/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
-/// wishes and user state. The first write persists the same row.
-pub(crate) fn user_singletons(
+/// Supplies the root singletons that have no row yet, under the identity and
+/// defaults the installer would give them. LANG-12 and LANG-113 give a viewer
+/// admitted after installation a fresh user partition for Home wishes and user
+/// state. An upgrade can add the first scalars of the space or of its users.
+/// The first write persists the same row.
+pub(crate) fn missing_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
@@ -185,31 +187,35 @@ pub(crate) fn user_singletons(
     labels: &LabelStore,
     rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<()> {
-    let users = policy
+    let relations = policy
         .inputs
         .values()
         .map(|field| field.relation)
-        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
         .collect::<BTreeSet<_>>();
-    for relation in users {
+    for relation in relations {
         if rows.iter().any(|r| r.relation == relation) {
             continue;
         }
+        let def = &plan.relations[&relation];
+        let user = match def.scope {
+            Scope::PerSpace => None,
+            Scope::PerUser => Some(actor),
+            Scope::PerSession => continue,
+        };
         let id = state_id(
             identity,
             plan.header.lineage,
             policy.instance,
             relation,
-            Some(actor),
+            user,
         );
-        let mut row = empty(id, actor.0, partition(actor), &[]);
-        defaults(
-            plan,
-            &plan.relations[&relation],
-            labels,
-            &mut row,
-            Some(actor),
-        )?;
+        let mut row = empty(
+            id,
+            user.map_or(policy.instance, |p| p.0),
+            user.map_or(0, partition),
+            &[],
+        );
+        defaults(plan, def, labels, &mut row, user)?;
         rows.push(ConfirmedRow {
             relation,
             row: row.into(),

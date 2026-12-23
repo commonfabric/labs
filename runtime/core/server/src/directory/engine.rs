@@ -1606,7 +1606,8 @@ impl Engine {
         let assets = PlanAssets::directory(&space, root)?;
         let seed = match root.and_then(|r| assets.root(r.plan)) {
             Some(asset) => {
-                install::bindings(space.store(), asset.installed.verified().executable())?
+                let plan = asset.installed.verified();
+                install::bindings(space.store(), plan.hash(), plan.executable())?
             }
             None => Default::default(),
         };
