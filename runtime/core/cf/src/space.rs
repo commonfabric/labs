@@ -52,6 +52,12 @@ fn row(space: &str, entity: &str) -> Result<String> {
     Err(usage("Expected canonical entity address in this space or hex ID").into())
 }
 
+/// When a link issued at `issued` becomes valid. The minute before it admits
+/// a server whose clock is behind, and it counts toward the link's lifetime.
+pub(crate) fn valid_from(issued: u64) -> u64 {
+    issued.saturating_sub(60_000) / 1000 * 1000
+}
+
 pub(crate) async fn delegate(
     client: &mut Client,
     cli: &Cli,
@@ -113,7 +119,7 @@ pub(crate) async fn delegate(
                 (!no_expiry).then(|| client.deployment().clone()),
                 kind,
                 scope,
-                issued.saturating_sub(60_000) / 1000 * 1000,
+                valid_from(issued),
                 *expires,
             )?;
             let bytes = link.encode()?;

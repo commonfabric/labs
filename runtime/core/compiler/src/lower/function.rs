@@ -656,6 +656,7 @@ impl<'a> Lower<'a, '_> {
         args: &[Ty],
     ) -> Result<Trace> {
         let mut f = self.frame(file, false);
+        let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
             Ty::Void | Ty::Undefined => Map::new(),
             t => t
@@ -855,11 +856,15 @@ impl<'a> Lower<'a, '_> {
                             f.slots.insert(name.clone(), value);
                         }
                         if let Some(input) = slot.writable {
+                            // A mounted child and a read-only handler receive the handle
+                            // directly. Only a replacing entry needs the writable column.
                             let input = if self.plan.inputs[&slot.input].wish.is_some()
+                                || (self.instance_input(slot)
+                                    && (!self.entry || !replaced.contains(name)))
                                 || matches!(
                                     self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
                                     TypeDef::Reference {
-                                        kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                                        kind: RefKind::Verb { .. }
                                     }
                                 ) {
                                 slot.input
@@ -870,7 +875,7 @@ impl<'a> Lower<'a, '_> {
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
                             for ((source, label), &member) in &self.projections {
-                                if name == source {
+                                if input == slot.input && name == source {
                                     let value = f.param(self.plan.inputs[&member].ty);
                                     state.insert(ParameterId(value.id.0), member);
                                     f.slots.insert(format!("{source}.{label}"), value);
@@ -2810,7 +2815,8 @@ impl<'a> Lower<'a, '_> {
                     } else if let Some(Binding::Field(name)) = self.binding(f, e)
                         && self.state.get(&name).is_some_and(|s| {
                             s.explicit_ref
-                                || (decl.id.get_binding_identifier().is_some()
+                                || ((f.pure || !self.entry)
+                                    && decl.id.get_binding_identifier().is_some()
                                     && self.instance_input(s))
                         })
                     {
