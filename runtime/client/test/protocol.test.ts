@@ -43,19 +43,6 @@ describe("protocol", () => {
       positions,
       includeChanges: true,
     },
-    {
-      kind: "subscribe",
-      subId: 1,
-      requestId: 13,
-      space: "0100",
-      instance: "0080",
-      view: 2,
-      parameters: empty,
-      window,
-      heldPlanHashes: [],
-      includeChanges: false,
-      sessionValues: bytes,
-    },
     { kind: "window", subId: 1, requestId: 12, window },
     { kind: "unsubscribe", subId: 1 },
     {
@@ -586,6 +573,25 @@ describe("protocol", () => {
         })
       ).toThrow("Oversized frame");
     });
+  });
+});
+
+describe("CLIENT-7", () => {
+  it("subscribes with the values of the tab", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+      sessionValues: Uint8Array.of(0, 0xff),
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
   });
 });
 

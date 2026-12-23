@@ -623,7 +623,7 @@ pub(crate) fn checked_controls(
         let ty = &plan.relations[&slot.relation].fields[&field].ty;
         if !crate::resolve::valid_principals(&value)
             || !client::valid_input(plan, ty, &value)
-            || new_session && client::names_row(&value)
+            || new_session && client::refers_to_row(&value)
         {
             return None;
         }

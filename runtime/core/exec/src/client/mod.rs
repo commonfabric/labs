@@ -246,8 +246,8 @@ fn session_payload(
 pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
 
 /// Whether a value contains a reference to a row or an instance.
-pub fn names_row(value: &Datum) -> bool {
-    matches!(*value.value, Value::Reference(_)) || value.children().any(names_row)
+pub fn refers_to_row(value: &Datum) -> bool {
+    matches!(*value.value, Value::Reference(_)) || value.children().any(refers_to_row)
 }
 
 /// The immediate effect of entering one gesture.
@@ -562,7 +562,7 @@ impl BrowserCore {
             // The message carries no labels. A row that the value names has not
             // been sent to the new session yet.
             let label = views::joined(value, &self.labels)?;
-            if names_row(value) || !label.confidentiality.is_empty() {
+            if refers_to_row(value) || !label.confidentiality.is_empty() {
                 lost.insert((key, field));
             } else {
                 values.insert((key, field), value.clone());
