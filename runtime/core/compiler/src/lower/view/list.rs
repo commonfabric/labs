@@ -292,6 +292,21 @@ impl<'a> Lower<'a, '_> {
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,
             };
+            if let Operator::Project { arguments, .. } = &n.operator
+                && let Some(function) = QueryArgument::shared_function(arguments)
+            {
+                let reads = &self.plan.functions[function.0 as usize].effects.reads;
+                for nested in &reads.queries {
+                    pipe.inputs
+                        .extend(self.plan.queries[nested].inputs.iter().cloned());
+                }
+                pipe.inputs.extend(
+                    reads
+                        .relations
+                        .iter()
+                        .map(|&relation| ViewInput::Relation { relation }),
+                );
+            }
             let fun = &self.plan.functions[function.0 as usize];
             for nested in &fun.effects.reads.queries {
                 pipe.inputs
@@ -1378,7 +1393,9 @@ impl<'a> Lower<'a, '_> {
         // A supplied collection can require the provider's record layout.
         // A query reads the bindings its callbacks capture as parameters. A
         // count has no row to export.
-        let captures = !count && f.block.instructions.is_empty() && self.output_captures(f, e)?;
+        let captures = !count
+            && f.block.instructions.is_empty()
+            && (self.contains_request(f, e) || self.output_captures(f, e)?);
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1831,6 +1848,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
+                && self.plan.reply(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock
@@ -2420,7 +2438,8 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
-        if f.wrote_capture(start, self.graph.budget)? {
+        let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
+        if wrote_capture {
             pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
         }
         pipe.trace.extend(value.trace);
@@ -2429,9 +2448,24 @@ impl<'a> Lower<'a, '_> {
         };
         let captures = self.captured_lists(pipe, &mut f, arg.span(), callback)?;
         let item_slot = ValueId(row.id.0 + captures.len() as u32);
-        let live = compact_block(&self.plan.functions, &mut f.block, Some(item_slot))?;
-        let (sources, arguments) =
+        let (live, callback) =
+            compact_callback(&self.plan.functions, &mut f.block, item_slot, callback)?;
+        let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
+        if !wrote_capture
+            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+        {
+            // The shared function receives the same guarded inputs.
+            for argument in &arguments {
+                if let QueryArgument::GuardedParameter { id, path, .. } = argument {
+                    pipe.guards.push(GuardedInput {
+                        parameter: *id,
+                        path: path.clone(),
+                        consumer: function,
+                    });
+                }
+            }
+        }
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
@@ -2509,48 +2543,15 @@ impl<'a> Lower<'a, '_> {
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
-        let mut literal = source.get_inner_expression();
-        for _ in 0..64 {
-            literal = match literal {
-                Expression::Identifier(id) => {
-                    let Some(init) = self
-                        .graph
-                        .symbol(&f.file, id)
-                        .and_then(|key| self.graph.initializer(&key))
-                    else {
-                        break;
-                    };
-                    init.get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
-                    call.arguments[0]
-                        .as_expression()
-                        .ok_or_else(|| f.fail("expected an array"))?
-                        .get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
-                    call.callee
-                        .as_member_expression()
-                        .ok_or_else(|| f.fail("expected array method"))?
-                        .object()
-                        .get_inner_expression()
-                }
-                _ => break,
-            };
-        }
-        if let Expression::ArrayExpression(a) = literal
-            && !a
-                .elements
-                .iter()
-                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
-        {
+        if let Some(count) = self.graph.static_length(&f.file, source)? {
             let body = self.graph.callback(&f.file, c)?;
             let values = self.expr(f, source)?;
             let TypeDef::Array { element } = self.plan.types[values.ty.0 as usize] else {
                 return Err(f.fail("expected an array"));
             };
             let mut children = vec![];
-            for i in 0..a.elements.len() {
+            for i in 0..count {
+                self.positions.push(i);
                 let index = self.literal(f, TypeDef::Int, Literal::Int { value: i as i64 });
                 let v = f.push(
                     element,
@@ -2567,6 +2568,7 @@ impl<'a> Lower<'a, '_> {
                     self.statement(f, st)?
                 }
                 children.push(self.template_root(f, p, body.returned())?);
+                self.positions.pop();
             }
             return Ok(TemplateNode::Fragment { children });
         }

@@ -1,5 +1,6 @@
 //! Evaluate trigger queries with the causing session's projection. Marker
 //! rows and handler writes share the sequencer transaction.
+use super::super::demand::Reader;
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan},
@@ -7,15 +8,42 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
-    issues::{self, Failure},
+    issues::{self, Failure, Sent},
     outbox::idempotency_key,
 };
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeSet;
 
 mod settled;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
+
+/// The identity, row, argument and label of each event, and the rows that failed,
+/// in a form that does not depend on the dictionary that numbered the labels.
+type Comparable = (
+    Vec<(Id, Option<Id>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(Id, Failure)>,
+);
+
+fn comparable(
+    plan: &ExecutablePlan,
+    rule: RuleId,
+    sent: &Result<Sent, Failure>,
+    labels: &LabelDictionary,
+) -> Result<Comparable, Failure> {
+    let argument = plan.handlers[&plan.rules[&rule].handler].argument_row_type;
+    let sent = sent.as_ref().map_err(|&failure| failure)?;
+    let event = |e: &issues::Event| {
+        let value = client::encode_field(plan, argument, &e.value).ok();
+        let label = labels.resolve(&e.value.label).ok().cloned();
+        (e.marker, e.owner, value, label)
+    };
+    let events = sent.events.iter().map(event).collect();
+    Ok((events, sent.failed.clone()))
+}
 
 struct LocalScan {
     batch: u64,
@@ -79,9 +107,36 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
+        let plan = (&*installed.plan, installed.hash);
+        self.stage_issue_scan(source, peer, instance, plan, overlay)
+    }
+
+    /// Scans the state that a creation writes. The event of a `once` in the
+    /// new instance follows the commit that first gives it a value, and that
+    /// can be the creating commit (LANG-136).
+    pub(super) fn stage_created_issues(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        effects: &Effects,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        let Some((instance, plan)) = effects.created() else {
+            return Ok(false);
+        };
+        self.stage_issue_scan(source, peer, instance, plan, overlay)
+    }
+
+    fn stage_issue_scan(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        (plan, hash): (&ExecutablePlan, PlanHash),
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
         if !overlay.commit_decision.applied()
-            || !installed
-                .plan
+            || !plan
                 .rules
                 .values()
                 .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
@@ -96,7 +151,7 @@ impl Live {
         } else {
             ISSUE_SCAN
         };
-        self.stage_internal(source, instance, installed.hash.0, handler, overlay)?;
+        self.stage_internal(source, instance, hash.0, handler, overlay)?;
         Ok(true)
     }
 
@@ -338,14 +393,13 @@ impl Live {
         let actor = writer.actor;
         for target in targets {
             self = self.with_ingress()?;
-            let time = now() as i64;
-
+            let time = self.application.sequencing.event_time(self.core.store())?;
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                 actor,
                 target,
                 target.owning_row.map(|key| key.to_vec()),
-                time,
-                time,
+                now() as i64,
+                now() as i64,
             )?
             else {
                 return Err("Missing refusal ingress".into());
@@ -396,8 +450,9 @@ impl Live {
         )
     }
 
-    /// Tells the operator that a rule did not run for this writer (VIEW-95).
-    /// Later commits evaluate the same query, so only a new cause is logged.
+    /// Tells the operator that a rule, or some rows of its list, did not run for
+    /// this writer (VIEW-95). A later commit can evaluate the same query with
+    /// the same result, so only a new cause is logged.
     fn report_trigger(
         &mut self,
         instance: [u8; 32],
@@ -405,6 +460,7 @@ impl Live {
         rule: RuleId,
         (actor, full): (PrincipalId, bool),
         cause: impl std::fmt::Display,
+        some_rows: bool,
     ) {
         // An author names the modules of the site.
         const SITE: usize = 200;
@@ -425,8 +481,13 @@ impl Live {
             .unwrap_or_else(|| format!("rule {}", rule.0));
         let site = site.chars().take(SITE).collect::<String>();
         let space = crate::auth::redacted_space(&self.core.space_id());
+        let outcome = if some_rows {
+            "Rule left out rows of its list"
+        } else {
+            "Rule did not run"
+        };
         crate::auth::log_error(
-            &format!("Rule did not run for a writer in {space}"),
+            &format!("{outcome} for a writer in {space}"),
             format!(
                 "The trigger query of {site} in plan {} failed: {}",
                 crate::auth::hex(&installed.hash.0),
@@ -434,6 +495,49 @@ impl Live {
             ),
         );
         reported.insert(key, failure);
+    }
+
+    /// The rows that the trigger query of `rule` reads, and what it sends. `whole`
+    /// loads all rows of the instance.
+    fn rule_events(
+        &self,
+        verified: &VerifiedPlan<'_>,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        rule: RuleId,
+        whole: bool,
+    ) -> Option<(Projection, Result<Sent, Failure>)> {
+        let named = (!whole)
+            .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
+            .flatten();
+        let mut projected = match peer {
+            Some(peer) => {
+                let windows = Default::default();
+                self.projection_of(peer, instance, installed, false, named, &windows, None)
+            }
+            None => {
+                let labels = LabelDictionary::new();
+                let execution = self.execution();
+                execution.project_with(actor, None, instance, installed, false, labels, named)
+            }
+        }?;
+        let session = projected
+            .policy
+            .session(&projected.session, 0, &projected.labels);
+        let (caller, _) = session.ok()?;
+        if let Some(requests) = &projected.requests {
+            requests.wait_over_rate();
+        }
+        let sent = issues::trigger(
+            verified,
+            &mut projected.world,
+            &caller,
+            &self.application.identity,
+            rule,
+            &mut projected.labels,
+        );
+        Some((projected, sent))
     }
 
     fn evaluate_issues(
@@ -482,7 +586,7 @@ impl Live {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
                 };
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, (actor, full), cause);
+                    live.report_trigger(instance, installed, id, (actor, full), cause, false);
                     if let Some(scan) = local.as_mut() {
                         scan.failed.insert(id.0);
                     }
@@ -503,17 +607,22 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let projected = match peer {
-                    Some(peer) => self.projection(peer, instance, installed, false),
-                    None => self
-                        .execution()
-                        .project_for(actor, None, instance, installed, false),
-                };
-                let Some((mut projected, caller)) = projected.and_then(|p| {
-                    let session = p.policy.session(&p.session, 0, &p.labels);
-                    let (caller, _) = session.ok()?;
-                    Some((p, caller))
-                }) else {
+                let time = now() / 1000;
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, sent) = rows.as_ref()?;
+                            Some(comparable(plan, id, sent, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    }
+                    rows
+                })?;
+                let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the writer"
                     } else {
@@ -522,15 +631,12 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
-                let events = match issues::trigger(
-                    &verified,
-                    &mut projected.world,
-                    &caller,
-                    &self.application.identity,
-                    id,
-                    &mut projected.labels,
-                ) {
-                    Ok(events) => events,
+                let requests = projected.requests.take();
+                let Sent {
+                    events,
+                    failed: rows,
+                } = match sent {
+                    Ok(sent) => sent,
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
@@ -542,9 +648,28 @@ impl Live {
                         continue;
                     }
                 };
-                self.application
-                    .failed_triggers
-                    .remove(&(instance, id, actor, full));
+                // A person can become able to read a row without a change to it.
+                // What a row costs stays the same until its rows change.
+                let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
+                // A row that failed says nothing about the events of the others.
+                // The bound of a row changes with the length of the list, which
+                // is no new cause.
+                let failures = rows.iter().map(|(_, failure)| failure);
+                let failures = failures.filter(|failure| **failure != Failure::Waiting);
+                let causes = failures.map(|failure| match failure {
+                    Failure::Bound(limit, _) => format!("it passed the {} bound", limit.name()),
+                    failure => failure.to_string(),
+                });
+                let causes = BTreeSet::from_iter(causes);
+                if rows.is_empty() {
+                    self.application
+                        .failed_triggers
+                        .remove(&(instance, id, actor, full));
+                } else if !causes.is_empty() {
+                    let causes = Vec::from_iter(causes).join(", and for others ");
+                    let cause = format!("for some rows, {causes}");
+                    self.report_trigger(instance, installed, id, (actor, full), cause, true);
+                }
                 // A retry considers only the events it was kept for, so it
                 // does not make up for a query that failed in the first run.
                 if let Some(scan) = local.as_mut()
@@ -555,11 +680,24 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
+                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                if !missing.is_empty() {
+                    let reader = Reader {
+                        actor,
+                        peer,
+                        consumer: Consumer::Rule(id.0.into()),
+                    };
+                    let (sent, held);
+                    (self, sent, held) =
+                        self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
+                    changed |= sent;
+                    retry = retry.into_iter().chain(held).min();
+                }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
                 let allowance = Allowance::at(&rule.budget, time);
@@ -611,7 +749,7 @@ impl Live {
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if !checking_withdrawal {
+                    if settles && !checking_withdrawal {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
@@ -661,8 +799,8 @@ impl Live {
                             actor,
                             target,
                             first.then(|| marker.to_vec()),
-                            time,
-                            time,
+                            now() as i64,
+                            now() as i64,
                         )? {
                             Some(Admission::New(entry)) => entry,
                             // The server stopped between the two passes.
@@ -855,6 +993,8 @@ impl Live {
                     .encode()
                 })
                 .collect();
+            // A row that failed is released too. The commit that mends it
+            // sends its event, as after a failure in the first scan.
             scan.unseen
                 .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
         }
@@ -1045,14 +1185,17 @@ impl Live {
             values.insert(slot as u32, text);
         }
         self = self.with_ingress()?;
-        let time = now() as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
         );
-        let Some(Admission::New(entry)) =
-            self.application
-                .reserved()?
-                .admit(actor, target, Some(retry.to_vec()), time, time)?
+        let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            actor,
+            target,
+            Some(retry.to_vec()),
+            now() as i64,
+            now() as i64,
+        )?
         else {
             return Ok(self);
         };

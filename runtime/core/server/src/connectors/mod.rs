@@ -23,7 +23,7 @@ use commonfabric_core_exec::outbox::{
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
-    outbox::{Egress, Outbox, Request},
+    outbox::{Egress, Outbox, Request, largest_response},
 };
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
@@ -126,6 +126,16 @@ impl Registry {
         if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
             return Err("Invalid or duplicate connector".into());
         }
+        let largest = largest_response();
+        if spec.max_response_bytes > largest {
+            return Err(format!(
+                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
+                 bytes can be delivered",
+                crate::auth::hex(&id),
+                spec.max_response_bytes
+            )
+            .into());
+        }
         let mut sites = self
             .bindings
             .values()
@@ -212,11 +222,21 @@ impl OutboxDispatcher {
     /// Reconciles the journal before making pending work available. An
     /// interrupted non-idempotent attempt is fenced even if access was revoked.
     pub fn open(store: Store, sinks: BTreeMap<SinkId, SinkSpec>) -> HostResult<Self> {
+        Self::start(store, sinks, true)
+    }
+
+    /// Opens the outbox again in the process that opened the space, which has
+    /// checked the whole journal.
+    pub(crate) fn reopen(store: Store, sinks: BTreeMap<SinkId, SinkSpec>) -> HostResult<Self> {
+        Self::start(store, sinks, false)
+    }
+
+    fn start(store: Store, sinks: BTreeMap<SinkId, SinkSpec>, opening: bool) -> HostResult<Self> {
         let initial = crate::directory::restore::first_dispatch(&store)?;
         let (bound, append) = journal(&store)?;
         let admission = EventAdmission::open(store, AdmissionConfig::default(), bound, append)?;
         let mut outbox = Outbox::open(admission)?;
-        crate::directory::restore::reconcile(&mut outbox, initial)?;
+        crate::directory::restore::reconcile(&mut outbox, initial, opening)?;
         for id in outbox.ready()? {
             recover(&mut outbox, id, &sinks)?;
         }
@@ -240,7 +260,7 @@ impl OutboxDispatcher {
         } = self;
         let mut store = outbox.into_store();
         let block = crate::runtime::browser::ingress(&mut store)?;
-        let mut dispatcher = Self::open(store, sinks)?;
+        let mut dispatcher = Self::reopen(store, sinks)?;
         dispatcher.active = active;
         dispatcher.publications = publications;
         Ok((dispatcher, block))

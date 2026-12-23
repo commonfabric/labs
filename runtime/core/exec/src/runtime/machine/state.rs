@@ -72,8 +72,20 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Resolves the existence label shared by present and absent observations.
+    /// Resolves the existence label shared by a present and an absent row.
+    pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
+        if self.environment.world.omitted.contains_key(key) {
+            return Err(Failure::read_refused());
+        }
+        crate::cfc::row_membership(self.environment.world, key, self.labels)
+            .map_err(|_| Failure::policy_unavailable())
+    }
+
+    /// Resolves the existence label of a read of the whole collection.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        if self.environment.world.withholds_any(relation) {
+            return Err(Failure::read_refused());
+        }
         crate::cfc::membership(self.environment.world, relation, self.labels)
             .map_err(|_| Failure::policy_unavailable())
     }
@@ -83,8 +95,8 @@ impl Machine<'_, '_, '_> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
         }
-        let relation = self.relation_existence(key.relation)?;
-        Self::join(self.labels, &relation, &link.label)
+        let row = self.row_existence(key)?;
+        Self::join(self.labels, &row, &link.label)
     }
 
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
@@ -460,6 +472,7 @@ impl Machine<'_, '_, '_> {
                 let member = world
                     .member_values
                     .get(&member)
+                    .filter(|member| member.reason().is_none())
                     .ok_or_else(Failure::read_refused)?;
                 self.use_read_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;
@@ -605,6 +618,9 @@ impl Machine<'_, '_, '_> {
                     atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                         subject: self.subject(atom)?,
                     },
+                    atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                        principal: self.subject(atom)?,
+                    },
                     _ => return Ok(None),
                 };
                 Ok(Some(integrity_satisfies_floor(
@@ -709,7 +725,10 @@ impl Machine<'_, '_, '_> {
         for (atom, kind) in policy
             .and_then(|p| p.authorship.as_ref())
             .into_iter()
-            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .map(|a| match a.kind {
+                atom_kind::AUTHORED_FOR => (a, atom_kind::AUTHORED_FOR),
+                _ => (a, atom_kind::AUTHORED_BY),
+            })
             .chain(
                 policy
                     .and_then(|p| p.represented_principal.as_ref())
@@ -748,10 +767,18 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            let claim = if kind == atom_kind::AUTHORED_BY {
-                IntegrityAtom::AuthoredBy {
-                    sender: subject,
-                    message_id: None,
+            let claim = if kind != atom_kind::REPRESENTS_PRINCIPAL {
+                match (self.environment.origin, self.environment.delegate) {
+                    (EventOrigin::Session, _) => Some(IntegrityAtom::AuthoredBy {
+                        sender: subject,
+                        message_id: None,
+                    }),
+                    // §4.9.6: a delegate wrote the value for the principal.
+                    (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
+                        principal: subject,
+                        delegate: delegate.into(),
+                    }),
+                    _ => None,
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
@@ -761,7 +788,10 @@ impl Machine<'_, '_, '_> {
                         if self.represented_rows.get(row) == Some(&subject) => {}
                     _ => return Err(Failure::policy_unavailable()),
                 }
-                IntegrityAtom::RepresentsPrincipal { subject }
+                // A rule's firing composed the row, so nothing shows that the
+                // principal it runs as put these fields together.
+                (self.environment.origin != EventOrigin::Engine)
+                    .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
             if !creating
                 && column
@@ -779,9 +809,7 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
-                evidence.push(claim);
-            }
+            evidence.extend(claim);
         }
         // LABEL-108 binds existing authorship to the copied value, independent of its destination.
         if let Some(label) = self.passed_on.get(&(staged, field)) {
@@ -789,7 +817,7 @@ impl Machine<'_, '_, '_> {
                 Self::resolve(self.labels, label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .filter(|atom| atom.is_authorship())
                     .cloned(),
             );
         }
@@ -816,7 +844,7 @@ impl Machine<'_, '_, '_> {
                 .resolve(&value.label)?
                 .integrity()
                 .iter()
-                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                .any(IntegrityAtom::is_authorship)
         {
             return Ok(true);
         }
@@ -1201,7 +1229,7 @@ impl Machine<'_, '_, '_> {
                     .field_labels
                     .get(&(key.relation, *field))
                     .ok_or_else(Failure::policy_unavailable)?;
-                let existence = self.relation_existence(key.relation)?;
+                let existence = self.row_existence(key)?;
                 let readable_at = Self::join(self.labels, declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
@@ -1460,7 +1488,6 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
-                Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
                     return Err(Failure::invalid_value());
                 }

@@ -14,7 +14,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn priority(&self) -> u8 {
+    pub(crate) fn priority(&self) -> u8 {
         match self {
             Self::Error { .. } | Self::Obsolete { .. } | Self::Refused => 0,
             Self::Pending => 1,
@@ -31,6 +31,21 @@ pub struct Unavailable {
 
 pub type Outcome<T> = Result<T, Unavailable>;
 
+impl From<UnavailableReason> for Reason {
+    fn from(reason: UnavailableReason) -> Self {
+        match reason {
+            UnavailableReason::Pending => Self::Pending,
+            UnavailableReason::Syncing => Self::Syncing,
+            UnavailableReason::Refused => Self::Refused,
+            UnavailableReason::Error => Self::Error {
+                kind: "computation".into(),
+                message: String::new(),
+            },
+            UnavailableReason::Obsolete => Self::Obsolete { guidance: None },
+        }
+    }
+}
+
 impl Unavailable {
     /// Delivers only a public refusal when the deciding label is private.
     pub fn deliver(&self, clearance: &Clearance, labels: &mut LabelDictionary) -> Self {
@@ -46,18 +61,8 @@ impl Unavailable {
 
     pub(crate) fn from_datum(value: &Datum) -> Option<Self> {
         if let Value::Reason(reason) = *value.value {
-            let reason = match reason {
-                UnavailableReason::Pending => Reason::Pending,
-                UnavailableReason::Syncing => Reason::Syncing,
-                UnavailableReason::Refused => Reason::Refused,
-                UnavailableReason::Error => Reason::Error {
-                    kind: "computation".into(),
-                    message: String::new(),
-                },
-                UnavailableReason::Obsolete => Reason::Obsolete { guidance: None },
-            };
             return Some(Self {
-                reason,
+                reason: reason.into(),
                 label: value.label.clone(),
             });
         }

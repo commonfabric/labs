@@ -3,38 +3,39 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     eval::{DerivationCounters, QueryOutput},
-    issues::{Failure, trigger},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
 use std::fmt::Write;
 
-const PUBLIC: Label = Label {
+pub(super) const PUBLIC: Label = Label {
     confidentiality: vec![],
     integrity: vec![],
 };
 
-fn row_id(id: u16) -> Id {
+pub(super) fn row_id(id: u16) -> Id {
     let mut bytes = [0; 32];
     bytes[..2].copy_from_slice(&id.to_be_bytes());
     Id::from_bytes(bytes)
 }
 
 /// The first list of a pattern, evaluated for the user `alice`.
-struct Tasks {
-    plan: ExecutablePlan,
+pub(super) struct Tasks {
+    pub plan: ExecutablePlan,
     lock: commonfabric_core_compiler::PlanLock,
-    world: World,
-    labels: LabelDictionary,
+    pub world: World,
+    pub labels: LabelDictionary,
 }
 
 impl Tasks {
-    fn source(list: &str) -> String {
+    fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, type PatternState}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
+{functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
-interface State {{ tasks: Task[]; saved: {{ note: string }}[] }}
+interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
 export const Work = pattern((s: PatternState<State>) => {{ const send = save(s); return {list}; }});
 "#
@@ -42,8 +43,13 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// Compiles `list`, an expression over the state `s` and the verb `send`.
-    fn new(list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(list));
+    pub fn new(list: &str) -> Self {
+        Self::with_functions("", list)
+    }
+
+    /// Compiles `list` with functions that it can call.
+    pub fn with_functions(functions: &str, list: &str) -> Self {
+        let compiled = compile_pattern(&Self::source(functions, list));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -62,12 +68,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         }
     }
 
-    fn relation(&self) -> RelationId {
+    pub fn relation(&self) -> RelationId {
         RelationId(self.lock.relations.active["entry#Work.tasks"])
     }
 
     /// Adds a task whose text has `label`. Its other fields are public.
-    fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
+    pub fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
         let relation = self.relation();
         let public = self.labels.public();
         let label = self.labels.intern(label).unwrap();
@@ -108,9 +114,39 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.rows.get_mut(&key).unwrap().existence = label;
     }
 
+    /// Evaluates the list without the tasks that Alice may not read. Returns
+    /// it and those tasks.
+    pub fn skip(&mut self) -> (QueryOutput, Vec<Id>) {
+        let relation = self.relation();
+        let query = self.plan.views.values().next().unwrap().query;
+        self.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
+        self.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let skipped = std::cell::RefCell::new(vec![]);
+        let audit = |row: &RowKey| {
+            skipped.borrow_mut().push(row.id);
+            Ok(())
+        };
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        evaluator.audit = Some(&audit);
+        let mut counts = EvalCounters::default();
+        let output = evaluator.query(query, &[], &mut self.labels, 65536, &mut counts);
+        (output.unwrap(), skipped.into_inner())
+    }
+
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
     /// reference interpreter, which have to agree.
-    fn list(&mut self) -> Result<QueryOutput, Refusal> {
+    pub fn list(&mut self) -> Result<QueryOutput, Refusal> {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -159,6 +195,34 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             (direct, expected) => panic!("{:?} {:?}", direct.as_ref().err(), expected.err()),
         }
         direct
+    }
+
+    /// Reads the list as a view does, where a failed row fails by itself. In a
+    /// pattern with a user interface this is the list that it renders.
+    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        // The view of a model request has its row as a parameter.
+        let mut queries = self.plan.views.values().map(|view| view.query);
+        let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
+        let query = queries.rfind(is_list).unwrap();
+        Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .available_query(
+            query,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        )
     }
 
     /// Checks that `value` has every label that `expected` has.
@@ -213,17 +277,6 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 }
 
-/// The label of each event that the pattern's rule sends.
-fn events(tasks: &mut Tasks) -> Result<Vec<TimedLabel>, Failure> {
-    let verified = verify_plan(&tasks.plan).unwrap();
-    let alice = session(&tasks.labels, "alice", 1);
-    let identity = SpaceIdentity::new(&[8; 32]);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
-    let world = &mut tasks.world;
-    let events = trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)?;
-    Ok(events.into_iter().map(|event| event.value.label).collect())
-}
-
 fn show(datum: &Datum, public: &TimedLabel, out: &mut String) {
     if datum.label != *public {
         out.push('#');
@@ -250,7 +303,7 @@ fn show(datum: &Datum, public: &TimedLabel, out: &mut String) {
     }
 }
 
-fn private() -> Label {
+pub(super) fn private() -> Label {
     Label {
         confidentiality: vec![vec![Atom::User("alice".into())]],
         ..PUBLIC
@@ -268,7 +321,7 @@ fn written_by(author: &str) -> Label {
 }
 
 /// Four tasks. The text of the second is private.
-fn with_secret(list: &str, secret: &str) -> Tasks {
+pub(super) fn with_secret(list: &str, secret: &str) -> Tasks {
     let mut tasks = Tasks::new(list);
     tasks.insert(1, PUBLIC, "b", None);
     tasks.insert(2, private(), secret, Some(1));
@@ -488,6 +541,41 @@ fn a_fault_in_one_row_refuses_the_list() {
 }
 
 #[test]
+fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
+    // The private text decides whether the second row fails.
+    let list = r#"{ list: s.tasks.map((t) => ({ v: "x".repeat(t.text === "a" ? -1 : 1) })) }"#;
+    let mut shown = Vec::new();
+    for secret in ["a", "z"] {
+        let mut tasks = with_secret(list, secret);
+        let public = tasks.labels.public();
+        let rows = tasks.view().unwrap().rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].record.reason().is_some(), secret == "a");
+        assert_ne!(rows[1].record.label, public);
+        shown.push([0, 2, 3].map(|i| {
+            let record = &rows[i].record;
+            assert!(record.reason().is_none() && record.label == public);
+            let mut text = String::new();
+            show(record, &public, &mut text);
+            (rows[i].id, text)
+        }));
+    }
+    assert_eq!(shown[0], shown[1]);
+}
+
+#[test]
+fn a_view_that_a_row_ends_covers_the_rows_before_it() {
+    // The last row fails for a public reason, after the private text was read.
+    let list = r#"{ list: s.tasks.filter((t) => t.text !== "z" && "x".repeat(t.rank === 4 ? -1 : 1) === "x").map((t) => ({ v: t.rank })) }"#;
+    let mut tasks = with_secret(list, "a");
+    let public = tasks.labels.public();
+    let Err(unavailable) = tasks.view() else {
+        panic!("a failed filter has no result")
+    };
+    assert_ne!(unavailable.label, public);
+}
+
+#[test]
 fn a_fault_has_the_label_of_every_row_read() {
     for list in [
         "{ list: s.tasks.filter((t) => t.text !== \"z\").map((t) => ({ v: t.rank })) }",
@@ -512,6 +600,7 @@ fn a_fault_has_the_label_of_every_row_read() {
         let library = oracle_library();
         let environment = Environment {
             origin: Default::default(),
+            delegate: None,
             world: &world,
             clearance: alice.clearance(),
             reader: None,
@@ -544,19 +633,6 @@ fn a_fault_has_the_label_of_every_row_read() {
     }
 }
 
-#[test]
-fn an_event_has_the_label_of_the_whole_list() {
-    // A fault in one row stops the events of all rows, so an event of a public
-    // row says something about the private one.
-    let list = r#"{ send, list: s.tasks.map((t) => ({ v: once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending })) }"#;
-    let mut tasks = with_secret(list, "a");
-    let public = tasks.labels.public();
-    let labels = events(&mut tasks).unwrap();
-    assert_eq!(labels.len(), 4);
-    assert!(labels.iter().all(|label| *label != public));
-    assert!(events(&mut with_secret(list, "z")).is_err());
-}
-
 /// A row that a `skip` shows has its own label. The label of the whole result
 /// is the join of the rows it shows (LABEL-41).
 #[test]
@@ -569,40 +645,10 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     tasks.insert(1, PUBLIC, "a", None);
     tasks.insert(2, private(), "b", None);
     tasks.insert(3, bob, "c", None);
-    let relation = tasks.relation();
-    let query = tasks.plan.views.values().next().unwrap().query;
-    tasks.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
-    tasks.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
-    let verified = verify_plan(&tasks.plan).unwrap();
-    let alice = session(&tasks.labels, "alice", 1);
-    let identity = SpaceIdentity::new(&[8; 32]);
-    let (bindings, authority) = Default::default();
-    let skipped = std::cell::RefCell::new(vec![]);
-    let audit = |row: &RowKey| {
-        skipped.borrow_mut().push(row.id);
-        Ok(())
-    };
-    let mut evaluator = Evaluator::new(
-        &verified,
-        &tasks.world,
-        &alice,
-        &identity,
-        &bindings,
-        &authority,
-    );
-    evaluator.audit = Some(&audit);
-    let output = evaluator
-        .query(
-            query,
-            &[],
-            &mut tasks.labels,
-            65536,
-            &mut Default::default(),
-        )
-        .unwrap();
+    let (output, skipped) = tasks.skip();
     let own = tasks.labels.intern(private()).unwrap();
     let labels: Vec<_> = output.rows.iter().map(|row| &row.record.label).collect();
     assert_eq!(labels, [&tasks.labels.public(), &own]);
     assert_eq!(output.existence, own);
-    assert_eq!(skipped.into_inner(), [row_id(3)]);
+    assert_eq!(skipped, [row_id(3)]);
 }

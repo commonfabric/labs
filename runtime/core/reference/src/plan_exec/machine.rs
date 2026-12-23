@@ -151,6 +151,8 @@ struct Machine<'p, 'e, 'k> {
     handler: Option<HandlerId>,
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
+    /// The next function only hands the fields of its record to a caller.
+    hands_over: bool,
     #[cfg(test)]
     ignore_branch: bool,
 }
@@ -196,6 +198,7 @@ pub(super) fn execute(
         occurrence_ordinal: 0,
         allocated: 0,
         collections: Vec::new(),
+        hands_over: false,
         #[cfg(test)]
         ignore_branch,
     };
@@ -603,6 +606,8 @@ impl<'p> Machine<'p, '_, '_> {
         if outer_calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }
+        let hands_over = std::mem::take(&mut self.hands_over);
+        let allocated = self.allocated;
         let mut root = self.function_frame(function, args)?;
         root.control_dependent = caller_control_dependent;
         let mut frames = vec![root];
@@ -610,6 +615,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.charge(1)?;
         loop {
             self.operands = None;
+            let is_root = frames.len() == 1;
             let frame = frames.last_mut().ok_or(RunFault::InvalidPlan)?;
             self.charge(1)?;
             if let Some(instruction) = frame.block.instructions.get(frame.next) {
@@ -617,6 +623,20 @@ impl<'p> Machine<'p, '_, '_> {
                 let mut path = frame.path.clone();
                 path.push((frame.next - 1) as u32);
                 let operation = &instruction.operation;
+                if let Operation::RecordNew { fields } = operation
+                    && hands_over
+                    && is_root
+                    && frame.next == frame.block.instructions.len()
+                {
+                    // The copies replace the values this function allocated.
+                    self.allocated = allocated;
+                    let mut values = BTreeMap::new();
+                    for entry in fields {
+                        let value = self.arg(frame, entry.value)?;
+                        values.insert(entry.field, self.freeze(value, 0)?);
+                    }
+                    return Ok(Datum::new(Value::Record(values), self.operation_label()?));
+                }
                 let nested = match operation {
                     Operation::Block { arm } => Some(self.arm(frame, arm, path, 0)?),
                     Operation::If { condition, yes, no } => {

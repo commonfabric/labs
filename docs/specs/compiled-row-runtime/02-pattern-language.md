@@ -341,7 +341,11 @@ State is declared by TypeScript types, and by nothing else.
   `undefined` element. In a record or array literal an expression that
   produces absence contributes no entry. A search result of absence
   followed by `??` evaluates its fallback. A result of `null` keeps
-  `null` and does not evaluate the fallback, even for decoded data.
+  `null` and does not evaluate the fallback, even for decoded data. The
+  type of `x ?? "a"` for `x?: string | null` is therefore
+  `string | null`, where TypeScript gives `string`. The compiler reports
+  the difference where a `string` is required. `note?.text` reads nothing
+  from an absent `note` or from `null`, and gives absence in both cases.
 - **LANG-97.** A decoder preserves a present JSON null where the declared
   type permits `null` and a missing key where the field is optional.
   It rejects either case where the declaration forbids it. An opaque
@@ -350,10 +354,10 @@ State is declared by TypeScript types, and by nothing else.
   nulls. Absence and `null` compare unequal. Filters, joins, grouping
   and distinct keys preserve these distinctions independently of SQL
   comparison rules.
-- **LANG-18.** The result of a lookup is narrowed before a field that may
-  itself hold no value is read through it. `mine?.note`, where `mine` may be
-  absent and `note` may hold no value, is a compile error, because its
-  result does not say which of the two was the case.
+- **LANG-18.** `mine?.note` gives absence when `mine` is absent and when
+  `note` holds no value. Where `note` holds `null`, the result is `null`
+  (LANG-96). An author who has to tell a missing row from a missing value
+  checks `mine` first, as in `mine === undefined ? "no row" : mine.note`.
 - **LANG-19.** Creation requires every field without a default unless
   the field is optional. A missing field with a default takes the
   default. An explicit `null` never selects the default. An update
@@ -367,8 +371,9 @@ State is declared by TypeScript types, and by nothing else.
   `orders.find((o) => o.number === typed)`. The number is a field like any
   other, and uniqueness is kept by the handler that assigns it.
 - **LANG-21.** A value from outside, such as a fetched document, is decoded
-  against a declared type where it enters, or kept as an opaque value. An
-  opaque value holds no reference, and no query selects on its content.
+  against a declared type where it enters. An item of parsed JSON can have the
+  type `unknown` until `decode` checks it (LANG-142). It holds no reference,
+  and it is not stored, so no query selects on its content.
 - **LANG-22.** A reference into another space is typed by the row type or
   the exported interface it refers to. The consumer does not restate the
   provider's fields. A pattern's module does not change the declarations of
@@ -380,12 +385,12 @@ Policy is declared by types wrapped around a field's type, an input's type,
 or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
-`MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
-`AnyOf`, and the atom constructors. The compiled field declarations
-support a subset of the authoring types. For example, the compiler rejects
-`ExactCopy` and `Reclassified` on stored fields. This module adds no policy
-semantics. What a declaration decides is the CFC specification's, and how it
-is represented and enforced is in
+`MaxConfidentiality`, `AuthoredByCurrentUser`, `AuthoredForCurrentUser`,
+`RepresentsCurrentUser`, `AnyOf`, and the atom constructors. The compiled
+field declarations support a subset of the authoring types. For example, the
+compiler rejects `ExactCopy` and `Reclassified` on stored fields. This module
+adds no policy semantics. What a declaration decides is the CFC
+specification's, and how it is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation). The
 three types that say who writes a field, `WriteAuthorizedBy`,
 `TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
@@ -546,15 +551,31 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
-- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
-  fields for equality with values the handler holds is a lookup by those
-  values. Its work is the rows it returns, at any size of the collection,
-  so it is not work over a large collection under LANG-39. A handler that
-  is sent a thousand records, looks each up by its key, and changes the
-  row it finds or creates one does a thousand lookups and reads no other
-  row. The language has no operation that creates a row or replaces one
-  under a key (LANG-37): the lookup and the write that follows it are the
-  whole of it, and they are safe for the reason LANG-38 gives.
+- **LANG-126.** A `find`, a `filter` or a `some` in a handler whose
+  predicate compares fields for equality with values the handler holds is
+  a lookup by those values. The value can be a constant, the event or one
+  of its fields, a variable, a destructured parameter, a field of a row,
+  the caller's principal, or a reference to a row. The field can be
+  optional: a row without it does not match. The field and the value can be
+  `null`, which matches only `null`. The handler reads each value
+  once, before the lookup and also when the collection is empty. So a
+  value that is read from a removed row fails the event, whatever the
+  collection holds. The call is made on the collection itself, a field of
+  the state. A helper gets the collection itself when its first statement
+  returns the call or assigns it to a `const`, nothing else in the helper
+  uses the parameter, and the arguments after the collection are
+  constants, names or fields. Any other variable or parameter that is
+  given the collection holds a copy of its rows. The compiler reports a
+  notice at each of these calls that no index serves, also on a copy that
+  a `const` or a parameter holds. The notice says why, and what to write
+  instead. A lookup's work is the rows it returns, at any size of the
+  collection, so it is not work over a large collection under LANG-39. A
+  handler that is sent a thousand records, looks each up by its key, and
+  changes the row it finds or creates one does a thousand lookups and
+  reads no other row. The language has no operation that creates a row or
+  replaces one under a key (LANG-37): the lookup and the write that
+  follows it are the whole of it, and they are safe for the reason LANG-38
+  gives.
 - **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
   then writes nothing, and its outcome is a refusal with that reason,
   labeled as [Labels and policy](08-labels-and-policy.md#observations)
@@ -720,7 +741,8 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. No field, input,
+  children and binds no event handlers for that arm. A child whose value is
+  `null` or absent shows no text. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
@@ -1067,10 +1089,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal
-  `"authored-by"` or `"represents-principal"`. The result is the
-  principal `p` for which the value carries the atom of that kind with
-  the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
-  principal and no second does. `value` is a field, a row, or a
+  `"authored-by"`, `"authored-for"` or `"represents-principal"`. The result
+  is the principal `p` for which the value carries the atom of that kind
+  with the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
+  principal and no second does. `"authored-for"` therefore also gives the
+  principal of an `authored-by` atom
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)),
+  and a view that compares the two kinds can tell what a person wrote from
+  what an agent wrote for them. `value` is a field, a row, or a
   reference, in this space or in another, and the label is the one the
   value has at the read (LABEL-92), so a row's label is over the fields
   that the reader's type names. A value that is unavailable gives a
@@ -1081,10 +1107,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `principalOf(profile, "represents-principal")` with `issuer`, or with a
   principal an event names, before it acts on the profile (LANG-34). The
   core writes these atoms, for the acting principal, on a field declared
-  `AuthoredByCurrentUser` or `RepresentsCurrentUser`, and no code of a
-  pattern supplies a subject. A statement's author is also its `issuer`
-  (LANG-15). The spelling is a placeholder, and this requirement is
-  proposed with LABEL-104.
+  `AuthoredByCurrentUser`, `AuthoredForCurrentUser` or
+  `RepresentsCurrentUser`, and no code of a pattern supplies a subject. A
+  statement's author is also its `issuer` (LANG-15). The spelling is a
+  placeholder, and this requirement is proposed with LABEL-104.
 - **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
   file's bytes, held outside the row. It is a field's type, an element
   of an array, an event's argument, and an output. `file.type` is its
@@ -1248,6 +1274,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. In a list that the
+  pattern returns, the callback does not use a value computed before the `map`
+  either; the request can hold that expression itself. The call stands in the
+  callback's own body, outside a helper, an inner loop, and an `if` statement.
+  A call in any other loop, helper, or `if` statement is a compile error that
+  says where to make the request. The value of a call can decide the event of
+  `once` (LANG-136). That is how a pattern stores each answer while nobody has
+  it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true
@@ -1276,7 +1317,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. An
+  result carries that of what the verb returned. A row of a list that cannot
+  be evaluated does not hold back the events of the other rows where each
+  callback reads only its own row
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.
@@ -1534,7 +1578,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   authoring module (LANG-91, LANG-92). The first value of a `let` with a
   written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
-  the block has the narrowing of the other branch. What is narrowed is a
+  the block has the narrowing of the other branch. Where a test leaves no
+  case, as in the last `else` of a chain over every case, the code never
+  runs and the tested value has its declared type there. The records around
+  the value stay narrowed, unless only their declared types give it another
+  case. What is narrowed is a
   variable, a parameter, or a field read from one of these through constant
   property names. An assignment to the binding ends its narrowing, unless
   the assigned value has the narrowed type too. A function expression that
@@ -1652,7 +1700,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
   `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
   Each is a finite set of strings, taken from the emoji data of the
-  execution profile's Unicode version (CORE-90), and a class that holds
+  build's Unicode version (CORE-90, CORE-113), and a class that holds
   strings matches the longest of them that matches at the position. A
   match is therefore still bounded as CORE-71 bounds it. A handler tests
   that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.
@@ -1666,12 +1714,12 @@ declarations. Compiling a pattern requires no TypeScript type check.
   (LANG-106).
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
-  `as`. The type is built from booleans, numbers, strings, literals of these,
-  arrays, tuples, records, unions of scalars, and unions of records that a
-  field with a string literal type tells apart. A `bigint` is refused at
+  `as`. The type is built from booleans, numbers, strings, `null`, literals of
+  these, arrays, tuples, records, unions of scalars, and unions of records
+  that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
-    value it is a fault, so the view that reads the value is unavailable. The
+    value it is a fault, so that value is unavailable (VIEW-79). The
     message gives the place in the value, the declared kind and the kind
     found, for example `JSON.parse at items[3].count: expected a number,
     found a string`. It lists at most 8 declared values and has at most 500
@@ -1687,8 +1735,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     A value of a row type is refused, because it can be a reference to a
     stored row. The author copies the fields into a record. A value that can
     be absent as a whole is refused, because the result would not be a string.
-  - A type that contains `null` is refused at compilation, for reading and for
-    writing.
+  - A JSON `null` is read where the declared type has `null`, and only there
+    (LANG-97). `null` for a field declared `note?: string` does not match.
   - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
     array or object, 32 levels of nesting, and 32 MiB of values. The message
     for a larger one names these limits. The work follows the length of the
@@ -1697,6 +1745,78 @@ declarations. Compiling a pattern requires no TypeScript type check.
     One event can read 4,096 records with three short fields each with less
     than a third of its work, and 1,000 records with twenty fields each with
     about two thirds.
+- **LANG-142.** `decode<T>(item)` checks one item of parsed JSON. The item has
+  the type `unknown`, as in `const page: { items: unknown[] } =
+  JSON.parse(text)`. The result is `{ status: "fulfilled", value }` or
+  `{ status: "rejected", reason }`, the names that `Promise.allSettled` uses,
+  so one item that does not match leaves the others usable.
+  - `T` follows the rules for the declared type of `JSON.parse` (LANG-141), and
+    the reason is the message that `JSON.parse` would give. The place in it
+    starts at the item.
+  - Both the value and the reason carry the label of the item. A branch on
+    `status` depends on the item too.
+  - An array inside a value that `decode` or `JSON.parse` returns cannot be
+    changed. `value.slice()` gives a copy that `push` can change.
+  - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
+    write for it. A record's fields are in the order of their names, and `-0`
+    is `0`. `decode` and `JSON.stringify` are the operations that read it. It
+    cannot be compared, stored, sent or shown, except that a value which can be
+    absent is compared with `undefined`.
+  - Only `JSON.parse` and `decode` make a value of type `unknown`. No other
+    value converts to it, and it covers `null`, so a union does not contain it.
+    The compiler applies these rules. A plan gives such a value the type
+    `Opaque`, whose content no instruction but the two operations reads.
+  - The work follows the length of the item's text. `JSON.parse` and `decode`
+    each read it once, and the event pays for most of both (CORE-111). One event
+    can decode and store about 2,900 items with 3 short fields each, or about
+    700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
+    each of 20 fields, about 350 items fit. The handler's base pays for decoding
+    an `unknown` value that `decode` returned.
+- **LANG-144.** `htmlToMarkdown(html)` converts the visible content of an HTML
+  document or fragment to CommonMark text, with the tables and strikethrough
+  of GitHub's dialect. It accepts any string, however malformed, and has no
+  options.
+  - It reads the tags as the HTML standard's tokenizer does, and keeps text,
+    bold, italic, struck and code text, links, images, headings, paragraphs,
+    line breaks, rules, quotes, lists and preformatted text. Text that
+    Markdown would read as formatting is escaped. Markdown has no raised or
+    lowered text, so `10<sup>3</sup>` becomes `103`.
+  - It leaves out scripts, styles, comments, templates, `noscript`, form
+    fields, drawings, media and embedded frames, elements with the `hidden`
+    attribute, a `dialog` that is not `open`, and elements whose own `style`
+    hides them. It keeps the text of a button. It reads no style
+    sheet, so content that a page hides in another way is kept. It does not
+    find the main content of a page, and it is not a filter for text that
+    tries to mislead a reader or a model.
+  - A table becomes a Markdown table when its first cell is a `th`, and its
+    first row has several cells and none of them holds a heading, a list, a
+    quote, preformatted text or another table. The cells of another table are
+    paragraphs, because mail and older pages use tables for layout. A cell in
+    Markdown is one line, so these elements, paragraphs and rules become text
+    in the rows of such a table. Where a cell takes several columns or rows,
+    empty cells keep the others in their places, for the first 64 columns.
+  - A space is added beside bold, italic, struck or code text where Markdown
+    would otherwise not see the end of it. Code text that a reader of Markdown
+    could take for a link becomes ordinary text. A link around several blocks
+    stays on the first one.
+  - A link or image keeps its address if that is relative or has the scheme
+    `http`, `https`, `mailto`, `tel` or `cid`. Otherwise only its text is
+    kept. A relative address stays relative. An image at most one pixel wide
+    or high is left out.
+  - The work and the memory follow the length of the text. Elements nested
+    deeper than 256 levels keep their text and lose their formatting. An end
+    tag there can end an outer element of the same name. A line is indented by
+    at most 16 quotes and list items. A result longer than 1,048,576 UTF-16
+    code units is a fault.
+  - An event pays for reading the text that it carries (CORE-111). The fuel of
+    the handler's base pays for the result, once to write it and once to store
+    it, which is enough for about 450,000 bytes of Markdown.
+  - The browser build leaves the function out, because it would take about 58 KB
+    of the size limit (CORE-17). So only a handler can call it, and a call in a
+    view, a derived value or an event that a view sends is a compile error. The
+    server alone runs such a handler, and the browser shows the result when that
+    arrives. The server keeps no `PerSession` state, so it is also a compile
+    error if such a handler changes any.
 
 ### The standard library
 
@@ -1717,6 +1837,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
@@ -1860,8 +1981,9 @@ implementation plan sets out.
 - **T-LANG-5. Absence.** A lookup that finds nothing, a row whose optional
   field holds no value, a row whose field holds zero and the empty string,
   and an update that omits a field are four fixtures with four different
-  results, through an outer join as well as directly. `mine?.note` over a
-  possibly absent row and a possibly empty field fails to compile.
+  results, through an outer join as well as directly. `mine?.note` gives
+  absence for the first two, `null` for a `note` that holds it, and a check
+  of `mine` tells the first two apart.
 - **T-LANG-6. Identity.** No fixture can create a row under an identity it
   chose. Creating twice gives two rows. After a row is removed and another
   is created by the same handler, nothing that referred to the first refers

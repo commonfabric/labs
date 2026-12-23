@@ -85,6 +85,7 @@ pub fn language() -> Table {
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("AuthoredForCurrentUser", "type", &[1][..]),
         ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
@@ -207,13 +208,15 @@ pub fn language() -> Table {
         ("generateObject", "function", &[1][..]),
         ("fetchText", "function", &[0][..]),
         ("fetchJson", "function", &[1][..]),
-        ("fetch", "function", &[0, 0][..]),
+        ("fetch", "function", &[1, 0][..]),
         ("llmDialog", "function", &[0][..]),
         ("embed", "function", &[1][..]),
         ("exchangeRule", "function", &[1][..]),
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
+        ("decode", "function", &[1][..]),
         ("hasError", "function", &[0][..]),
+        ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
         ("members", "function", &[0][..]),
@@ -336,8 +339,8 @@ pub fn language() -> Table {
         )]),
     );
     let bind = concat!(
-        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound> ",
-        "& StoredTypeCheck<NoInfer<Bound>>, ): PatternRef<Omit<Input, keyof Bound>, Output>;"
+        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
+        "): PatternRef<Omit<Input, keyof Bound>, Output>;"
     );
     members.insert(
         "PatternRef",

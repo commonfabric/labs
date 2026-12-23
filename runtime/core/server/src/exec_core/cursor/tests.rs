@@ -38,6 +38,53 @@ fn a_dynamic_member_cannot_supply_a_static_read_set() {
 }
 
 #[test]
+fn child_session_columns_leave_wish_bindings_alone() {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut lock = PlanLock::new("01".repeat(32)).unwrap();
+    lock.relations
+        .active
+        .insert("child/PerSession".into(), REL.0);
+    lock.fields
+        .entry(REL.0)
+        .or_default()
+        .active
+        .insert("count".into(), KEY.0);
+    let input = InputId(17);
+    lock.exports
+        .active
+        .insert("input:child.count".into(), input.0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            }),
+        },
+    );
+    let mut inputs = BTreeMap::new();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert!(!inputs.contains_key(&input));
+    let binding = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    inputs.insert(input, binding.clone());
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
+    plan.inputs.get_mut(&input).unwrap().wish = None;
+    inputs.clear();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
+}
+
+#[test]
 fn a_session_field_needs_a_join_before_windowing() {
     let mut plan = fixture();
     assert!(local_fields(&plan, REL));
@@ -393,7 +440,7 @@ fn an_offline_execution_loads_the_complete_projection() {
 }
 
 #[test]
-fn an_internal_event_has_no_peer_summary() {
+fn an_event_without_a_session_has_no_direct_projection() {
     assert!(direct(Some(()), None::<()>, false, false).is_none());
 }
 
@@ -851,6 +898,44 @@ export const Feed = pattern((s: PatternState<State>) => ({
     assert_eq!(scalars.len(), 1);
     assert_eq!(load.scanned, scalars);
     assert_eq!(load.windows[&items].rows, Some(3));
+}
+
+#[test]
+fn a_window_loads_every_row_only_if_the_shared_value_reads_them() {
+    for (value, rows) in [
+        (
+            r#"["low", "medium", "high"].map(name => name.length)"#,
+            Some(3),
+        ),
+        ("s.items.map(item => item.rank)", None),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => {{
+  const sizes = {value};
+  return {{
+    [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+      .map(i => <p>{{sizes.filter(size => size > 2).length}}</p>)}}</main>
+  }};
+}});"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let shares = plan
+            .queries
+            .values()
+            .flat_map(|query| &query.nodes)
+            .any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            });
+        assert!(shares);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{value}");
+    }
 }
 
 /// The lock names a presence relation by its storage, and not by the scope

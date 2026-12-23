@@ -98,9 +98,9 @@ function claimsOf(
 ): { exact: Set<string>; containers: string[] } {
   const exact = new Set<string>(suite.sources ?? []);
   const containers: string[] = [];
-  // A suite answering `unitsForChange()` names units that are not paths —
-  // a type-check scope, a gate — so none of them contains anything, even
-  // where a name such as `tasks` is spelled like a directory.
+  // The units of a suite answering `unitsForChange()` are single files or
+  // are not paths — a type-check scope, a gate — so none of them contains
+  // anything, even where a name such as `tasks` is spelled like a directory.
   const paths = suite.unitsForChange === undefined;
   for (const unit of suite.units) {
     if (candidates.has(unit)) exact.add(unit);

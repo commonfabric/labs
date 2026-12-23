@@ -113,15 +113,24 @@ fn empty_collection(
                     relation: id,
                     field,
                 })
-                && matches!(
-                    plan.types[def.ty.ty.0 as usize],
-                    TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. }
-                )
+                && is_plain_scalar(&plan.types, def.ty.ty)
         }))
     .then_some(id)
 }
 
 impl Inputs {
+    /// The checked arguments of an instance that a handler creates.
+    pub fn owned(
+        bindings: BTreeMap<InputId, Binding>,
+        collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+    ) -> Self {
+        Self {
+            bindings,
+            collections,
+            ..Self::default()
+        }
+    }
+
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
         for (&id, default) in &plan.interface.collection_defaults {
@@ -861,11 +870,8 @@ pub(crate) fn collection_owner(
     Ok(collection)
 }
 
-pub(crate) fn attach(
-    plan: &ExecutablePlan,
-    policy: &BrowserPolicy,
-    world: &mut World,
-) -> Option<()> {
+/// Gives every collection input its handle, and every text input its history.
+pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) -> Option<()> {
     for (&input, def) in &plan.inputs {
         if let TypeDef::Reference {
             kind: RefKind::Collection { row_type },

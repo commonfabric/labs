@@ -399,15 +399,32 @@ impl<'p> Machine<'p, '_, '_> {
                 first,
             } => {
                 let mut args = self.query_arrays(sources, nodes, whole)?;
-                for argument in arguments {
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                for argument in fixed {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 let mut output = Vec::new();
                 for row in rows(from)? {
                     let project = |machine: &mut Self| {
                         machine.depend(row)?;
-                        machine.charge(args.len() as u64 + 1)?;
+                        machine.charge((args.len() + shared.len()) as u64 + 1)?;
                         let mut bound = args.clone();
+                        // Recalculate the shared values for each row, so that
+                        // comparison tests check the evaluator that reuses them.
+                        if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
+                            machine.hands_over = true;
+                            let values = machine.query_function(*function, args.clone(), calls)?;
+                            let Value::Record(fields) = &*values.value else {
+                                return Err(RunFault::InvalidPlan.into());
+                            };
+                            for argument in shared {
+                                let QueryArgument::Shared { field, .. } = argument else {
+                                    return Err(RunFault::InvalidPlan.into());
+                                };
+                                let value = fields.get(field).ok_or(RunFault::InvalidPlan)?;
+                                bound.push(value.clone());
+                            }
+                        }
                         bound.push(row.record.clone());
                         let result = machine.query_function(*function, bound, calls)?;
                         let record = if *filter {
@@ -970,7 +987,9 @@ impl<'p> Machine<'p, '_, '_> {
                     self.query_argument(&QueryArgument::Parameter { id: *id }, parameters, calls)?;
                 self.query_function(*function, vec![value], calls)
             }
-            QueryArgument::Column { .. } => Err(RunFault::InvalidPlan.into()),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(RunFault::InvalidPlan.into())
+            }
         }
     }
 
@@ -1129,8 +1148,7 @@ impl<'p> Machine<'p, '_, '_> {
             let mut matches = true;
             for (&field, arg) in fields.iter().zip(args) {
                 let value = self.read_field(&key, field, &link)?;
-                matches &= value.value.same_key(&arg.value)
-                    && !matches!(&*arg.value,Value::Number(n) if f64::from_bits(n.bits()).is_nan());
+                matches &= value.value.same_key(&arg.value) && !arg.value.is_nan();
             }
             // Observe all compared fields even after the result overflows.
             if matches && found.len() <= MAX_ELEMENTS && (!first || found.is_empty()) {

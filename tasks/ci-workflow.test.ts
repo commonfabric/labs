@@ -1867,23 +1867,68 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
-test("the Topics comparison runs without a passing version, and skips its upload only without a finding", async () => {
-  const { jobs } = await parsedWorkflow("topics-timing.yml");
-  const job = jobs["topics-timing"];
-  // An empty value in an argument of its own is refused.
-  const compare = job.steps!.find((s) => s.run?.includes("bench-topics-guard"));
-  assertStringIncludes(compare!.run!, '--passed="$PASSED"');
-  const look = job.steps!.find((step) => step.id === "slowdowns")!;
-  assertEquals(look.if, "always()");
-  assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
-  const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
-  assertEquals(
-    upload.if,
-    "always() && steps.slowdowns.outputs.none != 'true'",
-  );
-  assertEquals(upload.with?.name, "benchmark-finding");
-  assertEquals(upload.with?.["if-no-files-found"], "error");
+test("a publication that hangs ends and lets the next one start", async () => {
+  // The next publication waits for this one, and GitHub's own bound on a job
+  // is six hours.
+  const contents = await workflow("compiled-row-publish.yml");
+  const anchors = anchoredMinutes(contents);
+  for (const bound of contents.matchAll(/^ +timeout-minutes: (.+)$/gm)) {
+    assert(
+      boundMinutes(anchors, bound[1]!) !== null,
+      `timeout-minutes ${bound[1]} is not an anchored bound`,
+    );
+  }
+  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const headroom = 10;
+  let browserInstalls = 0;
+  for (const [id, job] of Object.entries(jobs)) {
+    const jobBound = job["timeout-minutes"];
+    assert(typeof jobBound === "number", `${id}: job has no timeout-minutes`);
+    assert(jobBound <= 60, `${id}: a bound of ${jobBound} minutes is too long`);
+    for (const step of job.steps!) {
+      const name = step.name ?? step.uses;
+      const installs = step.run?.includes("playwright-core") ?? false;
+      if (installs) browserInstalls++;
+      const works = step.name !== undefined && phaseOf(step.name) === "work";
+      if (!installs && !works) continue;
+      const stepBound = step["timeout-minutes"];
+      assert(
+        typeof stepBound === "number",
+        `${id}: "${name}" has no timeout-minutes`,
+      );
+      assert(
+        jobBound - stepBound >= headroom,
+        `${id}: "${name}" leaves under ${headroom} minutes to its job's bound`,
+      );
+    }
+  }
+  assertEquals(browserInstalls, 1, "the step that installs the browsers");
 });
+
+for (
+  const [name, id, script] of [
+    ["Topics", "topics-timing", "bench-topics-guard"],
+    ["server", "server-timing", "bench-server-guard"],
+  ]
+) {
+  test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {
+    const { jobs } = await parsedWorkflow(id + ".yml");
+    const job = jobs[id];
+    // An empty value in an argument of its own is refused.
+    const compare = job.steps!.find((step) => step.run?.includes(script));
+    assertStringIncludes(compare!.run!, '--passed="$PASSED"');
+    const look = job.steps!.find((step) => step.id === "slowdowns")!;
+    assertEquals(look.if, "always()");
+    assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
+    const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
+    assertEquals(
+      upload.if,
+      "always() && steps.slowdowns.outputs.none != 'true'",
+    );
+    assertEquals(upload.with?.name, "benchmark-finding");
+    assertEquals(upload.with?.["if-no-files-found"], "error");
+  });
+}
 
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");

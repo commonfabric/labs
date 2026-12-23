@@ -396,8 +396,8 @@ pub fn safe_style(text: &str) -> bool {
     declarations(text).all(safe_declaration)
 }
 
-/// Returns the first declaration that `safe_style()` does not accept. Only the
-/// compiler names it, so the browser module does not include this function.
+/// Returns the first declaration that `safe_style()` does not accept, for the
+/// compiler and `cf test` to name. The browser does not call this.
 pub fn refused_declaration(text: &str) -> Option<&str> {
     declarations(text).find(|part| !safe_declaration(part))
 }

@@ -4,9 +4,10 @@
 mod compose;
 pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
+pub use inputs::attach;
 mod context;
 mod demand;
-pub(crate) use demand::Responses;
+pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -121,7 +122,10 @@ pub(super) struct Worker {
     pub receipts: Receipts,
     pub pending: bool,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
+    /// Subscriptions with a request over the rate, and when it can be sent.
+    held_demand: BTreeMap<(super::SpaceId, u32), u64>,
     composition: super::CompositionPolicy,
+    record_delegate_authors: bool,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -140,6 +144,16 @@ impl Sequencing {
         let position = *self.positions.get(&(relation, owner))?;
         let held = self.state.as_ref()?.holds(store).unwrap_or(false);
         held.then_some(position)
+    }
+
+    /// The time of an event that is admitted now. It counts whole seconds, and
+    /// is never earlier than that of the last commit (SERVER-16).
+    fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match &self.state {
+            Some(state) if state.holds(store)? => state.coarse_time_ms(),
+            _ => store.read(commonfabric_core_store::log::last_time)?,
+        };
+        Ok(last.max((now() / 1000 * 1000) as i64))
     }
 }
 
@@ -168,6 +182,21 @@ impl Worker {
             request,
             installed.plan.windows(),
         )
+    }
+
+    /// Calls `read` with the checked plan of `installed`. A plan that links
+    /// another one is read with the imports of its installation, from `store`.
+    pub(super) fn verified<T>(
+        &self,
+        store: Option<&Store>,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(plan) = installed.checked() {
+            return read(&plan.verified());
+        }
+        let assets = self.assets(store?, installed.hash).ok()?;
+        read(&assets.root(installed.hash)?.installed.verified())
     }
 
     pub(super) fn assets(
@@ -345,7 +374,9 @@ impl Worker {
             receipts,
             pending: false,
             refresh_demand: Default::default(),
+            held_demand: Default::default(),
             composition: policy.composition,
+            record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
@@ -389,7 +420,8 @@ struct HistoricalRender {
 }
 
 struct Projection {
-    missing_requests: Vec<RuleId>,
+    /// Collects the requests that views of this projection compute.
+    requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
@@ -607,6 +639,22 @@ impl Live {
 }
 
 impl Execution<'_> {
+    /// Calls `read` with the checked plan of `installed` and of the plans that
+    /// it uses.
+    pub(super) fn verified<T>(
+        &self,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        match self.member_asset {
+            Some(asset) => read(&asset.installed.verified()),
+            None => {
+                let store = self.core.map(|core| core.store());
+                self.application.verified(store, installed, read)
+            }
+        }
+    }
+
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -919,8 +967,11 @@ impl Execution<'_> {
                 },
             )
         } else {
-            loaded = named.and_then(|named| {
-                let peer = peer?;
+            let granted = peer.is_some_and(|p| p.verified.has_read_grant());
+            loaded = named.and_then(|mut named| {
+                if peer.is_none() {
+                    named = named.scanning();
+                }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -935,13 +986,11 @@ impl Execution<'_> {
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
-                    && peer.verified.has_read_grant()
+                    && granted
                 {
                     return None;
                 }
-                if !cursor::bounded(peer.verified.has_read_grant(), || {
-                    cursor::admits_every_class(&store, peer)
-                }) {
+                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
@@ -1168,8 +1217,10 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
-        // Skip queries operate on the visible set before windowing. Keep
-        // exact queries and invocation inputs intact for their release check.
+        // Skip queries operate on the visible set before windowing. The rows
+        // left out here still refuse a query that needs the whole collection.
+        // Keep exact queries and invocation inputs intact for their release check.
+        let mut withheld = Vec::new();
         if skip {
             let mut visible = Vec::new();
             for row in rows {
@@ -1184,6 +1235,12 @@ impl Execution<'_> {
                     })
                 {
                     visible.push(row);
+                } else if !row.expired(time) {
+                    let key = commonfabric_core_exec::RowKey {
+                        relation: row.relation,
+                        id: Id::from_bytes(row.row.id),
+                    };
+                    withheld.push((key, ()));
                 }
             }
             rows = visible;
@@ -1215,8 +1272,26 @@ impl Execution<'_> {
                 inputs::readable(binding, &store, &clearance)?;
             }
         }
-        if !configured && inputs::uses_roles(plan) {
-            let roles = inputs::roles_with_references(plan, &bindings, &references)?;
+        let uses_roles = !configured && inputs::uses_roles(plan);
+        let roles = if uses_roles {
+            inputs::roles_with_references(plan, &bindings, &references)?
+        } else {
+            BTreeMap::new()
+        };
+        if matches!(self.capture, Some(Capture::Provider))
+            && installed.branch.is_none()
+            && historical.is_none()
+        {
+            // A remote read can precede the actor's first direct subscription.
+            // Resolve the same policy classes on this read snapshot alone.
+            // The provider cache takes portable labels before the snapshot drops.
+            let principal = did(&actor.0);
+            for definition in plan.policies.values() {
+                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
+                store.stage_class(&shape.try_into().ok()?).ok()?;
+            }
+        }
+        if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
@@ -1585,6 +1660,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none())
@@ -1619,6 +1695,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && pending_search.is_none()
             && mounted.sites.is_empty()
             && plan.interface.requires.is_empty()
@@ -1633,7 +1710,7 @@ impl Execution<'_> {
             })
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
-        let mut missing_requests = vec![];
+        let mut requests = None;
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1663,6 +1740,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
+            *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
@@ -1694,32 +1772,31 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if installed.branch.is_none()
-                && plan.rules.iter().any(|(&id, rule)| {
-                    matches!(rule.trigger, RuleTrigger::Demand { .. })
-                        && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                })
-            {
+            if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                let (expiry, missing) = Responses {
-                    identity: &self.application.identity,
-                    effects: &self.application.effects,
-                    can_write: &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                let host = std::rc::Rc::new(self.verified(installed, |verified| {
+                    Some(Requests::new(
+                        verified,
+                        &policy,
+                        &store,
+                        &caller,
+                        &self.application.effects,
+                        &|installer| {
+                            self.core
+                                .and_then(|core| core.role(installer))
+                                .is_some_and(|r| r.can_write())
+                        },
+                    ))
+                })?);
+                provider_expiry.include(host.expiry(&world));
+                world.requests = Some(host.clone());
+                // A branch sends no request (LIFE-21), so a view waits for a
+                // response that the branch does not have.
+                if installed.branch.is_some() {
+                    host.wait_over_rate();
+                } else {
+                    requests = Some(host);
                 }
-                .join_responses(
-                    &installed.plan.verified(),
-                    &policy,
-                    &store,
-                    &caller,
-                    &mut world,
-                    &mut labels,
-                )?;
-                provider_expiry.include(expiry);
-                missing_requests = missing;
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
@@ -1737,31 +1814,17 @@ impl Execution<'_> {
             }
             let home_inputs = if fallback.needs_binding() {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                // A linked consumer needs the same verified imports for its
-                // Home parameters as it does for the view itself.
-                let assets;
-                let checked;
-                let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
-                    asset.installed.verified()
-                } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-                    assets = self
-                        .application
-                        .assets(self.core?.store(), installed.hash)
-                        .ok()?;
-                    assets.root(installed.hash)?.installed.verified()
-                } else {
-                    checked = installed.checked()?;
-                    checked.verified()
-                };
-                fallback
-                    .bind(
-                        &verified,
-                        &mut world,
-                        &caller,
-                        &self.application.identity,
-                        &mut labels,
-                    )
-                    .ok()?
+                self.verified(installed, |verified| {
+                    fallback
+                        .bind(
+                            verified,
+                            &mut world,
+                            &caller,
+                            &self.application.identity,
+                            &mut labels,
+                        )
+                        .ok()
+                })?
             } else {
                 BTreeMap::new()
             };
@@ -1857,7 +1920,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
-            missing_requests,
+            requests,
             page,
             mount_members,
             preview_rows,
@@ -1982,22 +2045,8 @@ fn bind_columns(
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
                 policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic

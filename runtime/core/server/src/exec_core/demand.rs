@@ -6,7 +6,7 @@ pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
     pub join_responses: bool,
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
@@ -78,15 +78,79 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// Returns whether a page that mounts `plans` needs the server to compose its
+/// children, because one of them receives a stored collection. The browser
+/// composes a child from values in its parent's rows, and a collection is not
+/// one of them.
+///
+/// A projection has no values for the fields that a child keeps for itself, so
+/// a page with such a child stays with the browser.
+pub(crate) fn passes_collection<'a>(
+    assets: &PlanAssets,
+    plans: impl IntoIterator<Item = &'a ExecutablePlan>,
+) -> bool {
+    let mut passes = false;
+    for plan in plans {
+        for template in plan.templates.values() {
+            for node in client::projected::sites(&template.root) {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    continue;
+                };
+                let site = &plan.sub_plans[sub_plan];
+                passes |= site
+                    .bindings
+                    .values()
+                    .chain(bindings.values())
+                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                if let SubPlanTarget::Plan { hash } = site.target
+                    && let Some(child) = assets.entries.get(&hash)
+                    && child
+                        .installed
+                        .verified()
+                        .executable()
+                        .inputs
+                        .iter()
+                        .any(|(id, input)| {
+                            !site.bindings.contains_key(id)
+                                && !bindings.contains_key(id)
+                                && (input.default.is_some()
+                                    || input.wish.is_some()
+                                    || matches!(
+                                        input.scope,
+                                        Some(Scope::PerUser | Scope::PerSession)
+                                    ))
+                        })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    passes
+}
+
+/// The directory resolves membership, checked destinations and the endpoints of
+/// captured verbs in the mounted plan's own namespace.
+pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
+    child.reads_membership()
+        || checked_destinations(child)
+        || child.inputs.values().any(|input| {
+            matches!(
+                child.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Verb { .. }
+                }
+            )
+        })
+}
+
 impl Demand {
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if matches!(rule.trigger, RuleTrigger::Demand { .. })
-                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                {
+                if plan.reply(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -446,10 +510,16 @@ impl Demand {
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                child.reads_membership()
-                    || !child.interface.opened_handlers.is_empty()
-                    || checked_destinations(&child)
-            });
+                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
+            })
+            || passes_collection(
+                assets,
+                std::iter::once(plan).chain(
+                    children_plans
+                        .iter()
+                        .map(|hash| assets.entries[hash].installed.verified().executable()),
+                ),
+            );
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
@@ -641,8 +711,9 @@ fn type_targets(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             } => instances = true,
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             TypeDef::Unit
+            | TypeDef::Null
             | TypeDef::Bool
             | TypeDef::Number
             | TypeDef::Int

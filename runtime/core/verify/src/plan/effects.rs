@@ -258,6 +258,22 @@ impl Schema<'_> {
             match &rule.trigger {
                 RuleTrigger::Demand { view } => {
                     self.view(*view)?;
+                    // A consumer selects the stored rows a prompt is made
+                    // from. It cannot supply any part of the prompt itself.
+                    if self.plan.reply(id).is_some() {
+                        for parameter in &query.parameters {
+                            require(
+                                parameter.source != ParameterSource::Caller
+                                    || matches!(
+                                        self.ty(parameter.ty)?,
+                                        TypeDef::Reference {
+                                            kind: RefKind::RowRef { .. }
+                                        }
+                                    ),
+                                InvalidRule,
+                            )?;
+                        }
+                    }
                     let effects = &handler.effects;
                     require(effects.sends.is_empty(), InvalidRule)?;
                     self.charge(effects.effects.len())?;

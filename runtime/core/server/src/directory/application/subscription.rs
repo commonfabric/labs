@@ -19,7 +19,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, PlanTable, RuleId, ViewId},
+    plan::{PlanHash, PlanTable, ViewId},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +43,7 @@ impl Pending {
 }
 
 pub(crate) struct Subscription {
-    pub(in crate::directory) missing_requests: Vec<RuleId>,
+    pub(in crate::directory) missing_requests: Vec<super::Missing>,
     pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) window: Window,
@@ -444,7 +444,7 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
-        let _display = live.application.display();
+        let _display = live.application.display(peer);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;

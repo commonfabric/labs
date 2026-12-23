@@ -1,6 +1,6 @@
 case	file	line	column	Unresolved type
 mixed-list	survey/mixed-list/main.tsx	196	36	object is outside LANG-100, write a record type or JSX.Element
-test/authoring-types.tsx	test/authoring-types.tsx	58	29	conditional type; write a concrete type
+test/authoring-types.tsx	test/authoring-types.tsx	57	29	conditional type; write a concrete type
 syntax-0	fixture.tsx	1	23	write a parameter type
 syntax-12	fixture.tsx	1	22	write a scalar, record or array type
 syntax-13	fixture.tsx	1	22	write a scalar, record or array type
@@ -33,7 +33,6 @@ syntax-52	fixture.tsx	1	19	unsupported statement
 syntax-53	fixture.tsx	1	1	write a record or function declaration
 syntax-54	fixture.tsx	1	1	write a record or function declaration
 syntax-59	fixture.tsx	1	21	unsupported type TemplateStringsArray; write a concrete type
-syntax-60	fixture.tsx	3	35	object is outside LANG-100, write a record type or JSX.Element
 syntax-61	fixture.tsx	4	18	write a scalar, record or array type
 syntax-62	fixture.tsx	1	44	write a scalar, record or array type
 syntax-65	fixture.tsx	1	1	write one function implementation without overloads
@@ -334,3 +333,4 @@ typing-outside_language-13	fixture.tsx	1	8	write a scalar, record or array type
 typing-outside_language-14	fixture.tsx	1	1	write a record or function declaration
 typing-written_types_and_inference-7	fixture.tsx	1	45	write explicit type arguments
 typing-substitutions_and_guards-2	fixture.tsx	1	69	write an explicit return type for each recursive function
+typing-null_and_absence-30	fixture.tsx	1	40	give each record a distinct literal tag

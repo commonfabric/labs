@@ -237,6 +237,7 @@ impl Trees {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        confirmed: &views::Delivered,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -250,6 +251,7 @@ impl Trees {
             root,
             plans,
             mounts,
+            confirmed,
             evaluator,
             roots,
             labels,
@@ -479,7 +481,7 @@ impl<'a> Library<'a> {
             {
                 continue;
             }
-            let membership = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+            let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
             let existence = labels
                 .join_ids(&membership, &row.existence)
                 .map_err(|_| Refusal::Refused)?;

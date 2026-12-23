@@ -1152,7 +1152,7 @@ pub(crate) struct HttpState {
 pub async fn serve_directory(
     listener: TcpListener,
     static_dir: PathBuf,
-    auth: Auth,
+    mut auth: Auth,
     data: PathBuf,
     policy: crate::directory::CreationPolicy,
     compile: CompileConfig,
@@ -1165,8 +1165,14 @@ pub async fn serve_directory(
         return Err("Space files must be private".into());
     }
     let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let remote = auth.remote_view.take();
     let directory = tokio::task::spawn_blocking(move || {
-        crate::directory::Directory::gated(&data, policy, gate)
+        use crate::directory::Directory;
+        match (gate, remote) {
+            (Some(gate), Some(remote)) => Directory::with_remote_view(&data, policy, gate, remote),
+            (None, Some(_)) => Err("A remote view needs a directory with a gate".into()),
+            (gate, None) => Directory::gated(&data, policy, gate),
+        }
     })
     .await??;
     serve(listener, public, auth, directory, compile, shutdown).await

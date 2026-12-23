@@ -441,6 +441,11 @@ impl SequencerState {
         })
     }
 
+    /// Returns the coarse time of the last durable batch, or zero at genesis.
+    pub fn coarse_time_ms(&self) -> i64 {
+        self.coarse_time_ms
+    }
+
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
     }

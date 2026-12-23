@@ -461,6 +461,9 @@ pub struct World {
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
+    /// Without a host, evaluating a request in a derived value is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub requests: Option<Rc<dyn crate::requests::Host>>,
     /// Other tabs' values in the client image, keyed by the host's entry number.
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
@@ -519,6 +522,10 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The rows that the host left out because the reader of this snapshot may
+    /// not see them. A listing omits such a row. A read of the row itself, or of
+    /// the whole collection, is refused.
+    pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that
@@ -790,6 +797,14 @@ impl RowKey {
 }
 
 impl World {
+    /// Whether the host left out a row of this collection.
+    pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
+        self.omitted
+            .range(RowKey::start(relation)..)
+            .next()
+            .is_some_and(|(key, _)| key.relation == relation)
+    }
+
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {
         self.rows
             .range(RowKey::start(field.relation)..)

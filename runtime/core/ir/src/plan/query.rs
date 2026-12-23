@@ -345,15 +345,36 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+        // One field of the record that `function` returns for the source
+        // arrays and the arguments before the first shared one. A projection
+        // calls it once, when it reaches its first row.
+        6 => Shared { function: FunctionId, field: u32 },
     }
 }
 
 impl QueryArgument {
+    /// Splits a projection's arguments at the first shared value.
+    pub fn split_shared(arguments: &[Self]) -> (&[Self], &[Self]) {
+        let fixed = arguments
+            .iter()
+            .position(|argument| matches!(argument, Self::Shared { .. }))
+            .unwrap_or(arguments.len());
+        arguments.split_at(fixed)
+    }
+
+    /// The function whose results a projection's rows share.
+    pub fn shared_function(arguments: &[Self]) -> Option<FunctionId> {
+        arguments.iter().find_map(|argument| match argument {
+            Self::Shared { function, .. } => Some(*function),
+            _ => None,
+        })
+    }
+
     fn computation(&self) -> Option<FunctionId> {
         match self {
-            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
-                Some(*function)
-            }
+            Self::Compute { function }
+            | Self::ComputeWithParameter { function, .. }
+            | Self::Shared { function, .. } => Some(*function),
             Self::Parameter { .. }
             | Self::Constant { .. }
             | Self::Column { .. }
@@ -600,6 +621,20 @@ impl ExecutablePlan {
         };
         scalar(ty)
             || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
+    }
+
+    /// The column of a response relation that holds the typed response.
+    pub const REPLY: FieldId = FieldId(11);
+
+    /// The type an author reads from a demand rule's typed response. An
+    /// embedding stores its vector elsewhere and has no such column.
+    pub fn reply(&self, rule: RuleId) -> Option<TypeId> {
+        matches!(self.rules.get(&rule)?.trigger, RuleTrigger::Demand { .. })
+            .then(|| self.relations.get(&RelationId(rule.0)))
+            .flatten()?
+            .fields
+            .get(&Self::REPLY)
+            .map(|field| field.ty.ty)
     }
 
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {

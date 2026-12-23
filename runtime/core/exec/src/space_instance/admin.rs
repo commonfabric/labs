@@ -1907,7 +1907,7 @@ fn compatible_value(
     }
     match (ty, value) {
         (TypeDef::Principal, value) => binding_principal(value).is_some(),
-        (TypeDef::Unit, Value::Unit)
+        (TypeDef::Unit | TypeDef::Null, Value::Unit)
         | (TypeDef::Bool, Value::Bool(_))
         | (TypeDef::Number, Value::Number(_))
         | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))

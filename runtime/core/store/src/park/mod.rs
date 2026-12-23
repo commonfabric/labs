@@ -1,6 +1,7 @@
 //! Owns the resources of an active space and opens them only on demand.
 
 pub(crate) mod lock;
+pub(crate) mod synced;
 pub(crate) mod wal;
 
 #[cfg(all(test, unix))]

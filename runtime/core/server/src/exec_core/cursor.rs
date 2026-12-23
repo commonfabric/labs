@@ -3,9 +3,9 @@
 //! A projection loads the rows of the relations a request names and of the
 //! relations every evaluation needs, and scans no other relation. A request
 //! names relations through the plan's verified summaries: a view through its
-//! inputs, and an event through its handler's effects. Where a request cannot
-//! be bounded this way, the functions here return `None` and the projection
-//! loads every relation.
+//! inputs, an event through its handler's effects, and a rule through its
+//! trigger query. Where a request cannot be bounded this way, the functions here
+//! return `None` and the projection loads every relation.
 //!
 //! A view that is a window over a sort of a relation, with an index declared
 //! for the sort, names the relation and reads only the rows at the start of
@@ -88,6 +88,22 @@ impl Named {
         })
     }
 
+    /// The same rows without an index, whose rows are checked against a session.
+    pub(crate) fn scanning(mut self) -> Self {
+        let seeks = self.seeks.iter().map(|&(relation, _)| relation);
+        self.relations.extend(seeks);
+        self.relations.extend(self.windows.keys());
+        self.relations
+            .extend(self.search.map(|(_, relation)| relation));
+        Self {
+            posting_query: None,
+            seeks: Default::default(),
+            windows: Default::default(),
+            search: None,
+            ..self
+        }
+    }
+
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
@@ -97,7 +113,8 @@ impl Named {
     }
 }
 
-/// Only a live peer's direct verb has a complete local effect summary.
+/// The live space and the session of an event that reads the current rows. A
+/// branch and a queued request read rows that a handler's effects do not name.
 pub(crate) fn direct<L, P>(
     live: Option<L>,
     peer: Option<P>,
@@ -308,10 +325,11 @@ fn inspect(
     Some((views, relations))
 }
 
-/// A final JSX projection with no additional sources, arguments or
+/// A final JSX projection with no additional sources, inputs or
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
-/// always receives the original verified plan.
+/// always receives the original verified plan. The function that supplies
+/// shared values may read nothing stored: it would find only the loaded rows.
 pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
@@ -330,8 +348,9 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
         else {
             continue;
         };
+        let (fixed, _) = QueryArgument::split_shared(arguments);
         if !sources.is_empty()
-            || !arguments.is_empty()
+            || !fixed.is_empty()
             || !matches!(
                 query.nodes.get(from.node.0 as usize).map(|n| &n.operator),
                 Some(Operator::Window { .. })
@@ -352,7 +371,10 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             function: *function,
             sub_key: None,
         };
-        if let Some(window) = sorted_window_for(lookup, id, &[]) {
+        if let Some(window) = sorted_window_for(lookup, id, &[])
+            && QueryArgument::shared_function(arguments)
+                .is_none_or(|shared| plan.reads_nothing(shared))
+        {
             windows.insert(id, window);
         }
     }
@@ -572,6 +594,29 @@ pub(crate) fn handler(
     })
 }
 
+/// The relations that a query reads, with the markers of the calls that it
+/// reaches.
+fn query(plan: &ExecutablePlan, id: QueryId) -> Option<BTreeSet<RelationId>> {
+    let query = plan.queries.get(&id)?;
+    let mut relations = sources(plan, &query.inputs)?;
+    relations.extend(markers(plan, query.dependencies(plan).functions)?);
+    Some(relations)
+}
+
+/// The relations that the trigger query of `rule` reads, with the markers of
+/// the calls that it reaches. One of them is the marker relation of `rule`.
+pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
+    Some(Named {
+        posting_query: None,
+        seeks: BTreeSet::new(),
+        relations: query(plan, plan.rules.get(&rule)?.query)?,
+        windows: BTreeMap::new(),
+        search: None,
+        appends: BTreeSet::new(),
+        evaluates: false,
+    })
+}
+
 /// The relations whose one row for each scope holds the plan's inputs, as the
 /// lock names them: the root each is named under, and its number in the lock.
 pub(crate) fn singletons<'a>(
@@ -584,6 +629,76 @@ pub(crate) fn singletons<'a>(
         let (root, scope) = path.rsplit_once('/')?;
         (scope == def.scope_name()).then_some((root, number, relation, def))
     })
+}
+
+/// A value and its writable input must belong to the same singleton.
+/// A forwarded field refers to its parent's column instead.
+pub(crate) fn singleton_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    root: &str,
+    name: &str,
+    def: &RelationDef,
+    field: FieldId,
+) -> Option<(InputId, Option<InputId>)> {
+    let slot = |prefix| {
+        lock.exports
+            .active
+            .get(&format!("{prefix}:{root}.{name}"))
+            .copied()
+            .map(InputId)
+    };
+    let input = slot("input")?;
+    plan.inputs.get(&input)?;
+    let writable = slot("state");
+    if let Some(id) = writable {
+        let state = plan.inputs.get(&id)?;
+        if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field: f }
+        } if row_type == def.row_type && f == field)
+        {
+            return None;
+        }
+    }
+    Some((input, writable))
+}
+
+pub(super) fn session_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    inputs: &mut BTreeMap<InputId, FieldUse>,
+) -> super::HostResult<()> {
+    for (root, number, relation, def) in singletons(plan, lock) {
+        if def.scope != Scope::PerSession {
+            continue;
+        }
+        let fields = lock
+            .fields
+            .get(&number)
+            .ok_or("Missing child session fields")?;
+        for (name, &id) in &fields.active {
+            let field = FieldId(id);
+            let Some((input, writable)) = singleton_inputs(plan, lock, root, name, def, field)
+            else {
+                continue;
+            };
+            let binding = FieldUse { relation, field };
+            for id in std::iter::once(input).chain(writable) {
+                // Keep explicit bindings, but let an unbound wish resolve
+                // against its root instead of an empty session column.
+                if id == input && plan.inputs[&input].wish.is_some() {
+                    continue;
+                }
+                if inputs
+                    .insert(id, binding.clone())
+                    .is_some_and(|old| old != binding)
+                {
+                    return Err("Ambiguous child session binding".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a projection loads for a request: the relations it scans, and the
@@ -950,23 +1065,19 @@ fn scanned(
             }
             continue;
         }
-        let query = plan.queries.get(&rule.query)?;
-        named.extend(sources(plan, &query.inputs)?);
-        named.extend(markers(plan, query.dependencies(plan).functions)?);
+        named.extend(query(plan, rule.query)?);
     }
     loop {
         let before = named.len();
         for relation in named.clone() {
             match &plan.relations.get(&relation)?.source {
                 RelationSource::Stored | RelationSource::Occurrences { .. } => {}
-                RelationSource::Derived { query, .. }
+                RelationSource::Derived { query: id, .. }
                 | RelationSource::Interface {
-                    collection: CollectionSource::Query { query },
+                    collection: CollectionSource::Query { query: id },
                     ..
                 } => {
-                    let query = plan.queries.get(query)?;
-                    named.extend(sources(plan, &query.inputs)?);
-                    named.extend(markers(plan, query.dependencies(plan).functions)?);
+                    named.extend(query(plan, *id)?);
                 }
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
@@ -998,12 +1109,12 @@ fn scanned(
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
 /// so the projection has to load that row to decide.
-pub(crate) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
+pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
             admits_class(id, resolved_class(store, id), |label| {
-                peer.verified.admits_label(label)
+                peer.is_none_or(|p| p.verified.admits_label(label))
             })
         })
 }

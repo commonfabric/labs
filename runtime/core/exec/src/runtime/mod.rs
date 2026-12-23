@@ -41,7 +41,7 @@ pub(crate) struct DisplayReads {
 pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
-pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
+pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;
@@ -122,11 +122,25 @@ pub enum RunFault {
     DivisionByZero,
     IntegerOverflow,
     MissingRow,
-    NullInStoredValue,
     FailedAssertion(Text),
     ReadRefused,
     WriteRefused(InstructionSite),
     PolicyUnavailable,
+}
+
+impl RunFault {
+    /// Reports whether the function's own data caused the fault. A bound that
+    /// was reached, a refused read and an invalid plan have other causes.
+    pub(crate) fn is_computation(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedAssertion(_)
+                | Self::DivisionByZero
+                | Self::IntegerOverflow
+                | Self::Range
+                | Self::Syntax
+        )
+    }
 }
 
 /// A raw result, accessible to trusted differential tests and replay tools.
