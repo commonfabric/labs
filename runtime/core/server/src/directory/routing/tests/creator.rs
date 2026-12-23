@@ -104,6 +104,8 @@ impl Shelves {
     ) -> HostResult<()> {
         let mut turn = self.turn(reader).await?;
         let (space, instance) = (shelf.id, shelf.instance);
+        // A session can name an instance only after the server sent it.
+        peer.ids.lock().unwrap().sent(space, instance);
         let shelf = Argument::ExternalInstance { space, instance };
         let link = (n, "link", Some(shelf));
         reader.call(&self.directory.shared, &mut turn, link, peer)
