@@ -375,7 +375,7 @@ impl Foreign {
 pub(crate) struct Program {
     assets: std::sync::Arc<PlanAssets>,
     hash: PlanHash,
-    lock: PlanLock,
+    lock: Arc<PlanLock>,
     name: String,
 }
 
@@ -463,7 +463,7 @@ impl Program {
         bytes: &[u8],
     ) -> Option<Self> {
         let plan = assets.entries.get(&hash)?.installed.verified();
-        let lock = PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+        let lock = crate::exec_core::lock::parsed(bytes)?;
         let name = declaration_name(plan.executable(), &lock)?.to_owned();
         Some(Self {
             assets,

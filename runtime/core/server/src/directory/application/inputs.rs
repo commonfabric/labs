@@ -138,8 +138,7 @@ impl Inputs {
             result.defaulted.insert(default.input, id);
         }
         let Some(bytes) = lock else { return Ok(result) };
-        let lock = PlanLock::parse(std::str::from_utf8(bytes).map_err(|_| invalid())?)
-            .map_err(|_| invalid())?;
+        let lock = exec_core::lock::parsed(bytes).ok_or_else(invalid)?;
         let singletons = plan
             .inputs
             .values()
@@ -1178,8 +1177,7 @@ pub(in crate::directory) fn rebind(
     let Some(bytes) = installed.lock.as_deref() else {
         return Ok(result);
     };
-    let lock = PlanLock::parse(std::str::from_utf8(bytes).map_err(|_| invalid())?)
-        .map_err(|_| invalid())?;
+    let lock = exec_core::lock::parsed(bytes).ok_or_else(invalid)?;
     let Some((root, name)) = lock.exports.active.iter().find_map(|(k, &id)| {
         if id == input.0 {
             k.strip_prefix("input:")?.rsplit_once('.')

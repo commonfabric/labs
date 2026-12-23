@@ -34,6 +34,7 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) mod lock;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;

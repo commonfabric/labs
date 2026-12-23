@@ -1047,7 +1047,7 @@ fn scanned(
     evaluates: bool,
 ) -> Option<BTreeSet<RelationId>> {
     if !configured || lock.is_some() {
-        let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+        let lock = super::lock::parsed(lock?)?;
         named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
     // Without a configured binding table, composition discovers providers

@@ -2204,7 +2204,7 @@ pub(crate) fn bind_resolved_inputs(
     {
         return Some(());
     }
-    let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+    let lock = crate::exec_core::lock::parsed(lock?)?;
     bind_columns(plan, &lock, policy, bindings, references, rows, public)
 }
 
