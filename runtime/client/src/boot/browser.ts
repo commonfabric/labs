@@ -139,7 +139,7 @@ function finishGesture() {
 
 let retry: ReturnType<typeof setTimeout> | undefined;
 
-/** Sends stored events as replies make room and busy deadlines pass. */
+/** Retries stored events only when their busy deadline permits it. */
 function replay() {
   clearTimeout(retry);
   if (!readable || socket?.readyState !== WebSocket.OPEN) return;
@@ -150,23 +150,11 @@ function replay() {
   if (deadline !== undefined) {
     retry = setTimeout(replay, Math.max(0, deadline - Date.now()));
   }
-  release();
-}
-
-/** Lets new messages follow the last saved event, so the newest value wins. */
-function release() {
-  if (
-    ready || !recovered || socket?.readyState !== WebSocket.OPEN ||
-    (readable && events.replaying)
-  ) return;
-  for (const bytes of queue.splice(0)) socket.send(bytes);
-  ready = true;
 }
 
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
-let recovered = false;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -228,7 +216,7 @@ export const host = createHost({
     events.settle(outcome).catch((error) =>
       console.error("Cannot update saved actions", error)
     );
-    replay();
+    if (outcome.kind === "busy") replay();
     checkDrained();
   },
   renderer: { components: first.components },
@@ -303,8 +291,10 @@ export const host = createHost({
       } catch (error) {
         warn(error);
       } finally {
-        recovered = true;
-        release();
+        if (live.readyState === WebSocket.OPEN) {
+          for (const bytes of queue.splice(0)) live.send(bytes);
+          ready = true;
+        }
       }
     };
     live.onmessage = async (event) => {

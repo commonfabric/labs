@@ -511,6 +511,7 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
         if (!current) {

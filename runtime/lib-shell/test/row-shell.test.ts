@@ -810,7 +810,7 @@ describe("Compiled-row shell", () => {
     original.close();
   });
 
-  it("works off a long burst in order across a reconnection", async () => {
+  it("T-CLIENT-38: works off a long burst in order across a reconnection", async () => {
     const { original, peer, events } = run(disk());
     const burst = Array.from({ length: 45 }, (_, i) => ({
       ...events[0],

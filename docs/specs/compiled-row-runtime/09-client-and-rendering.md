@@ -356,16 +356,17 @@ states what a committed outcome and a refusal carry:
   server had already admitted returns its recorded outcome. The server
   answers `busy`, and not a refusal, to an event that depends on one it
   answered `busy`.
-- **CLIENT-134.** A page sends its events at most 16 ahead of what the server
-  has read. The server reads the messages of a session in the order they were
-  sent, so a reply to an event shows that it has read every event sent before
-  it on that connection. The page keeps later events in order and sends them
-  as replies arrive. The bound also covers the events that it sends again
-  after a `busy` or a reconnection (CONN-15). A person who types or holds a
-  key faster than the space answers therefore falls behind and catches up. A
-  page that closes sends up to 28 before it closes the connection. The server
-  holds 32 unread messages for a session, and ends the session with `restart`
-  when another arrives.
+- **CLIENT-134.** The shell sends a gesture's events at most 16 ahead of what
+  the server has read. The server reads the messages of a session in the
+  order they were sent, so a reply to an event shows that it has read every
+  event sent before it on that connection. Later events wait and are sent as
+  replies arrive. The bound also covers the events that are sent again after
+  a `busy` or a reconnection (CONN-15). A person who types or holds a key
+  faster than the space answers therefore falls behind and catches up. The
+  server holds 32 unread messages for a session, and ends the session with
+  `restart` when another arrives. A page that closes first sends as many of
+  its waiting events as fit into these 32 beside the messages that close its
+  views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
   marks the view as loading, and asks again after the stated time.
@@ -1800,8 +1801,9 @@ run in a native application in place of a browser.
 - **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
   server that answers one at a time. The server never holds more than 16 of
   them unread, also after it answers some with `busy` and after the
-  connection is lost in the middle. Each event is applied once and in order,
-  and the page then has no pending event.
+  connection is lost in the middle. Each event is applied once, and in the
+  order they were made where none was `busy`. The page then has no pending
+  event. A busy space does not delay the events of another one.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within

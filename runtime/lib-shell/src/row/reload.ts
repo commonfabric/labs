@@ -266,10 +266,15 @@ export class RowSession {
 
   /**
    * Stops retry scheduling when the tab releases its connection. The server
-   * still runs the events it was sent, so waiting events are sent first.
+   * still runs the events it was sent, so waiting events are sent first, as
+   * many as fit beside the last messages of `views` views. The rest is lost.
    */
-  close() {
-    this.#flush(true);
+  close(views = 1) {
+    try {
+      this.#flush(views);
+    } catch (error) {
+      this.#report(error);
+    }
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -304,7 +309,7 @@ export class RowSession {
     this.#flush();
   }
 
-  #flush(last = false) {
+  #flush(closing?: number) {
     clearTimeout(this.#retry);
     if (this.#paused || this.#connecting) return;
     const now = Date.now();
@@ -329,7 +334,7 @@ export class RowSession {
         return true;
       },
       now,
-      last,
+      closing,
     );
     if (deadline !== undefined) {
       this.#retry = setTimeout(() => this.flush(), Math.max(0, deadline - now));

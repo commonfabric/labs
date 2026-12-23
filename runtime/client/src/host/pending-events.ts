@@ -18,8 +18,11 @@ import {
  */
 export const EVENT_WINDOW = 16;
 
-/** The larger window of a tab that closes, which sends nothing afterwards. */
-const LAST_WINDOW = 28;
+/**
+ * The larger window of a tab that closes. It leaves two places free, and one
+ * more for each view, which then gives up its subscription.
+ */
+const LAST_WINDOW = 30;
 
 /** A miss proves non-execution only inside the retained, continuous history. */
 export function uncertainMiss(
@@ -106,10 +109,15 @@ export class PendingEvents {
   /**
    * Events that the server may not have read, one entry for each send, oldest
    * first. The server reads a session's messages in order, so a reply to one
-   * shows that it has read all before it. Neither a slow space nor a reply
-   * that never arrives can therefore fill the window for good.
+   * shows that it has read all before it, and a slow space cannot keep the
+   * window full. The transport holds a space's events back while it looks up
+   * the space's key, and only a reply from the space shows that this is over.
+   * Until then, `ordered` is false and other spaces' replies do not count.
    */
-  #unread: string[] = [];
+  #unread: { id: string; space: string; ordered: boolean }[] = [];
+
+  /** Spaces that have replied to an event on this connection. */
+  readonly #answered = new Set<string>();
   #replaying = false;
 
   /** Whether an invocation still needs a terminal reply, including retries. */
@@ -144,18 +152,6 @@ export class PendingEvents {
       this.#events.set(id, pending);
     }
     this.#unread = [...this.#unread, ...live.#unread];
-  }
-
-  /** Whether an event of `only` waits for room, or for a retry it may make. */
-  waiting(only: ReadonlySet<string>): boolean {
-    for (const id of only) {
-      const transmission = this.#events.get(id)?.transmission;
-      if (
-        transmission && !transmission.sent && !transmission.held &&
-        !transmission.querying
-      ) return true;
-    }
-    return false;
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
@@ -218,7 +214,7 @@ export class PendingEvents {
 
     for (const outcome of outcomes) {
       // A second send of an event can be answered after the event is gone.
-      this.#unread.splice(0, this.#unread.indexOf(outcome.clientEventId) + 1);
+      this.#read(outcome.clientEventId);
       const pending = this.#events.get(outcome.clientEventId);
       if (!pending) continue;
       pending.outstandingSends = Math.max(0, pending.outstandingSends - 1);
@@ -269,6 +265,17 @@ export class PendingEvents {
       if (retrying.has(pending.space)) transmission.sent = false;
     }
     return reload;
+  }
+
+  /** Drops the sends that a reply to this event shows as read. */
+  #read(id: string): void {
+    const index = this.#unread.findIndex((send) => send.id === id);
+    if (index < 0) return;
+    const { space } = this.#unread[index];
+    this.#answered.add(space);
+    this.#unread = this.#unread.filter((send, i) =>
+      i > index || (send.space !== space && !send.ordered)
+    );
   }
 
   /** Finds the journaled invocation without copying the rest of the queue. */
@@ -371,6 +378,7 @@ export class PendingEvents {
   resend(): void {
     this.#replaying = true;
     this.#unread = [];
+    this.#answered.clear();
     for (const { transmission } of this.#events.values()) {
       if (transmission) transmission.sent = false;
     }
@@ -437,9 +445,13 @@ export class PendingEvents {
         nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
-      if (this.#unread.length >= limit) return nextRetry;
+      if (this.#unread.length >= limit) {
+        // A space that is busy later must not hold up the rest of the backlog.
+        this.#replaying = false;
+        return nextRetry;
+      }
       if (!send(transmission.bytes)) return nextRetry;
-      this.#unread.push(id);
+      this.#unread.push({ id, space, ordered: this.#answered.has(space) });
       transmission.sent = true;
       transmission.attempted = true;
       pending.outstandingSends++;
@@ -453,6 +465,7 @@ export class PendingEvents {
   clear(): void {
     this.#events.clear();
     this.#unread = [];
+    this.#answered.clear();
   }
 
   #add(
@@ -682,15 +695,17 @@ export class PendingEventsStore {
     }
   }
 
-  /** Sends saved events once per connection and returns the next retry time. */
+  /**
+   * Sends all saved events once per connection and returns the next retry
+   * time. A page whose host sends the new events itself uses this, so no limit
+   * covers both.
+   */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
     if (!this.#loaded) throw new Error("Load the queue before replay");
-    return this.#queue.flush(now, new Map(), send, { only: this.#restored });
-  }
-
-  /** Whether a saved event still waits to be sent on this connection. */
-  get replaying(): boolean {
-    return this.#queue.waiting(this.#restored);
+    return this.#queue.flush(now, new Map(), send, {
+      only: this.#restored,
+      limit: Infinity,
+    });
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */
@@ -710,11 +725,13 @@ export class PendingEventsStore {
     }
   }
 
-  /** Sends both restored and new actions when the journal owns transmission. */
-  flush(send: (bytes: Bytes) => boolean, now: number, last = false) {
-    return this.#queue.flush(now, new Map(), send, {
-      limit: last ? LAST_WINDOW : EVENT_WINDOW,
-    });
+  /**
+   * Sends both restored and new actions when the journal owns transmission.
+   * `closing` is the number of views that a closing tab gives up afterwards.
+   */
+  flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
+    const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
+    return this.#queue.flush(now, new Map(), send, { limit });
   }
 
   /** Stops status checks when the authenticated session ends. */
