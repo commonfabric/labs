@@ -1287,3 +1287,34 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert!(failure.detail.contains(expected), "{report}");
     }
 }
+
+/// An import stores each page as it arrives and converts it in the event of a
+/// rule.
+#[test]
+fn a_rule_converts_a_stored_page_through_its_handler() {
+    let source = r#"import {handler, htmlToMarkdown, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { pages: Default<{ html: string }[], []>; texts: Default<{ text: string }[], []> };
+const receive = handler<{ html: string }, State>(({ html }, s) => { s.pages.push({ html }); });
+const convert = handler<{ html: string }, State>(({ html }, s) => { s.texts.push({ text: htmlToMarkdown(html) }); });
+export default pattern((s: PatternState<State>) => {
+  const convertPage = convert(s);
+  return {
+    receive: receive(s), convertPage, texts: s.texts,
+    converted: s.pages.map(page => once(convertPage, { html: page.html })),
+  };
+});"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import Pages from "./main.tsx";
+export const pages = test("converts each page once", t => {
+  const ada = t.owner("Ada");
+  const app = Pages({});
+  return [
+    ada.sends(app.receive, { html: "<h1>Plan</h1><p>A <b>bold</b> step<script>x()</script>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }]),
+    ada.sends(app.receive, { html: "<ul><li>one<li>two</ul>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }, { text: "- one\n- two" }]),
+  ];
+});"##;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}

@@ -3,8 +3,8 @@
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
-    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    FunctionKind, Instruction, Operation, Operator, Prediction, QueryId, Scope, TemplateNode, Text,
+    TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -252,6 +252,29 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
+/// How the browser predicts each event of the plan's templates.
+fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
+    fn visit(node: &TemplateNode, out: &mut Vec<Prediction>) {
+        match node {
+            TemplateNode::Element {
+                events, children, ..
+            } => {
+                out.extend(events.values().map(|event| event.prediction.clone()));
+                children.iter().for_each(|child| visit(child, out));
+            }
+            TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| visit(child, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for template in plan.templates.values() {
+        visit(&template.root, &mut out);
+    }
+    out
+}
+
 fn refused_with(request: &CompileRequest, message: &str, case: &str) {
     let CompileResponse::Rejected(errors) = parity(request) else {
         panic!("accepted {case}")
@@ -261,7 +284,6 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 
 #[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
-    use commonfabric_core_ir::plan::Prediction;
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = { html: Default<string, "">; text: Default<string, ""> };
@@ -278,9 +300,11 @@ export default pattern((s: PatternState<State>) => ({
     };
     let confirmed = |loaded: &str| {
         let (_, plan) = accepted(&filled(loaded, "s.text"));
-        let events = plan.event_bindings.values();
-        events
-            .filter(|event| event.prediction == Prediction::ConfirmedOnly)
+        let found = predictions(&plan);
+        assert_eq!(found.len(), 2);
+        found
+            .iter()
+            .filter(|one| **one == Prediction::ConfirmedOnly)
             .count()
     };
     for (loaded, count) in [

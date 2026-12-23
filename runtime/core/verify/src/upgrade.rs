@@ -874,7 +874,7 @@ impl MigrationFunction<'_> {
                 return false;
             }
             let mut ambient = false;
-            operations(&f.body, &mut |op| {
+            f.body.operations(&mut |op| {
                 ambient |= matches!(
                     op,
                     Operation::Embedding { .. }

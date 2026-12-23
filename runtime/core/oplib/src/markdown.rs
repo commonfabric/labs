@@ -42,10 +42,10 @@ fn convert(html: &str, limit: usize, fuel: &mut Fuel) -> Result<String, Fault> {
                     tokens.no_raw_text();
                 }
             }
-            Token::End(tag) => writer.end(tag.name.as_bytes()),
+            Token::End(name) => writer.end(&name),
             Token::Text(text) => writer.text(&text),
         }
-        tokens.foreign = writer.marks.foreign > 0;
+        tokens.set_foreign(writer.marks.foreign > 0);
         writer.fuel.charge(writer.steps / 16)?;
         writer.steps %= 16;
         if let Some(fault) = writer.fault {
@@ -391,7 +391,7 @@ impl<'a> Writer<'a> {
 
     /// Returns whether the element belongs to a drawing or a formula.
     fn start(&mut self, tag: &Tag) -> bool {
-        let name = tag.name.as_bytes();
+        let name = tag.name.as_slice();
         let attribute = |name: &str| tag.attribute(name);
         self.pre_begins = false;
         if ends_drawing(name) {
@@ -1482,7 +1482,7 @@ mod tests {
         for token in Tokens::new(&html) {
             match token {
                 Token::Start(tag) => drop(writer.start(&tag)),
-                Token::End(tag) => writer.end(tag.name.as_bytes()),
+                Token::End(name) => writer.end(&name),
                 Token::Text(text) => writer.text(&text),
             }
         }
@@ -1554,6 +1554,53 @@ mod tests {
         let markdown = converted(&html, usize::MAX).unwrap();
         assert_eq!(markdown.matches("](").count(), 1);
         assert_eq!(converted(&"<li>x".repeat(100), 100), Err(Fault::Range));
+    }
+
+    /// A megabyte of each, which is the longest text that a handler can read.
+    /// Work that grows with the square of the length would take hours.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_byte_of_a_megabyte_of_hostile_markup_costs_no_more_than_in_half_of_it() {
+        let start = std::time::Instant::now();
+        let nested = |size: usize| {
+            let depth = size / 11;
+            format!("{}x{}", "<div>".repeat(depth), "</div>".repeat(depth))
+        };
+        let names = |size: usize| {
+            let names: String = (0..size / 8).map(|i| format!(" a{i:x}=b")).collect();
+            format!("<p{names}>x")
+        };
+        let cases: [(&str, &dyn Fn(usize) -> String); 8] = [
+            ("nested elements", &nested),
+            ("open b", &|size| "<b>".repeat(size / 3)),
+            ("open b and i", &|size| "<b><i></b>".repeat(size / 10)),
+            ("open lists", &|size| "<ul><li>x".repeat(size / 9)),
+            ("open tables", &|size| "<table><tr><td>".repeat(size / 15)),
+            ("a long attribute", &|size| {
+                format!("<a href='/{}'>x</a>", "u".repeat(size))
+            }),
+            ("many attributes", &names),
+            ("character references", &|size| {
+                "&lt;&notit;&#x41;".repeat(size / 17)
+            }),
+        ];
+        for (name, html) in cases {
+            let cost = |size: usize| {
+                let mut fuel = Fuel::new(u64::MAX);
+                let html = html(size);
+                let result = from_html(&html.as_str().into(), &mut fuel);
+                assert!(matches!(result, Ok(_) | Err(Fault::Range)), "{name}");
+                (u64::MAX - fuel.remaining(), html.len() as u64)
+            };
+            let (half, half_length) = cost(500_000);
+            let (whole, length) = cost(1_000_000);
+            assert!(whole >= length, "{name}: {whole} for {length}");
+            assert!(
+                whole * half_length <= half * length * 21 / 20,
+                "{name}: {half} for {half_length}, then {whole} for {length}"
+            );
+        }
+        assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
     }
 
     /// Whatever stays open inside a hidden element, its own end shows the text
