@@ -219,7 +219,7 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
             _ => self.clone(),
