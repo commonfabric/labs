@@ -895,6 +895,7 @@ pub(crate) struct Shared {
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    pub(super) gated: Mutex<super::routing::Gated>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1207,6 +1208,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            gated: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),

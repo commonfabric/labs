@@ -17,6 +17,36 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
+/// The spaces that the reads of a turn asked for.
+#[derive(Default)]
+pub(in crate::directory) struct Attempt {
+    pub asked: std::collections::BTreeSet<Space>,
+    /// The spaces that a read could not use.
+    pub busy: std::collections::BTreeSet<Space>,
+    /// What each busy provider asked for itself.
+    pub behind: BTreeMap<Space, std::collections::BTreeSet<Space>>,
+}
+
+impl Attempt {
+    /// Exchanges this with what the current turn of `worker` has recorded.
+    pub fn swap(&mut self, worker: &Worker) {
+        std::mem::swap(
+            &mut self.asked,
+            &mut worker.remote_dependencies.borrow_mut(),
+        );
+        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        std::mem::swap(&mut self.behind, &mut worker.behind.borrow_mut());
+    }
+
+    /// Every space asked for, also by a busy provider.
+    pub fn all(&self) -> impl Iterator<Item = Space> + '_ {
+        self.asked
+            .iter()
+            .chain(self.behind.values().flatten())
+            .copied()
+    }
+}
+
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
 struct SourceLoan<'a> {
@@ -25,6 +55,8 @@ struct SourceLoan<'a> {
     held: Vec<Space>,
     /// The remote spaces the consumer refers to by other edges.
     touched: std::collections::BTreeSet<Space>,
+    /// What the provider's own reads asked for.
+    attempt: Attempt,
 }
 
 impl<'a> SourceLoan<'a> {
@@ -34,12 +66,22 @@ impl<'a> SourceLoan<'a> {
         consumer.remote.swap(&provider.remote);
         let mut held = consumer.held.borrow().clone();
         held.push(space);
+        let mut attempt = Attempt::default();
+        attempt.swap(provider);
         Self {
             consumer,
             provider,
             held: provider.held.replace(held),
             touched,
+            attempt,
         }
+    }
+
+    /// Takes what the provider has asked for.
+    fn attempt(&self) -> Attempt {
+        let mut attempt = Attempt::default();
+        attempt.swap(self.provider);
+        attempt
     }
 
     /// Returns the remote spaces the provider has referred to.
@@ -58,6 +100,7 @@ impl Drop for SourceLoan<'_> {
             .touched
             .append(&mut self.touched);
         self.provider.held.replace(std::mem::take(&mut self.held));
+        self.attempt.swap(self.provider);
     }
 }
 
@@ -617,16 +660,27 @@ impl Live {
         Some((turn, reserved))
     }
 
-    /// Marks a provider as busy, with the spaces behind it that made it so.
-    /// Whether an event can wait depends on those spaces too, and a refresh
-    /// reserves them before it reads the provider again.
-    fn blocked_by(&self, provider: Space, mut behind: std::collections::BTreeSet<Space>) {
+    /// Marks a provider as busy if one of the spaces it asked for was, and
+    /// returns whether it did. Those spaces are busy as well, because whether
+    /// an event can wait depends on them too. A refresh reserves all that the
+    /// provider asked for before it reads the provider again.
+    fn blocked_by(&self, provider: Space, mut attempt: Attempt) -> bool {
+        if attempt.busy.is_empty() {
+            return false;
+        }
+        let own = self.core.space_id();
         let worker = &self.application;
-        behind.remove(&self.core.space_id());
-        worker.remote_dependencies.borrow_mut().extend(&behind);
+        worker
+            .behind
+            .borrow_mut()
+            .entry(provider)
+            .or_default()
+            .extend(attempt.all().filter(|&space| space != own));
+        attempt.busy.remove(&own);
         let mut busy = worker.busy_sources.borrow_mut();
         busy.insert(provider);
-        busy.append(&mut behind);
+        busy.append(&mut attempt.busy);
+        true
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -1248,24 +1302,21 @@ impl Live {
             )?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
-            let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
             let height = live.application.height.take();
-            let projection = {
+            let (projection, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 let projection = live.compose_projection(peer, &target, true, current, 0);
                 exports.remote = loan.touched();
-                projection
+                (projection, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            let behind = live.application.busy_sources.replace(busy);
-            if !behind.is_empty() {
-                self.blocked_by(address.space, behind);
+            if self.blocked_by(address.space, attempt) {
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1323,10 +1374,9 @@ impl Live {
             }
         } else if spread {
             let previous = live.application.observed.take();
-            let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
             let height = live.application.height.take();
-            let result = {
+            let (result, attempt) = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 let inherited = live.project_inherited(
@@ -1340,7 +1390,7 @@ impl Live {
                     labels,
                 );
                 exports.remote.append(&mut loan.touched());
-                inherited
+                (inherited, loan.attempt())
             };
             let cuts = live.application.cuts.replace(cuts);
             self.application.absorb_cuts(self.core.space_id(), cuts);
@@ -1350,9 +1400,7 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            let behind = live.application.busy_sources.replace(busy);
-            if !behind.is_empty() {
-                self.blocked_by(live.core.space_id(), behind);
+            if self.blocked_by(live.core.space_id(), attempt) {
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;
@@ -4156,9 +4204,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
 "#;
             let (create, saved) = save_source(&mut client, false, 50, LABEL).await?;
             let consumer = space(&book)?;
-            let leaf = crate::auth::did(&space(&replacement)?);
-            // An event waits while the host serves the leaf behind the shelves,
-            // even with the gate sealed. It is refused after the leaf has left.
+            let leaf = space(&replacement)?;
             let duplicate = |nonce| {
                 ClientMessage::Event(event(
                     consumer,
@@ -4169,49 +4215,85 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 ))
             };
             let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
-            let before = batch();
-            let tasks = shared.tasks.len();
-            for serves in [true, false] {
+            // Makes the page read both shelves, and the shelves the leaf. The
+            // page forgets that it read the leaf before.
+            let clear = async || -> HostResult<()> {
                 for page in providers.iter().chain([&book]) {
                     let mut turn = shared.turn(space(page)?).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
                     live.application.foreign.get_mut().clear();
-                }
-                if serves {
-                    gate.table.seal(&leaf);
-                    let frame = answer(&mut socket, &duplicate(35)).await;
-                    assert!(
-                        matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
-                        "{frame:?}"
-                    );
-                } else {
-                    gate.table.forget(&leaf);
-                    // A later event waits until the first has its answer.
-                    let frame = answer(&mut socket, &duplicate(36)).await;
-                    assert!(
-                        matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
-                        "{frame:?}"
-                    );
-                    for nonce in [35, 36] {
-                        let frame = settle(&mut socket, &duplicate(nonce)).await;
-                        assert!(
-                            matches!(&frame.outcomes[0].kind, Outcome::Refused { reason }
-                                if reason.class() == crate::protocol::ReasonClass::Unavailable),
-                            "{frame:?}"
-                        );
-                        // Nothing records a rejected event.
-                        assert!(matches!(frame.replies[0].kind, Outcome::Rejected { .. }));
+                    let demands = live.subscribers.values_mut().flat_map(|s| &mut s.demands);
+                    for read in demands.filter_map(|(_, d)| d.application.as_mut()) {
+                        read.upstream.clear();
                     }
                 }
-                assert_eq!(batch(), before);
-                // The page does not refresh again and again for a leaf that
-                // cannot be read, which would keep the shelves in use.
+                Ok(())
+            };
+            // A refresh either ends or waits for the gate. One that repeats
+            // would keep the shelves in use.
+            let tasks = shared.tasks.len();
+            let quiet = async |waits: bool| {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-                while shared.tasks.len() > tasks {
+                loop {
+                    let gated = shared.gated.lock().unwrap().len();
+                    if (gated > 0) == waits && shared.tasks.len() <= tasks + gated {
+                        break;
+                    }
                     assert!(tokio::time::Instant::now() < deadline, "still refreshing");
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+            };
+
+            // An event waits while the host serves the leaf behind the shelves,
+            // even with the gate sealed.
+            let before = batch();
+            clear().await?;
+            gate.table.seal(&did(&leaf));
+            let frame = answer(&mut socket, &duplicate(35)).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                "{frame:?}"
+            );
+            quiet(true).await;
+            assert!(
+                shared.watchers.lock().unwrap()[&leaf]
+                    .keys()
+                    .any(|&(reader, _)| reader == consumer)
+            );
+
+            // The page reads the shelves again once the gate admits the leaf.
+            gate.table.open(&did(&leaf), 2);
+            quiet(false).await;
+            {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(live.application.foreign.get_mut().len(), 2);
             }
+
+            // An event is refused after the leaf has left. A later one waits
+            // until the first has its answer.
+            clear().await?;
+            gate.table.seal(&did(&leaf));
+            for nonce in [35, 36] {
+                let frame = answer(&mut socket, &duplicate(nonce)).await;
+                assert!(
+                    matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                    "{frame:?}"
+                );
+                gate.table.forget(&did(&leaf));
+            }
+            for nonce in [35, 36] {
+                let frame = settle(&mut socket, &duplicate(nonce)).await;
+                assert!(
+                    matches!(&frame.outcomes[0].kind, Outcome::Refused { reason }
+                        if reason.class() == crate::protocol::ReasonClass::Unavailable),
+                    "{frame:?}"
+                );
+                // Nothing records a rejected event.
+                assert!(matches!(frame.replies[0].kind, Outcome::Rejected { .. }));
+            }
+            assert_eq!(batch(), before);
+            quiet(true).await;
 
             // Making an instance that is bound to the leaf follows the same rule.
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();

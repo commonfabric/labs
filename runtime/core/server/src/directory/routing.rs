@@ -687,6 +687,10 @@ impl Peer {
 
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
+/// The refreshes that wait for the gate, each as the space to refresh, the
+/// source it reads and the space the gate refused.
+pub(super) type Gated = BTreeSet<(SpaceId, SpaceId, SpaceId)>;
+
 pub(super) struct Subscriber {
     pub(super) peer: Weak<Peer>,
     pub(super) demands: BTreeMap<u32, Demand>,
@@ -2540,6 +2544,7 @@ impl Shared {
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
         let mut busy = std::mem::take(live.application.busy_sources.get_mut());
+        let behind = std::mem::take(live.application.behind.get_mut());
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
@@ -2593,6 +2598,7 @@ impl Shared {
                     continue;
                 };
                 let trigger = demand.branch.is_none() && read.change_trigger();
+                let waits = || read.dependencies.intersection(&busy);
                 for &source in read
                     .window
                     .lease
@@ -2600,7 +2606,8 @@ impl Shared {
                     .iter()
                     .filter_map(|t| leases.get(t))
                     .chain(&read.upstream)
-                    .chain(read.dependencies.intersection(&busy))
+                    .chain(waits())
+                    .chain(waits().filter_map(|source| behind.get(source)).flatten())
                 {
                     if trigger {
                         edges.insert(source, EdgeKind::RuleTrigger);
@@ -2640,6 +2647,11 @@ impl Shared {
                 });
                 retained && entry.current(self.heads.get(source).as_ref())
             });
+        // The retry of a busy provider reserves the spaces behind it, so they
+        // need none of their own.
+        let hidden = |source: &SpaceId| {
+            !dependencies.contains(source) && behind.values().any(|all| all.contains(source))
+        };
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -2651,7 +2663,7 @@ impl Shared {
         }
         for (source, entries) in next {
             // Close the gap between pinning a cut and installing its watcher.
-            if busy.contains(&source)
+            if busy.contains(&source) && !hidden(&source)
                 || images.changed(self.remote.as_ref(), source)
                 || observed.get(&source).is_some_and(|old| {
                     old.cut.image().is_none()
@@ -2668,16 +2680,37 @@ impl Shared {
         }
         drop(watchers);
         for source in retry {
-            drop(self.refresh_sources(
-                id,
-                [source].into(),
-                None,
-                dependencies.clone(),
-                false,
-                None,
-            ));
+            let mut spaces = dependencies.clone();
+            spaces.extend(behind.get(&source).into_iter().flatten());
+            self.retry_source(id, source, spaces);
         }
         Ok(())
+    }
+
+    /// Refreshes the views of `id` that found `source` busy. The gate can
+    /// refuse one of `spaces`, which the refresh reserves. The next attempt
+    /// then follows the gate's next change.
+    fn retry_source(self: &Arc<Self>, id: SpaceId, source: SpaceId, spaces: BTreeSet<SpaceId>) {
+        let shared = self.clone();
+        self.tasks.spawn(async move {
+            loop {
+                let refresh = shared
+                    .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
+                    .await;
+                let Ok(Refreshed::Refused { space, changed, .. }) = refresh else {
+                    return;
+                };
+                let retry = (id, source, space);
+                if !shared.gated.lock().unwrap().insert(retry) {
+                    return;
+                }
+                let stopped = shared.stop.run_until_cancelled(changed).await.is_none();
+                shared.gated.lock().unwrap().remove(&retry);
+                if stopped {
+                    return;
+                }
+            }
+        });
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
