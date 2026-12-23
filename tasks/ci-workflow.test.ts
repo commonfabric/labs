@@ -1867,23 +1867,30 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
-test("the Topics comparison runs without a passing version, and skips its upload only without a finding", async () => {
-  const { jobs } = await parsedWorkflow("topics-timing.yml");
-  const job = jobs["topics-timing"];
-  // An empty value in an argument of its own is refused.
-  const compare = job.steps!.find((s) => s.run?.includes("bench-topics-guard"));
-  assertStringIncludes(compare!.run!, '--passed="$PASSED"');
-  const look = job.steps!.find((step) => step.id === "slowdowns")!;
-  assertEquals(look.if, "always()");
-  assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
-  const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
-  assertEquals(
-    upload.if,
-    "always() && steps.slowdowns.outputs.none != 'true'",
-  );
-  assertEquals(upload.with?.name, "benchmark-finding");
-  assertEquals(upload.with?.["if-no-files-found"], "error");
-});
+for (
+  const [name, id, script] of [
+    ["Topics", "topics-timing", "bench-topics-guard"],
+    ["server", "server-timing", "bench-server-guard"],
+  ]
+) {
+  test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {
+    const { jobs } = await parsedWorkflow(id + ".yml");
+    const job = jobs[id];
+    // An empty value in an argument of its own is refused.
+    const compare = job.steps!.find((step) => step.run?.includes(script));
+    assertStringIncludes(compare!.run!, '--passed="$PASSED"');
+    const look = job.steps!.find((step) => step.id === "slowdowns")!;
+    assertEquals(look.if, "always()");
+    assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
+    const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
+    assertEquals(
+      upload.if,
+      "always() && steps.slowdowns.outputs.none != 'true'",
+    );
+    assertEquals(upload.with?.name, "benchmark-finding");
+    assertEquals(upload.with?.["if-no-files-found"], "error");
+  });
+}
 
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
