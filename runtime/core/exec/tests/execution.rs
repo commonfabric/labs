@@ -4763,11 +4763,12 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
-/// The library operations that the compared queries call.
+/// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
@@ -4816,7 +4817,7 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -6428,8 +6429,16 @@ mod json;
 mod lookup;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;

@@ -156,6 +156,34 @@ After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
 board changes, because the task refuses to compare different boards.
 
+## The nightly comparison of the server
+
+The Server timing workflow (`.github/workflows/server-timing.yml`) does the same
+for the server's operations, and `deno task bench-server-guard` runs it locally.
+Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
+search for the cause and `--finding` work alike. These parts differ:
+
+- It compares the Topics engine timings that the dashboard charts, and
+  operations of the `gate-a` program. Operations that take about a microsecond,
+  the one that applies a single handler, and adding a favorite to a Home are left
+  out, because copies of one program differ too much in them.
+- Each version's programs are built once. Both versions run each program at the
+  same moment, four times, so that a change of the machine's speed reaches both.
+  The check compares the middle of the four ratios. Between copies of one program
+  on the CI machine's type, it differed by at most 2.2%, and by at most 3.8% when
+  one copy started 10 seconds late.
+- It needs a machine with many cores. On four cores the two versions slow each
+  other, and an operation can seem more than 10% slower because the other version
+  was doing something else at that moment.
+- A search runs each older version beside `main`. One more version takes at most
+  about 40 minutes.
+- `runtime/client/bench/server-timing-baseline.json` names the baseline commit
+  and the limit.
+
+The baseline commit runs its own copy of the benchmark. After a change to what an
+operation does, move the baseline to a commit that contains the change. A
+comparison stops when a version lacks an operation.
+
 ## Constraints on bench files
 
 **Stdout must stay pure JSON.** The workflow redirects all of stdout to

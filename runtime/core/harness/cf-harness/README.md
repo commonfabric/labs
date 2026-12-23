@@ -317,10 +317,11 @@ names the session tries again.
 `cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
-run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait. One that arrives while the
-session is being opened waits for at most ten seconds for the harness to open
-it, and closes it.
+run or starts its next turn. Without a prompt it prints how the resumed run
+ended, however soon that was, and a session with no run in flight is an error.
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it.
 
 | Status | Means                                                                                                  |
 | ------ | ------------------------------------------------------------------------------------------------------ |

@@ -43,6 +43,126 @@ export const web = test("presses the web button",t=>{
 }
 
 #[test]
+fn a_refused_style_fails_a_test_that_never_looks_at_the_view() {
+    let source = r#"import {pattern, handler, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {css:Default<string,"color: red">; rows:Default<{css:string}[],[]>};
+const paint = handler<string,State>((css,s)=>{s.css=css;});
+const add = handler<string,State>((css,s)=>{s.rows.push({css});});
+export const Page = pattern((s:PatternState<State>)=>({
+    paint:paint(s),
+    add:add(s),
+    count:s.rows.length,
+    [UI]: <ul style={s.css}>{s.rows.map(row=><li style={`width: 1px; ${row.css}`}>a</li>)}</ul>
+}));"#;
+    let report = |step: &str, rows: u32| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("reads only an output",t=>{{
+    const ada=t.owner("Ada");
+    const page=Page({{}});
+    return [{step} ada.sees(page.count,{rows})];
+}});"#
+            ),
+        )
+    };
+    assert_eq!(report("", 0).kind, ResultKind::Passed);
+    let accepted = report(r#"ada.sends(page.paint,"color: blue"),"#, 0);
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let failure = |report: &commonfabric_core_workloads::pattern_test::Report| {
+        assert_eq!(report.kind, ResultKind::TestFailed);
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert_eq!(failure.step, "the end of the test");
+        assert!(failure.detail.contains("`float: left`"), "{report}");
+    };
+    failure(&report(
+        r#"ada.sends(page.paint,"color: red; float: left"),"#,
+        0,
+    ));
+    failure(&report(r#"ada.sends(page.add,"float: left"),"#, 1));
+}
+
+#[test]
+fn a_refused_style_in_a_branch_that_is_not_shown_is_not_reported() {
+    let source = r#"import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {on:boolean; shown:string; other:string};
+export const Page = pattern((s:PatternState<State>)=>({
+    on:s.on,
+    [UI]: <div>
+        {s.on ? <p style={s.shown}>a</p> : <p style={s.other}>b</p>}
+        {s.on ? <b>c</b> : <b style={s.other}>d</b>}
+    </div>
+}));"#;
+    let report = |shown: &str| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("reads only an output",t=>{{
+    const ada=t.owner("Ada");
+    const page=Page({{on:true,shown:"{shown}",other:"float: left"}});
+    return [ada.sees(page.on,true)];
+}});"#
+            ),
+        )
+    };
+    let accepted = report("color: red");
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let refused = report("float: right");
+    let failure = refused.tests[0].failure.as_ref().unwrap();
+    assert!(failure.detail.contains("`float: right`"), "{refused}");
+}
+
+#[test]
+fn styles_are_checked_for_each_session_and_other_refusals_are_not() {
+    let source = r#"import {pattern, UI, type Confidential, type Default, type PatternState,
+  type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = {
+  css: string;
+  staff: Principal[];
+  names: Confidential<Default<string[], []>, readonly [UserRole<"staff">]>;
+};
+export const Page = pattern((s: PatternState<State>) => ({
+  shown: "yes",
+  [UI]: <ul style={s.css}>{s.names.map(name => <li>{name}</li>)}</ul>,
+}));"#;
+    let report = |css: &str, step: &str| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{control, test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("shows names to staff",t=>{{
+  const ada = t.owner("Ada");
+  const lin = t.reader("Lin");
+  const sam = t.writer("Sam");
+  const page = Page({{css: "{css}", staff: [sam], names: ["Fig"]}});
+  return [{step}];
+}});"#
+            ),
+        )
+    };
+    // Only Sam can read the view.
+    let looks = report(
+        "color: red",
+        r#"lin.sees(control("li", "").textContent, "")"#,
+    );
+    let failure = looks.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.detail, "projection refused: Refused", "{looks}");
+
+    let reads = r#"lin.sees(page.shown, "yes")"#;
+    let accepted = report("color: red", reads);
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let refused = report("float: left", reads);
+    let failure = refused.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, "the end of the test");
+    assert!(failure.detail.contains("`float: left`"), "{refused}");
+}
+
+#[test]
 fn provider_queries_read_the_current_argument_and_provider_rows() {
     let app = r#"import {handler, pattern, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{
@@ -723,6 +843,62 @@ export const items = test("items", t => {
     artifact.bytes = encode_executable(plan).unwrap();
     artifact.debug = encode_plan(&full).unwrap().split_off(artifact.bytes.len());
     let report = run_test_plan(&test_plan, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn null_decides_outputs_views_filters_and_row_helpers() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Item { name: string }
+type State = { items: Item[]; text: Default<string, ""> };
+type Order = { closed: string | null };
+type Note = { text: string; reply: string | null };
+const note = (t: string): string | null => t === "" ? null : t;
+const word = (t: string | null): string => t === null ? "none" : t;
+const mark = (m: "open" | "done" | null): string => m === null ? "-" : m;
+const reply = (n: Note | null): string => n === null ? "no note" : n.reply === null ? "null" : n.reply;
+const first = (xs: readonly Item[]): Item | null => {
+    for (const x of xs) { if (x.name === "a") return x; }
+    return null;
+};
+const write = handler<{ text: string }, State>(({ text }, s) => { s.text = text; s.items.push({ name: text }); });
+export const App = pattern((s: PatternState<State>) => {
+    const text = note(s.text);
+    const send = write(s);
+    const order: Order = JSON.parse(s.text === "" ? '{"closed":null}' : '{"closed":"now"}');
+    return {
+        write: send,
+        seen: {
+        direct: note(s.text) === null ? "none" : "some",
+        literal: word(null),
+        word: word(s.text === "" ? null : s.text),
+        mark: mark(s.text === "" ? null : "open"),
+        reply: reply(s.text === "" ? null : { text: "b", reply: null }),
+        closed: order.closed !== null,
+        row: first(s.items) === null ? "none" : "some",
+        named: s.items.filter((i) => (i.name === "b" ? null : i.name) !== null).length,
+        },
+        [UI]: <div>
+            <button disabled={note(s.text) === null} onClick={() => send({ text: "c" })}>{text === null ? "empty" : text}</button>
+        </div>,
+    };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const nulls = test("null decides outputs and views", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ items: [] });
+    return [
+        ada.sees(app.seen, { direct: "none", literal: "none", word: "none", mark: "-", reply: "no note", closed: false, row: "none", named: 0 }),
+        ada.sends(app.write, { text: "b" }),
+        ada.sees(app.seen, { direct: "some", literal: "none", word: "b", mark: "open", reply: "null", closed: true, row: "none", named: 0 }),
+        ada.presses(button("b", app)),
+        ada.sees(app.seen, { word: "c", named: 1 }),
+        ada.sends(app.write, { text: "a" }),
+        ada.sees(app.seen, { row: "some", named: 2 }),
+    ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
