@@ -6439,6 +6439,10 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/derived_requests.rs"]
+mod derived_requests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
