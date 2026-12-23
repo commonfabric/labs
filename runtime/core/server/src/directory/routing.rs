@@ -2133,7 +2133,7 @@ impl Shared {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
                     live.with_space_engine(|engine| {
-                        engine.directory_home(&live.core, &self.homes)
+                        engine.directory_home(&live.core, &self.homes, &live.application.plans)
                     })?;
                 } else if let Some(engine) = &live.engine {
                     engine.mount_home(id);

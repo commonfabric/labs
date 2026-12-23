@@ -1052,7 +1052,7 @@ impl Live {
         };
         engine.open_directory(self.core.store(), id)?;
         if self.application.home {
-            engine.directory_home(&self.core, &directory.homes)?;
+            engine.directory_home(&self.core, &directory.homes, &self.application.plans)?;
         }
         directory.heads.insert(id, engine.head_reader());
         self.application.pages.replace(engine.pages());

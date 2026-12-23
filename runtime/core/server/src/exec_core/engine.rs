@@ -533,9 +533,10 @@ impl ExecSpaceCore {
         &mut self,
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
         homes: &roots::Homes,
+        plans: &SpacePlans,
     ) -> HostResult<()> {
         let space = core.space_id();
-        self.refresh_home(core, core.store().read(|s| s.root_instance())?)?;
+        self.refresh_home(core, core.store().read(|s| s.root_instance())?, plans)?;
         let image = self.image.as_ref().ok_or("Missing directory image")?;
         self.bindings.publish(image.sequenced());
         homes.mount(space, self.head_reader());
@@ -546,6 +547,7 @@ impl ExecSpaceCore {
         &mut self,
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
         root: Option<instances::Instance>,
+        plans: &SpacePlans,
     ) -> HostResult<()> {
         let space = core.space_id();
         let store = core.store();
@@ -577,7 +579,7 @@ impl ExecSpaceCore {
             return Ok(());
         }
         let assets = if descriptor.is_some() {
-            PlanAssets::directory(core, Some(root), &SpacePlans::default())
+            PlanAssets::directory(core, Some(root), plans)
         } else {
             PlanAssets::from_store(store, root.plan)
         };
