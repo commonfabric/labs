@@ -1396,7 +1396,9 @@ impl<'a> Lower<'a, '_> {
         // A supplied collection can require the provider's record layout.
         // A query reads the bindings its callbacks capture as parameters. A
         // count has no row to export.
-        let captures = !count && f.block.instructions.is_empty() && self.output_captures(f, e)?;
+        let captures = !count
+            && f.block.instructions.is_empty()
+            && (self.contains_request(f, e) || self.output_captures(f, e)?);
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1849,6 +1851,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
+                && self.plan.reply(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock

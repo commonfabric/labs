@@ -1873,7 +1873,7 @@ impl Live {
                                     String::from_utf16(&output.name.current.to_utf16()).ok()?;
                                 let shape = d
                                     .plan
-                                    .array_result(&contract.outputs[&export], &declaration.plan);
+                                    .field_result(&contract.outputs[&export], &declaration.plan);
                                 if let Ok(mut value) = owner_frame
                                     .export_member(
                                         &declaration,
@@ -2012,7 +2012,7 @@ impl Live {
                         host.world.member_unavailable.insert(slot, flag(false));
                         continue;
                     };
-                    let shape = d.plan.array_result(required, &pd.plan);
+                    let shape = d.plan.field_result(required, &pd.plan);
                     let export_value = frame
                         .export_member(
                             &pd,
