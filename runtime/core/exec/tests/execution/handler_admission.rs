@@ -402,6 +402,28 @@ fn a_write_after_the_loop_depends_on_a_jump() {
 }
 
 #[test]
+fn a_write_after_a_loop_that_may_run_no_pass_depends_on_its_passes() {
+    for (jump, skips) in [("return", true), ("break", false), ("continue", false)] {
+        let guard = format!("if (s.secret > 0) {jump};");
+        for body in [
+            format!("let i = 0; while (s.gate && i < 2) {{ i++; {guard} }} s.visible = 1;"),
+            format!("for (let i = 0; s.gate && i < 2; i++) {{ {guard} }} s.visible = 1;"),
+            format!(
+                "const xs = s.gate ? [1, 2] : []; for (const x of xs) {{ {guard} }} s.visible = 1;"
+            ),
+        ] {
+            check_jump(&body, skips);
+            let one = if skips { ReturnAfterRead } else { WriteRefused };
+            Handler::guarded_by("Confidential", &body).check_mixed(
+                PublicWrites(1),
+                WriteRefused,
+                one,
+            );
+        }
+    }
+}
+
+#[test]
 fn a_write_depends_on_the_test_and_on_the_update_of_a_loop() {
     for (body, skips) in [
         (
