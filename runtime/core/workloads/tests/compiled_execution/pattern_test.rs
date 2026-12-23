@@ -937,7 +937,7 @@ const take=handler<{note?:string;from:{tag?:string}},State>(({note,from},s)=>{
 const edit=handler<{title:string},State>(({title},s)=>{s.title=title;});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
- const note=s.title===""?undefined:s.title;
+ const note=s.title==="a"?undefined:s.title;
  const sent=once(send,{note,from:{tag:note}},s.title);
  return {send,edit:edit(s),got:s.got,pending:sent.pending};
 });"#,
@@ -947,6 +947,7 @@ export const events=test("events",t=>{
  const a=t.owner("ada");
  const p=P({title:"",got:""});
  return [
+  a.sends(p.edit,{title:"a"}),
   a.sees(p.got,"none none"),
   a.sends(p.edit,{title:"b"}),
   a.sees(p.got,"b b"),
