@@ -712,15 +712,16 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   ([EFFECT-19](10-effects-and-agents.md)). The third is the clock passing a
   time the rule declared: a schedule's due time (VIEW-71) or the boundary of a
   freshness interval ([EFFECT-27](10-effects-and-agents.md)). The fourth is an
-  act that gives an issue (VIEW-90) other values without being an event of its
-  instance: the creation of the instance, an upgrade, another input, and a
-  change that was undone or rewound. The store notes the instance in the
-  transaction of that act and removes the note once its issues were evaluated,
-  so a restart in between loses none of them. In the second, third, and fourth
-  cases the server host submits the firing as an event of the rule's principal,
-  and the subscription or the tick itself writes nothing. No caller hands the
-  engine a change and asks it to fire, and a change to a relation the trigger
-  does not read fires nothing.
+  act that can give an issue (VIEW-90) another value or its creator the access
+  again without being an event of its instance: the creation of the instance,
+  an upgrade, another input, a change of the space's members, and a change that
+  was undone or rewound. The store notes the instance in the transaction of
+  that act and removes the note once its issues were evaluated, so a restart in
+  between loses none of them. In the second, third, and fourth cases the server
+  host submits the firing as an event of the rule's principal, and the
+  subscription or the tick itself writes nothing. No caller hands the engine a
+  change and asks it to fire, and a change to a relation the trigger does not
+  read fires nothing.
 - **VIEW-64.** The mode is one of two. A rule that fires _for each
   occurrence_ is tested against each event's writes, and fires once per
   event that matches. A rule that fires _for the latest state_ is tested
