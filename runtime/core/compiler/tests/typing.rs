@@ -557,6 +557,36 @@ fn a_call_ends_the_narrowing_of_what_the_function_can_change() {
             "{body}: {response:?}"
         );
     }
+    // A function at module scope cannot assign a variable of its caller, and
+    // one that changes both does.
+    let writes = |inner: &str| {
+        format!(
+            "import {{ handler, type PatternState }} from '@commonfabric/pattern-language';
+             type State = {{ count: number }};
+             const bump = (s: PatternState<State>): void => {{ s.count = 1; }};
+             const go = handler<{{ given?: string }}, PatternState<State>>((e, s) => {{
+                let x = e.given;
+                const clear = (): void => {{ {inner} x = undefined; }};
+                if (x === undefined) return;
+                CALL
+                s.count = x.length;
+                clear();
+             }});"
+        )
+    };
+    for (inner, call, accepted) in [
+        ("", "bump(s);", true),
+        ("bump(s);", "bump(s);", true),
+        ("", "clear();", false),
+        ("bump(s);", "clear();", false),
+    ] {
+        let response = check(&writes(inner).replace("CALL", call));
+        assert_eq!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{inner} {call}: {response:?}"
+        );
+    }
     // The error says that the call in the loop is the reason.
     let CompileResponse::Rejected(errors) = check(&source(
         "let n = 0; for (const s of list) { n += x.length; clear(); } return n;",

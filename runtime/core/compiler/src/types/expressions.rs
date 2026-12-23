@@ -10,32 +10,36 @@ impl<'a> Checker<'a, '_> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
-        self.change(Effect::State, span);
+        self.change(Effect::STATE, span);
     }
 
     /// Records what an expression changes.
     pub(super) fn change(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::Pure {
+        if effect == Effect::PURE {
             return;
         }
-        if self.flow.effect.is_none_or(|(prior, _)| effect > prior) {
-            self.flow.effect = Some((effect, span));
-        }
-        if effect == Effect::State {
+        let (prior, site) = self.flow.effect.unwrap_or((Effect::PURE, span));
+        let stronger = effect.0.leading_zeros() < prior.0.leading_zeros();
+        let site = if stronger { span } else { site };
+        self.flow.effect = Some((prior.and(effect), site));
+        if effect.has(Effect::STATE) {
             self.forget_fields(span);
         }
     }
 
     /// Records what the call of a function changes. The body is elsewhere, so
-    /// the call can change every field and every captured variable.
+    /// the call can change every field. A function that changes a variable of
+    /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::Pure {
+        if effect == Effect::PURE {
             return;
         }
         self.change(effect, span);
         self.forget_fields(span);
-        self.changes.insert((self.file.clone(), span.start), true);
-        self.forget_captured();
+        if effect.has(Effect::LOCAL) {
+            self.changes.insert((self.file.clone(), span.start), true);
+            self.forget_captured();
+        }
     }
 
     /// Ends the narrowing of fields. Two names can hold the same row, so a
@@ -409,7 +413,7 @@ impl<'a> Checker<'a, '_> {
                             ("subject", T::String),
                         ])
                         .into(),
-                        Effect::Pure,
+                        Effect::PURE,
                     ));
                 }
                 T::Namespace(file) => {
@@ -610,7 +614,7 @@ impl<'a> Checker<'a, '_> {
                 .map(|m| m.object().get_inner_expression())
             {
                 Some(Expression::Identifier(id)) => (&**id, true),
-                _ => return Effect::State,
+                _ => return Effect::STATE,
             },
         };
         let source = self.source();
@@ -628,9 +632,9 @@ impl<'a> Checker<'a, '_> {
                                     )
                             )) =>
             {
-                Effect::Local
+                Effect::LOCAL
             }
-            _ => Effect::State,
+            _ => Effect::STATE,
         }
     }
 
@@ -645,17 +649,17 @@ impl<'a> Checker<'a, '_> {
         }
         match root {
             Expression::Identifier(id) => match self.symbol(id) {
-                Some((_, symbol)) if self.source().module.contains(&symbol) => Effect::State,
+                Some((_, symbol)) if self.source().module.contains(&symbol) => Effect::STATE,
                 Some((_, symbol)) if member && self.source().parameters.contains(&symbol) => {
-                    Effect::State
+                    Effect::STATE
                 }
-                Some(_) => Effect::Local,
-                None => Effect::State,
+                Some(_) => Effect::LOCAL,
+                None => Effect::STATE,
             },
             Expression::ArrayExpression(_)
             | Expression::CallExpression(_)
-            | Expression::NewExpression(_) => Effect::Local,
-            _ => Effect::State,
+            | Expression::NewExpression(_) => Effect::LOCAL,
+            _ => Effect::STATE,
         }
     }
 

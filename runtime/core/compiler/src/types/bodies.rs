@@ -4,7 +4,9 @@ use super::*;
 impl Ty {
     fn without_local_effect(self) -> Self {
         match self {
-            T::Function(args, result, Effect::Local) => T::Function(args, result, Effect::Pure),
+            T::Function(args, result, effect) => {
+                T::Function(args, result, effect.without(Effect::LOCAL))
+            }
             ty => ty,
         }
     }
@@ -181,7 +183,7 @@ impl<'a> Checker<'a, '_> {
             let result = self.annotation(&ret.type_annotation)?;
             self.values.insert(
                 k.clone(),
-                T::Function(args.into(), result.into(), Effect::State),
+                T::Function(args.into(), result.into(), Effect::STATE),
             );
         }
         let reads = self.session_reads;
@@ -337,7 +339,7 @@ impl<'a> Checker<'a, '_> {
         if let (Some(k), Some(t)) = (&key, &result) {
             self.values.insert(
                 k.clone(),
-                T::Function(args.clone().into(), t.clone().into(), Effect::State),
+                T::Function(args.clone().into(), t.clone().into(), Effect::STATE),
             );
         }
         if let Some(k) = &key {
@@ -351,7 +353,8 @@ impl<'a> Checker<'a, '_> {
             .is_some_and(|key| self.source().module.contains(&key.1))
         {
             ty = ty.without_local_effect();
-            write = write.filter(|(effect, _)| *effect != Effect::Local);
+            write = write.map(|(effect, site)| (effect.without(Effect::LOCAL), site));
+            write = write.filter(|(effect, _)| *effect != Effect::PURE);
         }
         if key.is_some() {
             self.functions.pop();
@@ -451,7 +454,7 @@ impl<'a> Checker<'a, '_> {
             T::Function(
                 args.into(),
                 result.into(),
-                write.map_or(Effect::Pure, |(effect, _)| effect),
+                write.map_or(Effect::PURE, |(effect, _)| effect),
             ),
             write,
         ))

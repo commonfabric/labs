@@ -127,14 +127,25 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Effect {
-    Pure,
+/// What a function changes that its caller can see, as a set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Effect(u8);
+impl Effect {
+    pub const PURE: Self = Self(0);
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
-    Local,
-    State,
+    pub const LOCAL: Self = Self(1);
+    pub const STATE: Self = Self(4);
+
+    pub fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+    const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 use Ty as T;
 
@@ -571,7 +582,7 @@ fn arrive(place: &mut Option<Known>, from: &Known) {
 #[derive(Default, Clone)]
 struct Flow {
     facts: Known,
-    /// The first change of the strongest kind.
+    /// The effects so far, and the first place with the strongest of them.
     effect: Option<(Effect, Span)>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
