@@ -105,11 +105,16 @@ results for 90 days.
   measurements.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell.
+  and reloading the board use the demo client, not the web shell, so they leave
+  out the time to load the shell's files. The benchmark starts the server anew
+  for each sample. "Open the board in the demo client" is the first visit to that
+  server and includes its first read of the board. The timing marked "server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
@@ -125,7 +130,16 @@ each version twice. It compares each version's lowest time and lowest byte count
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. The workflow only reports. Without
-`--report-only`, the task fails when an action exceeds either limit.
+`--report-only`, the task repeats a comparison in which an action exceeds either
+limit, and fails when the same action exceeds the same limit again. A run that
+is cut off before the repeat ends does not succeed, but it leaves no finding, even
+when the first comparison exceeded a limit.
+
+It then searches for the cause. It builds and times versions between the baseline
+and `main`, starting at the last version that passed, and halves the range each
+time. The search ends at one commit, or when a version cannot be timed, or when
+no time is left for another version, which takes about 25 minutes on the CI
+machine. `--finding FILE` receives the slow actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated

@@ -882,7 +882,7 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
-        let def = self.schema().query(query)?;
+        let def = self.schema().strict_query(query)?;
         self.schema().charge_scan(def.parameters.len())?;
         let params: Vec<_> = def
             .parameters

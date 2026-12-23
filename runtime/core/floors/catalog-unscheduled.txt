@@ -14,6 +14,11 @@ T-CLIENT-35
 # runtime/shell/test/row-shell-browser.test.ts, outside any package.
 T-CLIENT-36
 
+# Client and rendering: the shell's page policy (CLIENT-133). Written in
+# runtime/shell/test/row-entry.test.ts and row-host-browser.test.ts, outside
+# any package.
+T-CLIENT-37
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-45
 

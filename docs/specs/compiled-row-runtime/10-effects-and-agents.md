@@ -279,9 +279,11 @@ leaves from a handler's commit.
   (DATA-77). It is removed with its owner and returns with it on an undo or a
   recovery, and nothing else removes one, so no retention makes a key send
   twice. A marker whose key names a user is in that user's partition. A firing
-  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70),
-  and carries the label of what triggered it (VIEW-68), so the verb's handler
-  writes only where that label may flow.
+  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70).
+  A firing past the hop limit is refused, and so is one that its refusal
+  causes, until no call has an event left to send. Each firing carries the
+  label of what triggered it (VIEW-68), so the verb's handler writes only where
+  that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
