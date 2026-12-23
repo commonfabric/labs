@@ -134,7 +134,12 @@ fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
         return { [UI]: <button onClick={() => change({ step: STEP })}>{s.draft}</button> };
     });
     "#;
-    for (step, draft) in [("1", Some("xx")), ("3", Some("xx")), ("5", Some("x")), ("0", None)] {
+    for (step, draft) in [
+        ("1", Some("xx")),
+        ("3", Some("xx")),
+        ("5", Some("x")),
+        ("0", None),
+    ] {
         let (mut core, instance) = mount_draft(&source.replace("STEP", step), |_| {});
         let submission = core.submit_with(click(instance), 2., Ok);
         match draft {

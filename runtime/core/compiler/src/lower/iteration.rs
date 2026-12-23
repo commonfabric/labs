@@ -1,5 +1,6 @@
-//! Iterates arrays with a block-local index. The loop's leave edge carries
-//! the accumulated result, including the empty input case.
+//! Lowers the loop statements and the array methods that visit elements. An
+//! array is visited with a block-local index. The loop's leave edge carries the
+//! accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::{
