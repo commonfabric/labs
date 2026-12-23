@@ -11680,6 +11680,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 #[path = "lowering/nested.rs"]
 mod nested;
 
+#[path = "lowering/dates.rs"]
+mod dates;
+
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {
     // Collection reads and writes have local origins inside loops. The

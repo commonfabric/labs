@@ -628,6 +628,7 @@ export default pattern((s:PatternState<State>,{time})=>{
  return {
   mark:mark(s), whole:now%900===0, begun:now<=s.at, ended:now>s.at,
   nextHour:time({hours:1})>s.at,
+  hour:Temporal.Instant.fromEpochMilliseconds(now*1000).toZonedDateTimeISO("UTC").hour===Math.floor(now/3600)%24,
  };
 });"#,
         r#"import {test,wait} from "@commonfabric/pattern-language/test";
@@ -637,6 +638,7 @@ export const check=test("clock",t=>{
  const p=P({});
  return [
   a.sends(p.mark,undefined),a.sees(p.whole,true),a.sees(p.begun,true),a.sees(p.ended,false),
+  a.sees(p.hour,true),
   wait(900000),a.sees(p.whole,true),a.sees(p.begun,false),a.sees(p.ended,true),
   a.sees(p.nextHour,false),
   wait(2700000),a.sees(p.nextHour,true),
