@@ -61,3 +61,147 @@ export const race = test("serializes claims and completion", (t) => {
       rows[0].claimants[0].at < rows[0].claimants[1].at),
   ];
 });
+
+/** The requester alone ends a request, whether or not a worker holds it. */
+export const cancel = test("cancels queued and claimed requests", (t) => {
+  const worker = t.owner("Worker");
+  const requester = t.writer("Requester");
+  const other = t.writer("Other");
+  const queue = HarnessRequests({
+    requests: [
+      {
+        requestId: "queued",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+      {
+        requestId: "running",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+    ],
+  });
+  return [
+    worker.sends(queue.claim, { requestId: "running", leaseMs: 1000 }),
+    worker.sends(queue.cancel, { requestId: "queued" }).refused("handler"),
+    other.sends(queue.cancel, { requestId: "running" }).refused("handler"),
+    requester.sends(queue.cancel, { requestId: "none" }).refused("handler"),
+    requester.sends(queue.cancel, { requestId: "queued" }),
+    requester.sends(queue.cancel, { requestId: "running" }),
+    requester.sees(queue.requests, [
+      { requestId: "queued", status: "canceled" },
+      { requestId: "running", status: "canceled" },
+    ]),
+    requester.sends(queue.cancel, { requestId: "queued" }).refused("handler"),
+    worker.sends(queue.claim, { requestId: "queued" }).refused("handler"),
+    worker.sends(queue.renew, { requestId: "running" }).refused("handler"),
+    worker.sends(queue.reportProgress, { requestId: "running", message: "x" })
+      .refused("handler"),
+    worker.sends(queue.recordResult, { requestId: "running", result: "late" })
+      .refused("handler"),
+    wait(1000),
+    worker.sends(queue.claim, { requestId: "running" }).refused("handler"),
+  ];
+});
+
+/** A recorded result stands, and an expired lease can still be canceled. */
+export const lateCancel = test("orders cancel, result and expiry", (t) => {
+  const worker = t.owner("Worker");
+  const requester = t.writer("Requester");
+  const queue = HarnessRequests({
+    requests: [
+      {
+        requestId: "queued",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+      {
+        requestId: "running",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+    ],
+  });
+  return [
+    worker.sends(queue.claim, { requestId: "queued" }),
+    worker.sends(queue.recordResult, { requestId: "queued", result: "done" }),
+    requester.sends(queue.cancel, { requestId: "queued" }).refused("handler"),
+    worker.sends(queue.claim, { requestId: "running", leaseMs: 1000 }),
+    wait(1000),
+    requester.sends(queue.cancel, { requestId: "running" }),
+    worker.sends(queue.claim, { requestId: "running" }).refused("handler"),
+    requester.sees(queue.requests, [
+      { status: "completed", result: "done" },
+      { status: "canceled", result: "" },
+    ]),
+  ];
+});
+
+/** Removal deletes only the requester's own ended requests. */
+export const remove = test("removes ended requests", (t) => {
+  const worker = t.owner("Worker");
+  const requester = t.writer("Requester");
+  const queue = HarnessRequests({
+    requests: [
+      {
+        requestId: "queued",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+      {
+        requestId: "running",
+        requester,
+        prompt: "hello",
+        progress: true,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+    ],
+  });
+  return [
+    requester.sends(queue.remove, { requestId: "queued" }).refused("handler"),
+    worker.sends(queue.claim, { requestId: "running" }),
+    requester.sends(queue.remove, { requestId: "running" }).refused("handler"),
+    worker.sends(queue.recordResult, { requestId: "running", result: "done" }),
+    requester.sends(queue.cancel, { requestId: "queued" }),
+    worker.sends(queue.remove, { requestId: "queued" }).refused("handler"),
+    requester.sends(queue.remove, { requestId: "queued" }),
+    requester.sees(queue.requests, [{ requestId: "running" }]),
+    requester.sends(queue.remove, { requestId: "running" }),
+    requester.sees(queue.requests, []),
+    requester.sends(queue.remove, { requestId: "running" }).refused("handler"),
+  ];
+});

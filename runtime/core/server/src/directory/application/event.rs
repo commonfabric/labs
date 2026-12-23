@@ -751,8 +751,13 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    // RULING-PENDING(IDENT-4) The worker signs for the requester.
-                    || !q.workers.contains(&peer.session.session_signing_key)
+                    || if crate::connectors::ends_request(message.handler) {
+                        // An agent cannot end or erase the run it works for.
+                        peer.session.acts_for
+                    } else {
+                        // RULING-PENDING(IDENT-4) The worker signs for the requester.
+                        !q.workers.contains(&peer.session.session_signing_key)
+                    }
             })
         {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
@@ -1087,17 +1092,19 @@ impl Live {
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
-                    execution.request = registry.open_request(
+                    match registry.open_request(
                         self.core.store(),
                         actor,
                         bound.as_ref(),
                         instance,
                         message.handler,
                         &message.arguments,
-                    )?;
-                    if execution.request.is_none() {
-                        release(&mut self.application)?;
-                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                    )? {
+                        Ok(request) => execution.request = Some(request),
+                        Err(class) => {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(before_admission(class)), None));
+                        }
                     }
                 }
                 let notice = execution.request.as_ref().map(|q| *q.row.id.as_bytes());
@@ -1331,7 +1338,8 @@ impl Live {
                         }
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
-                                || message.handler == REQUESTS.verb("recordResult"))
+                                || message.handler == REQUESTS.verb("recordResult")
+                                || crate::connectors::ends_request(message.handler))
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
@@ -2821,7 +2829,7 @@ impl Execution<'_> {
             && run
                 .changes
                 .iter()
-                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) if key == &request.row))
+                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
             return Err(ReasonClass::Policy);
         }
