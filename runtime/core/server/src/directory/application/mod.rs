@@ -999,8 +999,11 @@ impl Execution<'_> {
                 },
             )
         } else {
-            loaded = named.and_then(|named| {
-                let peer = peer?;
+            let granted = peer.is_some_and(|p| p.verified.has_read_grant());
+            loaded = named.and_then(|mut named| {
+                if peer.is_none() {
+                    named = named.scanning();
+                }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1015,13 +1018,11 @@ impl Execution<'_> {
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
-                    && peer.verified.has_read_grant()
+                    && granted
                 {
                     return None;
                 }
-                if !cursor::bounded(peer.verified.has_read_grant(), || {
-                    cursor::admits_every_class(&store, peer)
-                }) {
+                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
