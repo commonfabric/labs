@@ -390,7 +390,9 @@ result.
 **Values and labels.** A value carries a label at each leaf, and at each
 place where its shape can vary: the presence of an optional, the tag of a
 union, and the length and order of an array. A record's fields carry their
-own labels.
+own labels. An optional field of a record holds the value itself, or no
+value, however the record was made. Its one label covers both the presence
+and the value.
 
 **The branch label.** A run has one branch label (D12). It starts empty. It
 is joined with the label of a value whenever what the run does next depends
