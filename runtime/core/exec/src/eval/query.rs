@@ -3125,6 +3125,8 @@ impl Evaluator<'_> {
         caller: &mut std::slice::Iter<'_, Datum>,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Datum>, Refusal> {
+        // A wish must not stand in for a value the host withholds.
+        self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]

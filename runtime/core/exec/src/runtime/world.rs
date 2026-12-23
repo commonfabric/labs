@@ -480,6 +480,8 @@ pub struct World {
         (Id, InterfaceId),
         PlanTable<ExportQueryId, Rc<crate::eval::member::QuerySource>>,
     >,
+    /// Referenced members that a handler cannot read.
+    pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.
