@@ -938,7 +938,7 @@ const edit=handler<{title:string},State>(({title},s)=>{s.title=title;});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
  const note=s.title==="a"?undefined:s.title;
- const sent=once(send,{note,from:{tag:note}},s.title);
+ const sent=once(send,{note,from:{tag:note}},{key:s.title});
  return {send,edit:edit(s),got:s.got,pending:sent.pending};
 });"#,
         r#"import {test} from "@commonfabric/pattern-language/test";

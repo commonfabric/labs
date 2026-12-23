@@ -800,7 +800,7 @@ export const Reviews=pattern((s:PatternState<State>)=>{
  const save=classify(s);
  return {save, reviews:s.reviews.map(review=>{
   const answer=generateObject<Topic>({prompt:review.text});
-  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);
+  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,{key:review.text});
   return {topic:review.topic,waiting:saved.pending};
  })};
 });"#;
@@ -809,7 +809,7 @@ export const Reviews=pattern((s:PatternState<State>)=>{
 fn t_effect_9_a_request_per_row_is_one_rule() {
     let source = REVIEWS
         .replace(
-            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);\n",
+            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,{key:review.text});\n",
             "",
         )
         .replace("saved.pending", "answer.pending");
@@ -1039,7 +1039,7 @@ const store=handler<{text:string},State>(({text},s)=>{s.summary=text;});
 export const Note=pattern((s:PatternState<State>)=>{
  const save=store(s);
  const answer=generateText({prompt:s.title});
- const saved=once(save,answer.result?{text:answer.result}:undefined,s.title);
+ const saved=once(save,answer.result?{text:answer.result}:undefined,{key:s.title});
  return {save,summary:s.summary,waiting:saved.pending};
 });"#;
     accepted(source);

@@ -100,10 +100,10 @@ fn an_event_that_is_undefined_is_held_however_it_is_written() {
     for (event, once) in [
         (
             "{text: string}",
-            "once(save, task.done ? {text: task.done} : undefined, task.text)",
+            "once(save, task.done ? {text: task.done} : undefined, { key: task.text })",
         ),
-        ("{text: string}", "once(save, event, task.text)"),
-        ("string", "once(save, task.done, task.text)"),
+        ("{text: string}", "once(save, event, { key: task.text })"),
+        ("string", "once(save, task.done, { key: task.text })"),
     ] {
         let mut tasks = Tasks::new(&format!(
             r#"
@@ -145,7 +145,7 @@ export const Work = pattern((s: PatternState<State>) => {
   const save = store(s);
   return {
     save,
-    runs: s.tasks.map((task) => once(save, {done: task.done}, task.text).pending),
+    runs: s.tasks.map((task) => once(save, {done: task.done}, { key: task.text }).pending),
   };
 });
 "#,

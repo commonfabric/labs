@@ -15112,7 +15112,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  return {add:add(s),plum:plum(s),send,
  kinds:s.tasks.map(task=>{
   const kind=generateText({prompt:task.text}).result;
-  return {pending:once(send,kind?{task,kind}:undefined,task.text).pending};
+  return {pending:once(send,kind?{task,kind}:undefined,{key:task.text}).pending};
  }),
  runs:s.tasks.map(task=>({pending:agent<string>(task.kind?{prompt:task.kind}:undefined).pending}))};
 });"#;

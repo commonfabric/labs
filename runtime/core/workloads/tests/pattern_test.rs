@@ -2307,7 +2307,7 @@ export default pattern((s: PatternState<State>) => {
   return { add: add(s), setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
     asked: s.tasks.map(task => {
       const topic = generateText({ prompt: task.text }).result;
-      return once(setTopic, topic ? { task, topic } : undefined, task.text).pending;
+      return once(setTopic, topic ? { task, topic } : undefined, { key: task.text }).pending;
     }),
     runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
 });"#;
@@ -2696,7 +2696,7 @@ export default pattern((s: PatternState<State>) => {
     waiting: s.reviews.map((review) => {
       const answer = generateText({ system: "Name the topic.", prompt: review.text });
       const topic = answer.error ? `error ${answer.error}` : answer.result;
-      return once(save, topic ? { review, topic } : undefined, review.text).pending;
+      return once(save, topic ? { review, topic } : undefined, { key: review.text }).pending;
     }),
   };
 });"#;
@@ -2979,7 +2979,7 @@ export default pattern((s: PatternState<State>) => {
     checked: every({ minutes: 1 }, checkAll, {}).pending,
     asked: s.asks.map(ask => {
       const topic = generateText({ prompt: ask.text }).result;
-      return once(saveTopic, topic ? { topic } : undefined, ask.text).pending;
+      return once(saveTopic, topic ? { topic } : undefined, { key: ask.text }).pending;
     }),
     runs: s.rows.map(row => agent<string>({ prompt: row.topic }).result ?? "none") };
 });"#;

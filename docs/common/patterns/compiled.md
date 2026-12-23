@@ -751,7 +751,7 @@ export default pattern((s: PatternState<State>) => {
       const event = answer.result !== undefined
         ? { review, topic: answer.result }
         : undefined;
-      return once(save, event, review.text).pending;
+      return once(save, event, { key: review.text }).pending;
     }),
     [UI]: (
       <ul>
