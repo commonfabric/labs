@@ -2,7 +2,13 @@
 
 use std::cell::RefCell;
 
-use super::{effects::*, reasons::*, *};
+use super::{
+    effects::*,
+    imports::interface_work,
+    reasons::*,
+    schema::{RecordFields, scan_work},
+    *,
+};
 
 mod arrays;
 mod data;
@@ -117,7 +123,7 @@ struct Body<'s, 'p> {
     return_type: TypeId,
     parameter_origins: u128,
     records: RefCell<Vec<PlanMap<u32, Provenance>>>,
-    array_writes: RefCell<ArrayWrites>,
+    array_writes: &'s RefCell<ArrayWrites>,
     array_analysis: ArrayAnalysis<'s>,
     mutation_origins: &'s RefCell<MutationOrigins>,
     regexes: &'s CompiledRegexes,
@@ -197,7 +203,9 @@ impl Schema<'_> {
             required: vec![0; self.plan.functions.len()],
             callers: vec![PlanMap::new(); self.plan.functions.len()],
         });
+        let array_writes = RefCell::new(ArrayWrites::new(self.plan.types.len()));
         for (index, function) in self.plan.functions.iter().enumerate() {
+            array_writes.borrow_mut().next_function();
             let (parameters, result) = self.signature(function.signature)?;
             require(
                 function.body.parameters == parameters && function.body.result.is_none(),
@@ -233,7 +241,7 @@ impl Schema<'_> {
                 return_type: result,
                 parameter_origins,
                 records: RefCell::default(),
-                array_writes: RefCell::default(),
+                array_writes: &array_writes,
                 array_analysis,
                 mutation_origins: &mutation_origins,
                 regexes,
@@ -278,6 +286,8 @@ impl<'p> Body<'_, 'p> {
         self.schema.limit(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
         )?;
+        // Callers copy the locals for the block and merge them at its exits.
+        self.schema.charge(scan_work(locals.len()))?;
         require(
             arguments
                 .iter()

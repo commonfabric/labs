@@ -68,8 +68,11 @@ record! {
 pub struct Dependencies {
     /// The fields of the room snapshots.
     pub presence: PlanKeys<FieldUse>,
+    /// The functions that the operators call, without the functions that
+    /// those call in turn.
     pub functions: PlanKeys<FunctionId>,
-    /// The number of nodes, functions and query references visited.
+    /// The number of entries in the queries that the walk visited and in the
+    /// declared reads of the functions, with one for each use of a function.
     pub work: usize,
 }
 
@@ -79,6 +82,8 @@ impl QueryDef {
         self.dependencies(plan).presence
     }
 
+    /// Collects the functions and room reads of this query and of each query
+    /// that it reads.
     pub fn dependencies(&self, plan: &ExecutablePlan) -> Dependencies {
         self.walk_dependencies(plan, |_, _| {})
     }
@@ -103,8 +108,9 @@ impl QueryDef {
                 }
             };
             visit(query, &mut enqueue);
+            work += query.inputs.len() + query.parameters.len();
             for node in &query.nodes {
-                work += 1;
+                work += 1 + node.operator.entries();
                 match &node.operator {
                     Operator::Present { field } => {
                         fields.insert(field.clone());
@@ -208,10 +214,12 @@ impl QueryDef {
                     if seen.insert(function)
                         && let Some(def) = plan.functions.get(function.0 as usize)
                     {
-                        for id in &def.effects.reads.queries {
-                            work += 1;
-                            enqueue(id);
-                        }
+                        let reads = &def.effects.reads;
+                        work += reads.queries.len()
+                            + reads.relations.len()
+                            + reads.fields.len()
+                            + reads.inputs.len();
+                        reads.queries.iter().for_each(&mut enqueue);
                     }
                 }
             }
@@ -546,6 +554,29 @@ record! {
         fuel: u64,
         effects: u32,
         interval_seconds: u64,
+    }
+}
+
+impl Operator {
+    /// Counts the entries in the lists of an operator.
+    pub fn entries(&self) -> usize {
+        match self {
+            Self::Input { arguments, .. } => arguments.len(),
+            Self::Project {
+                sources, arguments, ..
+            }
+            | Self::ApplyWithArguments {
+                sources, arguments, ..
+            } => sources.len() + arguments.len(),
+            Self::IndexedSearch { sources, .. } => {
+                sources.iter().map(|source| 1 + source.parts.len()).sum()
+            }
+            Self::Join { on, .. } => on.len(),
+            Self::Group { aggregates, .. } => aggregates.len(),
+            Self::Window { spec, .. } => spec.order.len(),
+            Self::Union { sources } | Self::Apply { sources, .. } => sources.len(),
+            _ => 0,
+        }
     }
 }
 

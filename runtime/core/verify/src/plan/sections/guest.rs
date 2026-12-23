@@ -17,12 +17,13 @@ fn path(name: &Text) -> bool {
 impl Schema<'_> {
     pub(super) fn guest(
         &self,
-        template: &TemplateDef,
+        scene: &Scene<'_>,
         row: TypeId,
         frame: &GuestFrame,
         events: &PlanTable<Text, EventBinding>,
         bound: &mut PlanKeys<HandlerId>,
     ) -> Check {
+        let template = scene.template;
         require(
             frame.version == 1 && frame.grants.len() <= 3 && frame.assets.len() <= 4094,
             InvalidTemplate,
@@ -176,7 +177,7 @@ impl Schema<'_> {
                         }),
                         InvalidEventBinding,
                     )?;
-                    self.event_binding(template, event, row, bound, EventSource::Guest)?;
+                    self.event_binding(scene, event, row, bound, EventSource::Guest)?;
                     if kind == b"empty" {
                         require(
                             b.hole.is_none()
@@ -194,7 +195,7 @@ impl Schema<'_> {
                         let clear = events
                             .get(&Text::from(format!("clear:{name}").as_str()))
                             .ok_or(InvalidEventBinding)?;
-                        self.event_binding(template, clear, row, bound, EventSource::Guest)?;
+                        self.event_binding(scene, clear, row, bound, EventSource::Guest)?;
                         require(
                             clear.prediction == Prediction::SessionLocal
                                 && clear.arguments.is_empty()
@@ -300,13 +301,14 @@ impl Schema<'_> {
         let RefKind::Writable { row_type, field } = self.reference(reference.ty)? else {
             return Err(InvalidEventBinding);
         };
-        let rooms = self
-            .query(self.view(template.view)?.query)?
-            .dependencies(self.plan);
-        self.charge(rooms.work)?;
+        let rooms = self.presence(self.view(template.view)?.query)?;
+        self.charge(rooms.len())?;
         require(
-            rooms.presence.iter().any(|room| {
-                room.field == *field && self.relations_for(*row_type).contains(&room.relation)
+            rooms.iter().any(|room| {
+                room.field == *field
+                    && self
+                        .relation(room.relation)
+                        .is_ok_and(|relation| relation.row_type == *row_type)
             }),
             InvalidEventBinding,
         )?;

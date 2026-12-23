@@ -232,10 +232,21 @@ impl ModulePolicy {
 }
 
 impl ModulePolicy {
+    /// Lists the exports that the rules accept as witnesses.
+    pub fn exports(&self) -> impl Iterator<Item = &Text> {
+        self.rules
+            .iter()
+            .flat_map(|rule| match &rule.guard {
+                ExchangeGuard::Transformation { chain, .. } => chain.as_slice(),
+                ExchangeGuard::Reader { .. } => &[],
+            })
+            .filter_map(|step| match step {
+                WitnessStep::Export { symbol } => Some(symbol),
+                WitnessStep::CustodySeal => None,
+            })
+    }
+
     pub fn mentions(&self, name: &Text) -> bool {
-        self.rules.iter().any(|r| {
-            matches!(&r.guard,ExchangeGuard::Transformation{chain,..}
-            if chain.iter().any(|op|matches!(op,WitnessStep::Export{symbol} if symbol==name)))
-        })
+        self.exports().any(|symbol| symbol == name)
     }
 }

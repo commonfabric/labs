@@ -1,6 +1,6 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
-use super::{reasons::*, *};
+use super::{reasons::*, schema::scan_work, *};
 
 impl<'a> Schema<'a> {
     pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {
@@ -105,7 +105,7 @@ fn compatible(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(plan, local, imported, remote, &mut pairs) {
+        if !shape(budget, plan, local, imported, remote, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -113,12 +113,13 @@ fn compatible(
 }
 
 fn shape(
+    budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
     imported: &ExecutablePlan,
     remote: &TypeDef,
     pairs: &mut Vec<(TypeId, TypeId)>,
-) -> bool {
+) -> Check<bool> {
     match (local, remote) {
         (TypeDef::Array { element: l }, TypeDef::Array { element: r })
         | (TypeDef::Set { element: l }, TypeDef::Set { element: r })
@@ -140,25 +141,25 @@ fn shape(
             },
         ) => {
             if l.len() != r.len() {
-                return false;
+                return Ok(false);
             }
             pairs.extend(l.iter().copied().zip(r.iter().copied()));
             pairs.push((*lr, *rr));
         }
         (TypeDef::Union { cases: l }, TypeDef::Union { cases: r }) => {
             if !l.keys().eq(r.keys()) {
-                return false;
+                return Ok(false);
             }
             pairs.extend(l.values().copied().zip(r.values().copied()));
         }
         (TypeDef::Record { fields: l }, TypeDef::Record { fields: r }) => {
-            return fields(l, r, pairs);
+            return Ok(fields(l, r, pairs));
         }
         (TypeDef::Row { fields: l }, TypeDef::Row { fields: r }) => {
-            return fields(l, r, pairs);
+            return Ok(fields(l, r, pairs));
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(plan, l, imported, r, pairs);
+            return reference(budget, plan, l, imported, r, pairs);
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -166,10 +167,10 @@ fn shape(
                 source: VectorSource::Effect { .. },
             },
             _,
-        ) => return false,
-        _ => return local == remote,
+        ) => return Ok(false),
+        _ => return Ok(local == remote),
     }
-    true
+    Ok(true)
 }
 
 fn fields<K: Ord>(
@@ -190,12 +191,13 @@ fn fields<K: Ord>(
 }
 
 fn reference(
+    budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &RefKind,
     imported: &ExecutablePlan,
     remote: &RefKind,
     pairs: &mut Vec<(TypeId, TypeId)>,
-) -> bool {
+) -> Check<bool> {
     match (local, remote) {
         (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
         | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
@@ -233,28 +235,29 @@ fn reference(
             },
         ) if li == ri => pairs.push((*l, *r)),
         (RefKind::Instance { interface: li }, RefKind::Instance { interface: ri }) => {
-            return compatible_interface(plan, *li, imported, *ri, pairs);
+            return compatible_interface(budget, plan, *li, imported, *ri, pairs);
         }
-        _ => return local == remote,
+        _ => return Ok(local == remote),
     }
-    true
+    Ok(true)
 }
 
 /// Checks an instance reference contract across independently interned plans.
 fn compatible_interface(
+    budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: InterfaceId,
     imported: &ExecutablePlan,
     remote: InterfaceId,
     pairs: &mut Vec<(TypeId, TypeId)>,
-) -> bool {
+) -> Check<bool> {
     let Some(expected) = plan
         .interface
         .requires
         .get(&local)
         .or_else(|| plan.interface.provides.get(&local))
     else {
-        return local == remote;
+        return Ok(local == remote);
     };
     let Some(supplied) = imported
         .interface
@@ -262,10 +265,16 @@ fn compatible_interface(
         .get(&remote)
         .or_else(|| imported.interface.provides.get(&remote))
     else {
-        return local == remote;
+        return Ok(local == remote);
     };
+    // Each expected export can be compared with every supplied one.
+    let candidates = supplied.inputs.len()
+        + supplied.outputs.len()
+        + supplied.queries.len()
+        + supplied.verbs.len();
+    budget.charge(1 + scan_work(interface_work(expected).saturating_mul(1 + candidates)))?;
     if expected.allow_skip && !supplied.allow_skip {
-        return false;
+        return Ok(false);
     }
     let text_ok = plan
         .interface
@@ -287,7 +296,7 @@ fn compatible_interface(
             })
         });
     if !text_ok {
-        return false;
+        return Ok(false);
     }
     for (ours, theirs) in [
         (&expected.inputs, &supplied.inputs),
@@ -303,7 +312,7 @@ fn compatible_interface(
                         _ => false,
                     }
             }) else {
-                return false;
+                return Ok(false);
             };
             pairs.push((want.ty.ty, have.ty.ty));
         }
@@ -318,7 +327,7 @@ fn compatible_interface(
                     .zip(&have.parameters)
                     .all(|(l, r)| l.id == r.id && l.source == r.source)
         }) else {
-            return false;
+            return Ok(false);
         };
         pairs.extend(
             want.parameters
@@ -336,12 +345,31 @@ fn compatible_interface(
                         .is_some_and(|rid| imported.policies.get(&rid) == plan.policies.get(&id))
                 })
         }) else {
-            return false;
+            return Ok(false);
         };
         pairs.push((want.argument_row_type, have.argument_row_type));
         pairs.push((want.result, have.result));
     }
-    true
+    Ok(true)
+}
+
+/// Counts the units for comparing an interface with another one. That reads
+/// each entry and the text of its names.
+pub(super) fn interface_work(contract: &MinimumInterface) -> usize {
+    let fields = contract.inputs.values().chain(contract.outputs.values());
+    let fields = fields.map(|field| name_work(&field.name));
+    let queries = contract.queries.values();
+    let queries = queries.map(|query| query.parameters.len() + name_work(&query.name));
+    let verbs = contract.verbs.values().map(|verb| name_work(&verb.name));
+    fields.chain(queries).chain(verbs).sum()
+}
+
+/// Counts the units for comparing an export name and its former names.
+pub(super) fn name_work(name: &ExportName) -> usize {
+    std::iter::once(&name.current)
+        .chain(&name.former)
+        .map(|text| 1 + scan_work(text.index_key().len()))
+        .sum()
 }
 
 /// Resolves a unique export across independent plan identifier spaces.
