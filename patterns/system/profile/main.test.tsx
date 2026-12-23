@@ -52,6 +52,7 @@ export const picture =
         files: [{ name: "a.png", file: mockFile("image/png", "png") }],
       }),
       ben.sees(card.profile, (p) => p !== undefined && p.picture !== undefined),
+      ben.lacks(control("cf-avatar", "", card)),
       ada.sends(card.rename, { displayName: "Ada L." }),
       ben.sees(card.profile, (p) => p !== undefined && p.picture !== undefined),
       ada.sends(card.clearPicture, undefined),

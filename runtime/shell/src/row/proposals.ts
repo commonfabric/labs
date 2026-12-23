@@ -1,4 +1,8 @@
-/** Home's reviewed decisions use the exact bundled proposal schema. */
+/**
+ * Home's reviewed decisions. The lineage says which pattern an instance runs.
+ * The server says whether it supplies the plan, and the evidence names the
+ * plan that the person was shown.
+ */
 
 import type {
   DeviceConnection,
@@ -12,13 +16,12 @@ import {
   spaceArguments,
 } from "@commonfabric/client/protocol";
 
+import { RowUnavailable } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";
 
 const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
-const planHash =
-  "f80c302b5e162c602e00db15b32e7d8cd3c7bb4f7b73cb5d7421382cd7b5b56d";
 const subscription = 0x7fff_fff0;
 
 function pending(value?: ResultValue) {
@@ -44,17 +47,29 @@ function pending(value?: ResultValue) {
   }).filter((row) => row.status === "pending");
 }
 
+/** Prefers the instance whose plan the server supplies. */
 async function inbox({ driver }: DeviceConnection) {
   const space = await driver.spaceInstance();
-  const api = await driver.describe(space);
-  for await (const edit of reviewRows(driver, api, space, 9)) {
+  const list = await driver.describe(space);
+  let found;
+  for await (const edit of reviewRows(driver, list, space, 9)) {
     const source = edit.fields.get(2)?.value;
     const id = edit.fields.get(1)?.value;
     if (
-      source?.kind === "bytes" && source.value.toHex() === lineage &&
-      id?.kind === "bytes"
-    ) return id.value.toHex();
+      source?.kind !== "bytes" || source.value.toHex() !== lineage ||
+      id?.kind !== "bytes"
+    ) continue;
+    const instance = id.value.toHex();
+    try {
+      found = { instance, api: await driver.describe(instance) };
+    } catch (error) {
+      // An instance can be removed after it was listed.
+      if (!(error instanceof RowUnavailable)) throw error;
+      continue;
+    }
+    if (found.api.system) break;
   }
+  return found;
 }
 
 /** Binds the Home decision to the verb and delivery the person reviewed. */
@@ -62,7 +77,7 @@ export async function proposalEvent(
   device: DeviceIdentity,
   driver: DeviceConnection["driver"],
   verb: { id: number; name: string },
-  instance: string,
+  { instance, planHash }: { instance: string; planHash: string },
   proposal: ReturnType<typeof pending>[number],
   settlement: string,
   fresh: { seq: bigint; subId: number; positions: Positions },
@@ -122,14 +137,14 @@ export async function proposalsPanel(
     panel.replaceChildren(element("p", "Proposals unavailable"));
   parent.append(panel);
   try {
-    const instance = await inbox(connection);
-    if (!instance) return;
-    const api = await driver.describe(instance);
+    const found = await inbox(connection);
+    if (!found) return;
+    const { instance, api } = found;
     const view = api.exports.find((e) =>
       e.kind !== "verb" && e.name === "proposals"
     );
     if (
-      api.planHash !== planHash || !view || view.kind === "verb" ||
+      !api.system || !view || view.kind === "verb" ||
       view.rows.kind !== "record"
     ) {
       return unavailable();
@@ -177,7 +192,7 @@ export async function proposalsPanel(
               device,
               driver,
               verb,
-              instance,
+              { instance, planHash: api.planHash },
               proposal,
               settlement,
               fresh,

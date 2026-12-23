@@ -461,6 +461,9 @@ pub struct World {
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
+    /// Without a host, evaluating a request in a derived value is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub requests: Option<Rc<dyn crate::requests::Host>>,
     /// Other tabs' values in the client image, keyed by the host's entry number.
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.

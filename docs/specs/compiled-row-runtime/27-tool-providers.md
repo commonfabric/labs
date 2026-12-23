@@ -207,6 +207,8 @@ engine's protocol, and a _server outcome_ is the outcome of
   twice. The handle continues no read with other arguments, and the outcome
   carries its label as well. A row larger than the bound begins a result,
   which shows the row's handle and the start of each of its long texts.
+  A field that is unavailable is shown with its reason (VIEW-79), apart
+  from the fields that are absent.
 - **TOOL-18.** A call of a verb is one event whose client event identifier
   is the call's (AGENT-12, EFFECT-43). The tool is repeatable for the
   retry window the server stated when the engine session opened

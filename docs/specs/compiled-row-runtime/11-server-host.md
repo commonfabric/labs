@@ -119,7 +119,9 @@ whole life.
 - **SERVER-16.** The host gives each event its time, from one clock, when the
   event is admitted, coarsened to one second. Within a space an event's time
   is never earlier than its predecessor's. No constant and no time of
-  construction stands in for the clock.
+  construction stands in for the clock. After the clock is set back, events
+  keep the time of the last commit until the clock reaches it again. The
+  clock itself decides whether a fetched value is still fresh.
 - **SERVER-17.** A session's state is its principal, its subscriptions, the
   position each subscription was last sent, and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.
@@ -236,8 +238,10 @@ no second way to write.
 
 ### Compiling
 
-The server compiles the bundles that sessions send it. The compiler is not
-trusted for what a plan means in either mode below, because the core
+The server compiles the bundles that sessions send it, and the bundles of
+releases that its spaces installed
+([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)). The compiler
+is not trusted for what a plan means in either mode below, because the core
 verifies every plan before it installs it (D16). The two modes differ in
 what the server's own process relies on.
 
@@ -247,7 +251,8 @@ what the server's own process relies on.
   it. In the _in-process_ mode a compile runs on a compile worker's thread
   in the server's process. The isolated mode is the default. The
   in-process mode is for a server whose one operator writes every bundle
-  it compiles, and for tests.
+  it compiles, and for tests. In that mode the server does not compile the
+  bundle of a release that came from another server.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
   return the same bytes (PLAN-3). For an isolated compile, the server
   starts the executable returned by `std::env::current_exe()` at its hidden
@@ -518,8 +523,11 @@ relies on are taken outside the code they measure:
   consumed, and identifiers that were handed out. A restored space stays
   closed to reads, to events, and to the dispatcher until SERVER-49 has
   reconciled it.
-- **SERVER-48.** The directory keeps a _restore journal_ for each space. It
-  is append-only and holds the things a restored file must not forget: every
+- **SERVER-48.** The directory keeps a _restore journal_ for each space. Its
+  entries only grow in number, with two exceptions. The end of an effect
+  attempt takes the place of the attempt's reservation, which it repeats. The
+  attempts of an old request are removed, as described below. The entries hold
+  the things a restored file must not forget: every
   change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
   revocation, a change to the access-control list, a consumed claim) together
@@ -538,7 +546,24 @@ relies on are taken outside the code they measure:
   or an identifier of the block is handed out. A batch that changes none of
   these writes nothing to the directory. After a crash between the two syncs
   the space holds an entry the journal lacks, and opening the space appends
-  it.
+  it. A second file, the checkpoint, holds the history of members and of
+  followed spaces, the revocations and the bounds, and how many entries of
+  each kind there are, so that a journal that lost some does not pass for a
+  complete one. What the
+  directory writes for an attempt does not grow with the attempts before it.
+
+  A request is old when it has ended and it expired longer ago than the
+  deployment sets, 30 days by default. The attempts of such a request are
+  removed together. A space with a connector does so when it opens, and once a
+  day while it sends requests, in pieces of at most 100 requests or about 4 MiB.
+  While more are left, each turn that sends requests removes a piece. The retry
+  records of its session events stay, so a client that sends one of them again
+  still gets the first outcome. The checkpoint names the time up to which
+  attempts were removed, and the space does not write those back. If the entries
+  are lost while old requests are still left in them, the count shows the loss
+  and the space does not open by itself (SERVER-49). An attempt whose request
+  the space does not hold stays, because the journal does not know when its time
+  is over.
 - **SERVER-49.** Restoring a space raises its generation and then applies
   the journal to the restored file. Each plane entry and journaled `events`
   retry record the file lacks (from monotone-plane commits and from reserved
@@ -559,6 +584,10 @@ relies on are taken outside the code they measure:
   `journal_gap_gen` (if any) into the restored file's `meta` before the space
   opens, so restoring an older pre-gap backup again with a newer journal
   still preserves the gap for `first` (CONN-16) and `outcome` (CALL-18).
+  A space whose journal counted more effect attempts than the journal and the
+  file together still hold does not open either while a connector is
+  configured: a request that already left could be among those that the file
+  shows as pending.
 
 ## Failure modes this design rules out
 
@@ -663,6 +692,9 @@ relies on are taken outside the code they measure:
   persists in the directory so a later journaled write followed by restoring
   the original pre-gap backup a second time with the newer journal still
   reports `journal_gap_gen` and keeps missing pre-gap keys `Unknowable`.
+  A second request is sent, answered and removed from the journal as old. The
+  active file is lost. A restore from a backup that shows the request as pending
+  ends it as expired, and the sink records one send.
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.

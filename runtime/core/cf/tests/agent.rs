@@ -9,7 +9,9 @@ mod installed;
 #[path = "../../server/tests/support/request_queue.rs"]
 mod request_queue;
 
-use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{
+    fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::Arc, time::Duration,
+};
 
 use commonfabric_core_client::{
     Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedEdit, TypedValue, at,
@@ -58,6 +60,7 @@ impl Cli {
     fn run_as(&self, person: u8, session: &[&str], args: &[&str], code: i32) -> Value {
         let seed = self.dir.join(format!("seed-{person}"));
         fs::write(&seed, [person; 32]).unwrap();
+        fs::set_permissions(&seed, fs::Permissions::from_mode(0o600)).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cf"));
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("CF_") {

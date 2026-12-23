@@ -1,0 +1,67 @@
+//! The compiler's version, which the source record of each plan names
+//! (PLAN-96). It is no part of a plan or its hash.
+
+/// One line for each change after which the compiler can give another plan for
+/// the same source. Add the line for a change at the end. Two changes that are
+/// written at the same time then conflict in git, so each gets a version of
+/// its own.
+///
+/// Lines are only ever added. A revert keeps the line of the change it takes
+/// back and adds one, because stored plans can already name that version.
+///
+/// When in doubt, add a line. That the plans of the patterns in this repository
+/// stay the same does not show that every plan does.
+const PLAN_CHANGES: &[&str] = &[
+    "The compiler has a version.",
+    "A tuple has a type of its own beside a record with the same types.",
+    "A freshness interval of less than one minute is refused.",
+    "A private field can be exported under its own name.",
+];
+
+/// The compiler's version. A higher one is a later compiler.
+pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
+
+/// Reads the version of a source record as a number. Returns `None` where it
+/// names no version of this compiler, as for a plan that came with a release.
+/// Compare two versions with [`is_older`] and not with `<`, which would call
+/// `None` lower than every number.
+pub fn recorded_version(version: &str) -> Option<u32> {
+    match version {
+        // Written by every compiler from before the list.
+        "0.0.0" => Some(0),
+        _ => version.parse().ok(),
+    }
+}
+
+/// Returns true if both name a version and the first is from an older compiler.
+/// A record without a version is neither older nor newer than another.
+pub fn is_older(version: &str, than: &str) -> bool {
+    recorded_version(version)
+        .zip(recorded_version(than))
+        .is_some_and(|(version, than)| version < than)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_from_before_the_list_is_older_than_this_compiler() {
+        let current = VERSION.to_string();
+        assert_eq!(recorded_version(&current), Some(VERSION));
+        assert_eq!(recorded_version("0.0.0"), Some(0));
+        assert!(is_older("0.0.0", &current));
+        assert!(!is_older(&current, "0.0.0"));
+        assert!(!is_older(&current, &current));
+        assert!(is_older("9", "10"));
+    }
+
+    #[test]
+    fn a_record_without_a_version_is_neither_older_nor_newer() {
+        for version in ["release", "", "1.0"] {
+            assert_eq!(recorded_version(version), None);
+            assert!(!is_older(version, &VERSION.to_string()));
+            assert!(!is_older("0.0.0", version));
+        }
+    }
+}

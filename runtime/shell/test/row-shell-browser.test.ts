@@ -325,6 +325,20 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  it("forwards a child event with and without a note to the parent", async () => {
+    await exerciseInstance(
+      new URL("./child-verb.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Done" }).click();
+        await page.locator('p:text-is("s2 done ok")').waitFor();
+        await page.getByRole("button", { name: "Open" }).click();
+        const message = page.locator('p:text-is("s1 open none")');
+        await message.waitFor();
+        await page.reload();
+        await message.waitFor();
+      },
+    );
+  });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
@@ -344,6 +358,25 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps a separate session count for repeated static tabs", async () => {
+    await exerciseInstance(
+      new URL("./static-tabs.fixture.tsx", import.meta.url),
+      async (page) => {
+        const tabs = page.getByRole("button", { name: /^Steps [0-2]$/ });
+        await tabs.nth(1).click();
+        const changed = page.getByRole("button", {
+          name: "Steps 1",
+          exact: true,
+        });
+        await changed.waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 1"]);
+        await changed.click();
+        await page.getByRole("button", { name: "Steps 2", exact: true })
+          .waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 2"]);
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),
@@ -357,6 +390,35 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await page.locator("cf-input input").inputValue()).toBe("");
         await page.reload();
         await item.waitFor();
+      },
+    );
+  });
+  it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const add = page.getByRole("button", { name: "Add item" });
+        await add.waitFor();
+        const { href, origin, host, pathname } = new URL(page.url());
+        expect(pathname).toMatch(/^\/did:peer:[^/]+\/cfrow1:[0-9a-f]{64}$/);
+        const response = await page.reload();
+        expect(response?.status()).toBe(200);
+        await add.waitFor();
+        expect(page.url()).toBe(href);
+
+        const full = encodeURIComponent("cf://" + host + pathname);
+        const more = "?panel=history#topic=1";
+        const entries = await page.evaluate(() => history.length);
+        await page.goto(origin + "/" + full + more);
+        await add.waitFor();
+        expect(page.url()).toBe(href + more);
+        expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+
+        await page.goto(origin + "/.embed/" + full);
+        await add.waitFor();
+        expect(page.url()).toBe(origin + "/.embed" + pathname);
+        await page.reload();
+        await add.waitFor();
       },
     );
   });

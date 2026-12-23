@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::vector;
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
@@ -43,16 +44,39 @@ impl Machine<'_, '_, '_> {
         Ok(Datum::new(Value::literal(value, &label), label))
     }
 
+    /// An optional field of a record holds the value itself, or no value. Its
+    /// one label covers the presence and the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let types = &self.plan.types;
+        let (Some(TypeDef::Record { fields }), Value::Some(content)) =
+            (ty.and_then(|ty| types.get(ty.0 as usize)), &*value.value)
+        else {
+            return Ok(value);
+        };
+        let field = fields.get(&id).ok_or(RunFault::InvalidPlan)?;
+        let ty = types
+            .get(field.ty.0 as usize)
+            .ok_or(RunFault::InvalidPlan)?;
+        if !field.optional || matches!(ty, TypeDef::Optional { .. } | TypeDef::Available { .. }) {
+            return Ok(value);
+        }
+        let mut content = self.child(&value, content)?;
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn record_entries(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         fields: &[RecordEntry],
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
         let shape = self.operands.clone();
         for field in fields {
-            entries.insert(field.field, self.arg(frame, field.value)?);
+            let value = self.arg(frame, field.value)?;
+            entries.insert(field.field, self.record_field(ty, field.field, value)?);
         }
         self.operands = shape;
         Ok(entries)
@@ -76,7 +100,12 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(!value)
             }
             BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
-                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+                let left = self.arg(frame, *left)?.value;
+                let right = self.arg(frame, *right)?.value;
+                if matches!(*left, Value::Reason(_)) || matches!(*right, Value::Reason(_)) {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                Value::Bool(left == right)
             }
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;
@@ -159,8 +188,7 @@ impl Machine<'_, '_, '_> {
                     self.inspect(argument, true)?;
                 }
                 let label = self.operation_label()?;
-                let value = if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
-                {
+                let value = if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(RunFault::InvalidPlan.into());
                     };
@@ -185,9 +213,12 @@ impl Machine<'_, '_, '_> {
                 let mutable = matches!(value, Value::Array(_));
                 return self.result(value, mutable).map(Some);
             }
-            RecordNew { fields } => {
-                Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)
-            }
+            RecordNew { fields } => Value::Record(self.record_entries(
+                frame,
+                instruction.result,
+                fields,
+                BTreeMap::new(),
+            )?),
             RecordGet { record, field } => {
                 let value = self.arg(frame, *record)?;
                 let Value::Record(fields) = &*value.value else {
@@ -210,7 +241,7 @@ impl Machine<'_, '_, '_> {
                     .iter()
                     .map(|(&key, value)| Ok((key, self.child(&record, value)?)))
                     .collect::<Step<_>>()?;
-                Value::Record(self.record_entries(frame, fields, previous)?)
+                Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } => {
@@ -328,7 +359,11 @@ impl Machine<'_, '_, '_> {
                     self.environment.clearance,
                     fields.iter().map(|v| &v.label),
                     &observed,
-                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                    match *kind {
+                        atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
+                        atom_kind::AUTHORED_FOR => PrincipalClaim::AuthoredFor,
+                        _ => PrincipalClaim::AuthoredBy,
+                    },
                 )?;
                 let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
                     Value::Reason(r) => Some(r),
@@ -772,6 +807,26 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             Issue { .. } => {
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                if let Some(owner) = owner {
+                    self.arg(frame, *owner)?;
+                }
+                let query = self.plan.rules[rule].query;
+                let arguments = self.frozen_args(frame, arguments)?;
+                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                // No answer is stored here, so the request is pending. Which
+                // request it is depends on everything that it holds.
+                let mut parts = vec![&asked];
+                while let Some(part) = parts.pop() {
+                    self.operand(&part.label)?;
+                    parts.extend(part.children());
+                }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
             Embedding { sink, text } => {

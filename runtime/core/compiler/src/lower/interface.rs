@@ -47,6 +47,7 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Instance(t) => format!("instance({})", contract_shape(t)),
         Ty::Pattern(i, o) => contract_path(Some(i), o),
         Ty::Optional(t) => format!("optional({})", contract_shape(t)),
+        Ty::Nullable(t) => format!("nullable({})", contract_shape(t)),
         Ty::Array(t, _) => format!("array({})", contract_shape(t)),
         _ => t.shape(),
     }
@@ -88,11 +89,80 @@ fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
     Ok(())
 }
 
+/// Returns the path of a list or query that no instance can supply, in the
+/// interfaces that the type `t` refers to. The value of that type stands at
+/// `path`, which is empty for a state or an event. The plan names the fields of
+/// a record and not the cases of a union, so the runtime cannot match two
+/// record types of a reader with those of a provider.
+pub(super) fn unmatched(path: &str, t: &Ty) -> Option<String> {
+    let member = |name: &str| match path {
+        "" => name.to_string(),
+        path => format!("{path}.{name}"),
+    };
+    let within = |fields: &Fields| {
+        fields
+            .iter()
+            .find_map(|(name, field)| unmatched(&member(name), &field.ty))
+    };
+    match t {
+        Ty::Instance(output) => output.fields()?.iter().find_map(|(name, field)| {
+            let path = member(name);
+            let mut ty = &field.ty;
+            while let Ty::Optional(value)
+            | Ty::Nullable(value)
+            | Ty::Available(value)
+            | Ty::Writable(value) = ty
+            {
+                ty = value;
+            }
+            match ty {
+                Ty::Array(item, _) if mixes_records(item) => Some(path),
+                Ty::Function(parameters, result, crate::types::Effect::PURE)
+                    if parameters.iter().any(mixes_records) || mixes_records(result) =>
+                {
+                    Some(path + "()")
+                }
+                _ => unmatched(&path, ty),
+            }
+        }),
+        Ty::Record(fields) | Ty::Row(_, fields) => within(fields),
+        Ty::Union(cases) => cases.iter().find_map(|case| unmatched(path, case)),
+        Ty::Optional(t)
+        | Ty::Nullable(t)
+        | Ty::Array(t, _)
+        | Ty::Available(t)
+        | Ty::Writable(t) => unmatched(path, t),
+        _ => None,
+    }
+}
+
+/// Whether a value of the type can be one of several record types.
+fn mixes_records(t: &Ty) -> bool {
+    match t {
+        Ty::Union(cases) => {
+            let records = cases
+                .iter()
+                .filter(|case| matches!(case, Ty::Record(_) | Ty::Row(..)));
+            records.count() > 1 || cases.iter().any(mixes_records)
+        }
+        Ty::Record(fields) | Ty::Row(_, fields) => {
+            fields.values().any(|field| mixes_records(&field.ty))
+        }
+        Ty::Optional(t)
+        | Ty::Nullable(t)
+        | Ty::Array(t, _)
+        | Ty::Available(t)
+        | Ty::Writable(t) => mixes_records(t),
+        _ => false,
+    }
+}
+
 pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     let (input, output) = match t {
         Ty::Instance(t) => (None, &**t),
         Ty::Pattern(i, o) => (Some(&**i), &**o),
         Ty::Optional(t)
+        | Ty::Nullable(t)
         | Ty::Array(t, _)
         | Ty::Set(t)
         | Ty::Available(t)
@@ -214,20 +284,7 @@ impl<'a> Lower<'a, '_> {
                 );
             } else if let Ty::Verb(event) = &field.ty {
                 let verb = VerbId(self.lock.handlers.active[&format!("provide:{path}.{name}")]);
-                let mut fields = Map::new();
-                let mut names = vec![];
-                if !matches!(&**event, Ty::Void | Ty::Undefined) {
-                    if let Some(fs) = event.fields() {
-                        for (n, f) in fs {
-                            let ty = self.scalar(&f.ty)?;
-                            fields.insert(FieldId(names.len() as u32), field_type(ty));
-                            names.push(n.clone());
-                        }
-                    } else {
-                        fields.insert(FieldId(0), field_type(self.scalar(event)?));
-                        names.push("value".into());
-                    }
-                }
+                let (argument_row_type, names) = self.verb_row(event)?;
                 self.event_names.insert((id, verb), names);
                 self.member_handlers.insert(
                     (id, verb),
@@ -237,7 +294,7 @@ impl<'a> Lower<'a, '_> {
                     verb,
                     ContractVerb {
                         name: export(name),
-                        argument_row_type: self.ty(TypeDef::Row { fields }),
+                        argument_row_type,
                         result: self.ty(TypeDef::Unit),
                         caller_requirements: None,
                     },
@@ -462,14 +519,16 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown event field"))?
                             as u32,
                     );
-                    args.insert(field, self.expected(f, &p.value, fields[&field].ty)?);
+                    let want = self.read_type(&fields[&field]);
+                    args.insert(field, self.expected(f, &p.value, want)?);
                 }
             }
             [arg] if names.len() == 1 => {
                 let e = arg
                     .as_expression()
                     .ok_or_else(|| f.fail("expected an event argument"))?;
-                args.insert(FieldId(0), self.expected(f, e, fields[&FieldId(0)].ty)?);
+                let want = self.read_type(&fields[&FieldId(0)]);
+                args.insert(FieldId(0), self.expected(f, e, want)?);
             }
             _ => return Err(f.fail("expected a scalar, record, or void event")),
         }

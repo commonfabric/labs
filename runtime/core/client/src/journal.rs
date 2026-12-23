@@ -66,6 +66,31 @@ impl LabeledOutcome {
 #[derive(Clone)]
 pub struct Journal(pub PathBuf);
 
+/// Whether a journaled event can be given up. See [`Client::retire`].
+pub enum Retirement {
+    /// The event has an outcome, or its fate cannot be proven. Its entry stays.
+    Kept(LabeledOutcome),
+    /// The server never recorded the event.
+    Unrecorded(Unrecorded),
+}
+
+/// Holds the journal lock of an event that the server never recorded. While
+/// it is held, nothing in this journal can record an outcome for the event.
+/// Dropping it keeps the entry.
+pub struct Unrecorded {
+    journal: Journal,
+    name: String,
+    _lock: File,
+}
+
+impl Unrecorded {
+    /// Deletes the journaled request. Its event ID is then unknown here.
+    pub fn remove(self) -> ClientResult<()> {
+        fs::remove_file(self.journal.0.join(format!("{}.entry", self.name)))?;
+        self.journal.sync()
+    }
+}
+
 // Allow one full request frame and as much space for arguments and metadata.
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
 const MAX_INSTANCES: usize = 1024;
@@ -88,6 +113,16 @@ struct Entry {
 
 impl Entry {
     const HEADER: &[u8] = b"CFJR";
+
+    /// Refuses a request that replaced `other` under the same event ID.
+    fn check_same(&self, other: &Self) -> ClientResult<()> {
+        if self.timestamp != other.timestamp || self.request != other.request {
+            return Err(ClientError::Journal(
+                "Journal request changed during settlement".into(),
+            ));
+        }
+        Ok(())
+    }
 
     fn check_size(size: u64) -> ClientResult<()> {
         if size > MAX_JOURNAL_BYTES as u64 {
@@ -326,7 +361,7 @@ impl Journal {
         let name = hex::encode(id);
         let lock = self.lock_entry(&name)?;
         if !self.remove_settled(&name, &lock, None)? {
-            return Err(ClientError::Journal("Cannot clear a pending event".into()));
+            return Err(ClientError::JournalPending(name));
         }
         Ok(())
     }
@@ -359,9 +394,58 @@ impl Journal {
         // Keep the request ID reserved until the old receipt is gone.
         fs::remove_file(receipt)?;
         fs::remove_file(self.0.join(format!("{name}.entry")))?;
+        self.sync()?;
+        Ok(true)
+    }
+
+    /// Makes completed renames and removals durable.
+    fn sync(&self) -> ClientResult<()> {
         #[cfg(unix)]
         File::open(&self.0)?.sync_all()?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// Whether the event ID is in use here. An ID that is not in use was never
+    /// sent, because a request is published before it is transmitted.
+    pub fn holds(&self, id: Id) -> ClientResult<bool> {
+        match self.open_entry(&hex::encode(id)) {
+            Ok(_) => Ok(true),
+            Err(ClientError::JournalUnknown(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Locks a request that has no receipt, or returns the receipt.
+    fn lock_unrecorded(&self, entry: &Entry) -> Result<std::result::Result<Unrecorded, Json>> {
+        let name = hex::encode(entry.client_event_id);
+        let lock = self.lock_entry(&name)?;
+        Self::read_entry(&name, &lock)?.check_same(entry)?;
+        if let Some(receipt) = self.receipt(entry)? {
+            return Ok(Err(receipt));
+        }
+        Ok(Ok(Unrecorded {
+            journal: self.clone(),
+            name,
+            _lock: lock,
+        }))
+    }
+
+    fn receipt(&self, entry: &Entry) -> Result<Option<Json>> {
+        let path = self
+            .0
+            .join(format!("{}.receipt", hex::encode(entry.client_event_id)));
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let receipt: Json = serde_json::from_reader(file)?;
+        if receipt["client_event_id"] != hex::encode(entry.client_event_id)
+            || receipt["address"] != entry.target
+        {
+            return Err(ClientError::Journal("Journal receipt mismatch".into()).into());
+        }
+        Ok(Some(receipt))
     }
 
     fn prune_receipt(
@@ -563,27 +647,9 @@ impl Client {
             return Ok(false);
         };
         Ok(self
-            .local_receipt(&entry)?
-            .is_some_and(|receipt| receipt["status"] == "refused"))
-    }
-
-    fn local_receipt(&self, entry: &Entry) -> Result<Option<Json>> {
-        let path = self
             .journal
-            .0
-            .join(format!("{}.receipt", hex::encode(entry.client_event_id)));
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let receipt: Json = serde_json::from_reader(file)?;
-        if receipt["client_event_id"] != hex::encode(entry.client_event_id)
-            || receipt["address"] != entry.target
-        {
-            return Err(ClientError::Journal("Journal receipt mismatch".into()).into());
-        }
-        Ok(Some(receipt))
+            .receipt(&entry)?
+            .is_some_and(|receipt| receipt["status"] == "refused"))
     }
 
     /// Checks for settlement before resending an uncertain invocation.
@@ -717,7 +783,7 @@ impl Client {
     pub async fn probe_labeled(&mut self, id: Id) -> Result<Option<LabeledOutcome>> {
         let entry = self.entry(id)?;
         if entry.verb == "save"
-            && let Some(json) = self.local_receipt(&entry)?
+            && let Some(json) = self.journal.receipt(&entry)?
         {
             return Ok(Some(LabeledOutcome {
                 json,
@@ -727,6 +793,40 @@ impl Client {
         let mut result = self.query_entry(&entry, id).await?;
         Self::annotate(&entry, &mut result.json)?;
         Ok(Some(result))
+    }
+
+    /// Asks whether a verb's or save's journaled event can be given up instead
+    /// of replayed. A caller that has decided not to resend an event uses this
+    /// to learn that the event can never take effect, and records that before
+    /// [`Unrecorded::remove`]. An outcome found on the way is journaled, as
+    /// [`Client::outcome`] does. A miss outside the server's retained history
+    /// proves nothing, so it is returned as `unknowable`.
+    pub async fn retire(&mut self, id: Id) -> Result<Retirement> {
+        let entry = self.entry(id)?;
+        let mut result = self.query_entry(&entry, id).await?;
+        if result.json["status"] != "not-recorded" {
+            return Ok(Retirement::Kept(self.record(entry, result).await?));
+        }
+        let created = match ClientMessage::decode_scoped(&entry.request) {
+            Ok((ClientMessage::Event(event), _, _)) => event.created_at_ms,
+            _ => entry.timestamp as f64,
+        };
+        if uncertain_miss(&result.json, entry.sent_generation, created)? {
+            Self::annotate(&entry, &mut result.json)?;
+            result.json["status"] = json!("unknowable");
+            return Ok(Retirement::Kept(result));
+        }
+        let journal = self.journal.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(match journal.lock_unrecorded(&entry)? {
+                Ok(unrecorded) => Retirement::Unrecorded(unrecorded),
+                Err(json) => Retirement::Kept(LabeledOutcome {
+                    json,
+                    ..Default::default()
+                }),
+            })
+        })
+        .await?
     }
 
     async fn query_entry(&mut self, entry: &Entry, id: Id) -> Result<LabeledOutcome> {
@@ -887,13 +987,7 @@ impl Client {
         ) {
             let name = hex::encode(entry.client_event_id);
             let lock = journal.lock_entry(&name)?;
-            let current = Journal::read_entry(&name, &lock)?;
-            if current.timestamp != entry.timestamp || current.request != entry.request {
-                return Err(ClientError::Journal(
-                    "Journal request changed during settlement".into(),
-                )
-                .into());
-            }
+            Journal::read_entry(&name, &lock)?.check_same(entry)?;
             let name = format!("{name}.receipt");
             let previous = journal.0.join(&name);
             if previous.try_exists()? {
@@ -1344,6 +1438,53 @@ mod tests {
         let entry = pending(id);
         journal.publish_entry(&entry)?;
         Client::settle(journal, &entry, &mut json!({"status":"committed"}))
+    }
+
+    #[test]
+    fn an_unrecorded_event_is_removed_only_on_request_and_never_over_a_receipt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let entry = pending([1; 32]);
+        journal.publish_entry(&entry)?;
+
+        drop(journal.lock_unrecorded(&entry)?.unwrap());
+        assert!(journal.holds([1; 32])?);
+        assert!(matches!(
+            journal.clear([1; 32]),
+            Err(ClientError::JournalPending(_))
+        ));
+
+        // Settlement by another caller waits for the lock and then loses.
+        let held = journal.lock_unrecorded(&entry)?.unwrap();
+        std::thread::scope(|scope| {
+            let settle = scope
+                .spawn(|| Client::settle(&journal, &entry, &mut json!({"status":"committed"})));
+            held.remove().unwrap();
+            assert!(settle.join().unwrap().is_err());
+        });
+        assert!(!journal.holds([1; 32])?);
+        assert!(fs::read_dir(dir.path())?.next().is_none());
+
+        settled(&journal, [2; 32])?;
+        let receipt = journal
+            .lock_unrecorded(&journal.load([2; 32])?)?
+            .err()
+            .unwrap();
+        assert_eq!(receipt["status"], "committed");
+        assert!(journal.holds([2; 32])?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_that_reused_the_event_id_is_not_retired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let mut entry = pending([1; 32]);
+        journal.publish_entry(&entry)?;
+        entry.request = vec![1];
+        assert!(journal.lock_unrecorded(&entry).is_err());
+        assert!(journal.holds([1; 32])?);
+        Ok(())
     }
 
     #[test]

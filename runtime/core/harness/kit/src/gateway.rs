@@ -556,7 +556,8 @@ impl Handler for Shared {
             .filter(|place| state.recorded[unstored[*place]].body == state.recorded[index].body)
             .collect();
         // Several are alike where each but the last failed and was sent
-        // again, as one whose response held nothing is (AGENT-17). Where one
+        // again, as one whose response held nothing is in a run that no
+        // tool ends (AGENT-17). Where one
         // of those was answered, it was canceled, and which of them the
         // harness sends again cannot be told.
         let answered = |place: &usize| {
@@ -1056,6 +1057,80 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_reads_a_part_of_an_output_or_says_what_it_lacks() {
+        let read = |output: &str, change: &dyn Fn(&mut Capture)| {
+            let mut wanted = Capture {
+                name: "id".into(),
+                output_of: 0,
+                pointer: None,
+                after: None,
+                until: None,
+                withheld: false,
+            };
+            change(&mut wanted);
+            let view = RequestView {
+                items: vec![Item::Output {
+                    of: Some(0),
+                    tool: None,
+                    text: output.into(),
+                }],
+                ..RequestView::default()
+            };
+            capture(&wanted, &view)
+        };
+        let output = r#"{"id":"file 7, page 2","size":3}"#;
+
+        assert_eq!(read(output, &|_| {}).unwrap(), output);
+        let part = read(output, &|wanted| {
+            wanted.pointer = Some("/id".into());
+            wanted.after = Some("file ".into());
+            wanted.until = Some(",".into());
+        });
+        assert_eq!(part.unwrap(), "7");
+        let size = read(output, &|wanted| wanted.pointer = Some("/size".into()));
+        assert_eq!(size.unwrap(), "3");
+
+        type Change<'a> = &'a dyn Fn(&mut Capture);
+        let refused: [(&str, Change<'_>, &str); 6] = [
+            (
+                output,
+                &|wanted| wanted.output_of = 1,
+                "the request holds no output of call 1",
+            ),
+            (
+                output,
+                &|wanted| wanted.withheld = true,
+                "holds no withheld view that names a handle",
+            ),
+            (
+                "words",
+                &|wanted| wanted.pointer = Some("/id".into()),
+                "the output is not JSON",
+            ),
+            (
+                output,
+                &|wanted| wanted.pointer = Some("/name".into()),
+                "the output has nothing at `/name`",
+            ),
+            (
+                output,
+                &|wanted| wanted.after = Some("folder ".into()),
+                "the output does not hold `folder `",
+            ),
+            (
+                output,
+                &|wanted| wanted.until = Some(";".into()),
+                "the output does not hold `;` after the value's start",
+            ),
+        ];
+        for (output, change, why) in refused {
+            let said = read(output, change).unwrap_err();
+            assert!(said.starts_with("capture `id`: "), "{said}");
+            assert!(said.contains(why), "{said}");
+        }
+    }
+
+    #[test]
     fn each_request_gets_the_next_scripted_response_and_is_recorded_whole() {
         let gateway = gateway(WireFormat::Responses, vec![message("one"), message("two")]);
         let first = json!({ "model": "m", "input": "hello" });
@@ -1438,7 +1513,7 @@ mod tests {
     }
 
     #[test]
-    fn htest_15_a_blank_response_is_one_whose_request_is_sent_again() {
+    fn htest_15_a_blank_response_is_one_whose_request_may_be_sent_again() {
         let steps = vec![message(""), message("  "), message("Hello.")];
         let gateway = gateway(WireFormat::Responses, steps);
         let body = json!({ "model": "m", "input": "go" });
