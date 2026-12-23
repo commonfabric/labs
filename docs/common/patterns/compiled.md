@@ -256,8 +256,8 @@ closed`. The stored field then no longer tells the two apart.
 
 Everyone who may read a page can open it, whether or not they have used it
 before. A `PerUser` field that a person has not written yet reads as its
-default, and reading it stores nothing. A wish for something in the home of a
-person without a home reads as `undefined`.
+default, and reading it stores nothing. An optional wish for something in the
+home of a person without a home reads as `undefined`.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

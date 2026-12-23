@@ -402,13 +402,29 @@ impl Harness {
             .collect();
         let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
         let verified = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
-        // As in an installed root, an unbound wish has no column. Its writable
-        // slot has one.
-        inputs.retain(|&[input, ..]| {
+        // As in an installed root, an unbound wish has no column, and its
+        // writable slot has one. A server refuses to install a root with a
+        // required wish, so these tests leave out its slot as well.
+        let required: Vec<_> = inputs
+            .iter()
+            .filter(|&&[input, relation, field]| {
+                let def = &verified.relations[&commonfabric_core_ir::plan::RelationId(relation)];
+                verified
+                    .inputs
+                    .get(&commonfabric_core_ir::plan::InputId(input))
+                    .is_some_and(|def| def.wish.is_some())
+                    && !def.fields[&commonfabric_core_ir::plan::FieldId(field)]
+                        .ty
+                        .optional
+            })
+            .map(|&[_, relation, field]| (relation, field))
+            .collect();
+        inputs.retain(|&[input, relation, field]| {
             verified
                 .inputs
                 .get(&commonfabric_core_ir::plan::InputId(input))
                 .is_none_or(|def| def.wish.is_none())
+                && !required.contains(&(relation, field))
         });
         let hash = write(&plan.plan_hash, &plan.plan_bytes);
         let assets = commonfabric_core_server::http::PlanAssets::with_libraries(

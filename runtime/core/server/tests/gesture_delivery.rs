@@ -517,6 +517,46 @@ export const Page = pattern((s: PatternState<State>) => {
     }
 }
 
+/// The columns beside a wish can be written while there is nothing to read
+/// through it.
+#[tokio::test]
+async fn a_page_keeps_its_state_beside_wishes_that_offer_nothing() {
+    let plan = compile(
+        r#"
+import { handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace, type PerUser, type Wish } from "@commonfabric/pattern-language";
+interface State {
+  fruit?: Wish<string, "space", "fruit">;
+  taster?: Wish<string, "home", "taster">;
+  all: PerSpace<Default<number, 0>>;
+  mine: PerUser<Default<number, 0>>;
+}
+const bump = handler<void, Pick<State, "all" | "mine">>((_, s) => { s.all = s.all + 1; s.mine = s.mine + 1; });
+export const Page = pattern((s: PatternState<State>) => ({ [UI]: <div>
+  <p>{s.fruit === undefined || isUnavailable(s.fruit) ? "no fruit" : s.fruit}, {s.taster === undefined || isUnavailable(s.taster) ? "no taster" : s.taster}</p>
+  <span>{s.all} {s.mine}</span>
+  <button type="button" onClick={bump(s)}>Bump</button>
+</div> }));
+"#,
+    );
+    let mut app = Harness::everyone_writes(plan.clone(), &[1, 2, 3]).await;
+    for i in 0..3 {
+        assert_eq!(app.view(i).one("p").text, "no fruit, no taster");
+        assert_eq!(app.view(i).one("span").text, "0 0");
+    }
+    let result = app.fire(1, click("Bump")).await;
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    let app = app.restart(plan, &[3, 2, 1]).await;
+    for (i, expected) in ["1 0", "1 1", "1 0"].into_iter().enumerate() {
+        assert_eq!(app.view(i).one("p").text, "no fruit, no taster");
+        assert_eq!(app.view(i).one("span").text, expected);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn entered_text_has_the_authenticated_supplier_and_can_be_published() {
     let source = r#"
