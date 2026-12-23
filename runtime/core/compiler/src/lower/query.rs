@@ -72,6 +72,28 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Whether a value of type `ty` can hold one of type `part`.
+    fn holds(&self, ty: TypeId, part: TypeId) -> bool {
+        let mut seen = Set::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if ty == part {
+                return true;
+            }
+            if !seen.insert(ty) {
+                continue;
+            }
+            match &self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => pending.push(*value),
+                TypeDef::Array { element } => pending.push(*element),
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Union { cases } => pending.extend(cases.values()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The influence of each stored column on a result that is the whole row.
     pub(super) fn row_influences(&self, f: &Frame, relation: RelationId, span: Span) -> Trace {
         let rel = &self.plan.relations[&relation];
@@ -194,22 +216,15 @@ impl<'a> Lower<'a, '_> {
         let helpers = symbols
             .iter()
             .filter_map(|key| Some((key.0.as_str(), self.graph.helper(key)?.body.span)));
-        let wished = self.plan.inputs.values().any(|input| input.wish.is_some());
         let mut captures = Captures::Nothing;
         for (file, span) in std::iter::once((file, span)).chain(helpers) {
             let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-            for ((_, start, end), (_, callee, _)) in self.graph.facts.calls.range(calls) {
+            for (call, callee, _) in self.graph.facts.calls.range(calls).map(|(_, call)| call) {
                 let Ty::Author(name) = callee else { continue };
                 captures = captures.max(match name.as_str() {
                     "members" | "myRole" => Captures::Inputs,
-                    // Only the function evaluator tests a wish where the
-                    // callback names it.
                     "isReady" | "isRefused" | "isSyncing" | "isUnavailable"
-                        if wished
-                            && self
-                                .graph
-                                .references(file, *start..*end)
-                                .any(|key| f.env.contains_key(&key)) =>
+                        if file == f.file && self.tests_wish_or_member(f, call) =>
                     {
                         Captures::Computed
                     }
@@ -233,6 +248,27 @@ impl<'a> Lower<'a, '_> {
             .filter_map(|key| f.env.get(key))
             .map(|binding| f.captures(binding))
             .fold(captures, Captures::max))
+    }
+
+    /// Whether an availability test names a wished input, or a member of an
+    /// instance. Only the function evaluator receives what such a test reads.
+    fn tests_wish_or_member(&self, f: &Frame, call: &'a CallExpression<'a>) -> bool {
+        let mut argument = call.arguments.first().and_then(Argument::as_expression);
+        let mut member = false;
+        while let Some(e) = argument.map(Expression::get_inner_expression) {
+            if let Some(Binding::Field(name)) = self.binding(f, e) {
+                let input = self.state.get(&name).map(|slot| slot.input);
+                return member || input.is_some_and(|id| self.plan.inputs[&id].wish.is_some());
+            }
+            argument = e.as_member_expression().map(|m| m.object());
+            member = argument.is_some_and(|object| {
+                matches!(
+                    self.graph.checked(&f.file, object.span()),
+                    Ok(Ty::Instance(_))
+                )
+            });
+        }
+        false
     }
 
     pub(super) fn collection_output(
@@ -442,10 +478,8 @@ impl<'a> Lower<'a, '_> {
                 edge = QueryEdge { node, row_type };
                 id_for_stage = self.frame(&file, true).id;
             } else {
-                // A field that holds a reference exports only that reference.
-                if value.ty == row_type
-                    && !matches!(stage.definition(value.id), Some(Operation::FieldGet { .. }))
-                {
+                // A reference to the row exports each of its columns.
+                if !self.graph.reads_only_fields(&module, &body) && self.holds(value.ty, row_type) {
                     let whole = self.row_influences(&stage, relation, result.span());
                     value.trace.extend(whole);
                 }

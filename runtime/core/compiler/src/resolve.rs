@@ -398,19 +398,18 @@ impl<'a> Graph<'a, '_> {
         self.free(&key.0, span, BTreeSet::from([key.clone()]))
     }
 
-    /// The names that the code at `span` uses, without the bodies of helpers.
-    pub fn references<'s>(
-        &'s self,
-        file: &'s str,
-        span: std::ops::Range<u32>,
-    ) -> impl Iterator<Item = Key> + 's {
-        let refs = self.sources[file].refs.range(span);
-        refs.map(|(_, symbol)| (file.to_owned(), *symbol))
-    }
-
-    /// Whether each use of a parameter in `body` names one of its fields.
+    /// Whether each use of a parameter in `body` reads one of its fields. The
+    /// tests other than `isUnavailable` need the row that holds the field.
     pub fn reads_only_fields(&self, file: &str, body: &Body) -> bool {
         let source = &self.sources[file];
+        let span = body.body.span;
+        let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+        if self.facts.calls.range(calls).any(|(_, (_, callee, _))| {
+            matches!(callee, Ty::Author(name)
+                if matches!(name.as_str(), "isReady" | "isRefused" | "isSyncing"))
+        }) {
+            return false;
+        }
         let parameters = body.params.items.iter().filter_map(|p| {
             let name = p.pattern.get_binding_identifier()?;
             name.symbol_id.get()
@@ -418,7 +417,7 @@ impl<'a> Graph<'a, '_> {
         let parameters = BTreeSet::from_iter(parameters);
         source
             .refs
-            .range(body.body.span.start..body.body.span.end)
+            .range(span.start..span.end)
             .filter(|(_, symbol)| parameters.contains(symbol))
             .all(|(at, _)| source.accesses.contains_key(at))
     }

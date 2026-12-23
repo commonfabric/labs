@@ -1671,10 +1671,12 @@ impl<'a> Lower<'a, '_> {
                     result.trace = v.trace;
                     return Ok(result);
                 }
-                if self.plan.types[v.ty.0 as usize] == TypeDef::String {
-                    return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
-                }
-                Ok(self.array_length(f, v))
+                Ok(match self.plan.types[v.ty.0 as usize] {
+                    TypeDef::Array { .. } => self.array_length(f, v),
+                    TypeDef::String => self.library(f, Op::StringLength, TypeDef::Number, vec![v]),
+                    // A field can have this name too.
+                    _ => self.member(f, v, "length", s)?,
+                })
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
@@ -2095,6 +2097,18 @@ impl<'a> Lower<'a, '_> {
             let no = branch_value(1, branches[1], Some(yes.1.ty))?;
             (yes, no)
         };
+        // The test can show that an optional value is present. The checker then
+        // gives both branches one type, but the stored type stays optional.
+        if a.ty != b.ty
+            && !matches!(
+                self.graph.checked(&f.file, span)?,
+                Ty::Optional(_) | Ty::Nullable(_)
+            )
+            && self.payload(a.ty) == self.payload(b.ty)
+        {
+            a = self.present(&mut yes, a)?;
+            b = self.present(&mut no, b)?;
+        }
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
             if !checked.printable() {

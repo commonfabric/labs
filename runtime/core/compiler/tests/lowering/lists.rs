@@ -8,7 +8,7 @@ use commonfabric_core_ir::plan::{
 use std::collections::BTreeSet;
 
 /// Each stays a query, so that it can use an index and update by row.
-const QUERIES: [&str; 52] = [
+const QUERIES: [&str; 62] = [
     "s.items.map(i=>i.text)",
     "s.items.map(i=>({text:i.text,at:i.at}))",
     "s.items.map(({text,at})=>({text,at}))",
@@ -23,6 +23,12 @@ const QUERIES: [&str; 52] = [
     "s.items.map(i=>line(i))",
     "s.items.map(i=>(i.done?i:i).text)",
     "s.items.map(i=>i)",
+    "s.songs.map(i=>({song:i}))",
+    "s.songs.map(i=>i.length)",
+    "s.songs.filter(i=>i.length>100).length",
+    "s.songs.toSorted((a,b)=>a.length-b.length).map(i=>i.title)",
+    "s.songs.map(i=>i.next===undefined?i:i.next)",
+    "s.songs.map(i=>i.next?i.next:i)",
     "s.linked.map(i=>i.link)",
     "s.items.map(()=>1)",
     "s.items.map(i=>({text:i.text,tags:s.tags.length}))",
@@ -60,13 +66,17 @@ const QUERIES: [&str; 52] = [
     "s.items.map(i=>({role:myRole(),here:i.group===s.current}))",
     "s.items.filter(()=>myRole()===\"owner\").map(i=>i.text)",
     "s.items.map(i=>({text:i.text,missing:missing(s.notes)}))",
+    "s.items.map(i=>isUnavailable(s.board)?\"\":i.text)",
+    "s.items.map(i=>isUnavailable(s.extra?.title)?\"\":i.text)",
+    "s.songs.map(i=>isReady(i.title)?i.title:\"\")",
+    "s.songs.filter(i=>!isRefused(i.title)).map(i=>i.title)",
     "s.linked.map(i=>isUnavailable(i.link)?\"\":i.link.title)",
     "s.linked.filter(i=>!isUnavailable(i.link)).map(i=>i.name)",
     "s.linked.filter(i=>!isUnavailable(i.link)).length",
 ];
 
 /// Each becomes one function over the whole collection.
-const FUNCTIONS: [&str; 16] = [
+const FUNCTIONS: [&str; 19] = [
     // A count takes no arguments.
     "s.items.filter(i=>i.at>s.limit).length",
     "s.items.filter(i=>s.tags.some(t=>t.group===i.group)).length",
@@ -76,13 +86,16 @@ const FUNCTIONS: [&str; 16] = [
     "s.items.filter(i=>i.done).slice(0,s.limit*(s.current.length+1)).length",
     "s.items.toSorted((a,b)=>b.at-a.at).slice(0,members().length).map(i=>i.text)",
     "s.items.toReversed().slice(0,myRole()===\"owner\"?3:1).map(i=>i.text)",
-    // The callback names the wish that it tests.
+    // The callback names the wish, or the member of an instance, that it tests.
+    "s.items.map(i=>isUnavailable(s.board.title)?\"\":i.text)",
+    "s.items.filter(i=>i.done||isUnavailable(s.board.title)).map(i=>i.text)",
     "s.items.map(i=>({text:i.text,ready:isReady(s.notes)}))",
     "s.items.map(i=>isUnavailable(s.notes)?\"\":i.text)",
     "s.items.some(i=>i.done&&isReady(s.notes))",
     // A query stage cannot hold these callbacks.
     "s.items.map((i,n)=>`${n} ${i.text}`)",
     "s.items.map(({text},n)=>`${n} ${text}`)",
+    "s.songs.map((i,n)=>i.length+n)",
     "s.items.filter((_,n)=>n>2).map(i=>i.text)",
     "s.items.map(i=>{const text=i.text;return text.trim();})",
     "s.items.filter(i=>{const at=i.at;return at>2;}).length",
@@ -92,14 +105,18 @@ const FUNCTIONS: [&str; 16] = [
 fn build(statement: &str, list: &str) -> CompileResponse {
     let source = format!(
         r#"
-import {{handler,isReady,isUnavailable,members,myRole,once,pattern,type Default,type PatternState,type Wish}} from '@commonfabric/pattern-language';
+import {{handler,isReady,isRefused,isUnavailable,members,myRole,once,pattern,type Default,type InstanceRef,type PatternState,type Wish}} from '@commonfabric/pattern-language';
 type Item={{text:string;done:boolean;at:number;group:string;note?:string;labels:string[];pair:[string,number]}};
 type Tag={{group:string;title:string}};
 type Linked={{name:string;link:Tag}};
+interface Song {{title:string;length:number;next?:Song}}
 interface State {{
   items:Default<Item[],[]>;
   tags:Default<Tag[],[]>;
   linked:Default<Linked[],[]>;
+  songs:Default<Song[],[]>;
+  board:InstanceRef<{{title:string}}>;
+  extra?:InstanceRef<{{title:string}}>;
   saved:Default<{{copy:string}}[],[]>;
   current:Default<string,"a">;
   limit:Default<number,20>;
@@ -196,9 +213,26 @@ fn a_whole_row_carries_the_influence_of_each_column() {
             .map(|influence| influence.read)
             .collect::<BTreeSet<_>>()
     };
-    let columns = ["at", "done", "group", "labels", "note", "pair", "text"];
-    assert!(reads("s.items.map(i=>i)").is_superset(&columns.map(str::to_owned).into()));
-    assert!(!reads("s.linked.map(i=>i.link)").contains("name"));
+    let item = ["at", "done", "group", "labels", "note", "pair", "text"].as_slice();
+    let song = ["length", "next", "title"].as_slice();
+    for (list, columns) in [
+        ("s.items.map(i=>i)", item),
+        ("s.songs.map(i=>i)", song),
+        ("s.songs.map(i=>({songs:[i]}))", song),
+        ("s.songs.map(i=>i.next===undefined?i:i.next)", song),
+    ] {
+        let reads = reads(list);
+        assert!(
+            columns.iter().all(|name| reads.contains(*name)),
+            "{list} {reads:?}"
+        );
+    }
+    for list in [
+        "s.linked.map(i=>i.link)",
+        "s.linked.map(i=>({link:i.link}))",
+    ] {
+        assert!(!reads(list).contains("name"), "{list}");
+    }
 }
 
 #[test]
