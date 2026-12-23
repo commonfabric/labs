@@ -45,6 +45,14 @@ struct PendingUse {
 /// of the outer walk. Only the IDs of assigned locals survive a replay.
 type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 
+/// The reads of a list item's row, and the reads that decide whether and where
+/// the list has the row. The row's columns carry the labels of the latter.
+struct ListItem {
+    row: ValueId,
+    reads: Trace,
+    membership: Trace,
+}
+
 struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
@@ -71,6 +79,13 @@ struct Lower<'a, 'b> {
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
     public_properties: Vec<flow::PublicProperty>,
+    /// Reads that belong to some of the fields of a record, but not to all. A
+    /// child pattern inherits those of the patterns that use it.
+    partial_reads: Set<flow::ReadPlace>,
+    /// The value of each child input, without the conditions around the child.
+    passed: Map<InputId, Trace>,
+    /// The list item that is being lowered.
+    item: Option<ListItem>,
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
@@ -319,6 +334,8 @@ pub(crate) fn build(
     }
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
+    let mut passed = Map::<InputId, Trace>::new();
+    let mut partial_reads = Set::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     for root in sequence.into_iter().rev() {
@@ -363,6 +380,9 @@ pub(crate) fn build(
             sinks: vec![],
             guest_writes: vec![],
             public_properties: vec![],
+            partial_reads: std::mem::take(&mut partial_reads),
+            passed: Map::new(),
+            item: None,
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
@@ -538,7 +558,13 @@ pub(crate) fn build(
             &Map::new(),
             l.graph.budget,
         )?;
-        flow::check_public(&policies, l.public_properties, &inputs, l.graph.budget)?;
+        flow::check_public(
+            &policies,
+            l.public_properties,
+            &l.partial_reads,
+            &passed,
+            l.graph.budget,
+        )?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
@@ -554,12 +580,15 @@ pub(crate) fn build(
         }
         #[cfg(test)]
         inspect(&l.plan, &flows);
-        for (id, mut trace) in l.arguments {
-            flow::expand(&mut trace, &inputs, l.graph.budget)?;
-            inputs.entry(id).or_default().extend(trace);
+        for (known, traces) in [(&mut inputs, l.arguments), (&mut passed, l.passed)] {
+            for (id, mut trace) in traces {
+                flow::expand(&mut trace, known, l.graph.budget)?;
+                known.entry(id).or_default().extend(trace);
+            }
         }
         graph = l.graph;
         lock = l.lock;
+        partial_reads = l.partial_reads;
         providers = l.providers;
         l.notices.sort();
         l.notices.dedup();

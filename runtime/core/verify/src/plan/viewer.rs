@@ -1,8 +1,8 @@
 //! Component properties whose value can be private to the viewer.
 
-/// Properties that only change what the viewer's own page shows, one component
-/// to a line. The line `*` holds for every component. The component does not
-/// load, open or send the value, and no event returns it to the pattern.
+/// Properties that only change what the viewer's own page shows. The entry `*`
+/// holds for every component. The component does not load, open or send the
+/// value, and no event returns it to the pattern.
 ///
 /// An event can carry such a value in the browser, as the `cf-click` of a
 /// `cf-list-item` carries its `label`. The compiler's `sent_data` and the
@@ -11,38 +11,40 @@
 ///
 /// `disabled` decides whether the viewer can cause an event, as it does on an
 /// HTML element.
-const DRAWN: &str = "
-    * aria-label title
-    cf-avatar alt name size
-    cf-badge color size variant
-    cf-button color disabled size variant
-    cf-cell-link label
-    cf-checkbox disabled indeterminate
-    cf-chip color label size
-    cf-collapsible disabled
-    cf-copy-button disabled iconOnly size variant
-    cf-heading level noMargin
-    cf-hstack align gap justify padding pb pl pr pt px py reverse wrap
-    cf-input disabled error placeholder readonly size
-    cf-list-item description disabled label
-    cf-markdown compact streaming variant
-    cf-message-input buttonText disabled placeholder size
-    cf-profile-badge fallbackName size
-    cf-select disabled placeholder size
-    cf-submit-input buttonText disabled placeholder
-    cf-text block tone truncate variant
-    cf-textarea disabled error placeholder readonly rows size
-    cf-vstack align gap justify padding pb pl pr pt px py reverse
-";
+#[rustfmt::skip]
+const DRAWN: &[(&str, &[&str])] = &[
+    ("*", &["title"]),
+    ("cf-avatar", &["alt", "name", "size"]),
+    ("cf-badge", &["color", "size", "variant"]),
+    ("cf-button", &["color", "disabled", "size", "variant"]),
+    ("cf-cell-link", &["label"]),
+    ("cf-checkbox", &["disabled", "indeterminate"]),
+    ("cf-chip", &["color", "label", "size"]),
+    ("cf-collapsible", &["disabled"]),
+    ("cf-copy-button", &["disabled", "iconOnly", "size", "variant"]),
+    ("cf-heading", &["level", "noMargin"]),
+    ("cf-hstack", &[
+        "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse", "wrap",
+    ]),
+    ("cf-input", &["disabled", "error", "placeholder", "readonly", "size"]),
+    ("cf-list-item", &["description", "disabled", "label"]),
+    ("cf-markdown", &["compact", "streaming", "variant"]),
+    ("cf-message-input", &["buttonText", "disabled", "placeholder", "size"]),
+    ("cf-pattern-install", &["author", "destinationName", "disabled", "patternTitle"]),
+    ("cf-profile-badge", &["fallbackName", "size"]),
+    ("cf-select", &["disabled", "placeholder", "size"]),
+    ("cf-submit-input", &["buttonText", "disabled", "placeholder"]),
+    ("cf-text", &["block", "tone", "truncate", "variant"]),
+    ("cf-textarea", &["disabled", "error", "placeholder", "readonly", "rows", "size"]),
+    ("cf-vstack", &[
+        "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse",
+    ]),
+];
 
 /// The component and property names of [`DRAWN`].
 pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> {
-    DRAWN.lines().flat_map(|line| {
-        let mut words = line.split_ascii_whitespace();
-        let tag = words.next();
-        tag.into_iter()
-            .flat_map(move |tag| words.clone().map(move |name| (tag, name)))
-    })
+    let entries = DRAWN.iter();
+    entries.flat_map(|&(tag, names)| names.iter().map(move |&name| (tag, name)))
 }
 
 /// Whether a component property takes a value that only the viewer may read.
@@ -60,9 +62,16 @@ pub fn viewer_property(tag: &str, name: &str) -> bool {
         | ("cf-markdown", "content") => true,
         // The editor binds its own title.
         ("cf-code-editor", "title") => false,
-        _ => drawn_properties()
-            .any(|(component, property)| (component == "*" || component == tag) && property == name),
+        _ => DRAWN
+            .iter()
+            .any(|(component, names)| (*component == "*" || *component == tag) && names.contains(&name)),
     }
+}
+
+/// Whether the server sends an empty list in place of an array that a
+/// component property may not take. It does not refuse the view.
+pub fn emptied_property(name: &[u8]) -> bool {
+    matches!(name, b"highlights" | b"profiles")
 }
 
 #[cfg(test)]
@@ -74,6 +83,7 @@ mod tests {
         for (tag, name) in [
             ("cf-cell-link", "link"),
             ("cf-cell-link", "spaceName"),
+            ("cf-checkbox", "aria-label"),
             ("cf-checkbox", "checked"),
             ("cf-chip", "interactive"),
             ("cf-code-editor", "title"),
@@ -85,6 +95,7 @@ mod tests {
             ("cf-map", "center"),
             ("cf-map", "markers"),
             ("cf-message-input", "value"),
+            ("cf-pattern-install", "patternId"),
             ("cf-profile-badge", "profile"),
             ("cf-profile-badge", "variant"),
             ("cf-select", "items"),
@@ -99,8 +110,9 @@ mod tests {
         }
         for (tag, name) in [
             ("cf-avatar", "name"),
-            ("cf-checkbox", "aria-label"),
+            ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
+            ("cf-pattern-install", "patternTitle"),
             ("cf-space-act", "subject"),
             ("cf-url-param", "value"),
         ] {

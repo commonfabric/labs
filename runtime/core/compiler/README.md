@@ -185,9 +185,17 @@ The component table accepts `cf-empty-state`, `cf-link-preview`,
 property takes public data only, unless `viewer_property` in the
 [verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
 viewer's page. The compiler refuses a `Confidential` value for any other
-property. A preview URL must also pass the HTTP or HTTPS destination check.
-Component registration does not add a browser control implementation or extend
-the event payload types the verifier accepts.
+property, and for an address that an HTML element loads, such as the `src` of an
+`img`. It leaves a case to the server when it cannot be sure, such as:
+
+- a reference to a row or an instance, whose label is known only at run time;
+- a private `value` text or editor list, for which the server sends an empty
+  one;
+- a field of a record that the pattern makes from public and private values.
+
+A preview URL must also pass the HTTP or HTTPS destination check. Component
+registration does not add a browser control implementation or extend the event
+payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional

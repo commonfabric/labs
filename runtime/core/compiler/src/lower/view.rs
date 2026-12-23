@@ -61,6 +61,8 @@ struct Projection {
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     deferred: Map<FieldId, TypeId>,
+    /// Properties that take public data only, with their names and places.
+    public: Vec<(FieldId, String, Error)>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -89,6 +91,7 @@ impl Projection {
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
             deferred: Map::new(),
+            public: vec![],
         }
     }
 
@@ -728,6 +731,18 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Records the properties of a finished page or list item that take public
+    /// data only. The trace of a computed value holds the conditions around it
+    /// by now.
+    fn record_public(&mut self, file: &str, p: &mut Projection) -> Result<()> {
+        for (field, name, at) in std::mem::take(&mut p.public) {
+            let value = self.carried(file, &p.values[field.0 as usize].1.trace)?;
+            self.public_properties
+                .push(flow::PublicProperty { name, at, value });
+        }
+        Ok(())
+    }
+
     fn install_template(
         &mut self,
         frame: Option<&Frame>,
@@ -1138,6 +1153,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
+            p.public.extend(arm.public);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1353,6 +1369,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = std::mem::take(&mut shared.values);
             p.deferred.append(&mut shared.deferred);
+            p.public.append(&mut shared.public);
             self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
         } else {
             self.element_body(f, p, x, id.name.as_str(), &mut choices)?
@@ -1616,19 +1633,12 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
-                        // `value` can be an editor's own field, which stays with
-                        // the viewer who types into it.
-                        if component
-                            && key != "value"
-                            && matches!(sink, SinkClass::ComponentProperty { .. })
-                            && !commonfabric_core_verify::viewer_property(tag, key)
-                            && !self.refers(value.ty)
+                        if (component || sink == SinkClass::Url)
+                            && self.takes_public_data(tag, key, &sink, value.ty)
                         {
-                            self.public_properties.push(flow::PublicProperty {
-                                name: format!("{tag} {key}"),
-                                at: self.graph.error(&f.file, a.span, "D18", ""),
-                                value: value.trace.clone(),
-                            });
+                            let at = self.graph.error(&f.file, a.span, "D18", "");
+                            let field = FieldId(p.values.len() as u32);
+                            p.public.push((field, format!("{tag} {key}"), at));
                         }
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
@@ -2341,6 +2351,7 @@ impl<'a> Lower<'a, '_> {
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
+                self.record_public(&f.file, &mut projection)?;
                 (
                     projection
                         .values

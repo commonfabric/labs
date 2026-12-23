@@ -277,10 +277,7 @@ impl<'a> Lower<'a, '_> {
             };
             let input =
                 InputId(self.lock.exports.active[&format!("input:{}.{}", provider.target, name)]);
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value.trace)?;
             trace.extend(value.trace.clone());
             bindings.insert(input, binding);
             values.insert(name, value);
@@ -642,10 +639,7 @@ impl<'a> Lower<'a, '_> {
                             self.lock.exports.active
                                 [&format!("member:{}.{}.{}", app.target, name, label)],
                         );
-                        self.arguments
-                            .entry(id)
-                            .or_default()
-                            .extend(value.trace.iter().chain(&f.branch).cloned());
+                        self.pass(f, id, &value.trace)?;
                         bindings.insert(
                             id,
                             Capture::Column {
@@ -675,10 +669,7 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             let value = self.cast_value(f, value, ty, span)?;
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value.trace)?;
             let capture = Capture::Column {
                 field: p.column(value),
             };

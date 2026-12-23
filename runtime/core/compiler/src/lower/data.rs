@@ -359,13 +359,76 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    /// Whether `ty` names a row or an instance, which can be absent.
-    pub(super) fn refers(&self, ty: TypeId) -> bool {
+    /// Joins the traces of a new record's fields. A field read from the record
+    /// has the joined trace, but at run time it has only its own label.
+    fn record_trace(&mut self, f: &Frame, fields: Vec<Trace>) -> Result<Trace> {
+        let mut joined = Trace::new();
+        for trace in &fields {
+            self.graph.budget.charge(&f.file, trace.len())?;
+            joined.extend(trace.iter().cloned());
+        }
+        for read in &joined {
+            if (read.policy.is_some() || read.input.is_some())
+                && !fields.iter().all(|trace| trace.contains(read))
+            {
+                self.partial_reads.insert(read.place());
+            }
+        }
+        Ok(joined)
+    }
+
+    /// The reads whose labels a value has in the current list item, if any.
+    pub(super) fn carried(&mut self, file: &str, value: &Trace) -> Result<Trace> {
+        self.graph.budget.charge(file, value.len())?;
+        let mut trace = value.clone();
+        if let Some(item) = &self.item
+            && !value.is_disjoint(&item.reads)
+        {
+            self.graph.budget.charge(file, item.membership.len())?;
+            trace.extend(item.membership.iter().cloned());
+        }
+        Ok(trace)
+    }
+
+    /// Records the reads that reach a child's input.
+    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Trace) -> Result<()> {
+        let carried = self.carried(&f.file, value)?;
+        self.passed.entry(input).or_default().extend(carried);
+        self.arguments
+            .entry(input)
+            .or_default()
+            .extend(value.iter().chain(&f.branch).cloned());
+        Ok(())
+    }
+
+    /// Whether the server refuses a page that gives this property of an element
+    /// a private value of type `ty`.
+    pub(super) fn takes_public_data(
+        &self,
+        tag: &str,
+        name: &str,
+        sink: &SinkClass,
+        ty: TypeId,
+    ) -> bool {
+        use commonfabric_core_verify::{emptied_property, viewer_property};
+        if !matches!(sink, SinkClass::Url | SinkClass::ComponentProperty { .. })
+            || viewer_property(tag, name)
+        {
+            return false;
+        }
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,
         };
-        matches!(self.plan.types[ty.0 as usize], TypeDef::Reference { .. })
+        match self.plan.types[ty.0 as usize] {
+            // The label of a row or an instance is known only at run time.
+            TypeDef::Reference { .. } => false,
+            TypeDef::Array { .. } => !emptied_property(name.as_bytes()),
+            // An editor holds its own private text. The server sends any other
+            // component an empty text.
+            TypeDef::String => name != "value",
+            _ => true,
+        }
     }
 
     /// Converts a tagged union to the cases that a guard left. `checked` is the
@@ -592,6 +655,7 @@ impl<'a> Lower<'a, '_> {
                 Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let item = self.item.as_ref().is_some_and(|item| item.row == v.id);
                 let (relation, row) =
                     if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
                         let (&relation, _) = self
@@ -615,7 +679,11 @@ impl<'a> Lower<'a, '_> {
                 );
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
-                trace.insert(self.influence(f, name, span, def.floor, def.write_ceiling.is_some()));
+                let read = self.influence(f, name, span, def.floor, def.write_ceiling.is_some());
+                if let Some(item) = self.item.as_mut().filter(|_| item) {
+                    item.reads.insert(read.clone());
+                }
+                trace.insert(read);
                 if !f.pure {
                     f.branch.extend(trace.iter().cloned())
                 }
@@ -865,7 +933,7 @@ impl<'a> Lower<'a, '_> {
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut entries = vec![];
-                let mut trace = Trace::new();
+                let mut traces = vec![];
                 let mut children = vec![];
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
@@ -886,9 +954,10 @@ impl<'a> Lower<'a, '_> {
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
                     children.push((field, v.allocations));
-                    trace.extend(v.trace);
+                    traces.push(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
+                let mut trace = self.record_trace(f, traces)?;
                 for (_, child) in &children {
                     f.include_writes(&mut trace, child);
                 }

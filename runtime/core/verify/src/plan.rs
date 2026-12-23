@@ -65,7 +65,7 @@ mod schema;
 mod sections;
 pub use sections::{safe_preview_url, safe_property, safe_url, url_parameter};
 mod viewer;
-pub use viewer::{drawn_properties, viewer_property};
+pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;

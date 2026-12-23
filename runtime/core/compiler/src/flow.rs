@@ -33,6 +33,21 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
+/// The file, start, length and name of a read, which stay the same when a
+/// child pattern inherits it.
+pub(crate) type ReadPlace = (String, u32, u32, String);
+
+impl Influence {
+    pub(crate) fn place(&self) -> ReadPlace {
+        (
+            self.file.clone(),
+            self.start,
+            self.length,
+            self.read.clone(),
+        )
+    }
+}
+
 // Branches share immutable read locations and call paths. The work
 // budget counts one 64-bit reference per copied entry on every target.
 // Verdict construction charges the full strings when it materializes them.
@@ -259,19 +274,21 @@ pub(crate) fn expand(
     Ok(())
 }
 
-/// A component property that takes public data only.
+/// A property of an element that takes public data only.
 pub(crate) struct PublicProperty {
     pub name: String,
     pub at: Error,
     pub value: Trace,
 }
 
-/// Refuses a value whose declared readers are never everyone. The server would
-/// refuse the whole view for each viewer. Labels known only at run time stay
-/// with the server.
+/// Refuses a value that can carry a read whose declared readers are never
+/// everyone. The server would refuse the whole page that shows it. The server
+/// alone decides on labels known only at run time, and on `partial` reads,
+/// which might belong to another field of the same record.
 pub(crate) fn check_public(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     properties: Vec<PublicProperty>,
+    partial: &BTreeSet<ReadPlace>,
     bindings: &BTreeMap<InputId, Trace>,
     budget: &mut Budget,
 ) -> Result<(), Error> {
@@ -287,6 +304,7 @@ pub(crate) fn check_public(
             read.policy
                 .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
                 .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
+                && !partial.contains(&read.place())
         });
         if let Some(read) = private {
             at.message = format!(

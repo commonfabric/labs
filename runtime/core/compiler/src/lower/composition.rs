@@ -983,10 +983,7 @@ impl<'a> Lower<'a, '_> {
                     .get(&format!("input:{}.{}", app.target, name))
                     .ok_or_else(|| f.fail("unknown pattern input"))?,
             );
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value.trace)?;
             captures.insert(input, capture);
             if values.insert(name, value).is_some() {
                 return Err(f.fail("duplicate library input"));
