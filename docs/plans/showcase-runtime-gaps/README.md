@@ -40,18 +40,21 @@ Fix sessions started before this plan keep these. Do not start them.
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
 | SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6); to be run again by the confirmer |
-| SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Limit being added |
+| SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Merged (1e34dac803) |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
-| SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | | In work |
+| SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16 | SHOW-16: draft in review. The others: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
-| SHOW-23, SHOW-24 | A file of another space: not shown, and it stops the space when stored | fix session "removed instances" | | Tests failing, not pushed |
+| SHOW-23 | A file of another space is not shown | fix session "removed instances" | | In work |
+| SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
+| SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | After #10891 |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
-| SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Open |
-| | A stored list passed to a child pattern | fix session "pages" | #10908 | Open |
+| SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | #10909 open, #10911 merged |
+| | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40); to be run again by the confirmer |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
+| SIDE-22 | The message of a handler that throws is not shown in the browser | see #11015 | #11015 | Draft in review |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
 The runtime review's own work that touches the same places: page leaks (#10891: `lower/data.rs`, `lower/view.rs`, verify,
