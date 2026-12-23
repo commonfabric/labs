@@ -518,8 +518,10 @@ relies on are taken outside the code they measure:
   consumed, and identifiers that were handed out. A restored space stays
   closed to reads, to events, and to the dispatcher until SERVER-49 has
   reconciled it.
-- **SERVER-48.** The directory keeps a _restore journal_ for each space. It
-  is append-only and holds the things a restored file must not forget: every
+- **SERVER-48.** The directory keeps a _restore journal_ for each space. Its
+  entries only grow in number, except that the end of an effect attempt takes
+  the place of the attempt's reservation, which it repeats. They hold the
+  things a restored file must not forget: every
   change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
   revocation, a change to the access-control list, a consumed claim) together
@@ -538,7 +540,11 @@ relies on are taken outside the code they measure:
   or an identifier of the block is handed out. A batch that changes none of
   these writes nothing to the directory. After a crash between the two syncs
   the space holds an entry the journal lacks, and opening the space appends
-  it.
+  it. A second file, the checkpoint, holds the history of members and of
+  followed spaces, the revocations and the bounds, and how many entries of
+  each kind there are, so that a journal that lost some does not pass for a
+  complete one. What the
+  directory writes for an attempt does not grow with the attempts before it.
 - **SERVER-49.** Restoring a space raises its generation and then applies
   the journal to the restored file. Each plane entry and journaled `events`
   retry record the file lacks (from monotone-plane commits and from reserved
@@ -559,6 +565,10 @@ relies on are taken outside the code they measure:
   `journal_gap_gen` (if any) into the restored file's `meta` before the space
   opens, so restoring an older pre-gap backup again with a newer journal
   still preserves the gap for `first` (CONN-16) and `outcome` (CALL-18).
+  A space whose journal counted more effect attempts than the journal and the
+  file together still hold does not open either while a connector is
+  configured: a request that already left could be among those that the file
+  shows as pending.
 
 ## Failure modes this design rules out
 
