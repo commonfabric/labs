@@ -3577,6 +3577,14 @@ fn row_link(app: Space, row: [u8; 32], relation: u32, field: u32, map: &[(u32, u
     )
 }
 
+#[track_caller]
+fn refusal(reply: &FrameMessage) -> ReasonClass {
+    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
+        panic!("{reply:?}")
+    };
+    reason.class()
+}
+
 /// Reads the number of batches that a stopped space holds.
 fn batches(dir: &Path, space: Space) -> u64 {
     let data = sharded_path(&dir.join("directory/data"), space.0);
@@ -3603,10 +3611,7 @@ async fn expect_refusals(
     let mut owner = server.connect(1).await;
     for (name, call, expected) in calls {
         let reply = invoke(&mut owner, call).await;
-        assert!(
-            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == expected),
-            "{name}: {reply:?}"
-        );
+        assert_eq!(refusal(&reply), expected, "{name}");
         shows(open(&server, 2, shaped.app, &shaped.lock).await, "renamed");
     }
     drop(owner);
@@ -3740,78 +3745,57 @@ async fn an_instance_input_keeps_to_another_instance() {
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let shaped = Shaped::new(&mut owner, target).await;
-    let address = |instance| {
-        text(&format!(
-            "cf://{}/{}/{}",
-            server.addr,
-            did(&target.0),
-            commonfabric_core_ir::identity::Id::from_bytes(instance)
-        ))
-    };
-    // A list that shows the rows of another list cannot change to one field.
-    let list = pattern(&mut owner, target, LIST, 15).await;
-    let source = instance(
-        &mut owner,
-        target,
-        &list,
-        16,
-        &[("items", items(&list, "first"))],
-    )
-    .await;
-    let borrower = instance(
-        &mut owner,
-        target,
-        &list,
-        17,
-        &[("items", Value::Ref(source.1))],
-    )
-    .await;
-    let row = ids(&rows(
-        &mut owner,
-        source,
-        list.views.active["entry#Page.items"],
-        None,
-    )
-    .await)[0];
-    let relation = list.relations.active["entry#Page.items"];
-    let field = list.fields[&relation].active["title"];
-    let link = row_link(source, row, relation, field, &[(field, field)]);
-    let input = list.exports.active["input:entry#Page.items"];
-    let reply = invoke(&mut owner, rebind(target, borrower, input, 18, link)).await;
-    assert!(
-        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Invalid),
-        "{reply:?}"
+    let address = format!(
+        "cf://{}/{}/{}",
+        server.addr,
+        did(&target.0),
+        commonfabric_core_ir::identity::Id::from_bytes(shaped.app.1)
     );
-    let own = address(shaped.app.1);
-    let calls = vec![
-        (
-            "its own reference".into(),
-            shaped.bind(20, "peer", Value::Ref(shaped.app.1)),
-            ReasonClass::Invalid,
-        ),
-        (
-            "its own address".into(),
-            shaped.bind(21, "peer", own),
-            ReasonClass::Invalid,
-        ),
-        (
-            "an unknown instance".into(),
-            shaped.bind(22, "peer", Value::Ref([9; 32])),
-            ReasonClass::NotFound,
-        ),
-    ];
+    for (n, own) in [(15, Value::Ref(shaped.app.1)), (16, text(&address))] {
+        let reply = invoke(&mut owner, shaped.bind(n, "peer", own)).await;
+        assert_eq!(refusal(&reply), ReasonClass::Invalid);
+    }
+    let calls = vec![(
+        "an unknown instance".into(),
+        shaped.bind(17, "peer", Value::Ref([9; 32])),
+        ReasonClass::NotFound,
+    )];
     let server = expect_refusals(dir.path(), server, &shaped, calls).await;
-    shows(open(&server, 2, borrower, &list).await, "first");
     let mut owner = server.connect(1).await;
-    result(
-        &invoke(
-            &mut owner,
-            shaped.bind(24, "peer", Value::Ref(shaped.other.1)),
-        )
-        .await,
-    );
+    let other = shaped.bind(18, "peer", Value::Ref(shaped.other.1));
+    assert_eq!(result(&invoke(&mut owner, other).await), &Value::Unit);
     let peer = rows(&mut owner, shaped.app, shaped.view("peer"), None).await;
     assert_value(&peer, text("kept"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_borrowed_list_does_not_become_a_row_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let list = pattern(&mut owner, target, LIST, 1).await;
+    let first = [("items", items(&list, "first"))];
+    let source = instance(&mut owner, target, &list, 2, &first).await;
+    let borrowed = [("items", Value::Ref(source.1))];
+    let borrower = instance(&mut owner, target, &list, 3, &borrowed).await;
+    let relation = list.relations.active["entry#Page.items"];
+    let field = list.fields[&relation].active["title"];
+    let input = list.exports.active["input:entry#Page.items"];
+    let view = list.views.active["entry#Page.items"];
+    // The view releases the identifiers of its row and of what holds it. Only
+    // the row passes the checks of the link itself.
+    let mut reasons = Vec::new();
+    for (id, n) in ids(&rows(&mut owner, source, view, None).await)
+        .into_iter()
+        .zip(4..)
+    {
+        let link = row_link(source, id, relation, field, &[(field, field)]);
+        let reply = invoke(&mut owner, rebind(target, borrower, input, n, link)).await;
+        reasons.push(refusal(&reply));
+    }
+    assert!(reasons.contains(&ReasonClass::Invalid), "{reasons:?}");
+    shows(open(&server, 1, borrower, &list).await, "first");
     server.stop().await;
 }
 
