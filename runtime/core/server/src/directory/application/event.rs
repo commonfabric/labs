@@ -20,7 +20,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
-    runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -3010,6 +3010,15 @@ impl Execution<'_> {
         {
             return Err(ReasonClass::Policy);
         }
+        let refuse_foreign_files = |run: &Run,
+                                    plan: &ExecutablePlan,
+                                    display: &commonfabric_core_kernel::Clearance,
+                                    labels: &mut _| {
+            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
+        };
+        if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+            return declined(disposition);
+        }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -3153,6 +3162,12 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
+            // The receiver's own policies protect what it stores.
+            let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let plan = &forwarded.plan;
+            if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+                return declined(disposition);
+            }
             world = frame.world;
             (id, &*forwarded, required.max(role), recipient.policy)
         } else {
@@ -4570,7 +4585,13 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
-    if let Some(child) = &effects.child {
+    // The sequencer checks the rows of the overlay. These values reach the
+    // store beside it.
+    if store.holds_foreign_file(effects.owned_values())? {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
