@@ -135,8 +135,9 @@ against known pages and by collecting anonymous failure reports from early
 releases. The equivalents here are:
 
 1. **Compare the patterns we can read.** Continuous integration compiles the
-   patterns in this repository, and generated ones, with the old and the new
-   compiler, and compares the plans in full.
+   patterns in this repository with the old and the new compiler, and lists by
+   kind how the plans differ. Generated patterns can be compared the same way,
+   which is not built.
 2. **State what should change.** A compiler change names the kinds of
    difference it is expected to cause, such as "label relaxed". Any other kind
    is a bug until someone explains it.
@@ -205,7 +206,8 @@ a browser gets the new build when it reloads.
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
-| Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference does not fail the pull request. A comparison that cannot run does. Generated patterns are not compared |
+| The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
 they exist:
@@ -215,10 +217,11 @@ they exist:
 - If installed patterns have to be saved again, say so in the pull request, and
   say which ones and who will do it.
 - Review a compiler change for labels that became looser or tighter without
-  anyone intending it. No automatic check does this yet.
+  anyone intending it. `deno task compare-row-plans` lists them for the
+  patterns in this repository.
 - Add a line to the list in `runtime/core/compiler/src/version.rs` in every
   change after which the compiler can give another plan for the same source.
-  No automatic check does this yet either.
+  No automatic check does this yet.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

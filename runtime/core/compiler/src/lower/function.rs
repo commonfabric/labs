@@ -1273,7 +1273,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
-            .and_then(|value| self.narrow_null(f, e, value))
+            .and_then(|value| self.narrow(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
