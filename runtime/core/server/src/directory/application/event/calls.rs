@@ -536,9 +536,9 @@ impl Live {
         })
     }
 
-    /// Whether an event found the turns of other spaces taken, and this
+    /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
-    pub(super) fn found_local_turns_taken(&self) -> bool {
+    pub(super) fn missed_local_sources(&self) -> bool {
         let busy = self.application.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
         !busy.is_empty()

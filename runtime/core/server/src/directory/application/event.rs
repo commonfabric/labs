@@ -1272,9 +1272,9 @@ impl Live {
                     .is_ok_and(|(_, _, effects)| effects.child.is_some());
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
-                        // A turn on this server ends, so the sender can try
-                        // again. It cannot wait for a space elsewhere.
-                        let outcome = if self.found_local_turns_taken() {
+                        // A space on this server can be read again once its
+                        // turn ends. The sender cannot wait for one elsewhere.
+                        let outcome = if self.missed_local_sources() {
                             before_admission(class)
                         } else {
                             rejected(class)

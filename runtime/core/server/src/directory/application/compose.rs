@@ -3588,8 +3588,7 @@ export default Page;
                 }
                 let reply = exchange(&mut socket, message.encode()?).await;
                 assert!(
-                    matches!(&reply, ServerMessage::Frame(f) if matches!(&f.outcomes[0].kind,
-                    crate::protocol::Outcome::Refused { reason } if reason.class() == crate::protocol::ReasonClass::Unavailable)),
+                    matches!(&reply, ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Busy{..})),
                     "{reply:?}"
                 );
                 assert!(shared.heads.get(source).unwrap().root.positions().batch > before);
