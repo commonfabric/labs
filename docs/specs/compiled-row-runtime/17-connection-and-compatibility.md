@@ -128,8 +128,8 @@ named features.
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
   client still keeps and catches up what CONN-22 lists. The optional
   `stopped` feature covers the reason `stopped` in `refused` and in
-  `closing` (CONN-27). [Use and limits](31-use-and-limits.md) defines the
-  optional features `limit-cause`, `decide` and `own-use`.
+  `closing` (CONN-27). The optional
+  `limit-cause` feature covers the cause of a `busy` (CONN-31).
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -497,7 +497,7 @@ told and what it does. They are not built.
 - **CONN-28.** A client that receives `stopped` does not connect again by
   itself. It connects again only when the person asks it to, and each
   request makes one attempt. Its library returns the unsettled events to the
-  program in two groups ([LIMIT-11](31-use-and-limits.md#what-a-client-library-returns)):
+  program in two groups (CONN-32):
 
   | The event | What is known |
   | --- | --- |
@@ -506,9 +506,92 @@ told and what it does. They are not built.
 
   A client keeps both groups as it keeps any unsettled event (CONN-22). When
   a later session opens, it treats them as after any other `closing`
-  (CONN-15, CONN-17). What a program shows of this is
-  [LIMIT-13](31-use-and-limits.md#what-the-programs-show). The other sessions
-  of the connection (CONN-24) are not affected.
+  (CONN-15, CONN-17). CONN-33 says what a program shows. The other
+  sessions of the connection (CONN-24) are not affected.
+
+### What a client is told at a limit
+
+A limit makes a client wait, with `busy` for a request and with `unavailable`
+for a session. The three rules below say what else the client is told, and
+what becomes of it. They are not built.
+
+- **CONN-31.** With the feature `limit-cause`, a `busy` and an `unavailable`
+  may carry a _cause_: whose limit was reached, and which resource it limits.
+  Either part may be absent, and so may the cause. An absent cause does not
+  say that no limit was reached.
+
+  | Whose | The limit is on |
+  | --- | --- |
+  | `own` | The principal that the session acts for, or its signing key |
+  | `network` | The network address, which others may share |
+  | `space` | The space that the request names |
+  | `service` | Everyone together |
+
+  | Resource | What is counted |
+  | --- | --- |
+  | `connections` | New connections |
+  | `requests` | Requests and events |
+  | `bytes` | Bytes in either direction |
+  | `spaces` | Different spaces opened |
+  | `model-tokens` | Tokens of language models |
+
+  A cause states no number and no name. `space` is sent only to a session
+  whose principal has a role in the space
+  ([SPACE-15](21-spaces-and-membership.md#members-and-roles)). Any other
+  session gets no cause, so that somebody who knows only the address does not
+  learn that the space is much used. In the response to an event, the field's
+  tag is 4 or higher, because clients in use reject a `busy` with a lower one.
+- **CONN-32.** A client library returns what the client was told to the
+  program as data, and not as text for people. It tells these apart from each
+  other and from a lost connection:
+
+  | What the program gets | With |
+  | --- | --- |
+  | Wait | The time to wait, and the cause if there is one |
+  | Refused | The reason |
+  | Stopped | The unsettled events in the two groups of CONN-28 |
+
+  In the web client and in the native client:
+
+  ```ts
+  // Shown for illustration only.
+  type Unserved =
+    | { kind: "wait"; retryAfterMs: number; cause?: Cause }
+    | { kind: "refused"; reason: Reason | "unknown" }
+    | { kind: "stopped"; notSaved: Pending[]; maybeSaved: Pending[] };
+  interface Cause {
+    whose?: "own" | "network" | "space" | "service" | "unknown";
+    resource?:
+      | "connections"
+      | "requests"
+      | "bytes"
+      | "spaces"
+      | "model-tokens"
+      | "unknown";
+  }
+  ```
+
+  ```rust
+  // Shown for illustration only.
+  #[non_exhaustive]
+  pub enum Unserved {
+      Wait { retry_after_ms: u32, cause: Option<Cause> },
+      Refused { reason: Option<Reason> }, // None: not known to this version.
+      Stopped { not_saved: Vec<Pending>, maybe_saved: Vec<Pending> },
+  }
+  pub struct Cause { pub whose: Option<Whose>, pub resource: Option<Resource> }
+  ```
+
+  `Whose` and `Resource` hold the values of CONN-31 and `Unknown`. A program
+  handles these three. An answer that is added later reaches a program with an
+  older library as refused, with an unknown reason (CONN-30).
+- **CONN-33.** The shell shows what it shows without these rules. It shows no
+  cause and no notice for a long wait, and a person who opens a space that is
+  `busy` sees an error and has to open it again. When stopped, it makes no
+  further attempt, shows the text of an ended session and lists no changes.
+  The documentation of the web client says that the information is there to
+  show. The command line prints all of it: whose limit, which resource, the
+  time, and the two groups of changes when it is stopped.
 
 ### A reason the client does not know
 
@@ -519,17 +602,24 @@ told and what it does. They are not built.
   each attempt, and starts again from its shortest only after a session has
   opened. If the message states no time, the client does not connect again
   by itself. It connects again only when the person asks it to, and each
-  request makes one attempt. Its library returns that the service ended the
-  connection for a reason that this version does not know, with the
-  unsettled events in the two groups of CONN-28, and keeps them (CONN-22).
-  What a program shows of this is
-  [LIMIT-13](31-use-and-limits.md#what-the-programs-show). A client
-  with no person present ends its work with an error that says the same. A
-  `closing` with an unknown reason ends only the session it names. This rule
-  is not built.
+  request makes one attempt. Its library returns to the program that the
+  reason is unknown, with the unsettled events, and keeps them (CONN-22). The
+  program decides what it shows. A `closing` with an unknown reason ends only
+  the session it names.
+- **CONN-30.** The same holds for one request. A client that receives an
+  answer, a reason or a cause that it does not know treats it as the general
+  one of its group. An unknown reason in a `refusal`, or an unknown class in a
+  refused or `rejected` event ([CALL-14](20-invocation-and-outcomes.md#what-an-outcome-holds)),
+  is a refusal with no detail. The library returns it as refused, with
+  `unknown` as the reason. The session and its other requests go on, and the
+  client does not ask again by itself.
 
-  The server therefore chooses what a client that is already in use does
-  with a reason that is added later.
+  A server sends a new answer only to a session that listed its feature
+  (CONN-6), and gives any other session the general one. If a later version
+  asks a person to pay before a request is served, an older client gets
+  `refused` for that request. The rest of its session works as before.
+
+CONN-29 and CONN-30 are not built.
 
 ### Builds and assets
 
@@ -596,7 +686,8 @@ told and what it does. They are not built.
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
 | A client that an operator stopped connects again in a loop, or its program cannot tell which changes were not saved | CONN-27, CONN-28 | T-CONN-18 | |
-| A server gives a reason that an older client does not know, and the client connects again for ever | CONN-6, CONN-29 | T-CONN-17 | |
+| A program cannot say whose limit made it wait, or a stranger learns that a space is much used | CONN-31, CONN-32 | T-CONN-19 | |
+| A server gives a reason that an older client does not know, and the client connects again for ever, or loses its whole session over one request | CONN-6, CONN-29, CONN-30 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
@@ -746,9 +837,12 @@ told and what it does. They are not built.
   attempt, the waits between attempts grow to the client's longest wait, and
   do not start again before a session opens. With no time, the client makes
   no connection by itself, counted over a time longer than its longest wait,
-  makes one attempt when the person asks, and reports its unsettled events.
-  Another session on the same connection continues. The browser shell, an
-  embedded shell and the native client each pass.
+  makes one attempt when the person asks, and returns its unsettled events.
+  Another session on the same connection continues. A `refusal` and a
+  `rejected` with a reason that no version defines each end their own request
+  as refused. The request is not sent again, and a second request on the same
+  session is served. The browser shell, an embedded shell and the native
+  client each pass.
 - **T-CONN-18. A stopped client.** A client holds one event that it never
   sent and one that it sent with no outcome received. An operator stops its
   signing key. Its session receives `closing` with `stopped`, and it makes
@@ -761,6 +855,13 @@ told and what it does. They are not built.
   not affected, until the operator stops the person. After the stated time
   the client opens a session when the person asks, and each event settles
   once.
+- **T-CONN-19. The cause of a limit.** For each message that can carry
+  `busy`, a session that listed `limit-cause` gets the cause, and one that
+  did not gets the same bytes as today. A member and a stranger ask for a
+  space at its limit: the member is told `space`, and the stranger gets no
+  cause. A value past the last of each table is returned as `unknown`, beside
+  the other part and the time. The shell shows what it shows without the
+  cause, and `cf` prints it.
 
 ## Interfaces to other modules
 
@@ -779,8 +880,6 @@ told and what it does. They are not built.
   chain and the scope `open` carries.
 - [Client replica](30-client-replica.md) specifies the store in which an
   engine client keeps what CONN-22 lists.
-- [Use and limits](31-use-and-limits.md) says what a client is told at a
-  limit, and what its library returns when it is stopped.
 
 ## Open questions
 

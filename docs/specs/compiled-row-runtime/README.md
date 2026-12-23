@@ -64,7 +64,6 @@ a review needs.
 | [28 Harness runs and records](28-harness-runs-and-records.md) | The harness's commands, sessions, the one protocol a caller drives it by, profiles, the worker that serves requests from patterns, and the records a run leaves | CFS, the Weavers, the console, and operations |
 | [29 Harness targets and conformance](29-harness-targets-and-conformance.md) | The time and memory the harness itself may take, how a figure is taken, and the kit of tests that decides whether a harness conforms | Performance work and testing |
 | [30 Client replica](30-client-replica.md) | The SQLite file an engine client keeps between sessions: rows, positions, labels, plans, and unsettled events, starting from it, catching up, holding more than is shown, working with no connection, what may be kept, and eviction | SQLite, browser storage, the platforms' key stores, and CFC's rules on copies |
-| [31 Use and limits](31-use-and-limits.md) | What a client is told when a limit, an operator or a missing decision keeps a request from being served, whose limit it was, how a client reads its own use, what a client library returns to a program, and what the programs show | Protocol evolution, the clients that ship, and what one person may learn about another |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03. 06,
 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends on 06 to
@@ -85,9 +84,6 @@ states what 26 to 28 are held to and depends on 01 and 14.
 
 30 specifies what an engine client keeps. It depends on 06 to 09, 13, 17,
 and 20.
-
-31 specifies what a client is told about limits. It depends on 09, 17, 18, 20,
-21, and 22.
 
 These documents sit beside the specification:
 
