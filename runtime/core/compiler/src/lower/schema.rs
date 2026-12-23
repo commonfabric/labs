@@ -4,11 +4,11 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Row {
-    path: String,
-    scope: Scope,
-    fields: Fields,
-    collection: Option<Field>,
-    input: Option<String>,
+    pub(super) path: String,
+    pub(super) scope: Scope,
+    pub(super) fields: Fields,
+    pub(super) collection: Option<Field>,
+    pub(super) input: Option<String>,
     key: Option<Key>,
 }
 
@@ -20,7 +20,7 @@ fn policy_error(message: &str) -> Error {
     Error::error("", "PLAN-50", message)
 }
 
-fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
+pub(super) fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
     Ok(match value {
         Ty::Numeric(n) => Literal::Number {
             value: Number::new(
@@ -1480,8 +1480,13 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry
-                            || row.scope != Scope::PerSpace
+                        if !self.entry {
+                            let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
+                            return Err(policy_error(&format!(
+                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                            )));
+                        }
+                        if row.scope != Scope::PerSpace
                             || f.attributes
                                 .iter()
                                 .any(|(name, _)| !matches!(name.as_str(), "Default" | "PerSpace"))
@@ -1500,7 +1505,7 @@ impl Lower<'_, '_> {
                             })
                         {
                             return Err(policy_error(
-                                "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",
+                                "starting rows require a per-space collection of plain scalar fields without policies",
                             ));
                         }
                         let mut rows = Vec::with_capacity(items.len());

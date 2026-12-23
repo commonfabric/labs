@@ -39,7 +39,7 @@ fn whisper(
         .find(|s| matches!(s.change, Change::CreateInstance { .. }))
         .unwrap();
     let instance = parent
-        .instantiate(source, body, creation, &space.labels)
+        .instantiate(source, body, creation, &space.identity, &space.labels)
         .unwrap();
     record_instance(body.name, instance.id);
     let delivery = sent

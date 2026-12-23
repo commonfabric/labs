@@ -781,6 +781,8 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
+        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
+            .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -1754,6 +1756,7 @@ impl Runner<'_> {
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
+        let mut first = vec![];
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
@@ -1762,7 +1765,7 @@ impl Runner<'_> {
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
-                pending.prepare(&mut self.store, principal).map_err(debug)?;
+                first = pending.prepare(&mut self.store, principal).map_err(debug)?;
                 Some((pending, state))
             } else {
                 changes.clear();
@@ -2008,7 +2011,8 @@ impl Runner<'_> {
                     .chain(deletes.iter().map(|(rel, _)| rel))
                     .any(|r| plan.relations[&r.relation].scope == scope)
             };
-            positions.space = durable.space_position + u64::from(changed(Scope::PerSpace));
+            positions.space =
+                durable.space_position + u64::from(!first.is_empty() || changed(Scope::PerSpace));
             positions.user = changed(Scope::PerUser).then(|| {
                 durable
                     .partition_positions
@@ -2050,6 +2054,7 @@ impl Runner<'_> {
                 .collect();
             overlay.upserts.push((rel, stored));
         }
+        overlay.upserts.extend(first);
         let mut options = BatchOptions {
             coarse_time_ms: self.time,
             ..Default::default()

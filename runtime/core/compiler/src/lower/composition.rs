@@ -1300,6 +1300,9 @@ impl<'a> Lower<'a, '_> {
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        if let Ty::Pattern(inputs, _) = &contract {
+            self.portable_inputs(f, &app.target, inputs, c.span)?;
+        }
         let ty = self.scalar(&contract)?;
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
         let site = self
@@ -1339,10 +1342,9 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                f.slots
-                    .get(&source)
-                    .ok_or_else(|| f.fail("pass a collection reference"))?
-                    .clone()
+                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+            } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
+                value
             } else {
                 let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?

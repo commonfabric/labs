@@ -683,6 +683,70 @@ impl Frame {
     }
 }
 
+/// The rows that a creation writes out for the new instance's own lists.
+pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
+
+/// Separates the lists that a creating handler wrote out from the arguments
+/// that the new instance binds. The verifier admits a record for a list
+/// input only as `relation -> rows`, with permanent column IDs (DATA-32).
+///
+/// The caller holds no label for a new instance, so a value that is not
+/// public has no place to go and refuses the creation.
+pub fn first_rows(
+    plan: &ExecutablePlan,
+    arguments: &PlanTable<InputId, Datum>,
+    labels: &LabelDictionary,
+) -> HostResult<(PlanTable<InputId, Datum>, FirstRows)> {
+    let public = |label: &commonfabric_core_kernel::TimedLabel| -> HostResult<()> {
+        // A join with the public label keeps every confidentiality clause.
+        if labels.resolve(label)?.join(&Default::default()) == Default::default() {
+            Ok(())
+        } else {
+            Err("Protected creation requires a labeled instance".into())
+        }
+    };
+    let mut bound = PlanTable::new();
+    let mut lists = FirstRows::new();
+    for (&input, argument) in arguments {
+        let (Some(_), Value::Record(relations)) = (plan.list_input(input), &*argument.value) else {
+            bound.insert(input, argument.clone());
+            continue;
+        };
+        public(&argument.label)?;
+        for (&relation, list) in relations {
+            public(&list.label)?;
+            let Value::Array(items) = &*list.value else {
+                return Err("Invalid first rows".into());
+            };
+            let mut rows = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                public(&item.label)?;
+                let Value::Record(columns) = &*item.value else {
+                    return Err("Invalid first row".into());
+                };
+                let mut row = PlanTable::new();
+                for (&field, value) in columns {
+                    public(&value.label)?;
+                    // A stored optional column holds its payload.
+                    let stored = match &*value.value {
+                        Value::Some(inner) => inner,
+                        _ => value,
+                    };
+                    public(&stored.label)?;
+                    let mut stored = stored.clone();
+                    stored.label = labels.public();
+                    row.insert(FieldId(field), stored);
+                }
+                rows.push(row);
+            }
+            if lists.insert(RelationId(relation), rows).is_some() {
+                return Err("Two arguments supply one list".into());
+            }
+        }
+    }
+    Ok((bound, lists))
+}
+
 impl State {
     /// Supplies an ordered collection during instance creation, using the provider's permanent field IDs.
     pub fn with_collection(
@@ -753,6 +817,7 @@ impl State {
         source: &Declaration,
         provider: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
+        identity: &SpaceIdentity,
         labels: &LabelDictionary,
     ) -> HostResult<State> {
         let Change::CreateInstance { target, instance } = &entry.change else {
@@ -779,8 +844,12 @@ impl State {
         {
             return Err("Wrong provider".into());
         }
+        let (bindings, lists) = first_rows(&provider.plan, bindings, labels)?;
         let mut state = State::new(provider, *id, bindings.clone(), labels)?;
-        for (&input, binding) in bindings {
+        for (relation, rows) in lists {
+            state = state.with_collection(provider, relation, rows, identity, labels)?;
+        }
+        for (&input, binding) in &bindings {
             if let TypeDef::Reference {
                 kind: RefKind::Collection { row_type },
             } = provider.plan.types[provider.plan.inputs[&input].ty.0 as usize]

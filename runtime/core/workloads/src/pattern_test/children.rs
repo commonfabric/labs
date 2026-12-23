@@ -90,6 +90,7 @@ impl Instance<'_> {
             self.id,
             entry,
             world,
+            &store.space_identity().map_err(debug)?,
             labels,
             &LabelStore::open(store).map_err(debug)?,
         )
