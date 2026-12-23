@@ -2,7 +2,7 @@
 //! children that it applies through a reference (PLAN-12).
 
 use super::*;
-use crate::{LockMode, ast_lib::AstKind};
+use crate::{LockMode, ast_lib::AstKind, types::SymbolId};
 
 /// A call or an element that owns stored state.
 pub(super) struct Site {
@@ -49,13 +49,21 @@ impl Request {
     }
 }
 
-/// The name that an expression is about, without the variable it starts from.
-/// With `follow` this is the handler that a constant such as `save(s)` binds.
+/// The parameter that holds the state in a pattern body. A name leaves it out,
+/// so that its spelling does not matter.
+pub(super) fn state(params: &FormalParameters) -> Option<SymbolId> {
+    let id = params.items.first()?.pattern.get_binding_identifier()?;
+    id.symbol_id.get()
+}
+
+/// The name that an expression is about, such as `tasks` for `s.tasks`. With
+/// `follow` this is the handler that a constant such as `save(s)` binds.
 /// Otherwise it is the collection at the start of a chain such as
 /// `s.tasks.filter(open)`.
 fn last_name<'a>(
     graph: &Graph<'a, '_>,
     file: &str,
+    state: Option<SymbolId>,
     expr: &'a Expression<'a>,
     follow: bool,
 ) -> Option<String> {
@@ -79,6 +87,13 @@ fn last_name<'a>(
                     names.push(member.property.name.as_str());
                     object = member.object.get_inner_expression();
                 }
+                if let Expression::Identifier(id) = object
+                    && graph
+                        .symbol(file, id)
+                        .is_none_or(|(_, id)| Some(id) != state)
+                {
+                    names.push(id.name.as_str());
+                }
                 names.reverse();
                 return Some(names.join("."));
             }
@@ -86,7 +101,7 @@ fn last_name<'a>(
                 Expression::StaticMemberExpression(member) if !follow => {
                     member.object.get_inner_expression()
                 }
-                callee if follow => return last_name(graph, file, callee, false),
+                callee if follow => return last_name(graph, file, state, callee, false),
                 _ => call
                     .arguments
                     .first()?
@@ -103,43 +118,60 @@ fn last_name<'a>(
 pub(super) fn request_target<'a>(
     graph: &Graph<'a, '_>,
     file: &str,
+    state: Option<SymbolId>,
     call: &'a CallExpression<'a>,
     operation: &str,
 ) -> String {
     let handler = (operation == "once")
         .then(|| call.arguments.first()?.as_expression())
         .flatten()
-        .and_then(|handler| last_name(graph, file, handler, true));
+        .and_then(|handler| last_name(graph, file, state, handler, true));
     match handler {
         Some(handler) => format!("{operation}:{handler}"),
         None => operation.into(),
     }
 }
 
-/// The name of the reference that a call or an element applies.
-pub(super) fn reference_target(graph: &Graph, file: &str, start: u32) -> String {
+/// The name of the reference that a call or an element applies. Reports an
+/// expression that names no single reference, such as a conditional.
+pub(super) fn reference_target(
+    graph: &Graph,
+    file: &str,
+    state: Option<SymbolId>,
+    start: u32,
+) -> Result<String> {
     let calls = &graph.facts.calls;
     let mut calls = calls.range((file.into(), start, 0)..=(file.into(), start, u32::MAX));
     let slot = graph.facts.slots.get(&(file.into(), start));
     let name = match slot {
-        Some((_, Some(member))) => Some(member.clone()),
-        // The tag is the name of a variable.
-        Some((_, None)) => {
+        Some(((_, symbol), Some(member))) if Some(*symbol) == state => Some(member.clone()),
+        Some(_) => {
             let text = graph.sources[file].program.source_text;
             text.get(start as usize + 1..).map(|text| {
+                let text = text.trim_start();
                 let end = text.find(|c: char| c.is_whitespace() || c == '/' || c == '>');
                 text[..end.unwrap_or(text.len())].to_owned()
             })
         }
         None => calls
             .find(|(_, (_, ty, _))| matches!(ty, Ty::Pattern(..)))
-            .and_then(|(_, (call, _, _))| last_name(graph, file, &call.callee, false)),
+            .and_then(|(_, (call, _, _))| last_name(graph, file, state, &call.callee, false)),
     };
     let kind = if slot.is_some() { "slot" } else { "call" };
-    format!("{kind}:{}", name.unwrap_or_default())
+    match name {
+        Some(name) => Ok(format!("{kind}:{name}")),
+        None => Err(graph.error(
+            file,
+            Span::new(start, start),
+            "PLAN-12",
+            "The compiler cannot tell which pattern reference this applies. Apply one by its \
+             name, such as `s.editor`. To choose between references, give each case its own \
+             element, as in `ready ? <s.view/> : <s.editor/>`.",
+        )),
+    }
 }
 
-/// The constant or the property whose value contains `start`.
+/// The constant, the property or the attribute whose value contains `start`.
 fn holder(node: &AstKind, start: u32) -> Option<String> {
     match node {
         AstKind::VariableDeclarator(v) => {
@@ -162,15 +194,26 @@ fn holder(node: &AstKind, start: u32) -> Option<String> {
             };
             Some(format!("/key:{name}"))
         }
+        AstKind::JSXAttribute(a) => {
+            let JSXAttributeName::Identifier(name) = &a.name else {
+                return None;
+            };
+            Some(format!("/key:{}", name.name))
+        }
         _ => None,
     }
 }
 
-/// Where a site is in the pattern body, from the outside to the inside: the
-/// lists whose `map` callback contains it, the nearest constant that holds it,
-/// and the properties inside that constant. A list without a name leaves the
-/// name out.
-fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String> {
+/// Where a site is in the pattern body: every constant, property and attribute
+/// that holds it, and every list whose `map` callback contains it, from the
+/// outside to the inside. A list without a name leaves the name out.
+fn place(
+    graph: &mut Graph,
+    file: &str,
+    state: Option<SymbolId>,
+    body: Span,
+    start: u32,
+) -> Result<String> {
     let mut parts = Vec::new();
     let mut work = 0;
     for ((_, from, end), (call, operation, _)) in graph
@@ -184,20 +227,17 @@ fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String
             && let Some(member) = call.callee.as_member_expression()
             && start >= member.span().end
         {
-            let name = last_name(graph, file, member.object(), false);
+            let name = last_name(graph, file, state, member.object(), false);
             parts.push((*from, format!("/map:{}", name.unwrap_or_default())));
         }
     }
     let holders = &graph.sources[file].holders;
-    for (&from, node) in holders.range(body.start..=start).rev() {
+    for (&from, node) in holders.range(body.start..=start) {
         work += 1;
         if node.span().end > start
             && let Some(name) = holder(node, start)
         {
             parts.push((from, name));
-            if matches!(node, AstKind::VariableDeclarator(_)) {
-                break;
-            }
         }
     }
     graph.budget.charge(file, work)?;
@@ -232,6 +272,7 @@ pub(super) fn paths(
     graph: &mut Graph,
     root: &str,
     file: &str,
+    state: Option<SymbolId>,
     body: Span,
     sites: &[Site],
     decl: &mut Declarations,
@@ -257,7 +298,7 @@ pub(super) fn paths(
         locked
             .entry(site.prefix)
             .or_insert_with(|| numbers(site.prefix));
-        let place = place(graph, file, body, site.start)?;
+        let place = place(graph, file, state, body, site.start)?;
         names.push(format!("{root}{place}/{}", site.target));
     }
     let mut uses = Map::<&String, usize>::new();
@@ -285,8 +326,7 @@ pub(super) fn paths(
         };
         let named = |lock: &crate::PlanLock| lock.derived_sites.active.contains_key(name);
         let old = old.filter(|_| !request.lock.as_ref().is_some_and(named));
-        let unclear = uses[name] > 1 || name.ends_with(':');
-        if unclear && old.is_none() {
+        if uses[name] > 1 && old.is_none() {
             return Err(graph.error(
                 file,
                 Span::new(site.start, site.start),

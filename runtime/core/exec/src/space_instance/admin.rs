@@ -1081,7 +1081,7 @@ impl SpaceInstance {
 
     /// The source from which `plan` was saved as the bundle `id`, if the space
     /// still has it. A release and a later save can run one plan from different
-    /// sources.
+    /// sources. The caller checks who may read it.
     pub fn saved_source(
         &self,
         plan: PlanHash,

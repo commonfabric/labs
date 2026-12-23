@@ -57,13 +57,14 @@ fn compile_with(
     })
 }
 
+/// Returns the plan. VIEW-11 is a notice about the cost of a list.
 fn compiled(response: CompileResponse) -> Box<CompiledPlan> {
     match response {
         CompileResponse::Analyzed {
             executable: Some(plan),
             diagnostics,
             ..
-        } if diagnostics.is_empty() => plan,
+        } if diagnostics.iter().all(|d| d.rule == "VIEW-11") => plan,
         response => panic!("{response:?}"),
     }
 }
@@ -297,47 +298,127 @@ fn the_only_request_continues_the_only_number() {
     refused(compile(&dialog, Some(&old), LockMode::Update), "PLAN-11");
 }
 
-const LISTS: &str = r#"import {handler, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
-interface Task {text: string}
-interface Visit {text: string}
-type State = {tasks: Default<Task[], []>; visits: Default<Visit[], []>; log: Default<string, "">};
-const say = handler<{text: string}, State>(({text}, s) => { s.log = text; });
-export default pattern((s: PatternState<State>) => {
+/// A pattern with `body`, which declares what `shown` reads.
+fn lists(body: &str, shown: &str) -> String {
+    format!(
+        r#"import {{handler, once, pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{text: string}}
+interface Visit {{text: string}}
+type State = {{tasks: Default<Task[], []>; visits: Default<Visit[], []>; log: Default<string, "">}};
+const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = text; }});
+const Card = pattern((s: PatternState<{{title: boolean; note: boolean}}>) => ({{
+  both: s.title && s.note,
+  [UI]: <p>{{s.title ? "yes" : "no"}}</p>,
+}}));
+export default pattern((s: PatternState<State>) => {{
   const speak = say(s);
-  return {speak, RESULT};
-});"#;
+  {body}
+  return {{speak, {shown}}};
+}});"#
+    )
+}
+
+const WAITING: &str = "once(speak, {text: row.text}, row.text).pending";
+
+/// The numbers of `site` in the lock of `source`. There is at least one.
+fn named(source: &str, site: &str) -> (PlanLock, BTreeMap<String, u32>) {
+    let lock = first(source).updated_lock;
+    let found = numbers(&lock, &format!("entry#default{site}"));
+    assert!(!found.is_empty(), "{site} is not in {lock:?}");
+    (lock, found)
+}
 
 #[test]
-fn a_name_has_the_list_and_the_properties_around_a_request() {
+fn a_name_has_the_lists_and_the_properties_around_a_request() {
     let list = |name: &str, rows: &str| {
-        format!(
-            "{name}: s.{rows}.map((row) => ({{text: row.text, waiting: once(speak, {{text: row.text}}, row.text).pending}}))"
-        )
+        format!("{name}: s.{rows}.map((row) => ({{text: row.text, waiting: {WAITING}}}))")
     };
-    let source = |lists: &[String]| LISTS.replace("RESULT", &lists.join(", "));
     let [tasks, visits] = [list("all", "tasks"), list("all", "visits")];
-    let base = first(&source(std::slice::from_ref(&tasks))).updated_lock;
     let site = "/key:all/map:tasks/key:waiting/once:say";
-    assert!(!numbers(&base, site).is_empty(), "{base:?}");
+    let (base, found) = named(&lists("", &tasks), site);
 
     // Another list is another request, also in a property of the same name.
-    let response = compile(&source(&[visits]), Some(&base), LockMode::Update);
+    let response = compile(&lists("", &visits), Some(&base), LockMode::Update);
     let message = refused(response, "PLAN-11");
     assert!(message.contains("map:visits"), "{message}");
 
     // One list can have a request in two properties.
-    let next = update(&source(&[tasks, list("again", "tasks")]), &base);
-    assert_eq!(numbers(&next, site), numbers(&base, site));
+    let both = format!("{tasks}, {}", list("again", "tasks"));
+    assert_eq!(numbers(&update(&lists("", &both), &base), site), found);
+}
+
+// Two callbacks often use the same names inside.
+#[test]
+fn a_name_has_every_constant_around_a_request() {
+    let list = |name: &str| {
+        format!(
+            "const {name} = s.tasks.map((row) => {{ const sent = {WAITING}; return {{text: row.text, sent}}; }});"
+        )
+    };
+    let site = "/const:left/map:tasks/const:sent/once:say";
+    let (base, found) = named(&lists(&list("left"), "left"), site);
+    let response = compile(
+        &lists(&list("right"), "right"),
+        Some(&base),
+        LockMode::Update,
+    );
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("const:right"), "{message}");
+    let both = lists(&format!("{}{}", list("right"), list("left")), "left, right");
+    assert_eq!(numbers(&update(&both, &base), site), found);
 }
 
 #[test]
-fn a_reference_from_a_destructuring_has_its_own_name() {
+fn a_name_has_the_input_or_the_attribute_that_a_request_supplies() {
+    let sent = |text: &str| format!("once(speak, {{text: \"{text}\"}}).pending");
+    let card = |title: &str, note: &str| {
+        let element = format!("[UI]: <div><Card title={{{title}}} note={{{note}}}/></div>");
+        lists("", &element)
+    };
+    let site = "/key:[UI]/key:title/once:say";
+    let (base, found) = named(&card(&sent("title"), "false"), site);
+    let response = compile(&card("false", &sent("note")), Some(&base), LockMode::Update);
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("key:note"), "{message}");
+    let both = card(&sent("title"), &sent("note"));
+    assert_eq!(numbers(&update(&both, &base), site), found);
+
+    let body = format!("const both = {{first: {}, log: s.log}};", sent("one"));
+    named(&lists(&body, "both"), "/const:both/key:first/once:say");
+}
+
+#[test]
+fn a_reference_has_the_name_that_the_source_gives_it() {
     let apply = |tag: &str| notes(&["const {left: Left, right: Right} = s;"], tag);
     let base = first(&apply("<Left/>")).updated_lock;
     assert_eq!(numbers(&base, "/key:[UI]/slot:Left").len(), 1, "{base:?}");
     let response = compile(&apply("<Right/>"), Some(&base), LockMode::Update);
     let message = refused(response, "PLAN-11");
     assert!(message.contains("slot:Right"), "{message}");
+
+    let either = "const child = (s.log === \"\" ? s.left : s.right)({});";
+    let response = compile(&notes(&[either], "{child.title}"), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("give each case its own"), "{message}");
+    first(&apply("{s.log === \"\" ? <Left/> : <Right/>}"));
+}
+
+#[test]
+fn the_name_of_the_state_does_not_matter() {
+    let source = notes(
+        &[FIRST, "const child = s.left({});"],
+        "{child.title}<s.right/>",
+    );
+    let base = first(&source).updated_lock;
+    let renamed = source
+        .replace("s: PatternState", "room: PatternState")
+        .replace("s.left", "room.left")
+        .replace("s.right", "room.right")
+        .replace("say(s)", "say(room)")
+        .replace("keep(s)", "keep(room)");
+    assert_ne!(renamed, source);
+    let same = compiled(compile(&renamed, Some(&base), LockMode::Check));
+    assert_eq!(same.updated_lock, base);
 }
 
 #[test]

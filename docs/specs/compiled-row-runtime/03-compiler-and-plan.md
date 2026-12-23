@@ -171,10 +171,13 @@ with it.
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
   A request, and a child that is applied through a reference, are named by
-  the pattern, by the lists whose `map` contains them, by the nearest
-  constant whose value contains them, by the properties inside that constant,
-  and by what they call. A constant that takes several fields out of a value
-  is named by all of them. Two sites with the same name are refused, and a
+  the pattern, by every constant, property and attribute whose value contains
+  them, by the lists whose `map` contains them, and by what they call. These
+  are the names that the source uses, without the parameter that holds the
+  state. The handler of `once` is named by its declaration. Any other constant
+  is named by its own name and not by what it stands for, so another value for
+  it changes no name. A constant that takes several fields out of a value is
+  named by all of them. Two sites with the same name are refused, and a
   constant for each one gives them names.
 
   A lock can also number these sites by their order. Such a lock says
@@ -182,11 +185,16 @@ with it.
   from. A server has that source and gives the entries their names when it
   saves the next one. A save that may not change the lock compares the names
   in the same way and fails if a site would continue the entry of another.
-  Without the source, a site continues an entry only if it is the single site
-  of its kind and the lock has a single entry of that kind. The author
-  decides in every other case. Such a lock shows three kinds of requests:
-  those to an agent, those of a dialog, and all others. It does not show
-  which operation one of the others is.
+
+  Without that source, or when the compiler no longer accepts it, a request
+  continues an entry only if the pattern has one request and the lock has
+  one. The lock shows whether an entry belongs to an agent, to a dialog, or to
+  another request, and a request continues only an entry of its own group. It
+  does not show which operation another request is. A child continues an entry
+  if both the pattern and the lock have one child of its kind, which is a call
+  or an element. The author decides in every other case. A space that does
+  not have the pattern yet takes the source and the lock together if they give
+  the plan that the caller names.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).

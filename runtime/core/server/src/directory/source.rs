@@ -485,9 +485,17 @@ impl Save {
         peer: &Peer,
         bundle: &wire::SourceBundle,
         mode: wire::LockMode,
+        claim: bool,
         options: &Options,
     ) -> Result<Self, CompileError> {
-        let request = request(bundle, mode, &options.edits)?;
+        let mut request = request(bundle, mode, &options.edits)?;
+        // A pattern can start in a space with the source and the lock from
+        // another space. The installation refuses the save if this space has
+        // the pattern, or if the plan is not the one that the caller has.
+        let first = matches!(options.condition, Some(Condition::First));
+        if first && claim && request.lock_mode == LockMode::Check {
+            request.lock_mode = LockMode::Stored;
+        }
         let lineage = request
             .lock
             .as_ref()
@@ -541,18 +549,19 @@ impl Save {
             mut request,
             stored,
         } = self;
+        let run = |request: CompileRequest| wait(submit(pool, peer, &request));
         let Some((mut stored, mut lock)) = stored.zip(request.lock.clone()) else {
-            return wait(submit(pool, peer, &request)).await;
+            return run(request).await;
         };
         let same = stored.lock.as_ref() == Some(&lock)
             && stored.entry == request.entry
             && stored.modules == request.modules;
         if request.lock_mode == LockMode::Check && same {
             request.lock_mode = LockMode::Stored;
-            return wait(submit(pool, peer, &request)).await;
+            return run(request).await;
         }
         stored.lock_mode = LockMode::NameSites;
-        match wait(submit(pool, peer, &stored)).await {
+        match run(stored).await {
             Ok((
                 _,
                 CompileResponse::Analyzed {
@@ -562,24 +571,44 @@ impl Save {
             )) => lock.take_site_names(&plan.updated_lock, &request.edits),
             // An old source can fail with this compiler or exceed a new limit.
             // The author then decides which site continues which number.
-            Ok(_) | Err(CompileError::SizeLimit | CompileError::MemoryLimit) => {
-                return wait(submit(pool, peer, &request)).await;
-            }
+            Ok(_)
+            | Err(
+                CompileError::SizeLimit
+                | CompileError::MemoryLimit
+                | CompileError::Timeout
+                | CompileError::CompilerFailed,
+            ) => return run(request).await,
             Err(error) => return Err(error),
         }
-        if request.lock_mode == LockMode::Check {
-            // The lock stays as it is, so its names only show whether each
-            // request continues its own entry.
-            let mut named = request.clone();
-            named.lock = Some(lock);
-            let checked = wait(submit(pool, peer, &named)).await?;
-            if matches!(checked.1, CompileResponse::Rejected(_)) {
-                return Ok(checked);
-            }
-        } else {
+        if request.lock_mode != LockMode::Check {
             request.lock = Some(lock);
+            return run(request).await;
         }
-        wait(submit(pool, peer, &request)).await
+        // The lock keeps its numbers. They fit if they give the same plan as
+        // the names, which show whether each request continues its own entry.
+        let mut named = request.clone();
+        named.lock = Some(lock);
+        let named = run(named).await?;
+        let Some(expected) = plan_hash(&named) else {
+            return Ok(named);
+        };
+        let mut numbered = request.clone();
+        numbered.lock_mode = LockMode::Stored;
+        let numbered = run(numbered).await?;
+        if plan_hash(&numbered) == Some(expected) {
+            return Ok(numbered);
+        }
+        run(request).await
+    }
+}
+
+fn plan_hash((_, response): &(CompileRequest, CompileResponse)) -> Option<[u8; 32]> {
+    match response {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => Some(plan.plan_hash),
+        _ => None,
     }
 }
 

@@ -949,10 +949,11 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
-update recognizes each one by the constant, the properties and the mapped lists
-around it, and by the operation and the handler that it calls. Adding, removing
-or moving a request leaves the others with their stored answers. After a new name
-for one of these, the save asks whether the request is still the same one.
+update recognizes each one by the constants, properties, attributes and mapped
+lists around it, and by the operation and the handler that it calls. Adding,
+removing or moving a request leaves the others with their stored answers. After a
+new name for one of these, the save asks whether the request is still the same
+one.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request, such

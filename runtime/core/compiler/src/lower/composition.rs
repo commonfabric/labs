@@ -488,6 +488,7 @@ pub(super) fn declarations<'a>(
         let mut sites = Map::new();
         let mut references = Vec::new();
         let span = body.body.span;
+        let state_param = sites::state(&body.params);
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
                 let Some(Expression::CallExpression(call)) = graph.initializer(key) else {
@@ -517,17 +518,19 @@ pub(super) fn declarations<'a>(
             }
             references.push((position.clone(), sites::SLOT));
         }
-        let named: Vec<_> = references
+        let named = references
             .iter()
             .enumerate()
-            .map(|(number, ((_, start), prefix))| Site {
-                start: *start,
-                prefix,
-                number,
-                target: sites::reference_target(graph, &body_file, *start),
+            .map(|(number, ((_, start), prefix))| {
+                Ok(Site {
+                    start: *start,
+                    prefix,
+                    number,
+                    target: sites::reference_target(graph, &body_file, state_param, *start)?,
+                })
             })
-            .collect();
-        let paths = sites::paths(graph, &root, &body_file, span, &named, decl)?;
+            .collect::<Result<Vec<_>>>()?;
+        let paths = sites::paths(graph, &root, &body_file, state_param, span, &named, decl)?;
         for ((position, _), site) in references.into_iter().zip(paths) {
             decl.derived_sites.push(site.clone());
             sites.insert(position, site);
@@ -665,11 +668,11 @@ pub(super) fn declarations<'a>(
                 start,
                 prefix: sites::REQUEST,
                 number,
-                target: sites::request_target(graph, &body_file, call, name),
+                target: sites::request_target(graph, &body_file, state_param, call, name),
             })
             .collect();
         let mut requests =
-            sites::paths(graph, &root, &body_file, span, &requests, decl)?.into_iter();
+            sites::paths(graph, &root, &body_file, state_param, span, &requests, decl)?.into_iter();
         for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
