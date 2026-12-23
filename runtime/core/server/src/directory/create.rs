@@ -51,6 +51,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Stores one response in each turn, however little time it takes.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) single_response: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(default)]
@@ -146,6 +150,17 @@ impl CreationPolicy {
                 .sender_bytes_per_principal
                 .unwrap_or(defaults.bytes_per_principal),
         }
+    }
+
+    /// Whether a turn that began to store responses at `start` ends before
+    /// the next one, so that a waiting event of the space can run (EFFECT-83).
+    pub(super) fn response_turn_over(&self, start: std::time::Instant) -> bool {
+        const TURN: std::time::Duration = std::time::Duration::from_millis(50);
+        #[cfg(test)]
+        if self.single_response {
+            return true;
+        }
+        start.elapsed() >= TURN
     }
 
     pub(super) fn configure(&self, core: &mut SpaceInstance) {

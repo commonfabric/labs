@@ -2854,6 +2854,64 @@ mod recovery {
     }
 
     #[tokio::test]
+    async fn a_waiting_event_gets_the_space_after_one_response() -> HostResult<()> {
+        use super::super::routing::tests::{connect, create_space};
+        use commonfabric_core_store::events::pending_internal;
+
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            CreationPolicy {
+                default: Some(1),
+                single_response: true,
+                ..Default::default()
+            },
+        )?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let principal = peer.session.principal;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let root = Instance {
+                id: commonfabric_core_ir::identity::Id::from_bytes(instance),
+                lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                plan: PlanHash([0; 32]),
+                owner: None,
+            };
+            for _ in 0..3 {
+                store = suspend_connector(store, principal, root, None)?.0;
+            }
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.pending = true;
+            Ok(live)
+        })?;
+        shared.deliver(turn);
+        // Another event always waits while the space has a turn. Some of them
+        // run before the delivery asks for its next one.
+        let mut left = vec![];
+        let mut waiting = Box::pin(shared.turn(id));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        while left.last() != Some(&0) {
+            let turn = waiting.await.unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            left.push(live.core.store().read(pending_internal)?.len());
+            waiting = Box::pin(shared.turn(id));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            drop(turn);
+            tokio::task::yield_now().await;
+        }
+        left.dedup();
+        assert_eq!(left, [2, 1, 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn engine_event_follows_a_no_op_connector_response() -> HostResult<()> {
         exercise(Case::Connector)
     }
@@ -3203,10 +3261,12 @@ mod recovery {
             lineage: root.lineage,
             relation: REL,
         };
-        let indexes = store.indexes(relation)?;
+        let indexes = match publish {
+            Some(_) => store.indexes(relation)?,
+            None => Default::default(),
+        };
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        let key = [publish.unwrap_or(4); 32];
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
             grant: [6; 32],
@@ -3217,6 +3277,7 @@ mod recovery {
             owning_row: None,
         };
         let batch = sequencer.durable().batch + 1;
+        let key = [publish.unwrap_or(batch as u8); 32];
         sequencer.submit(
             vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
             &mut |_: &_, _: &mut OverlayView<'_>| {

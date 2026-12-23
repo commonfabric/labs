@@ -142,6 +142,9 @@ firings with no session-event ancestor).
   attempt is reserved.
 - **EFFECT-14.** A response's event has an ingress identifier derived from
   the request's identifier, so a response delivered twice is one input.
+- **EFFECT-83.** A space stores the responses that have arrived in turns of
+  about 50 ms, at least one response in each. An event that waits for the space
+  runs before the next of these turns, so it does not wait for all of them.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.

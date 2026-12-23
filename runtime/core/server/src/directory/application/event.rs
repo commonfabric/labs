@@ -3783,9 +3783,13 @@ struct Response {
 }
 
 impl Response {
+    /// The first responses that are not stored yet, and whether there are more.
+    ///
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
+    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<(Vec<Self>, bool)> {
+        // The next turn reads the rest again, so one turn reads only a few.
+        const LIMIT: usize = 16;
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
         let mut replies = Vec::new();
@@ -3794,6 +3798,9 @@ impl Response {
             let Some(result) = outbox.response_for_ingress(event.ingress())? else {
                 continue;
             };
+            if replies.len() == LIMIT {
+                return Ok((replies, true));
+            }
             let request = outbox
                 .request(result.request_id)?
                 .ok_or("Missing effect request")?;
@@ -3844,7 +3851,7 @@ impl Response {
                 request,
             });
         }
-        Ok(replies)
+        Ok((replies, false))
     }
 
     fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
@@ -4022,7 +4029,8 @@ impl Live {
     }
 
     /// Apply admitted responses in this turn, including when another
-    /// connector still has an open channel.
+    /// connector still has an open channel. Responses that are left for a
+    /// later turn keep the application pending.
     pub(in crate::directory) fn drive_connectors(
         mut self,
         settings: &CreationPolicy,
@@ -4032,6 +4040,7 @@ impl Live {
         worker_deadline: &mut Option<i64>,
     ) -> HostResult<Self> {
         use commonfabric_core_store::events::reserved_bound;
+        let start = std::time::Instant::now();
         self = self.activate_missing(settings)?;
         let registry = self.application.effects.clone();
         let mut spare = None;
@@ -4045,19 +4054,20 @@ impl Live {
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher)?;
+        let (mut replies, mut more) = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        let more = replies.len() > 1
+        if replies.len() > 1
             && self
                 .application
                 .directory
                 .upgrade()
                 .map(|d| d.catalog.rule_wakes(space, true))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
-        if more {
+                .is_some_and(|ids| !ids.is_empty())
+        {
             replies.truncate(1);
+            more = true;
         }
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
@@ -4081,7 +4091,7 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
-        self.apply_responses(settings, &registry, publications, replies)
+        self.apply_responses(settings, &registry, publications, replies, start)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.
@@ -4125,13 +4135,18 @@ impl Live {
         registry: &Registry,
         publications: std::collections::BTreeSet<[u8; 32]>,
         replies: Vec<Response>,
+        start: std::time::Instant,
     ) -> HostResult<Self> {
         self = self.sync_external(settings)?;
         for instance in publications {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for reply in replies {
+        for (index, reply) in replies.into_iter().enumerate() {
+            if index > 0 && settings.response_turn_over(start) {
+                self.application.pending = true;
+                break;
+            }
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
