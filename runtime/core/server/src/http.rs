@@ -57,7 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
-    plans::verified::{PlanAsset, SpacePlans},
+    plans::verified::{PlanAsset, SpacePlans, configured},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -404,7 +404,7 @@ impl PlanAssets {
         }
         let mut next = Self::default();
         let mut stack: Vec<_> = plans.keys().copied().collect();
-        for row in retained.configured(store)? {
+        for row in configured(store)? {
             if Some(row.plan) == root.map(|r| r.plan) {
                 continue;
             }

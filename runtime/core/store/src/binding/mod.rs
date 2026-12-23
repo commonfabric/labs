@@ -48,7 +48,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use commonfabric_core_ir::plan::{
@@ -543,6 +543,8 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
+    /// The lineage of each retained plan. The hash of a plan fixes it.
+    lineages: Arc<Mutex<BTreeMap<PlanHash, LineageId>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -579,8 +581,8 @@ fn active_plan_key(lineage: LineageId) -> String {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
-    std::sync::Mutex::new(BTreeMap::new());
+static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    Mutex::new(BTreeMap::new());
 
 /// Pauses the running server's space until the test releases maintenance.
 #[cfg(feature = "test-support")]
@@ -650,6 +652,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
@@ -763,6 +766,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
@@ -1045,10 +1049,32 @@ impl Store {
         )
     }
 
-    /// Names the plans in the store without reading their code.
-    pub fn retained_plan_hashes(&self) -> Result<Vec<PlanHash>> {
-        self.db
-            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))
+    /// Names each retained plan and its lineage. A plan is decoded, and its
+    /// hash checked, only the first time that this store names it.
+    pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
+        let hashes = self
+            .db
+            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))?;
+        let mut lineages = self.lineages.lock().expect("plan lineages");
+        let mut retained = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let lineage = match lineages.get(&hash) {
+                Some(&lineage) => lineage,
+                None => {
+                    let plans = self.db.query(
+                        "SELECT hash, executable FROM plans WHERE hash = ?",
+                        [hash.0],
+                        |row| Ok(retained_plan_row(row)),
+                    )?;
+                    let plan = plans.into_iter().next();
+                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
+                    lineages.insert(hash, plan.header.lineage);
+                    plan.header.lineage
+                }
+            };
+            retained.push((hash, lineage));
+        }
+        Ok(retained)
     }
 
     /// Names the lineages that have an installation descriptor.
@@ -1764,6 +1790,7 @@ impl Store {
                 // can fall back to the space thread.
                 idle_reader: RefCell::new(Some(self.reader()?)),
                 idle_projections: RefCell::default(),
+                lineages: self.lineages.clone(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),

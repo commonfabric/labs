@@ -9,7 +9,7 @@ use crate::{HostResult, exec_core::cursor, http::PlanAssets};
 use axum::body::Bytes;
 use commonfabric_core_exec::eval::indexed::SortedWindow;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, QueryId, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, decode_executable, executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -206,10 +206,8 @@ struct Imports {
 pub(crate) struct SpacePlans {
     server: Arc<VerifiedPlans>,
     used: RefCell<BTreeMap<PlanHash, Weak<PlanAsset>>>,
-    /// The lineage of each plan the store retains. The hash fixes it.
-    lineages: RefCell<BTreeMap<PlanHash, LineageId>>,
-    /// Plans that link no other one and did not pass the checks. The hash
-    /// fixes that too.
+    /// Plans that link no other one and did not pass the checks. The hash of
+    /// a plan fixes that.
     refused: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
 }
@@ -337,7 +335,7 @@ impl SpacePlans {
             return Ok(Arc::new(assets));
         }
         if roots.providers.is_none() {
-            let configured = self.configured(store)?;
+            let configured = configured(store)?;
             roots.providers = Some(configured.into_iter().map(|row| row.plan).collect());
         }
         let mut registered = roots.providers.clone().unwrap_or_default();
@@ -373,44 +371,6 @@ impl SpacePlans {
         })
     }
 
-    /// Reads the configured instance of each lineage that the store retains a
-    /// plan of.
-    pub(crate) fn configured(&self, store: &Store) -> HostResult<Vec<Instance>> {
-        let installed = store.installed_lineages()?;
-        if installed.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut lineages = self.lineages.borrow_mut();
-        let mut retained = BTreeSet::new();
-        for hash in store.retained_plan_hashes()? {
-            let lineage = match lineages.get(&hash) {
-                Some(&lineage) => lineage,
-                None => {
-                    let bytes = store
-                        .read(|s| s.plan_bytes(hash))?
-                        .ok_or("Missing retained plan")?;
-                    if let Some(plan) = self.verified(hash, &bytes) {
-                        plan.header.lineage
-                    } else {
-                        let plan = decode_executable(&bytes)?;
-                        if executable_hash(&plan)? != hash {
-                            retained.insert(plan.header.lineage);
-                            continue;
-                        }
-                        plan.header.lineage
-                    }
-                }
-            };
-            lineages.insert(hash, lineage);
-            retained.insert(lineage);
-        }
-        installed
-            .into_iter()
-            .filter(|lineage| retained.contains(lineage))
-            .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
-            .collect()
-    }
-
     /// Moves what is known of the store past a batch that leaves the
     /// installations as they are.
     pub(crate) fn advance(&self, generation: u64, batch: u64) {
@@ -427,6 +387,22 @@ impl SpacePlans {
     pub(crate) fn forget_roots(&self) {
         self.roots.take();
     }
+}
+
+/// Reads the configured instance of each lineage that the store retains a
+/// plan of.
+pub(crate) fn configured(store: &Store) -> HostResult<Vec<Instance>> {
+    let installed = store.installed_lineages()?;
+    if installed.is_empty() {
+        return Ok(vec![]);
+    }
+    let retained = store.retained_lineages()?.into_iter();
+    let retained: BTreeSet<_> = retained.map(|(_, lineage)| lineage).collect();
+    installed
+        .into_iter()
+        .filter(|lineage| retained.contains(lineage))
+        .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
+        .collect()
 }
 
 /// Decodes a plan for its declarations, and checks its hash.
