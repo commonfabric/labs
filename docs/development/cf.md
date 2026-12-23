@@ -795,12 +795,12 @@ open the profile, then discard the profile key. The command does not delete
 your key file.
 
 A device link requires `--expires`. An agent link, which `--acts-for`
-selects, lasts 30 days without it. The server checks its lifetime limits
-on each finite link, and each limit is 30 days by default. To accommodate
-clock skew, the command sets `notBefore` one minute before issuance,
-rounded down to a whole second. This margin counts toward the lifetime
-limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`,
-`--acts-for` and `--grant-scope`.
+selects, asks for 30 days without it. The server checks its lifetime limits
+on each finite link, and each limit is 30 days by default. It refuses a link
+that lasts longer than its limit. To accommodate clock skew, the command sets
+`notBefore` one minute before issuance, rounded down to a whole second. This
+margin counts toward the lifetime limit. Expiry must follow issuance.
+`--no-expiry` excludes `--expires`, `--acts-for` and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate. The server then closes the
@@ -809,12 +809,13 @@ the server that the link names. A profile control statement names none, so
 revoke it at the profile's home on every server that has one. Release
 statements that the delegate signed before the revocation stay valid.
 
-The command signs no link if the home space does not exist. If the home space
-refuses to record the link, the command removes the file.
-After a refusal for policy, the message states the link's lifetime and the
-server setting that limits it. If the command ends without an answer, for
-example because the connection closed, the file stays. It can still authorize
-a session, so treat it as an active delegation.
+The command signs no link if the home space does not exist. If the home
+space refuses to record the link, the command removes the file. The server
+does not say why it refuses for policy. For a link that expires, the message
+then states the link's lifetime and the server setting that limits it, as one
+possible reason. If the command ends without an answer, for example because
+the connection closed, the file stays. It can still authorize a session, so
+treat it as an active delegation.
 
 ## Retiring an identity
 

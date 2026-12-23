@@ -170,10 +170,10 @@ pub(crate) async fn delegate(
                 "represents_ms"
             };
             reply["message"] = json!(format!(
-                "The server did not record the delegation, and {} is removed. The delegation \
-                 lasts {:.1} days. The server's setting `{setting}` limits this, to 30 days by \
-                 default. For a shorter delegation, set --expires to an earlier Unix time in \
-                 milliseconds.",
+                "The server refused to record the delegation and gave no reason. {} is removed. \
+                 One possible reason is the lifetime of {:.1} days: the server's setting \
+                 `{setting}` limits it, to 30 days by default. For a shorter delegation, set \
+                 --expires to an earlier Unix time in milliseconds.",
                 out.display(),
                 lifetime as f64 / 86_400_000.0,
             ));
