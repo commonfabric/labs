@@ -37,7 +37,7 @@ function attributes(html: string): string[] {
 const window = new Window();
 /** What happy-dom reads in another way than a browser does. */
 const UNLIKE_A_BROWSER =
-  /^\ufeff|<(?:img|math|script|svg)|hidden|style=|&#|&lt;</;
+  /^\ufeff|<(?:img|math|script|svg)|<template><\/|hidden|style=|&#|&lt;</;
 
 /** The text that a page shows, without its spaces. */
 function visible(html: string): string {
