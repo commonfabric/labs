@@ -2402,7 +2402,6 @@ fn stage_first_rows(body: &str, created: usize) {
                             format!("[{}]", inner(&v.value))
                         })
                         .collect(),
-                    V::Some(v) => format!("some {}", inner(&v.value)),
                     V::Text(v) => text(v),
                     V::Bool(v) => v.to_string(),
                     other => panic!("{other:?}"),
@@ -2596,7 +2595,7 @@ export const add = test("create a card", t => {
         let (input, value) = bindings.first_key_value().unwrap();
         let first = actual_shape(&value.value, &public);
         assert_eq!(first, expected_shape(&others[input].value, &public));
-        for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
+        for part in ["[", "=one", "=false", "=two", "=true", "=Bo"] {
             assert!(first.contains(part), "{first}");
         }
         assert_eq!(target.label, other.label);
