@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     members::AuthorityRecord,
     outbox::{self, Attempt, Outbox},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -29,6 +29,42 @@ pub(super) struct Restore {
     plane_counts: BTreeMap<String, u64>,
     /// How many of each of [`ROWS`] the entries must hold.
     rows: BTreeMap<String, u64>,
+    /// The lists that an earlier version kept in place of `rows`. Reading a
+    /// checkpoint turns them into counts.
+    #[serde(skip_serializing)]
+    attempts: Vec<ListedAttempt>,
+    #[serde(skip_serializing)]
+    consumed_nonces: Vec<IgnoredAny>,
+    #[serde(skip_serializing)]
+    retry_ingresses: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ListedAttempt {
+    egress: Option<IgnoredAny>,
+}
+
+impl Restore {
+    /// Requires the entries to hold as many rows as the lists named.
+    fn count_lists(&mut self) {
+        let attempts = std::mem::take(&mut self.attempts);
+        let retries = std::mem::take(&mut self.retry_ingresses).len();
+        for (kind, listed) in [
+            (CONSUMED, std::mem::take(&mut self.consumed_nonces).len()),
+            (RETRY, retries),
+            (LOOKUP, retries),
+            (ATTEMPT, attempts.len()),
+            (
+                ENDED,
+                attempts.iter().filter(|a| a.egress.is_some()).count(),
+            ),
+        ] {
+            if listed > 0 {
+                let expected = self.rows.entry(kind.to_owned()).or_default();
+                *expected = (*expected).max(listed as u64);
+            }
+        }
+    }
 }
 
 /// On open, the space transaction can be one sync ahead of the directory.
@@ -98,7 +134,9 @@ pub(super) fn checkpoint_state(path: &Path) -> HostResult<Restore> {
             ..Default::default()
         });
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut state: Restore = serde_json::from_slice(&bytes)?;
+    state.count_lists();
+    Ok(state)
 }
 
 pub(crate) use super::layout::journal as location;
@@ -339,12 +377,13 @@ const PLANE: [(&str, &str); 4] = [
 // The entries that the checkpoint counts and does not repeat. An attempt is
 // one row, which its end replaces, so the ends have a count of their own. A
 // file that an earlier version wrote can have a second row for an attempt.
+const CONSUMED: &str = "consumed";
 const ATTEMPT: &str = "attempts";
 const ENDED: &str = "ended";
 const RETRY: &str = "retries";
 const LOOKUP: &str = "lookup_keys";
 const ROWS: [(&str, &str); 5] = [
-    ("consumed", "consumed WHERE consumed IS NOT NULL"),
+    (CONSUMED, "consumed WHERE consumed IS NOT NULL"),
     (RETRY, "retries"),
     (LOOKUP, "lookup_keys"),
     (ATTEMPT, "(SELECT DISTINCT id,attempt FROM dispatch)"),
@@ -1980,6 +2019,48 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+/// A checkpoint of an earlier version lists what the entries must hold.
+#[test]
+fn an_older_checkpoint_requires_each_row_that_it_lists() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("checkpoint");
+    let lists = serde_json::json!({
+        "attempts": [
+            {"number": 1, "reservation": {}, "egress": null},
+            {"number": 2, "reservation": {}, "egress": {"response": "Ok"}},
+        ],
+        "consumed_nonces": [[1, 2]],
+        "retry_ingresses": [7],
+    });
+    fs::write(&path, serde_json::to_vec(&lists)?)?;
+    let log = entries(&path)?;
+    let rows = [
+        "INSERT INTO dispatch VALUES(x'01',1,0,x'')",
+        "INSERT INTO dispatch VALUES(x'01',2,1,x'')",
+        "INSERT INTO consumed(nonce,consumed) VALUES(x'0102',1)",
+        "INSERT INTO retries VALUES(7,x'01',x'02',x'03',1,x'')",
+        "INSERT INTO lookup_keys VALUES(x'01',x'02',x'03',7)",
+    ];
+    for row in rows {
+        assert!(!covers(&log, &checkpoint_state(&path)?)?, "before {row}");
+        log.execute(row, [])?;
+    }
+    let state = checkpoint_state(&path)?;
+    assert!(covers(&log, &state)?);
+    // The next write of the checkpoint keeps the counts and drops the lists.
+    save(&path, &state)?;
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(
+        lists
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| saved.get(k).is_none())
+    );
+    assert_eq!(checkpoint_state(&path)?.rows, state.rows);
     Ok(())
 }
 

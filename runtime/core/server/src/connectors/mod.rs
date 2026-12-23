@@ -260,7 +260,7 @@ impl OutboxDispatcher {
         } = self;
         let mut store = outbox.into_store();
         let block = crate::runtime::browser::ingress(&mut store)?;
-        let mut dispatcher = Self::open(store, sinks)?;
+        let mut dispatcher = Self::reopen(store, sinks)?;
         dispatcher.active = active;
         dispatcher.publications = publications;
         Ok((dispatcher, block))

@@ -102,7 +102,8 @@ directories. For an ID starting with `abcd`, the registration lives at
 restore journal is two files that belong together: `restore/ab/cd/<id>.entries`
 with an entry for each thing that a restored space must not forget, among them
 the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
-which counts the entries. Back up and move both. Each leaf uses the full
+which counts the entries. Back up and move both, with the files that SQLite
+keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
 under each tree. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.

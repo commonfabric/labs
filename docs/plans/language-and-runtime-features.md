@@ -210,7 +210,7 @@ result on every target
 25. [ ] **A large response is a stored file.** A response reaches its handler
     as one event. A batch has to hold that event, so no response above about
     9 MiB can be delivered, and a value cannot hold a text above 1,048,576
-    characters. EFFECT-50 stores a large response as a file and puts a reference
+    UTF-16 code units. EFFECT-50 stores a large response as a file and puts a reference
     in the response row. The HTTP connector lacks four things for it. It keeps
     the whole response in memory, and has to write it to the space's files while
     it arrives. It does not count those bytes against the limit for one file.
@@ -220,7 +220,8 @@ result on every target
     _Done when_ a response of 50 MB arrives as a file that a view offers for
     download and a handler reads in parts, the server's memory does not grow
     with it, and a restart during the transfer leaves no bytes that nothing
-    refers to. _Needs_ step 13.
+    refers to. A response above the limit for one file is refused and leaves
+    no bytes either. _Needs_ step 13.
 
 ## Cost of naming a collection
 

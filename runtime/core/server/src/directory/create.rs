@@ -1457,8 +1457,10 @@ pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
 /// catalog's mark or the creation itself can tell that. A missing registration
 /// alone can also be a loss.
 fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    // Without the checkpoint, a flat journal can no longer be located.
+    let journal = layout::locate(&root.join("restore"), id)?;
     remove_unpublished(root, id)?;
-    super::restore::remove_entries(&layout::locate(&root.join("restore"), id)?)
+    super::restore::remove_entries(&journal)
 }
 
 /// Removes the files of a space whose record says that it is deleted, after
