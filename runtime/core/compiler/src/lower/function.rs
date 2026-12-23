@@ -1403,11 +1403,16 @@ impl<'a> Lower<'a, '_> {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
                 let ty = self.scalar(&t)?;
-                if !matches!(
-                    self.plan.types[ty.0 as usize],
-                    TypeDef::Record { .. } | TypeDef::Array { .. }
-                ) {
-                    return Err(f.fail("expected a record or array"));
+                match self.plan.types[ty.0 as usize] {
+                    TypeDef::Record { .. } | TypeDef::Array { .. } => {}
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. },
+                    } => {
+                        return Err(f.fail(
+                            "this type names a stored row, which only a collection creates. Leave the type out to build a plain record",
+                        ));
+                    }
+                    _ => return Err(f.fail("expected a record or array")),
                 }
                 self.expected(f, e, ty)
             }
@@ -3532,25 +3537,30 @@ impl<'a> Lower<'a, '_> {
     fn row_field(
         &mut self,
         f: &Frame,
-        relation: RelationId,
+        columns: Columns,
         name: &str,
         span: Span,
     ) -> Result<(u32, TypeId, Option<ConstantId>)> {
-        let field = *self.lock.fields[&relation.0]
-            .active
-            .get(name)
+        let column = match columns {
+            Columns::Stored(relation) => {
+                self.lock.fields[&relation.0].active.get(name).map(|&id| {
+                    let column = &self.plan.relations[&relation].fields[&FieldId(id)];
+                    (id, column.ty.clone(), column.default)
+                })
+            }
+            Columns::First(ty) => self.first_rows[&ty].columns.get(name).cloned(),
+        };
+        let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
-        let column = &self.plan.relations[&relation].fields[&FieldId(field)];
-        let default = column.default;
-        Ok((field, self.read_type(&column.ty.clone()), default))
+        Ok((field, self.read_type(&ty), default))
     }
 
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
-    fn creation_fields(
+    pub(super) fn creation_fields(
         &mut self,
         f: &mut Frame,
-        relation: RelationId,
+        columns: Columns,
         arg: &'a Expression<'a>,
     ) -> Result<(Vec<RecordEntry>, Trace)> {
         let span = arg.span();
@@ -3578,7 +3588,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     continue;
                 }
-                let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
+                let (field, ty, default) = self.row_field(f, columns, &key, p.span)?;
                 let value = if default.is_some()
                     && matches!(
                         self.graph
@@ -3602,17 +3612,34 @@ impl<'a> Lower<'a, '_> {
             return Ok((fields, trace));
         }
 
-        let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
-            (None, f.events.keys().cloned().collect())
+        let record = if matches!(self.binding(f, arg), Some(Binding::Event)) {
+            None
         } else {
-            let value = self.expr(f, arg)?;
-            let names = self
-                .names
+            Some(self.expr(f, arg)?)
+        };
+        self.copied_fields(f, columns, record, permitted, span)
+    }
+
+    /// Reads the columns of a new row from a record that already exists, or
+    /// from the event when there is no `record`.
+    pub(super) fn copied_fields(
+        &mut self,
+        f: &mut Frame,
+        columns: Columns,
+        record: Option<Value>,
+        permitted: &Fields,
+        span: Span,
+    ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let mut fields = vec![];
+        let mut trace = Trace::new();
+        let names = if let Some(value) = &record {
+            trace.extend(value.trace.iter().cloned());
+            self.names
                 .get(&value.ty)
                 .cloned()
-                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
-            trace.extend(value.trace.iter().cloned());
-            (Some(value), names)
+                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?
+        } else {
+            f.events.keys().cloned().collect()
         };
         self.graph.budget.charge(&f.file, 64 * names.len())?;
         // Preserve the original producers of direct event copies for the
@@ -3632,7 +3659,7 @@ impl<'a> Lower<'a, '_> {
             let Some(source) = permitted.get(key) else {
                 continue;
             };
-            let (field, ty, default) = self.row_field(f, relation, key, span)?;
+            let (field, ty, default) = self.row_field(f, columns, key, span)?;
             let value = match (&record, &entries) {
                 (_, Some(entries)) => {
                     let Some(&id) = entries.get(&(index as u32)) else {
@@ -3686,7 +3713,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("append to a row collection"))?;
         let relation = slot.relation;
         let row_type = self.plan.relations[&relation].row_type;
-        let (mut fields, mut trace) = self.creation_fields(f, relation, arg)?;
+        let (mut fields, mut trace) = self.creation_fields(f, Columns::Stored(relation), arg)?;
         let rel = &self.plan.relations[&relation];
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {

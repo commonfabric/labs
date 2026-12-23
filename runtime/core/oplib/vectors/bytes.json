@@ -1830,6 +1830,61 @@
       "operation": "sha256",
       "inputs": [
         {
+          "bytes": "7f"
+        }
+      ],
+      "output": {
+        "bytes": "620bfdaa346b088fb49998d92f19a7eaf6bfc2fb0aee015753966da1028cb731"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        }
+      ],
+      "output": {
+        "bytes": "9f00fd2739852648dde43c1b83a5d54f3bd79b4acc3e9c98e8a363fabca8d6f6"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        }
+      ],
+      "output": {
+        "bytes": "0d2ba5f898246a168039043d08300e2c76686aea7038f49610088e314222f6d1"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        }
+      ],
+      "output": {
+        "bytes": "70bb0bf45d3614361f2723696644d549c753b2f1d057b3adf0e9503588e28977"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        }
+      ],
+      "output": {
+        "bytes": "413406a866229ee282ef5a7e72393ea477edee79db047d9792acc03b05fe6330"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
           "bytes": "bfe07f7f"
         }
       ],
@@ -2448,6 +2503,491 @@
         true
       ],
       "output": "﻿﻿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "7f"
+        }
+      ],
+      "output": "7f"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        false,
+        false
+      ],
+      "output": "fw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        false,
+        true
+      ],
+      "output": "fw"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        true,
+        false
+      ],
+      "output": "fw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        true,
+        true
+      ],
+      "output": "fw"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        false,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f"
+        },
+        true,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        }
+      ],
+      "output": "c280dfbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        false,
+        false
+      ],
+      "output": "woDfvw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        false,
+        true
+      ],
+      "output": "woDfvw"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        true,
+        false
+      ],
+      "output": "woDfvw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        true,
+        true
+      ],
+      "output": "woDfvw"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        false,
+        false
+      ],
+      "output": "߿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        false,
+        true
+      ],
+      "output": "߿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        true,
+        false
+      ],
+      "output": "߿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c280dfbf"
+        },
+        true,
+        true
+      ],
+      "output": "߿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        }
+      ],
+      "output": "e0a080efbfbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        false,
+        false
+      ],
+      "output": "4KCA77+/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        false,
+        true
+      ],
+      "output": "4KCA77+/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        true,
+        false
+      ],
+      "output": "4KCA77-_"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        true,
+        true
+      ],
+      "output": "4KCA77-_"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        false,
+        false
+      ],
+      "output": "ࠀ￿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        false,
+        true
+      ],
+      "output": "ࠀ￿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        true,
+        false
+      ],
+      "output": "ࠀ￿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e0a080efbfbf"
+        },
+        true,
+        true
+      ],
+      "output": "ࠀ￿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        }
+      ],
+      "output": "ed9fbfee8080"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        false,
+        false
+      ],
+      "output": "7Z+/7oCA"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        false,
+        true
+      ],
+      "output": "7Z+/7oCA"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        true,
+        false
+      ],
+      "output": "7Z-_7oCA"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        true,
+        true
+      ],
+      "output": "7Z-_7oCA"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        false,
+        false
+      ],
+      "output": "퟿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        false,
+        true
+      ],
+      "output": "퟿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        true,
+        false
+      ],
+      "output": "퟿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ed9fbfee8080"
+        },
+        true,
+        true
+      ],
+      "output": "퟿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        }
+      ],
+      "output": "f0908080f48fbfbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        false,
+        false
+      ],
+      "output": "8JCAgPSPv78="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        false,
+        true
+      ],
+      "output": "8JCAgPSPv78"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        true,
+        false
+      ],
+      "output": "8JCAgPSPv78="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        true,
+        true
+      ],
+      "output": "8JCAgPSPv78"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        false,
+        false
+      ],
+      "output": "𐀀􏿿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        false,
+        true
+      ],
+      "output": "𐀀􏿿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        true,
+        false
+      ],
+      "output": "𐀀􏿿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f0908080f48fbfbf"
+        },
+        true,
+        true
+      ],
+      "output": "𐀀􏿿"
     },
     {
       "operation": "toHex",

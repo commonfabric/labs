@@ -319,14 +319,30 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
+## Creating an instance with its first rows
+
+24. [x] **First rows of a new instance.** A handler that creates an instance can
+    write out a list for one of its collections, as in `Bakery({ name, reviews:
+    [{ text }] })`. These are the first rows of the new instance, and they belong
+    to it (DATA-32). Passing the handler's own collection by name lets the new
+    instance read it (LANG-59).
+    _Done when_ the rows, the instance and the event are one commit, a refused
+    event leaves none of them behind, the rows have the labels and the owner
+    that a `push` in the same handler gives, a private value refuses the
+    creation, and the server, `cf test` and both executors agree. A list that is
+    not supported gets an error with its line that says what to write instead.
+    An address in a first row does not open as an outside link, which is stricter
+    than `push`.
+
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
-and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
-follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
-the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
-and change the compiler's lowering. Check them before editing the same files.
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
+follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
+and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
+composition](https://github.com/commonfabric/labs/pull/10794) and change the
+compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of

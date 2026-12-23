@@ -1312,6 +1312,14 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
             "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
             None,
         ),
+        (
+            "const r = decode<[string, number]>(x); return r.status === 'rejected' ? r.reason : r.value[0]",
+            None,
+        ),
+        (
+            "const r = decode<{ at: 'home' } | { at: 'work'; floor: number }>(x); return r.status === 'rejected' ? r.reason : r.value.at",
+            None,
+        ),
         ("return JSON.stringify(x)", None),
         (
             "return decode(x)",
@@ -1532,6 +1540,10 @@ fn a_byte_conversion_writes_its_options_in_the_call() {
         (
             "new TextEncoder('utf-8').encode('a').toHex()",
             Some("wrong constructor arity"),
+        ),
+        (
+            "new TextEncoder<string>().encode('a').toHex()",
+            Some("TextEncoder takes no type argument"),
         ),
         ("sha256(bytes).toHex()", None),
         (
