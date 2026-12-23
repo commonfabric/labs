@@ -29,6 +29,10 @@ standard output. A notice with the rule LANG-126 marks a lookup in a handler
 that reads every row, and is not part of the count. Append a plan's debug frame
 to its executable to decode it with `decode_plan`.
 
+A change after which the compiler can give another plan for the same source adds
+a line to the list in `src/version.rs`. The length of that list is the
+compiler's version, which each plan's source record names.
+
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
 opening delimiters and operators. Each diagnostic uses D16 and points to the

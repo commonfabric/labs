@@ -1163,6 +1163,40 @@ export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title,greet
 }
 
 #[tokio::test]
+async fn recompiling_to_the_same_plan_replaces_the_version_in_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let request = compiler::request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#,
+    );
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let (hash, lineage) = (saved.source.plan_hash, &saved.lock.lineage);
+
+    // Compilers from before the list of changes all wrote this version.
+    let before = "0.0.0".to_string();
+    other_compiler::select(lineage, &before, |_| {});
+    for version in [before, VERSION.to_string()] {
+        let space = start(dir.path());
+        let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+        let recompiled = service.recompile_plan(owner, hash).await.unwrap();
+        assert_eq!(recompiled.source.plan_hash, hash);
+        space.shutdown().await.unwrap();
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let record = store.source_bundle(hash).unwrap().unwrap();
+        assert_eq!(record.compiler_version, version);
+        other_compiler::clear(lineage);
+    }
+}
+
+#[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);

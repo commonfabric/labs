@@ -6,23 +6,32 @@
 /// written at the same time then conflict in git, so each gets a version of
 /// its own.
 ///
+/// Lines are only ever added. A revert keeps the line of the change it takes
+/// back and adds one, because stored plans can already name that version.
+///
 /// When in doubt, add a line. That the plans of the patterns in this repository
-/// stay the same does not show that every plan does. Without the line, a server
-/// takes what the compiler loosened for a change of the source, and refuses it.
-pub const PLAN_CHANGES: &[&str] = &["The compiler has a version."];
+/// stay the same does not show that every plan does.
+const PLAN_CHANGES: &[&str] = &["The compiler has a version."];
 
-/// The compiler's version. A server compares it with the one that a source
-/// record names, to tell that an installed plan is from an older compiler.
+/// The compiler's version. A higher one is a later compiler.
 pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
 
-/// Reads the version that a source record names. Returns `None` where it names
-/// no version of this compiler, as for a plan that came with a release.
-pub fn recorded_version(record: &str) -> Option<u32> {
-    match record {
-        // Records of plans from before the compiler had a version.
+/// Reads the version of a source record as a number. Returns `None` where it
+/// names no version of this compiler, as for a plan that came with a release.
+/// Compare two with [`is_older`], because `None` sorts below every number.
+pub fn recorded_version(version: &str) -> Option<u32> {
+    match version {
+        // Written by every compiler from before the list.
         "0.0.0" => Some(0),
-        _ => record.parse().ok(),
+        _ => version.parse().ok(),
     }
+}
+
+/// Returns true if both name a version and the first is from an older compiler.
+pub fn is_older(version: &str, than: &str) -> bool {
+    recorded_version(version)
+        .zip(recorded_version(than))
+        .is_some_and(|(version, than)| version < than)
 }
 
 #[cfg(test)]
@@ -30,11 +39,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_record_without_a_version_is_older_than_this_compiler() {
-        assert_eq!(recorded_version(&VERSION.to_string()), Some(VERSION));
-        assert!(recorded_version("0.0.0") < Some(VERSION));
-        for record in ["release", "", "1.0"] {
-            assert_eq!(recorded_version(record), None);
+    fn a_record_from_before_the_list_is_older_than_this_compiler() {
+        let current = VERSION.to_string();
+        assert_eq!(recorded_version(&current), Some(VERSION));
+        assert_eq!(recorded_version("0.0.0"), Some(0));
+        assert!(is_older("0.0.0", &current));
+        assert!(!is_older(&current, "0.0.0"));
+        assert!(!is_older(&current, &current));
+        assert!(is_older("9", "10"));
+    }
+
+    #[test]
+    fn a_record_without_a_version_is_neither_older_nor_newer() {
+        for version in ["release", "", "1.0"] {
+            assert_eq!(recorded_version(version), None);
+            assert!(!is_older(version, &VERSION.to_string()));
+            assert!(!is_older("0.0.0", version));
         }
     }
 }
