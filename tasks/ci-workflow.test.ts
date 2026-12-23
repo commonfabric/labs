@@ -1921,6 +1921,7 @@ test("only a job on main in the team-board environment can post a benchmark Topi
       "github.ref == 'refs/heads/main'",
       "github.event.workflow_run.head_branch == 'main'",
       "head_repository.full_name == github.repository",
+      `contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)`,
       "github.event.workflow_run.path == '.github/workflows/topics-timing.yml'",
       `contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event)`,
     ]

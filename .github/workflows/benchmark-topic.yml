@@ -1,7 +1,9 @@
 # Files a Topic on the team board when a nightly benchmark comparison finds an
-# action slower than the accepted version. A comparison that fails uploads the
-# artifact `benchmark-finding`, whose format is `findingSchema` in
-# tasks/benchmark-topic.ts. A failed run without that artifact found no slowdown.
+# action slower than the accepted version. The comparison uploads the artifact
+# `benchmark-finding`, whose format is `findingSchema` in
+# tasks/benchmark-topic.ts. It skips the step that uploads it when it found no
+# slowdown. When there is no artifact and that step was not skipped, the finding
+# may be lost, so this workflow fails.
 #
 # The first job holds no credential. It checks the finding and writes the text
 # of the Topic to the run's summary, so that the text is there even when posting
@@ -36,7 +38,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' && (
       github.event_name == 'workflow_dispatch' || (
-      github.event.workflow_run.conclusion == 'failure' &&
+      contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion) &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/topics-timing.yml' &&
@@ -66,17 +68,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           TESTED: ${{ github.event.workflow_run.head_sha }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          STARTED: ${{ github.event.workflow_run.run_started_at }}
+          UPLOAD: 📤 Upload the slowdowns for the Topic
         run: |
           set -euo pipefail
           # A tag can also be named main.
           position=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$TESTED" --jq .status)
           [[ "$position" == identical || "$position" == behind ]] || { echo "::error::$TESTED is not on main"; exit 1; }
-          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=benchmark-finding" --jq .total_count)
-          if [[ "$count" == 0 ]]; then
-            echo "::notice::Run $RUN_ID failed without finding a slowdown"
+          # An earlier attempt of the run can have left an artifact too.
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=benchmark-finding&per_page=100" |
+            jq -r '[.artifacts[] | select(.created_at >= env.STARTED)] | max_by(.id) | .id // empty')
+          if [[ -z "$artifact" ]]; then
+            # A run whose jobs have no steps never started.
+            none=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" |
+              jq '[.jobs[].steps[]] | length == 0 or any(.[]; .name == env.UPLOAD and .conclusion == "skipped")')
+            [[ "$none" == true ]] || { echo "::error::Run $RUN_ID may have found a slowdown, but it uploaded no finding"; exit 1; }
+            echo "::notice::Run $RUN_ID ended without finding a slowdown"
             exit 0
           fi
-          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n benchmark-finding -D "$RUNNER_TEMP/finding"
+          mkdir "$RUNNER_TEMP/finding"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/finding.zip"
+          unzip -q "$RUNNER_TEMP/finding.zip" finding.json -d "$RUNNER_TEMP/finding"
           echo "found=true" >> "$GITHUB_OUTPUT"
 
       - name: 📊 Write the Topic's text to the summary
@@ -100,7 +113,7 @@ jobs:
         with:
           name: checked-finding
           path: ${{ runner.temp }}/finding/finding.json
-          retention-days: 7
+          retention-days: 90
           overwrite: true # A repeated attempt uploads it again.
 
   post:
@@ -138,6 +151,9 @@ jobs:
           name: checked-finding
           path: ${{ runner.temp }}/finding
 
+      - name: 📦 Download the program's modules
+        run: deno cache --frozen tasks/benchmark-topic.ts
+
       # Watershed installs the newest successful build of main. bin/cf runs a
       # program at this path that is newer than the checkout's sources.
       - name: 🔧 Install the published cf
@@ -172,10 +188,14 @@ jobs:
           SOURCE: ${{ needs.read.outputs.finding == 'sample' && 'sample' || format('{0}/finding/finding.json', runner.temp) }}
         run: |
           set -euo pipefail
-          # Standard error can quote the board, so only its size is printed.
-          errors="$RUNNER_TEMP/errors.txt"
-          deno run --frozen --allow-read --allow-write --allow-env --allow-run=./bin/cf \
-            tasks/benchmark-topic.ts post "$SOURCE" 2> "$errors" || {
-            echo "::error::Not everything was posted. $(wc -c < "$errors") bytes of error text are withheld, because they can quote the board."
+          # Errors that follow the line "Posting" can quote the board.
+          out="$RUNNER_TEMP/out.txt" errors="$RUNNER_TEMP/errors.txt"
+          if ! deno run --cached-only --frozen --allow-read --allow-write --allow-env --allow-run=./bin/cf \
+            tasks/benchmark-topic.ts post "$SOURCE" 2> "$errors" | tee "$out"; then
+            if grep -q '^Posting ' "$out"; then
+              echo "::error::Not everything was posted. The text of the errors is withheld, because it can quote the board."
+            else
+              cat "$errors"
+            fi
             exit 1
-          }
+          fi

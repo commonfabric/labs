@@ -164,6 +164,33 @@ const receipt = z.object({
   minted: z.array(z.string()),
 });
 
+/** What is known about a write that failed. */
+export type Outcome = "not committed" | "unknown" | "committed";
+
+/** A failure after a write was given an invocation ID. Its cause is the error. */
+export class WriteFailure extends Error {
+  #invocation: string;
+  #outcome: Outcome;
+  constructor(
+    message: string,
+    invocation: string,
+    outcome: Outcome,
+    cause: unknown,
+  ) {
+    super(message, { cause });
+    this.#invocation = invocation;
+    this.#outcome = outcome;
+  }
+
+  get invocation() {
+    return this.#invocation;
+  }
+
+  get outcome() {
+    return this.#outcome;
+  }
+}
+
 /** Binds recovery to this principal, board and exact command. */
 export async function write(
   session: Pick<Session, "board" | "read" | "request">,
@@ -230,13 +257,16 @@ export async function write(
       (status === "usage" && !invocation);
   };
   const unsettled = (error: unknown) =>
-    new Error(
+    new WriteFailure(
       messageOf(error) + (settled(error)
         ? " Invocation " + id + " did not commit."
         : " The outcome of invocation " + id + " is unknown. Run the same" +
           " command with --invocation " + id +
           (invocation ? " again later" : "") +
           " to check it."),
+      id,
+      settled(error) ? "not committed" : "unknown",
+      error,
     );
   const result = await session.request(
     invocation
@@ -272,10 +302,13 @@ export async function write(
     }
     return topic;
   } catch (error) {
-    throw new Error(
+    throw new WriteFailure(
       "Invocation " + id + " committed, but reading it back failed (" +
         messageOf(error) +
         "). Read the Topic with show instead of writing again.",
+      id,
+      "committed",
+      error,
     );
   }
 }

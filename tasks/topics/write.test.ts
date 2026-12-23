@@ -8,7 +8,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { messageOf } from "./board.ts";
 import { CfFailure } from "./session.ts";
 import { detailPage, space, topic } from "./test/pages.ts";
-import { write } from "./write.ts";
+import { write, WriteFailure } from "./write.ts";
 
 const call = z.object({
   op: z.string(),
@@ -28,6 +28,8 @@ async function withBoard(
     comment: (answer: Answer, invocation?: string) => Promise<{
       id: string;
       message: string;
+      /** The invocation and outcome of a `WriteFailure`. */
+      failure?: string[];
     }>,
   ) => Promise<void>,
 ) {
@@ -53,7 +55,14 @@ async function withBoard(
         },
       );
       await expect(posting).rejects.toThrow();
-      return { id, message: await posting.then(() => "", messageOf) };
+      const error = await posting.then(() => undefined, (error) => error);
+      return {
+        id,
+        message: messageOf(error),
+        failure: error instanceof WriteFailure
+          ? [error.invocation, error.outcome]
+          : undefined,
+      };
     });
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -68,7 +77,8 @@ const reset = () =>
 describe("write", () => {
   it("names the invocation to check when the connection fails after dispatch", async () => {
     await withBoard(async (comment) => {
-      const { id, message } = await comment(reset);
+      const { id, message, failure } = await comment(reset);
+      expect(failure).toEqual([id, "unknown"]);
       expect(message).toBe(
         "Cannot reach the board's server (Connection reset). The outcome of" +
           " invocation " + id + " is unknown. Run the same command with" +
@@ -89,11 +99,12 @@ describe("write", () => {
   });
   it("says a write the board refused did not commit", async () => {
     await withBoard(async (comment) => {
-      const { id, message } = await comment(() =>
+      const { id, message, failure } = await comment(() =>
         Promise.reject(
           new CfFailure({ status: "refused", class: "policy", detail: null }),
         )
       );
+      expect(failure).toEqual([id, "not committed"]);
       expect(message).toContain(" Invocation " + id + " did not commit.");
       expect(message).not.toContain("--invocation");
     });
@@ -117,7 +128,7 @@ describe("write", () => {
   });
   it("says a committed write whose read-back differs is not to be repeated", async () => {
     await withBoard(async (comment) => {
-      const { id, message } = await comment((sent) =>
+      const { id, message, failure } = await comment((sent) =>
         Promise.resolve({
           status: "committed",
           address: sent.address,
@@ -125,6 +136,7 @@ describe("write", () => {
           minted: [space + "b".repeat(64)],
         })
       );
+      expect(failure).toEqual([id, "committed"]);
       expect(message).toBe(
         "Invocation " + id + " committed, but reading it back failed" +
           " (Expected change is absent.). Read the Topic with show instead of" +

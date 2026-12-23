@@ -7,6 +7,7 @@ import {
   type Finding,
   findingSchema,
   isWorse,
+  kindOf,
   post,
   sample,
   textOf,
@@ -14,6 +15,8 @@ import {
   type TopicBoard,
 } from "./benchmark-topic.ts";
 import { DEFAULT_TOPICS_BOARD } from "./topics/board.ts";
+import { CfFailure } from "./topics/session.ts";
+import { WriteFailure } from "./topics/write.ts";
 
 const accepted = "a".repeat(40);
 const tested = "b".repeat(40);
@@ -339,6 +342,25 @@ describe("benchmark-topic", () => {
         'Could not post "Search" (Error).',
         'Filed a Topic for "Open".',
       ]);
+    });
+  });
+
+  describe("kindOf()", () => {
+    const refused = new CfFailure({ status: "refused", message: "secret" });
+
+    it("names the status that cf reported, and no text", () => {
+      expect(kindOf(refused)).toBe("cf reported refused");
+      expect(kindOf(new TypeError("secret"))).toBe("TypeError");
+      expect(kindOf(new CfFailure({ status: "a secret" }))).toBe("Error");
+    });
+
+    it("says whether a failed write is on the board", () => {
+      for (
+        const outcome of ["not committed", "unknown", "committed"] as const
+      ) {
+        expect(kindOf(new WriteFailure("secret", "f00d", outcome, refused)))
+          .toBe("cf reported refused; invocation f00d: " + outcome);
+      }
     });
   });
 

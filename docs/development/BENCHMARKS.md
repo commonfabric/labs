@@ -155,6 +155,11 @@ the accepted version. The comparison fails and uploads an artifact named
 the name of its workflow to the `workflow_run` trigger, and its path to the
 condition of the `read` job.
 
+The comparison's step that uploads the finding must be named
+`📤 Upload the slowdowns for the Topic`, and be skipped only when no slowdown was
+found. When a comparison does not succeed, has no artifact and did not skip that
+step, the Benchmark Topic workflow fails, because a finding may be lost.
+
 Each action has one Topic for each accepted version. While the action stays
 slow, later runs add a comment only when a measure exceeds its limit for the first
 time, or has grown by more than its limit again. They compare growth over the
@@ -162,8 +167,13 @@ accepted version and not timings, because each night runs on its own machine. Ke
 the Topic's title and its table when you edit it, because the workflow finds the
 Topic by its whole title and reads the reported growth from the table. The text
 is also in the summary of the workflow's run. If a post fails, the public log
-names the action and the kind of error, and withholds the error's text, which can
-quote the board.
+names the action, the kind of error and whether the board holds the change, and
+withholds the error's text, which can quote the board.
+
+A Topic does not follow an action that recovers. If the action slows again to a
+level that the Topic already reports, no comment is added, and after one very slow
+night only a slower one adds a comment. Move the accepted version after a fix,
+so that the next slowdown gets a Topic of its own.
 
 The posting job runs in the GitHub environment `team-board`, which only `main`
 can use. It needs the secret `BOARD_SIGNING_SEED`, the 64 hex digits of a signing

@@ -33,7 +33,7 @@ import {
 import { CfFailure, Session } from "./topics/session.ts";
 import type { Topic } from "./topics/topic.ts";
 import { discussion, search } from "./topics/views.ts";
-import { write } from "./topics/write.ts";
+import { write, WriteFailure } from "./topics/write.ts";
 
 const AUTHOR = "labs-benchmarks";
 
@@ -146,7 +146,10 @@ function amount(value: number) {
  */
 function literal(text: string) {
   return text.replace(/[\\`*_{}[\]<>()#|~!&@]/g, "\\$&")
-    .replace(/:\/\//g, ":\\/\\/").replace(/\b(www)\./gi, "$1\\.");
+    .replace(/:\/\//g, ":\\/\\/").replace(
+      /www\./gi,
+      (www) => www.slice(0, 3) + "\\.",
+    );
 }
 
 function link(sha: string) {
@@ -246,8 +249,15 @@ export function isWorse(measures: Measure[], texts: string[]) {
   });
 }
 
-/** The kind of an error, without its text, which can quote the board. */
-function kindOf(error: unknown) {
+/**
+ * The kind of an error, without its text, which can quote the board. For a
+ * write it also says whether the board holds the change.
+ */
+export function kindOf(error: unknown): string {
+  if (error instanceof WriteFailure) {
+    return `${kindOf(error.cause)}; invocation ${error.invocation}: ` +
+      error.outcome;
+  }
   const status = error instanceof CfFailure ? error.reply.status : "";
   return /^[a-z-]{1,40}$/.test(status)
     ? "cf reported " + status
@@ -369,15 +379,11 @@ async function main([command, source, ...rest]: string[]) {
     }
     return;
   }
-  let board;
-  try {
-    board = await boardFor();
-    checkBoard(source, board);
-  } catch (error) {
-    // Nothing has been read from the board yet, so the text is safe to print.
-    console.log(messageOf(error));
-    throw error;
-  }
+  const board = await boardFor();
+  checkBoard(source, board);
+  // The workflow withholds errors that follow this line. Those before it are
+  // from before the board was contacted.
+  console.log(`Posting ${finding.slowdowns.length} slowdowns.`);
   await using session = new Session(board);
   await post(topicBoard(session), finding, console.log, console.error);
 }
