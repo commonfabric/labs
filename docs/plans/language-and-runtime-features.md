@@ -321,6 +321,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out. LABEL-84 wants a record that is written with the read.
 

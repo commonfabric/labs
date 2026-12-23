@@ -25,7 +25,10 @@ use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_identity::{
     Delegation, DelegationId, Kind, MlDsa65Did, Role as Ceiling, Scope, SigningKey, Target,
 };
-use commonfabric_core_ir::{bundle::content_hash, plan::PlanHash};
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, UnavailableReason},
+};
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, did},
@@ -83,6 +86,28 @@ type Output = {
 };
 export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
     rename: rename(s), visit: visit(s), name: s.name, role: myRole() === "reader" ? "reader" : "other", draft: s.secret
+}));
+"#;
+
+/// Exports of which two fail until `fill` runs, one from a private value.
+const FAILING: &str = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential, type Verb}
+    from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {open: Default<string,"">; secret: Confidential<Default<string,"">, Owner>};
+const filled = (text: string): string => {
+    if (text === "") throw new Error("empty");
+    return text;
+};
+const fill = handler<void,State>((_,s)=>{s.open="open"; s.secret="secret";});
+type Output = {
+    fill: Verb<void>;
+    title: string;
+    shown: string;
+    hidden: Confidential<string, Owner>;
+};
+export const Failing = pattern<State,Output>((s: PatternState<State>) => ({
+    fill: fill(s), title: "Title", shown: filled(s.open), hidden: filled(s.secret)
 }));
 "#;
 
@@ -665,6 +690,42 @@ async fn t_xspace_50_updates_and_a_revocation_are_pushed() {
     let args = json!({"subject": hex::encode(id(READER))});
     administer(&mut owner, &format!("{}/revoke", profile.base), args, 16).await;
     assert_eq!(peer.rest().await, [refusal(None)]);
+    host.stop().await;
+}
+
+/// VIEW-80, LABEL-33. A failed value arrives with its reason. One that fails on a value
+/// the reader may not read looks like an export that does not exist, whether
+/// it fails or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_export_gives_its_reason_only_to_who_may_read_its_cause() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let failing = host.install(&mut owner, 10, FAILING).await;
+    grant(&mut owner, &failing, READER, 13).await;
+    let exports = ["title", "shown", "hidden"];
+    let failed = |image: &Image, name: &str| {
+        let field = &image.fields[name];
+        assert_eq!((&field.value, field.labels.len()), (&None, 1));
+        assert_eq!(field.reason, Some(UnavailableReason::Error));
+    };
+
+    let mut reader = host.open(READER, failing.space()).await;
+    reader.watch(1, &failing, exports).await;
+    let first = reader.image().await;
+    assert_eq!(text(&first, "title"), "Title");
+    failed(&first, "shown");
+    let withheld = BTreeMap::from([("hidden".into(), Pending::Unavailable)]);
+    assert_eq!(first.pending, withheld);
+    let mut own = host.open(OWNER, failing.space()).await;
+    own.watch(1, &failing, exports).await;
+    failed(&own.image().await, "hidden");
+
+    let fill = format!("{}/fill", failing.instance);
+    call(&mut owner, &fill, json!({}), 14).await;
+    let second = reader.image().await;
+    assert_eq!(text(&second, "shown"), "open");
+    assert_eq!(second.pending, withheld);
+    assert_eq!(text(&own.image().await, "hidden"), "secret");
     host.stop().await;
 }
 

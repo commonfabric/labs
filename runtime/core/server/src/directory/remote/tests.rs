@@ -824,6 +824,24 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<()> {
+    let mut failed = profile("Ada", 1);
+    let name = failed.fields.get_mut("name").unwrap();
+    name.value = None;
+    name.reason = Some(commonfabric_core_ir::plan::UnavailableReason::Error);
+    let host = Host::new(ready(failed)).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    host.peers.answer(ready(profile("Grace", 2)));
+    assert_eq!(viewer.texts().await, ["Grace"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     use crate::directory::application::exports::Missing;
     let host = Host::new(ready(profile("Ada", 1))).await?;
