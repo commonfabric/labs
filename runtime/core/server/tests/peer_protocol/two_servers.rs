@@ -1,0 +1,664 @@
+//! Two servers of one deployment, joined by streams in memory. A viewer's
+//! routed session on the consumer reads a profile that the source holds.
+
+use super::*;
+use commonfabric_core_abi::describe::{Describe, Described};
+use commonfabric_core_ir::{identity::Id, plan::TypeDef};
+use commonfabric_core_protocol::{
+    argument::{Argument, encode_arguments},
+    interaction::{self, Action, Authority, Body, Event, Invocation, Signed},
+    payload::{Edit, decode_projection},
+};
+use commonfabric_core_server::{
+    directory::{
+        remote::{ImageKey, RemoteLookup},
+        sharded_path,
+    },
+    interconnect::{HostMsg, MAX_HOST_FRAME, StreamOpenHeader},
+    peer_protocol::{
+        Reader, Writer,
+        consumer::{LEASE, Limits, PeerConnector, RemoteExports, Route},
+    },
+    protocol::{
+        ClientMessage, Disposition, Outcome, ReasonClass, ServerMessage, SubscribeMessage,
+        ViewWindow,
+    },
+};
+use commonfabric_core_store::events::PrincipalId;
+use futures_util::{FutureExt, StreamExt, stream::BoxStream};
+use std::{io, sync::Mutex};
+
+/// The texts a view shows before the expected one if it has no glitch.
+const NOTHING: [&str; 0] = [];
+
+/// The authority of every server of the deployment.
+const AUTHORITY: &str = "peers.test";
+
+const HOME: &str = r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
+const copy = handler<Entry,State>(({profile},s)=>{s.note=profile.name;});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), write: write(s), copy: copy(s), note: s.note,
+    names: s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name)
+}));
+"#;
+
+/// Joins the servers. The test says where each space is, and can hold up the
+/// streams.
+#[derive(Default)]
+struct Cluster {
+    servers: Mutex<BTreeMap<String, PeerAcceptor>>,
+    routes: Mutex<BTreeMap<[u8; 32], watch::Sender<Route>>>,
+    /// While set, no byte passes between the servers in either direction.
+    held: watch::Sender<bool>,
+    /// Each stream's first request.
+    opened: Mutex<Vec<Open>>,
+}
+
+impl Cluster {
+    fn join(&self, name: &str, host: &Host) {
+        let mut servers = self.servers.lock().unwrap();
+        servers.insert(name.into(), host.peers.clone());
+    }
+
+    fn route(&self, space: [u8; 32], route: Route) {
+        let mut routes = self.routes.lock().unwrap();
+        let sender = routes
+            .entry(space)
+            .or_insert_with(|| watch::Sender::new(Route::Unknown));
+        sender.send_replace(route);
+    }
+
+    fn serve(&self, space: [u8; 32], server: &str, epoch: u64) {
+        let server = server.into();
+        self.route(space, Route::Serving { server, epoch });
+    }
+
+    fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    fn opened(&self) -> Vec<Open> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+/// Passes frames on while the servers are not held apart.
+async fn relay(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    mut held: watch::Receiver<bool>,
+) {
+    while let Ok(Some(frame)) = read_frame(&mut from, interconnect::MAX_FRAME_BYTES).await {
+        if held.wait_for(|held| !held).await.is_err() || write_frame(&mut to, &frame).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// The connector that the consumer holds.
+struct Peers(Arc<Cluster>);
+
+impl PeerConnector for Peers {
+    fn routes(&self, space: [u8; 32]) -> BoxStream<'static, Route> {
+        let route = {
+            let mut routes = self.0.routes.lock().unwrap();
+            let sender = routes
+                .entry(space)
+                .or_insert_with(|| watch::Sender::new(Route::Unknown));
+            sender.subscribe()
+        };
+        futures_util::stream::unfold((route, false), |(mut route, seen)| async move {
+            if seen {
+                route.changed().await.ok()?;
+            }
+            let current = route.borrow_and_update().clone();
+            Some((current, (route, true)))
+        })
+        .boxed()
+    }
+
+    fn connect(&self, server: String) -> BoxFuture<'static, io::Result<(Reader, Writer)>> {
+        let cluster = self.0.clone();
+        async move {
+            let acceptor = cluster.servers.lock().unwrap().get(&server).cloned();
+            let acceptor = acceptor.ok_or(io::ErrorKind::NotFound)?;
+            let (near, wire) = tokio::io::duplex(1 << 20);
+            let (far, source) = tokio::io::duplex(1 << 20);
+            let (reader, writer) = tokio::io::split(source);
+            acceptor.accept(reader, writer).await?;
+            let (mut requests, replies) = tokio::io::split(wire);
+            let (answers, mut asks) = tokio::io::split(far);
+            tokio::spawn(relay(answers, replies, cluster.held.subscribe()));
+            tokio::spawn(async move {
+                let first = read_frame(&mut requests, MAX_REQUEST_BYTES).await;
+                let Ok(Some(frame)) = first else { return };
+                let Ok(Framed {
+                    message: Request::Open(open),
+                    ..
+                }) = Framed::decode(&frame)
+                else {
+                    panic!("A peer stream starts with an open")
+                };
+                cluster.opened.lock().unwrap().push(open);
+                let mut held = cluster.held.subscribe();
+                if held.wait_for(|held| !held).await.is_ok()
+                    && write_frame(&mut asks, &frame).await.is_ok()
+                {
+                    relay(requests, asks, held).await;
+                }
+            });
+            let (reader, writer) = tokio::io::split(near);
+            Ok((Box::new(reader) as Reader, Box::new(writer) as Writer))
+        }
+        .boxed()
+    }
+
+    fn wake(&self, _space: [u8; 32]) -> BoxFuture<'static, io::Result<()>> {
+        async { Err(io::ErrorKind::Unsupported.into()) }.boxed()
+    }
+}
+
+/// A profile on the source, and a home on the consumer that can refer to it.
+struct Pair {
+    cluster: Arc<Cluster>,
+    source: Host,
+    consumer: Host,
+    view: Arc<RemoteExports>,
+    /// The owner's session on the source.
+    owner: Client,
+    profile: Installed,
+    home: Installed,
+    /// The public key of the home's space, which an event names.
+    space_key: Vec<u8>,
+    /// The home's plan and its hash.
+    plan: (commonfabric_core_ir::plan::ExecutablePlan, PlanHash),
+}
+
+impl Pair {
+    async fn start() -> Self {
+        let cluster = Arc::new(Cluster::default());
+        let view = Arc::new(RemoteExports::new(
+            Arc::new(Peers(cluster.clone())),
+            Limits::default(),
+        ));
+        let source = Host::start_with(Some(AUTHORITY), None).await;
+        let consumer = Host::start_with(Some(AUTHORITY), Some(view.clone())).await;
+        cluster.join("source", &source);
+        let mut owner = source.client(OWNER).await;
+        let profile = source.install(&mut owner, 10, PROFILE).await;
+        cluster.serve(profile.space(), "source", 1);
+        // The consumer's gate never opens a space that lives elsewhere.
+        let name = profile.name().to_owned();
+        consumer.gate.seen.lock().unwrap().insert(name);
+
+        let mut local = consumer.client(OWNER).await;
+        let home = consumer.install(&mut local, 10, HOME).await;
+        grant(&mut local, &home, READER, 13).await;
+        // The client that created the space keeps its key.
+        let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
+        let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
+        let mut peer = consumer.open(OWNER, home.space()).await;
+        peer.watch(1, &home, ["note"]).await;
+        let hash = peer.image().await.provider_plan_hash;
+        peer.send(Request::Plan { plan_hash: hash }).await;
+        let Reply::PlanData { bytes, .. } = peer.reply().await else {
+            panic!("Expected a plan")
+        };
+        Self {
+            cluster,
+            source,
+            consumer,
+            view,
+            owner,
+            profile,
+            space_key,
+            home,
+            plan: (decode_executable(&bytes).unwrap(), hash),
+        }
+    }
+
+    /// A session of `viewer` that a router brings to the home's space.
+    async fn session(&self, viewer: u8) -> Session {
+        let evidence = self.consumer.evidence(viewer);
+        let (address, config) = self.consumer.router.clone();
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let connecting = endpoint.connect_with(config, address, "host.test").unwrap();
+        let connection = connecting.await.unwrap();
+        let header = StreamOpenHeader {
+            session_id: [viewer; 16],
+            principal: PrincipalId(evidence.principal),
+            space: self.home.name().parse().unwrap(),
+            target_epoch: 1,
+            binding: Some(SessionBinding {
+                slot: evidence.binding.slot,
+                anchor: evidence.binding.anchor,
+                render_validity_ms: evidence.binding.render_validity_ms,
+                public_key: Box::new(evidence.binding.public_key.as_slice().try_into().unwrap()),
+            }),
+            extensions: Default::default(),
+        }
+        .with_binding_proof(evidence.binding_proof.clone());
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let mut session = Session {
+            _endpoint: endpoint,
+            _connection: connection,
+            send,
+            recv,
+            viewer,
+            binding: evidence.binding,
+            sequence: 0,
+        };
+        // A session names only instances that the server has told it of.
+        let describe = Describe {
+            request_id: 3,
+            space: self.home.space(),
+            instance: self.home.row(),
+        };
+        session.send(describe.encode().unwrap()).await;
+        assert!(Described::decode(&session.receive().await).is_some());
+        session
+    }
+
+    /// Calls the home's verb `verb` with one argument, as client event `n`.
+    async fn call(&self, session: &mut Session, verb: &str, argument: Argument, n: u8) {
+        let (plan, hash) = &self.plan;
+        let (id, handler) = plan
+            .handlers
+            .values()
+            .find_map(|handler| {
+                let id = handler.exported_verb?;
+                (plan.interface.verbs[&id].name.current == verb.into()).then_some((id, handler))
+            })
+            .unwrap();
+        let TypeDef::Row { fields } = &plan.types[handler.argument_row_type.0 as usize] else {
+            panic!("A verb takes a row")
+        };
+        let field = fields.first_key_value().unwrap().0.0;
+        session.sequence += 1;
+        let mut signed = Signed {
+            request_id: session.sequence,
+            session_slot: session.binding.slot,
+            space: self.space_key.clone(),
+            body: Body::Invoke(Invocation {
+                branch: None,
+                client_event_id: vec![n; 16],
+                event_seq: session.sequence.into(),
+                created_at_ms: now(),
+                action: Action::Event(Box::new(Event {
+                    target: interaction::Target {
+                        instance: self.home.row(),
+                        handler: id.0,
+                        owning_row: None,
+                    },
+                    plan_hash: hash.0,
+                    after_burst_id: None,
+                    sealed_burst: None,
+                    arguments: encode_arguments(&[(field, argument)].into()).unwrap(),
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    authority: Authority::Ordinary,
+                })),
+            }),
+            signature: vec![],
+        };
+        let anchor = session.binding.anchor;
+        let payload = signed
+            .payload(anchor, None, commonfabric_core_identity::sha256)
+            .unwrap();
+        let signature = key(session.viewer).try_sign_cose(&payload).unwrap();
+        signed.signature = signature.to_vec();
+        session.send(signed.encode().unwrap()).await;
+    }
+
+    fn reference(&self) -> Argument {
+        Argument::ExternalInstance {
+            space: self.profile.space(),
+            instance: self.profile.row(),
+        }
+    }
+
+    /// Puts the profile on the owner's home.
+    async fn add(&self, session: &mut Session, n: u8) {
+        self.call(session, "add", self.reference(), n).await;
+        session.committed().await;
+    }
+
+    /// Opens the view of the names in `session`.
+    async fn follow(&self, session: &mut Session) {
+        let mut outputs = self.plan.0.interface.outputs.iter();
+        let view = outputs
+            .find(|(_, output)| output.name.current == "names".into())
+            .unwrap()
+            .0;
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 9,
+            space: self.home.space().to_vec(),
+            instance: self.home.row().to_vec(),
+            view: view.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        session.send(subscribe.encode().unwrap()).await;
+    }
+
+    async fn rename(&mut self, n: u8) {
+        let rename = format!("{}/rename", self.profile.instance);
+        call(&mut self.owner, &rename, json!({}), n).await;
+    }
+
+    async fn stop(self) {
+        drop(self.owner);
+        self.consumer.stop().await;
+        self.source.stop().await;
+    }
+}
+
+/// One routed session.
+struct Session {
+    _endpoint: quinn::Endpoint,
+    _connection: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    viewer: u8,
+    binding: Binding,
+    /// How many events it has signed.
+    sequence: u32,
+}
+
+impl Session {
+    async fn send(&mut self, message: Vec<u8>) {
+        write_frame(&mut self.send, &message).await.unwrap();
+    }
+
+    async fn receive(&mut self) -> Vec<u8> {
+        let frame = timeout(LIMIT, read_frame(&mut self.recv, MAX_HOST_FRAME)).await;
+        let frame = frame.unwrap().unwrap().expect("The session ended");
+        match HostMsg::decode(&frame).unwrap() {
+            HostMsg::Crab(message) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn next(&mut self) -> ServerMessage {
+        let message = self.receive().await;
+        ServerMessage::decode_positioned(&message).unwrap().0
+    }
+
+    /// The outcome of the next event that settles.
+    async fn outcome(&mut self) -> Outcome {
+        loop {
+            if let ServerMessage::Frame(frame) = self.next().await {
+                let mut settled = frame.replies.into_iter().chain(frame.outcomes);
+                if let Some(event) = settled.next() {
+                    return event.kind;
+                }
+            }
+        }
+    }
+
+    async fn committed(&mut self) {
+        match self.outcome().await {
+            Outcome::Committed { .. } => (),
+            Outcome::Receipt(receipt)
+                if matches!(receipt.disposition, Disposition::Committed { .. }) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn rejected(&mut self) -> ReasonClass {
+        match self.outcome().await {
+            Outcome::Rejected { reason } => reason.class(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Reads updates of the followed view until one shows `name`. Returns the
+    /// other texts that it showed first.
+    async fn shows(&mut self, name: &str) -> Vec<String> {
+        let mut before = vec![];
+        loop {
+            let (rows, delta) = match self.next().await {
+                ServerMessage::First(first) => (first.rows, false),
+                ServerMessage::Frame(mut frame) if !frame.deltas.is_empty() => {
+                    (frame.deltas.remove(0).delta, true)
+                }
+                _ => continue,
+            };
+            for edit in decode_projection(&rows, delta).unwrap().values().flatten() {
+                let Edit::Update { fields, .. } = edit else {
+                    continue;
+                };
+                for field in fields.values().flatten() {
+                    if let Some(Value::Text(bytes)) = &field.value {
+                        let text = String::from_utf8(bytes.clone()).unwrap();
+                        if text == name {
+                            return before;
+                        }
+                        before.push(text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
+/// while others commit, and the view then shows the remote value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_reads_a_profile_that_another_server_holds() {
+    let pair = Pair::start().await;
+    pair.cluster.hold(true);
+    let (mut first, mut second) = (pair.session(OWNER).await, pair.session(OWNER).await);
+    pair.call(&mut first, "add", pair.reference(), 1).await;
+    let text = Argument::Text("written".into());
+    pair.call(&mut second, "write", text, 2).await;
+    second.committed().await;
+    pair.cluster.hold(false);
+    first.committed().await;
+
+    pair.follow(&mut second).await;
+    second.shows("Ada").await;
+    // XSPACE-59. The source learns which space the read came from.
+    let opened = pair.cluster.opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].space, pair.profile.space());
+    assert_eq!(opened[0].visited_path, [pair.home.space()]);
+
+    // A handler can store the reference but not read through it.
+    pair.call(&mut first, "copy", pair.reference(), 3).await;
+    assert_eq!(first.rejected().await, ReasonClass::Unavailable);
+    pair.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_on_the_source_updates_the_view_on_the_consumer() {
+    let mut pair = Pair::start().await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+    pair.rename(20).await;
+    // The view never goes back to waiting in between.
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// Two viewers read one space over two streams, which reach a commit at
+/// different times. Neither view waits for the other's stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewers_at_different_cuts_of_one_space_do_not_disturb_each_other() {
+    let mut pair = Pair::start().await;
+    grant(&mut pair.owner, &pair.profile, READER, 20).await;
+    let mut owner = pair.session(OWNER).await;
+    let mut reader = pair.session(READER).await;
+    pair.add(&mut owner, 1).await;
+    pair.follow(&mut owner).await;
+    owner.shows("Ada").await;
+    // A commit that changes no export leaves the owner's image where it is,
+    // and the reader's first image is newer.
+    let visit = format!("{}/visit", pair.profile.instance);
+    call(&mut pair.owner, &visit, json!({}), 21).await;
+    pair.follow(&mut reader).await;
+    reader.shows("Ada").await;
+    pair.rename(22).await;
+    assert_eq!(owner.shows("Grace").await, NOTHING);
+    assert_eq!(reader.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// XSPACE-24, XSPACE-25. Without renewals the value goes, although the source
+/// said nothing. The next answer brings it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_is_not_renewed_disappears_when_its_lease_ends() {
+    let mut pair = Pair::start().await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+    pair.cluster.hold(true);
+    let held = std::time::Instant::now();
+    pair.rename(20).await;
+    assert_eq!(session.shows("syncing").await, NOTHING);
+    let shown = held.elapsed();
+    // A renewal can have been answered just before, but not long before.
+    assert!(shown <= LEASE + Duration::from_secs(3), "{shown:?}");
+    assert!(shown >= LEASE / 2, "{shown:?}");
+    pair.cluster.hold(false);
+    session.shows("Grace").await;
+    pair.stop().await;
+}
+
+/// XSPACE-49, ADDR-15. A viewer who loses access sees nothing at once, and a
+/// new grant is noticed without the viewer doing anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_on_the_source_empties_the_view_on_the_consumer() {
+    let mut pair = Pair::start().await;
+    let mut owner = pair.session(OWNER).await;
+    let mut reader = pair.session(READER).await;
+    pair.add(&mut owner, 1).await;
+    // Not a member of the profile's space yet.
+    pair.follow(&mut reader).await;
+    reader.shows("syncing").await;
+    grant(&mut pair.owner, &pair.profile, READER, 20).await;
+    reader.shows("Ada").await;
+
+    pair.follow(&mut owner).await;
+    owner.shows("Ada").await;
+    let args = json!({"subject": hex::encode(id(READER))});
+    let revoke = format!("{}/revoke", pair.profile.base);
+    let revoked = std::time::Instant::now();
+    administer(&mut pair.owner, &revoke, args, 21).await;
+    reader.shows("syncing").await;
+    // It did not take a lease to end.
+    let took = revoked.elapsed();
+    assert!(took < LEASE / 2, "{took:?}");
+
+    // The owner's own stream goes on. The revocation relabeled its value.
+    pair.rename(22).await;
+    let before = owner.shows("Grace").await;
+    assert!(before.iter().all(|text| text == "Ada"), "{before:?}");
+    pair.stop().await;
+}
+
+/// The source closes the space, its files move, and a third server opens it at
+/// the next epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_follows_its_source_to_another_server() {
+    let pair = Pair::start().await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+
+    let next = Host::start_with(Some(AUTHORITY), None).await;
+    let (space, name) = (pair.profile.space(), pair.profile.name());
+    pair.cluster.join("next", &next);
+    pair.source.gate.seal(name);
+    pair.source.spaces.evict_space(name).await.unwrap();
+    for tree in ["records", "data", "restore"] {
+        let place =
+            |host: &Host| sharded_path(&host.dir.path().join("directory").join(tree), space);
+        let (from, to) = (place(&pair.source), place(&next));
+        if from.exists() {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(from, to).unwrap();
+        }
+    }
+    pair.source.gate.forget(name);
+    next.gate.seen.lock().unwrap().insert(name.to_owned());
+    next.gate.open(name, 2);
+    pair.cluster.serve(space, "next", 2);
+
+    let journal = |host: &Host| {
+        let kept = format!("journal-{OWNER}/{}.space", hex::encode(space));
+        host.dir.path().join(kept)
+    };
+    let mut owner = next.client(OWNER).await;
+    std::fs::create_dir_all(journal(&next).parent().unwrap()).unwrap();
+    std::fs::copy(journal(&pair.source), journal(&next)).unwrap();
+    let instance = pair.profile.instance.to_string();
+    let port = |host: &Host| format!("localhost:{}", host.addr.port());
+    let instance = instance.replace(&port(&pair.source), &port(&next));
+    call(&mut owner, &format!("{instance}/rename"), json!({}), 20).await;
+    // The lease outlasted the move, so the view had no gap.
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    let opened = pair.cluster.opened();
+    assert_eq!(opened.last().unwrap().expected_epoch, 2);
+    drop(owner);
+    next.stop().await;
+    pair.stop().await;
+}
+
+/// XSPACE-59, XSPACE-62. No stream is opened for a derivation that would come
+/// back to a space it crossed, or cross too many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_across_servers_is_refused_without_asking() {
+    use commonfabric_core_server::directory::remote::RemoteView;
+    let pair = Pair::start().await;
+    let evidence = Arc::new(pair.consumer.evidence(OWNER));
+    let (viewer, authority) = (PrincipalId(id(OWNER)), [0; 32]);
+    pair.view.admit(viewer, authority, &evidence);
+    let space = pair.profile.space();
+    let key = |path: Vec<[u8; 32]>| ImageKey {
+        space,
+        instance: Id::from_bytes(pair.profile.row()),
+        viewer,
+        authority,
+        exports: Arc::new(names(["name"])),
+        path: path.into(),
+    };
+    let spaces = |count| (0..count).map(|n| id(100 + n as u8)).collect::<Vec<_>>();
+    let cycle = vec![pair.home.space(), space, id(100)];
+    for refused in [key(cycle), key(spaces(MAX_VISITED_SPACES + 1))] {
+        pair.view.need(refused.clone());
+        assert!(matches!(pair.view.get(&refused), RemoteLookup::Unavailable));
+    }
+    assert!(pair.cluster.opened().is_empty());
+
+    // One space fewer is within the limit, and the source answers.
+    let allowed = key(spaces(MAX_VISITED_SPACES));
+    pair.view.need(allowed.clone());
+    let answered = async {
+        while !matches!(pair.view.get(&allowed), RemoteLookup::Ready(_)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LIMIT, answered).await.unwrap();
+    assert_eq!(pair.cluster.opened().len(), 1);
+    pair.stop().await;
+}
