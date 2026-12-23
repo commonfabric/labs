@@ -220,10 +220,18 @@ export declare function including<T>(rows: readonly T[]): Included<T>;
 export declare function mockFile(mediaType: string, content: string): BlobRef;
 
 /**
- * Supplies one queued reply, in connector wire order, to a test sink. An
- * `agent` run asks the sink `harness`, and its reply is the result as JSON.
+ * Supplies one queued reply, in connector wire order, to a test sink. The
+ * status and headers are for an HTTP request. A pattern receives only the
+ * headers that its request lists. An `agent` run asks the sink `harness`, and
+ * its reply is the result as JSON.
  */
 export declare function mock(
   sink: string,
-  response: { ok: string } | { error: string },
+  response:
+    | {
+      ok: string;
+      status?: number;
+      headers?: Readonly<Record<string, string>>;
+    }
+    | { error: string },
 ): Step;

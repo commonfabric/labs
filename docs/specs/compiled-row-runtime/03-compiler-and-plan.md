@@ -411,7 +411,8 @@ an `Apply`.
   gets the same values as if it did the work itself, and every value
   keeps the evidence it would have there. A row's label joins the label
   of everything the shared work read. If that work fails, so does the
-  operator, and it reports this failure before one in a row. Work under a
+  operator, and it reports this failure before one in a row. In a view, only
+  the values that use the failed work are unavailable (VIEW-79). Work under a
   condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):

@@ -163,7 +163,8 @@ struct Packed<'a> {
 - **STORE-81.** SQL `NULL` in a field column and a cleared presence bit
   in a packed record mean absence. A present `null` uses a non-NULL
   encoding with a distinct value tag and a set presence bit in a packed
-  record. Apply this rule at every nesting depth. Key columns preserve
+  record. A value of type `T | null` is stored as a union whose first case
+  is `null`. Apply this rule at every nesting depth. Key columns preserve
   the distinction even for a missing field (CORE-91). A reader uses
   the row's layout version when interpreting presence. An upgrade
   preserves missing fields as absent and never reinterprets their

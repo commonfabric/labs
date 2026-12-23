@@ -476,7 +476,10 @@ branch label, and what the callee adds stays after it returns.
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
   the labels of the operands that caused it. Everything the run staged is
   discarded: writes, creations with the identifiers and order keys they
-  would have minted, outbox entries, and sent events.
+  would have minted, outbox entries, and sent events. Where a run computes
+  several expressions of a view, the fault ends the expression it is in
+  (VIEW-79). What the run computes afterwards carries the fault's label too,
+  because the branch label only grows (LABEL-30).
 - **CORE-59.** Fuel used carries the join of the labels of everything the
   run read.
 
@@ -605,7 +608,8 @@ run's inputs and of nothing else.
 effects are discarded (CORE-58), and the event's outcome is recorded as
 faulted. No other event of the batch, no other function, and no other space
 is affected. A fault in a function applied to one row of a view is a
-property of that row.
+property of that row, and a fault in one expression of a view is a property
+of that expression (VIEW-79).
 
 **What a trap does.** A trap is a panic or an abort inside the core, and is
 a defect.

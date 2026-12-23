@@ -51,6 +51,7 @@ function planKind(c: ts.TypeChecker, t: ts.Type): string {
   if (t.flags & f.BooleanLike) return "Bool";
   if (t.flags & f.BigIntLike) return "Int";
   if (t.flags & (f.Void | f.Undefined)) return "Unit";
+  if (t.flags & f.Null) return "Nullable";
   if (t.flags & f.Unknown) return "Opaque";
   if (t.isUnion()) {
     if (t.types.some((x) => x.flags & f.Undefined)) return "Optional";
@@ -111,6 +112,17 @@ function shape(
   if (kind === "Array" || kind === "Collection") {
     return kind + "<" + part(t.getNumberIndexType()!) + ">";
   }
+  if (kind === "Record" && t.getSymbol()?.name === "Headers") {
+    // The plan keeps the listed headers as fields that `get` reads.
+    const [names] = c.getTypeArguments(t as ts.TypeReference);
+    const fields = (names.isUnion() ? names.types : [names]).flatMap((name) =>
+      name.isStringLiteral() ? [name.value] : []
+    );
+    return `Record{${
+      fields.sort().map((name) => JSON.stringify(name) + ":Optional<String>")
+        .join(",")
+    }}`;
+  }
   if (kind === "Record" || kind === "Row") {
     const fields = t.getProperties().filter((x) => !x.name.startsWith("__@"))
       .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
@@ -124,7 +136,13 @@ function shape(
     return kind + "{" + fields.join(",") + "}";
   }
   if (t.isUnion() && (kind === "Optional" || kind === "Nullable")) {
-    return kind + "<" + part(c.getNonNullableType(t)) + ">";
+    const value = c.getNonNullableType(t);
+    const nullable = t.types.some((x) => x.flags & ts.TypeFlags.Null)
+      ? value.flags & ts.TypeFlags.Never
+        ? "Nullable"
+        : "Nullable<" + part(value) + ">"
+      : part(value);
+    return kind === "Optional" ? "Optional<" + nullable + ">" : nullable;
   }
   if (t.isUnion() && (kind === "Union" || kind === "Enum")) {
     const types = t.types.map(valueType);
@@ -159,6 +177,7 @@ for (
     "survey/topics/ui.tsx",
     "test/authoring-types.tsx",
     "test/authoring-controls.tsx",
+    "test/authoring-patterns.tsx",
   ]
 ) {
   cases.set(file, {
@@ -233,8 +252,9 @@ const typeErrors = new Set([
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
 ]);
-// TypeScript consumes the controls fixture's @ts-expect-error directives.
-// The native checker reports the invalid tone. The board survey and the
+// TypeScript consumes the @ts-expect-error directives of the controls and
+// patterns fixtures. The native checker stops at the first error in each: the
+// invalid tone, and the row without an issuer. The board survey and the
 // mutating collection probe also have specific native diagnostics.
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
@@ -242,6 +262,12 @@ const rejections = new Map([
     message: "String is not assignable to Optional",
     line: 58,
     column: 16,
+  }],
+  ["test/authoring-patterns.tsx", {
+    rule: "Type error",
+    message: "missing required row field `issuer`",
+    line: 25,
+    column: 15,
   }],
   ["mixed-board", {
     rule: "Type error",

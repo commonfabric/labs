@@ -982,7 +982,11 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && (self.is_instance(value)
                 || self.plan.types[value.0 as usize] == TypeDef::Blob
-                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+                || deferred
+                    && matches!(
+                        self.plan.types[value.0 as usize],
+                        TypeDef::Principal | TypeDef::Union { .. }
+                    ))
         {
             FieldType {
                 optional: true,
@@ -1274,7 +1278,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),
@@ -1595,14 +1602,19 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;
@@ -2185,8 +2197,10 @@ impl<'a> Lower<'a, '_> {
             self.statement(&mut f, st)?
         }
         let mut captures = false;
-        for e in outputs.values() {
-            captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
         }
         if captures
             || !self.lists.is_empty()
@@ -2390,7 +2404,6 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
-            let piped = pipeline.is_some();
             if !presentation
                 && pipeline.is_none()
                 && collection_output
@@ -2402,14 +2415,20 @@ impl<'a> Lower<'a, '_> {
                     .any(|(module, start)| {
                         module == file && (e.span().start..e.span().end).contains(start)
                     })
-                // The query leaves out the work of the pattern body.
-                && ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
+                && base.block.instructions.is_empty()
             {
-                // Only the function evaluator gives an output a declared label.
-                let labeled = declared
+                if declared
                     .get(&name)
-                    .is_some_and(|field| !field.attributes.is_empty());
-                if !labeled && self.collection_output(&f, e, &name, view, id)? {
+                    .is_some_and(|d| !d.attributes.is_empty())
+                {
+                    return Err(self.graph.error(
+                        file,
+                        e.span(),
+                        "PLAN-50",
+                        "unsupported collection output policy",
+                    ));
+                }
+                if self.collection_output(&f, e, &name, view, id)? {
                     continue;
                 }
             }
@@ -2882,29 +2901,18 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
-            let nodes = &self.plan.queries[&query].nodes;
-            let filters = nodes
+            if self.plan.queries[&query]
+                .nodes
                 .iter()
-                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }));
-            let scans = piped
-                && nodes.iter().all(|node| {
-                    matches!(
-                        node.operator,
-                        Operator::Scan { .. }
-                            | Operator::Project { .. }
-                            | Operator::Map { .. }
-                            | Operator::Sort { .. }
-                    )
-                });
-            if (filters || scans)
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
                 && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
             {
-                let message = if filters {
-                    "The filter scans the collection."
-                } else {
-                    "The query scans the collection."
-                };
-                self.notice(file, e.span(), "VIEW-11", message);
+                self.notice(
+                    file,
+                    e.span(),
+                    "VIEW-11",
+                    "The filter scans the collection.",
+                );
             }
             self.plan.views.insert(
                 view,
