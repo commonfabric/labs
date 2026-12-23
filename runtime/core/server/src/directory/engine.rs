@@ -760,7 +760,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
-    ) -> HostResult<Result<ExternalInstance, UnavailableReason>> {
+    ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
+    {
         let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
             return refused;
@@ -796,7 +797,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
-                return Ok(Ok(target));
+                return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
             let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
@@ -826,10 +827,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             {
                 return Ok(Err(UnavailableReason::Syncing));
             }
+            // The provider sends another image when this one ends.
+            let current = super::application::ProviderExpiry(None);
             let edge = (handle, interface, mark);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
-                .map(|()| target)
+                .map(|()| (target, current))
                 .ok_or(UnavailableReason::Refused));
         }
         let held = reads.reserved.contains_key(&target.space);
@@ -904,7 +907,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
         }
         match result {
-            Some(Ok(())) if ready => Ok(Ok(target)),
+            Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
                 refused
@@ -1618,9 +1621,58 @@ impl Live {
     }
 
     pub(super) fn refresh_home(
-        mut self,
+        self,
         homes: std::collections::BTreeSet<SpaceId>,
         _policy: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let mut live = self.refresh_sessions(|peer, _, reads| {
+            homes.iter().any(|&home| peer.uses_home(home)) || !reads.is_disjoint(&homes)
+        })?;
+        live.publish_home(homes)?;
+        Ok(live)
+    }
+
+    /// Evaluates the views again whose inputs changed with the clock alone
+    /// (T-VIEW-20). `now` is in seconds.
+    pub(super) fn refresh_clock(self, now: i64) -> HostResult<Self> {
+        let mut live = self.refresh_sessions(|_, expiry, _| expiry.passed(now))?;
+        live.publish_clock(now)?;
+        Ok(live)
+    }
+
+    /// The last second for which every subscription's release is current.
+    pub(super) fn view_expiry(&self) -> super::application::ProviderExpiry {
+        let mut expiry = super::application::ProviderExpiry::default();
+        let subscribers = self.subscribers.values();
+        for subscriber in subscribers.filter(|s| s.peer.strong_count() > 0) {
+            for read in subscriber
+                .demands
+                .values()
+                .filter_map(|d| d.application.as_ref())
+            {
+                expiry.include(read.expiry);
+            }
+        }
+        if let Some(engine) = &self.engine {
+            let core = engine.core.borrow();
+            for client in engine.clients.values() {
+                if client.peer.upgrade().is_some_and(|peer| peer.active()) {
+                    expiry.include(core.session_expiry(client.session.acting.id));
+                }
+            }
+        }
+        expiry
+    }
+
+    /// Renders the queued sessions that `stale` selects from their peer, the
+    /// expiry of their views, and the spaces that they read.
+    fn refresh_sessions(
+        mut self,
+        stale: impl Fn(
+            &Peer,
+            super::application::ProviderExpiry,
+            &std::collections::BTreeSet<SpaceId>,
+        ) -> bool,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             // Refreshing one source renders the entire session. Reserve the
@@ -1634,11 +1686,12 @@ impl Live {
                     continue;
                 };
                 let session = client.session.acting.id;
-                let mut interested = homes.iter().any(|&s| peer.uses_home(s));
+                let core = engine.core.borrow();
+                let mut reads = std::collections::BTreeSet::new();
                 let mut inputs = std::collections::BTreeSet::new();
-                for target in engine.core.borrow().session_targets(session) {
+                for target in core.session_targets(session) {
                     let direct = self.application.leases.get(target);
-                    interested |= direct.is_some_and(|s| homes.contains(s));
+                    reads.extend(direct.copied());
                     if let crate::exec_core::Target::Handle(handle) = target {
                         inputs.extend(direct.copied());
                         if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
@@ -1646,7 +1699,8 @@ impl Live {
                         }
                     }
                 }
-                if interested || !inputs.is_disjoint(&homes) {
+                reads.extend(inputs.iter().copied());
+                if stale(&peer, core.session_expiry(session), &reads) {
                     needed.extend(inputs.iter().copied());
                     pending.push((session, inputs));
                 }
@@ -1692,7 +1746,6 @@ impl Live {
                     .reserved,
             );
         }
-        self.publish_home(homes)?;
         Ok(self)
     }
 

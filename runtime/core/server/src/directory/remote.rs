@@ -246,6 +246,10 @@ impl RemoteLookup {
 /// implementation must answer from memory. It must not block, wait for the
 /// network, or call back into the directory from [`get`](Self::get) or
 /// [`need`](Self::need).
+///
+/// Time alone can change an image, for example at the end of the day. The
+/// directory does not know when, so the implementation reports the new image
+/// through [`Arrivals::changed`], even if its cut is the same.
 pub trait RemoteView: Send + Sync + 'static {
     /// Returns what is held for `key` now.
     fn get(&self, key: &ImageKey) -> RemoteLookup;

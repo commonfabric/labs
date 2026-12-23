@@ -921,15 +921,20 @@ impl BrowserBindings {
                 } else {
                     Err(UnavailableReason::Refused)
                 };
-                if let Err(reason) = resolved {
-                    crate::directory::application::unavailable_instance(
+                match resolved {
+                    Ok((_, expiry)) => {
+                        if let Some(demand) = demand.as_deref_mut() {
+                            demand.expiry.include(expiry);
+                        }
+                    }
+                    Err(reason) => crate::directory::application::unavailable_instance(
                         &mut parent.world,
                         &consumer,
                         id,
                         interface,
                         mark,
                         reason,
-                    );
+                    ),
                 }
                 // Clear the previous query parameters on withdrawal, even
                 // when the parent projection came from the same viewer's cache.
@@ -1088,6 +1093,9 @@ impl BrowserBindings {
                 let mut world = source.world.clone();
                 let homes = self.roots.attach(actor, &plan, &mut world);
                 if let Some(demand) = demand.as_deref_mut() {
+                    demand
+                        .expiry
+                        .include(ProviderExpiry::plan(&plan, nested.time));
                     homes.track(&self.roots, actor, &plan, &nested, demand, true);
                 }
                 if let Err(error) = homes.bind(
@@ -1167,7 +1175,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
-    mut targets_read: Option<&mut BTreeSet<Target>>,
+    mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1236,7 +1244,7 @@ pub(super) fn resolve_external_handles(
             {
                 continue;
             }
-            if let Some(targets) = targets_read.as_deref_mut() {
+            if let Some((targets, _)) = &mut read {
                 targets.insert(Target::Handle(*id.as_bytes()));
             }
             let projected = match resolver {
@@ -1250,12 +1258,17 @@ pub(super) fn resolve_external_handles(
                     id,
                     interface,
                     &mut mark,
-                    targets_read.is_some(),
+                    read.is_some(),
                 )?,
                 None => Err(UnavailableReason::Refused),
             };
             match projected {
-                Ok(target) => resolved.push(target),
+                Ok((target, current)) => {
+                    if let Some((_, expiry)) = &mut read {
+                        expiry.include(current);
+                    }
+                    resolved.push(target);
+                }
                 Err(reason) => crate::directory::application::unavailable_instance(
                     world, plan, id, interface, mark, reason,
                 ),
