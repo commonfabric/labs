@@ -1,6 +1,8 @@
 //! Runs the steps of a query for one row of its list at a time.
 use super::*;
 use crate::issues::RowSteps;
+use commonfabric_core_kernel::{FactoredLabel, LabelId};
+use std::collections::HashMap;
 
 /// A step with its arguments, which are the same for every row.
 struct Step<'q> {
@@ -9,50 +11,72 @@ struct Step<'q> {
     guarded: Vec<usize>,
 }
 
-/// Divides the fuel of `rows` rows among the rows of a longer list.
+/// Divides the fuel of a list among its rows.
 ///
 /// What one row may use must not show anything that its own label does not
-/// cover. So the share depends on how many rows there are and not on what they
-/// cost, and it counts only rows whose existence the label covers. Labels that
-/// differ only in a deadline count as one, as they do for the rate (VIEW-69).
+/// cover. So its share depends on how many rows there are and not on what they
+/// cost, and it counts only two groups: the common rows, whose existence every
+/// reader of the list may know, and the rows with the same readers as the row.
 struct Shares {
-    budget: u64,
-    rows: u64,
-    classes: BTreeMap<LabelId, (TimedLabel, u64)>,
-    shares: BTreeMap<LabelId, u64>,
+    /// What every row depends on. It includes the list's own label.
+    shared: TimedLabel,
+    /// The number of rows of each group. The first group is the common rows.
+    rows: Vec<u64>,
+    /// The place in `rows` of each confidentiality.
+    readers: HashMap<FactoredLabel, usize>,
+    /// The place in `rows` of each label of a row's existence.
+    labels: BTreeMap<LabelId, usize>,
 }
 
 impl Shares {
-    fn add(&mut self, existence: &TimedLabel) {
-        let class = self.classes.entry(existence.class_id());
-        class.or_insert_with(|| (existence.clone(), 0)).1 += 1;
+    fn new(shared: &TimedLabel, labels: &LabelDictionary) -> Result<Self, Refusal> {
+        let readers = labels.readers(shared.class_id());
+        Ok(Self {
+            shared: shared.clone(),
+            rows: vec![0],
+            readers: [(readers.map_err(|_| Refusal::Refused)?, 0)].into(),
+            labels: BTreeMap::new(),
+        })
     }
 
-    /// The fuel of a row whose existence has the label `row`.
-    fn of(&mut self, row: &TimedLabel, labels: &mut LabelDictionary) -> Result<u64, Refusal> {
-        if let Some(share) = self.shares.get(&row.class_id()) {
-            return Ok(*share);
-        }
-        let mut count = 0;
-        for (existence, rows) in self.classes.values() {
-            let covered = labels.can_write_ids(existence, row);
-            if covered.map_err(|_| Refusal::Refused)? {
-                count += rows;
+    /// Counts a row whose existence has the label `existence`, and returns the
+    /// place of its group.
+    fn add(
+        &mut self,
+        existence: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<usize, Refusal> {
+        let group = match self.labels.get(&existence.class_id()) {
+            Some(group) => *group,
+            None => {
+                let label = cfc::observe(labels, &self.shared, existence)?;
+                let next = self.readers.len();
+                let readers = labels.readers(label.class_id());
+                let group = self.readers.entry(readers.map_err(|_| Refusal::Refused)?);
+                let group = *group.or_insert(next);
+                self.labels.insert(existence.class_id(), group);
+                self.rows.resize(self.readers.len(), 0);
+                group
             }
-        }
-        let all = self.budget.saturating_mul(self.rows.max(1));
-        let share = self.budget.min(all / count.max(1));
-        self.shares.insert(row.class_id(), share);
-        Ok(share)
+        };
+        self.rows[group] += 1;
+        Ok(group)
+    }
+
+    /// The number of rows that divide the fuel with a row of `group`.
+    fn count(&self, group: usize) -> u64 {
+        self.rows[0] + if group == 0 { 0 } else { self.rows[group] }
     }
 }
 
 impl Evaluator<'_> {
     /// Takes each row of a list through `steps`. `budget` is the fuel of one
-    /// row, and the rows of a list that is longer than `rows` share the fuel of
-    /// that many (see `Shares`). `done` gets the row and the label of what was
-    /// read for it, or the refusal with its counters. An error refuses what
-    /// every row depends on.
+    /// row, and all rows together have the fuel of `rows` rows. `Shares` divides
+    /// it in a longer list. The common rows come first, and their shares never add
+    /// up to more than there is. So only the rows after them can find that other
+    /// rows have used up the fuel. `done` gets the row and the label of what was
+    /// read for it, or the refusal with its counters. An error refuses what every
+    /// row depends on.
     pub(crate) fn each_row(
         &self,
         query: QueryId,
@@ -81,31 +105,29 @@ impl Evaluator<'_> {
         let prepared = read.prepare(query, steps);
         let prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();
-        let list = || {
-            let list = self.world.rows.range(RowKey::start(steps.relation)..);
-            let list = list.take_while(|(key, _)| key.relation == steps.relation);
-            list.filter(|(key, _)| self.in_scope(key))
-        };
-        let mut shares = Shares {
-            budget,
-            rows,
-            classes: BTreeMap::new(),
-            shares: BTreeMap::new(),
-        };
-        for (_, row) in list() {
-            shares.add(&row.existence);
-        }
-        for (key, row) in list() {
+        let list = self.world.rows.range(RowKey::start(steps.relation)..);
+        let list = list.take_while(|(key, _)| key.relation == steps.relation);
+        let list = list.filter(|(key, _)| self.in_scope(key));
+        let mut shares = Shares::new(&shared, read.labels)?;
+        let mut list = list
+            .map(|(key, row)| Ok((shares.add(&row.existence, read.labels)?, key, row)))
+            .collect::<Result<Vec<_>, _>>()?;
+        list.sort_by_key(|(group, ..)| *group != 0);
+        let all = budget.saturating_mul(rows);
+        let mut left = all;
+        for (group, key, row) in list {
             read.observation.clone_from(&shared);
             read.shared.clone_from(&shared);
             read.row_bytes = 0;
             *read.counts = EvalCounters::default();
+            let share = budget.min(all / shares.count(group)).min(left);
+            read.budget = share;
+            read.fuel = Fuel::new(share);
             let result = read.scan_row(key, row, true).and_then(|row| {
-                read.budget = shares.of(&read.observation, read.labels)?;
-                read.fuel = Fuel::new(read.budget);
                 read.charge(1)?;
                 read.steps(row, &prepared)
             });
+            left -= share - read.fuel.remaining();
             match result.map_err(|refusal| read.refused(refusal)) {
                 Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
                 Err(refusal) => done(key.id, Err((refusal, &*read.counts)), read.labels),

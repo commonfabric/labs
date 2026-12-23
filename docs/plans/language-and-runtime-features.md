@@ -252,8 +252,12 @@ result on every target
     It is evaluated with all rows together, because reading the second list
     again for each row costs the product of both lists. The part that does not
     depend on the row can be computed once, before the rows, with a label of its
-    own. An event then has the label of its row and of that part. A failure of
-    that part stops all events, because all of them depend on it.
+    own. Its cost then counts once and not for each row, so a row's share of the
+    fuel (VIEW-110) pays only for the work of that row. An event then has the
+    label of its row and of that part. A failure of that part stops all events,
+    because all of them depend on it. VIEW-110 lists the other rules that take all
+    rows together: after a sort, a `slice` or a `flatMap`, and where a callback
+    reads the index, the array or another instance. They stay as they are.
     _Done when_ each row's event is sent on a first run, after a change of a
     single value, and on a retry, also for a callback that reads another list.
     _Needs_ steps 1 and 2.
@@ -322,17 +326,13 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   `s.tasks.map((t) => ({ v: t.text }))`, the evaluator gives the row the label
   of `text`, and the reference interpreter labels only the field `v`. The
   evaluator is the stricter one. The two have to agree (T-CORE-4).
-- **Totals on some pages.** The server drops the withheld rows of an
-  `AllowListingSkip` collection before it evaluates some pages: a page that waits
-  for a generated answer, a page that reads the exports of members, and a page of
-  an instance that does not run the current plan of its lineage. A total there
-  may be too small where LABEL-39 wants a refusal. This comes from reading
-  `directory/application/mod.rs` and still needs a test.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
 - **A lasting record of omitted rows.** The server prints how many rows a list
-  left out. LABEL-84 wants a record that is written with the read.
+  left out, except on a page that it loads without those rows, such as a page
+  that waits for a generated answer. LABEL-84 wants a record that is written with
+  the read.
 - **Held events after a failed retry.** The server tries an event of `once` that
   the rate limit held again after the interval (VIEW-69). If the whole trigger
   query fails in that retry, the event stays held and is never sent, also when
@@ -340,9 +340,9 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   sees "Rule did not run for a writer" in the log, and the store's
   `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
   lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed. Release the event in both
-  cases, as VIEW-110 does for one row of a list, and count the events that stay
-  held.
+  does not find it, also when only its row failed (VIEW-110). Release the event
+  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
+  second case, and count the events that stay held.
 
 ## Not in this plan
 

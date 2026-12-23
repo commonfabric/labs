@@ -888,10 +888,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 ready = false;
             }
         }
-        if !ready || result.is_none() {
-            return Ok(None);
+        match result {
+            Some(Ok(())) if ready => Ok(Some(target)),
+            Some(Err(error)) => {
+                crate::exec_core::diagnostics::provider(&*error);
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        Ok(Some(target))
     }
 }
 

@@ -124,23 +124,21 @@ fn a_row_that_fails_after_its_call_sends_no_event() {
     assert_eq!((owners.len(), sent.failed.len()), (3, 1));
 }
 
+/// The rows of a list with more than eight rows share the fuel of eight.
 #[test]
 fn each_row_has_the_fuel_of_the_whole_rule() {
-    let mut tasks = Tasks::new(EACH);
-    for id in 1..=100 {
-        tasks.insert(id, PUBLIC, "a", None);
-    }
-    tasks.insert(101, private(), &"long ".repeat(200), None);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
-    // The rows of a list with more rows than the rule can send events in one
-    // interval share the fuel of that many rows.
-    for (effects, fuel) in [(101, 300), (1000, 300), (64, 64 * 300 / 101)] {
-        let budget = &mut tasks.plan.rules.get_mut(&rule).unwrap().budget;
-        (budget.fuel, budget.effects) = (300, effects);
+    for (last, fuel) in [(8, 400), (101, 8 * 400 / 101)] {
+        let mut tasks = Tasks::new(EACH);
+        for id in 1..last {
+            tasks.insert(id, PUBLIC, "a", None);
+        }
+        tasks.insert(last, private(), &"long ".repeat(200), None);
+        let rule = tasks.plan.rules.values_mut().next().unwrap();
+        rule.budget.fuel = 400;
         let sent = send(&mut tasks).unwrap();
-        assert_eq!(public_events(&mut tasks, &sent).0.len(), 100);
+        assert_eq!(public_events(&mut tasks, &sent).0.len(), last as usize - 1);
         let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, fuel);
-        assert_eq!(failures(&sent), [(101, bound)]);
+        assert_eq!(failures(&sent), [(last as u8, bound)]);
     }
 }
 
@@ -164,7 +162,7 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     let long = "a".repeat(40);
     tasks.insert(101, PUBLIC, &long, None);
     let budget = &mut tasks.plan.rules.values_mut().next().unwrap().budget;
-    (budget.fuel, budget.effects) = (300, 64);
+    budget.fuel = 2400;
     let sent = send(&mut tasks).unwrap();
     let alone = public_events(&mut tasks, &sent).0;
     assert_eq!(alone.len(), 101);
@@ -188,9 +186,60 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     let mut rows = tasks.world.rows.iter_mut();
     let (_, row) = rows.find(|(key, _)| key.id == row_id(202)).unwrap();
     row.existence = private;
-    let share = 64 * 300 / (101 + 51);
+    let share = 8 * 2400 / (101 + 51);
     let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, share);
     assert!(failures(&send(&mut tasks).unwrap()).contains(&(202, bound)));
+}
+
+/// All rows together have the fuel of eight, however many labels there are.
+#[test]
+fn restricted_rows_share_the_fuel_that_the_common_ones_leave() {
+    let group = Label {
+        confidentiality: vec![vec![Atom::User("alice".into()), Atom::User("bob".into())]],
+        ..PUBLIC
+    };
+    for list in [PUBLIC, group] {
+        restricted_rows_come_last(list);
+    }
+}
+
+/// Runs a list with the label `list`, in which some rows have fewer readers.
+fn restricted_rows_come_last(list: Label) {
+    let mut tasks = Tasks::new(EACH);
+    let list = tasks.labels.intern(list).unwrap();
+    for label in tasks.world.existence.values_mut() {
+        label.clone_from(&list);
+    }
+    // Each restricted row has readers of its own and could use the whole fuel.
+    for id in 1..=20 {
+        tasks.insert(id, PUBLIC, &"long ".repeat(200), None);
+        let readers = vec![Atom::User("alice".into()), Atom::User(id.to_string())];
+        let label = Label {
+            confidentiality: vec![readers],
+            ..PUBLIC
+        };
+        let label = tasks.labels.intern(label).unwrap();
+        let mut rows = tasks.world.rows.iter_mut();
+        let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
+        row.existence = label;
+    }
+    for id in 21..=25 {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    let rule = tasks.plan.rules.values_mut().next().unwrap();
+    rule.budget.fuel = 400;
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!(sent.events.len(), 5);
+    let spent = failures(&sent)
+        .into_iter()
+        .map(|(_, failure)| match failure {
+            Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, spent) => spent,
+            failure => panic!("{failure:?}"),
+        });
+    let spent = Vec::from_iter(spent);
+    assert_eq!((spent.len(), spent[0]), (20, 400));
+    let common: u64 = 5 * 29;
+    assert_eq!(spent.iter().sum::<u64>(), 8 * 400 - common);
 }
 
 /// Leaving out a row needs a record, and a rule makes none.

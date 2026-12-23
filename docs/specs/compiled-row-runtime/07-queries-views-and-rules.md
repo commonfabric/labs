@@ -791,13 +791,16 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   that reaches a bound sends nothing. This is the same where the page leaves out
   such a row (LABEL-40). Every other row sends its event all the same, in a
   first run, after a change of a single value, and in a retry.
-  A row has the whole fuel of the rule's budget. Where the collection has more
-  rows than the budget admits events in an interval, its rows divide the fuel of
-  that many rows equally. The share of a row counts only the rows whose
-  existence its own label covers, where labels that differ only in a deadline
-  count as one (VIEW-69). It does not depend on what another row costs. Otherwise
-  the number or the cost of private rows would decide whether a public row sends
-  its event.
+  A row has the whole fuel of the rule's budget, and all rows together have the
+  fuel of eight, so that one evaluation takes less than the second after which
+  held events are tried again. The rows of a collection with more than eight
+  rows divide this equally. The common rows, whose existence everyone who may
+  read the collection may know, divide it among themselves and are evaluated
+  first. For any other row, the share counts the common rows and those with the
+  same readers. So neither the number nor the cost of rows with fewer readers
+  decides whether a common row sends its event. Rows with different readers can
+  together ask for more than the common rows have left. The last of them then
+  send nothing, which shows their readers that other such rows exist.
   A retry (VIEW-69) that evaluates a row and gets no event for it no longer
   holds the row's event, whether the row failed or has no event to send. The
   next commit after which the row has an event sends it, as after a failure in a
@@ -1109,11 +1112,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rate limit held some of them. A row that the writer may not read, one that
   faults, and one that uses up its fuel each send nothing, and the events of the
   other rows and their labels are the same as without it. The failure is
-  reported once. In a list with more rows than the rule may send events in an
-  interval, each row has an equal share of the fuel, and private rows added to
-  the list change no public event. A held event whose row fails or no longer
-  sends it is not held after the retry, and a later commit sends it once the row
-  is mended. A list that is sorted and shortened, or whose callback reads the
+  reported once. In a list of more than eight rows, each row has an equal share
+  of the fuel of eight, and private rows added to the list change no public
+  event. This also holds in a list that only a group may read, and all rows
+  together use no more than the fuel of eight, however many labels they have. A
+  held event whose row fails or no longer sends it is not held after the retry,
+  and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
 

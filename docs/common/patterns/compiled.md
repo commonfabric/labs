@@ -47,6 +47,10 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+A loop, search or lookup table above a list runs once for the list, however many
+rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
+compares with the row, runs for each row.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.
@@ -67,6 +71,48 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
+
+## Read another instance's rows
+
+Use the same array type for an ordered view and a single array value.
+For example, declare `InstanceRef<{ activity: { title: string }[] }>` and
+read `state.board.activity.slice(0, 3)` for the first three titles. A direct
+JSX map over `state.board.activity` follows the provider's row identities
+when the provider exports keyed rows. The values can repeat. A readable
+board with no activity returns an empty array. An optional field can be
+absent. A list of keyed rows is unavailable when its provider is on another
+server. Export a single array value for a reader there.
+
+Match record fields by name. A provider can export more fields than the
+reader uses. To publish records from a stored collection, select their
+fields, for example with `state.items.map(item => ({ title: item.title }))`.
+A raw stored row reference and a record containing its title have different
+types. Recompile the provider to publish names and keyed result shapes.
+
+A direct prefix slice with a literal bound can run at the provider. A
+simple string equality before the slice can run there too, preserving
+the order of the two operations. This limits the data that crosses the
+binding. The provider can still scan the source to evaluate the filter.
+Use a query for a changing selection.
+
+Any other read of the list, such as `.length`, a JSX map or a guard, transfers
+the whole list. So does passing the instance to a child pattern whose view
+reads the list. A whole list can hold 4,096 records. A longer one is
+unavailable, while the provider's other members and a direct prefix slice
+stay readable. Publish a count or a query from a provider whose collection
+can grow past that.
+
+Test a member with `isUnavailable` before you read it, to show something else
+when the reader has no access to it or the provider fails. For example,
+`isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
+rest of the page. Without the test, the whole page is unavailable to that
+reader.
+
+A provider can itself read an instance in another space. Such a chain can
+pass through 16 spaces. An instance beyond that, or one that lies in a space
+the chain already passed through, is unavailable to its reader. For example,
+when two pages in different spaces read each other, each page shows the
+other's own fields, and what the other reads back from it is unavailable.
 
 ## Read another instance's query
 
@@ -537,24 +583,25 @@ the callback so that this does not stop the other rows:
   computed, sends no event, and every other order does. Once the order can be
   read and its text computed, the next change in the space sends the event, as
   the person who made that change.
-- **Keep other lists out of the callback.** `s.orders.length`, the row's index,
-  or a list such as `s.cakes` inside the callback joins all rows. One row that
-  the person may not read then stops every event, and each event has the
-  readers of the whole list. Where each row needs a text made from another
-  list, let the handler that changes that list also store the text in a single
-  field, and read the field.
+- **Keep other lists out of the callback.** A row that the order refers to, such
+  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
+  list such as `s.cakes` inside the callback joins all rows. One row that the
+  person may not read then stops every event, and each event has the readers of
+  the whole list. Where each row needs a text made from another list, let the
+  handler that changes that list also store the text in a single field, and read
+  the field.
 - **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
   `flatMap` before the call also joins all rows.
 - **Compute texts inside the callback.** In a list that the pattern returns, as
   `waiting` above, a constant that is computed before the `map` and used in the
   callback joins all rows too. A list on the page does not have this limit.
-
-- **Keep the work for one row small in a long list.** With up to 64 orders,
-  each has as much work as a call without a list has. The orders of a longer
-  list divide the work of 64 equally. With 10,000 orders, each can put together
-  a text of about 2,000 characters. An order that needs more sends nothing, and
-  the server's log names the call. Pass a long stored text unchanged instead of
-  building a new one around it.
+- **Keep the work for one row small in a long list.** Each of up to eight
+  orders may do as much work as a call without a list. The orders of a longer
+  list divide the work of eight equally. With 1,000 orders, each can put
+  together a text of about 2,600 characters, and with 10,000 orders one of about
+  250. Orders that not every reader of the list may see are done last, with the
+  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
+  a long stored text unchanged instead of building a new one around it.
 
 ## Review a saved copy
 

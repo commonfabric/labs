@@ -345,15 +345,36 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+        // One field of the record that `function` returns for the source
+        // arrays and the arguments before the first shared one. A projection
+        // calls it once, when it reaches its first row.
+        6 => Shared { function: FunctionId, field: u32 },
     }
 }
 
 impl QueryArgument {
+    /// Splits a projection's arguments at the first shared value.
+    pub fn split_shared(arguments: &[Self]) -> (&[Self], &[Self]) {
+        let fixed = arguments
+            .iter()
+            .position(|argument| matches!(argument, Self::Shared { .. }))
+            .unwrap_or(arguments.len());
+        arguments.split_at(fixed)
+    }
+
+    /// The function whose results a projection's rows share.
+    pub fn shared_function(arguments: &[Self]) -> Option<FunctionId> {
+        arguments.iter().find_map(|argument| match argument {
+            Self::Shared { function, .. } => Some(*function),
+            _ => None,
+        })
+    }
+
     fn computation(&self) -> Option<FunctionId> {
         match self {
-            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
-                Some(*function)
-            }
+            Self::Compute { function }
+            | Self::ComputeWithParameter { function, .. }
+            | Self::Shared { function, .. } => Some(*function),
             Self::Parameter { .. }
             | Self::Constant { .. }
             | Self::Column { .. }

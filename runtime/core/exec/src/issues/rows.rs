@@ -54,7 +54,11 @@ impl RowSteps {
 fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
     match &query.nodes.get(at)?.operator {
         Operator::Filter { from, predicate } => Some((from.node, *predicate, true)),
-        Operator::Map { from, function, .. } => Some((from.node, *function, false)),
+        Operator::Map {
+            from,
+            function,
+            sub_key: None,
+        } => Some((from.node, *function, false)),
         Operator::Project {
             from,
             sources,
@@ -70,7 +74,8 @@ fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
     }
 }
 
-/// Whether `argument` is one value that is read before the rows.
+/// Whether `argument` is one value that is read before the rows. The label of
+/// what it reads is part of every event.
 fn single(argument: &QueryArgument) -> bool {
     use QueryArgument::*;
     matches!(
@@ -134,12 +139,7 @@ fn owned(block: &Block, row: &[ValueId], rule: RuleId) -> bool {
             Operation::Switch { arms, default, .. } => {
                 arms.values().chain(default.as_deref()).all(arm)
             }
-            Operation::Loop { initial, body } => {
-                // The next iteration has the row only where this one passes it.
-                let mut row = passed(row, initial);
-                row.retain(|slot| repeats(body, &[*slot], *slot, 0));
-                owned(body, &row, rule)
-            }
+            Operation::Loop { initial, body } => owned(body, &looped(row, initial, body), rule),
             _ => true,
         }
     })
@@ -150,6 +150,14 @@ fn passed(values: &[ValueId], arguments: &[ValueId]) -> Vec<ValueId> {
     let arguments = arguments.iter().enumerate();
     let held = arguments.filter(|(_, argument)| values.contains(argument));
     held.map(|(at, _)| ValueId(at as u32)).collect()
+}
+
+/// The parameters of a loop that hold one of `values` in every iteration. The
+/// next iteration has the value only where this one passes it on.
+fn looped(values: &[ValueId], initial: &[ValueId], body: &Block) -> Vec<ValueId> {
+    let mut held = passed(values, initial);
+    held.retain(|slot| repeats(body, &[*slot], *slot, 0));
+    held
 }
 
 /// Whether every branch in `block` back to the loop `depth` levels outside it
@@ -174,7 +182,7 @@ fn repeats(block: &Block, values: &[ValueId], slot: ValueId, depth: u32) -> bool
         Operation::If { yes, no, .. } => arm(yes) && arm(no),
         Operation::Switch { arms, default, .. } => arms.values().chain(default.as_deref()).all(arm),
         Operation::Loop { initial, body } => {
-            repeats(body, &passed(values, initial), slot, depth + 1)
+            repeats(body, &looped(values, initial, body), slot, depth + 1)
         }
         _ => true,
     })
@@ -284,16 +292,14 @@ mod tests {
         assert!(repeats(vec![], done()));
         assert!(repeats(vec![], repeat(0, &[0, 1])));
         assert!(!repeats(vec![], repeat(0, &[1, 1])));
-        let branch = |yes: &[u32], no: &[u32]| {
-            let target = |arguments| match repeat(0, arguments) {
-                Exit::Branch { target } => target,
-                _ => unreachable!("a branch"),
-            };
-            Exit::BranchIf {
-                condition: ValueId(1),
-                yes: target(yes),
-                no: target(no),
-            }
+        let target = |depth, arguments: &[u32]| match repeat(depth, arguments) {
+            Exit::Branch { target } => target,
+            _ => unreachable!("a branch"),
+        };
+        let branch = |yes: &[u32], no: &[u32]| Exit::BranchIf {
+            condition: ValueId(1),
+            yes: target(0, yes),
+            no: target(0, no),
         };
         assert!(repeats(vec![], branch(&[0, 1], &[0, 0])));
         assert!(!repeats(vec![], branch(&[0, 1], &[1, 0])));
@@ -320,6 +326,19 @@ mod tests {
             for operation in nested {
                 assert_eq!(repeats(vec![operation], done()), expected);
             }
+        }
+        // An inner loop can replace the row before it leaves for the outer one.
+        for (inner, expected) in [([0, 1], true), ([1, 0], false)] {
+            let exit = Exit::BranchIf {
+                condition: ValueId(1),
+                yes: target(0, &inner),
+                no: target(1, &[0, 1]),
+            };
+            let nested = Operation::Loop {
+                initial: vec![ValueId(0), ValueId(1)],
+                body: Box::new(block(2, vec![], exit)),
+            };
+            assert_eq!(repeats(vec![nested], done()), expected);
         }
     }
 }
