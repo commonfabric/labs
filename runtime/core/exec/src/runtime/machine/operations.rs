@@ -408,6 +408,15 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
+            // A comparison with a value that is not available has no answer. In
+            // a view it ends only its own expression (VIEW-79).
+            if left.reason().or(right.reason()).is_some() {
+                return Err(if self.isolated {
+                    Failure::unavailable()
+                } else {
+                    Failure::invalid_value()
+                });
+            }
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
