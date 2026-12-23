@@ -410,7 +410,8 @@ the meaning. In summary:
 - **LABEL-116.** A value that a function passes on unchanged keeps its
   integrity, however it was chosen (§8.4.3). This holds for an element read
   by its position, a value of a `Map`, the result of an arm or of a loop,
-  an argument and a result of a call, and a value held in a local. What led
+  an argument and a result of a call, a value held in a local, and a value
+  that an instance reads from the output of another one. What led
   to the choice adds its confidentiality and takes no integrity away
   (§8.9.2): the condition, the position, and the branch label. A text that
   Ada wrote is therefore Ada's wherever a pattern shows it, stores it from

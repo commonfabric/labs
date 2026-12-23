@@ -230,7 +230,7 @@ fn translate(
                         let mut value =
                             translate(next.unwrap_or(v), &column.value, labels, remaining)?;
                         if next.is_some() {
-                            value.label = join(labels, &value.label, &v.label)?;
+                            value.label = cfc::observe(labels, &value.label, &v.label)?;
                         }
                         result.insert(column.target, value);
                     }
@@ -385,7 +385,7 @@ impl<'a> Bare<'a> {
                         Value::Some(inner) if field.optional && !wrapped => {
                             let next = self.datum(field.ty, inner)?;
                             let mut next = next.unwrap_or_else(|| inner.clone());
-                            next.label = join(self.labels, &next.label, &value.label)?;
+                            next.label = cfc::observe(self.labels, &next.label, &value.label)?;
                             Some(next)
                         }
                         _ => self.datum(field.ty, value)?,
@@ -475,9 +475,6 @@ fn window_result(
     window: Option<&Window<'_>>,
 ) -> Result<Datum, Refusal> {
     let mut membership = output.existence.clone();
-    if let Some(floor) = floor {
-        membership = join(labels, &membership, floor)?;
-    }
     if window.is_none() && output.rows.len() > MAX_ROWS {
         return Err(Refusal::Limit);
     }
@@ -544,16 +541,21 @@ fn window_result(
             }
         }
         let mut value = translate(source, &shape.value, labels, remaining)?;
-        value.label = join(labels, &value.label, &row.record.label)?;
+        value.label = cfc::observe(labels, &value.label, &row.record.label)?;
         if shape.sequence {
             value.set_occurrence(row.id, values.len() as u64);
         }
         values.push(value);
     }
     // The caller reads the whole list, so each value has the label of all rows.
+    // It is the provider's value, so it keeps its integrity (LABEL-116).
+    let public = labels.public();
+    let floor = floor.unwrap_or(&public);
     for value in &mut values {
-        value.label = join(labels, &value.label, &membership)?;
+        value.label = cfc::observe(labels, &value.label, &membership)?;
+        value.label = cfc::declare(labels, &value.label, floor)?;
     }
+    membership = join(labels, &membership, floor)?;
     if shape.sequence || window.is_some() {
         return Ok(Datum::new(list(values, failed), membership));
     }
@@ -789,6 +791,65 @@ mod tests {
         }
     }
 
+    // The provider chose the rows, and the reader reads all of them. Both
+    // restrict who may read a text, and neither changes who wrote it.
+    #[test]
+    fn a_text_of_another_instance_keeps_its_author() {
+        use commonfabric_core_kernel::{IntegrityAtom, Label};
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "ada".into(),
+            message_id: None,
+        };
+        let written = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone()],
+        };
+        let written = labels.intern(written).unwrap();
+        let [chosen, listed, declared] = ["chosen", "listed", "declared"].map(|reader| {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(reader.into())]],
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        });
+        let row = |n: u8| {
+            let text = Datum::new(Value::Text("Hello".into()), written.clone());
+            OutputRow {
+                id: Id::from_bytes([n; 32]),
+                record: Datum::new(Value::Record([(7, text)].into()), chosen.clone()),
+                order: Rc::new(crate::runtime::QueryOrder::Ordinal(n.into())),
+            }
+        };
+        for (sequence, wrap) in [(true, false), (false, false), (false, true)] {
+            let shape = MemberResult {
+                view: ViewId(0),
+                sequence,
+                wrap,
+                column: Some(FieldId(7)),
+                value: Translation::Copy,
+            };
+            let output = QueryOutput {
+                rows: (0..if sequence { 2 } else { 1 }).map(row).collect(),
+                existence: listed.clone(),
+                cursors: Default::default(),
+            };
+            let floor = Some(&declared);
+            let value = result(&shape, &output, floor, &mut labels, &mut 20).unwrap();
+            let texts = match &*value.value {
+                Value::Array(items) => items.clone(),
+                Value::Some(text) => vec![text.clone()],
+                _ => vec![value],
+            };
+            assert_eq!(texts.len(), output.rows.len());
+            for text in texts {
+                let label = labels.resolve(&text.label).unwrap();
+                assert_eq!(label.integrity(), std::slice::from_ref(&author));
+                assert_eq!(label.confidentiality().len(), 3, "{label:?}");
+            }
+        }
+    }
+
     // Storage has the bare value or no field where a pattern computes `Some`
     // or `Undefined`. The label of each part survives the selection.
     #[test]
@@ -816,8 +877,8 @@ mod tests {
         let [whole, presence, inner, load, dropped] =
             ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
         let bare_whole = label("whole", false);
-        let joined = labels.join_ids(&inner, &presence).unwrap();
-        let bare_joined = labels.without_authorship(&joined).unwrap();
+        let observed = labels.observe(&inner, &presence).unwrap();
+        let bare_observed = labels.without_authorship(&observed).unwrap();
         let bare_inner = labels.without_authorship(&inner).unwrap();
         let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
             Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
@@ -857,8 +918,8 @@ mod tests {
             (Some(held(&inner)), None, Some(selected(&bare_inner))),
             (
                 Some(computed),
-                Some(held(&joined)),
-                Some(selected(&bare_joined)),
+                Some(held(&observed)),
+                Some(selected(&bare_observed)),
             ),
         ] {
             let source = |v: Option<Datum>| {
