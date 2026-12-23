@@ -229,7 +229,8 @@ result on every target
     expression into one function over the whole collection. That reads no index,
     and it is refused when its result has more than 4,096 rows. A `map` becomes
     such a function beside any value that the pattern body calculates, even one
-    that it does not read. A count, `some` or `every` keeps its query there.
+    that it does not read, unless its rows come from an index: after a filter
+    for one value, or a search. A count, `some` or `every` keeps its query there.
     The function also changes what a reader receives: one array value in place
     of a row per item, which PLAN-102 forbids. The shell, the CLI, the harness
     worker and Loom read that array, so they have to accept rows first. The

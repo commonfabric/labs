@@ -171,3 +171,59 @@ fn a_value_that_throws_still_fails_the_list_beside_it() {
     let refused = app.query_with_budget(app.list(), &mut EvalCounters::default(), 1_000_000);
     assert!(matches!(refused, Err(Refusal::Refused)));
 }
+
+#[test]
+fn a_row_reads_the_length_and_the_elements_of_another_list() {
+    let mut app = board(
+        "",
+        "s.items.map(_=>({count:s.tags.length,titles:s.tags.map(t=>t.title)}))",
+    );
+    app.item(1, "one", 1., "a");
+    let title = app.value(text("violet"));
+    app.supply("tags", 2, &[("title", title.clone())]);
+    let output = app.query_output(app.list(), &mut EvalCounters::default());
+    let [row] = output.rows.as_slice() else {
+        panic!("{} rows", output.rows.len())
+    };
+    let Value::Record(fields) = &*row.record.value else {
+        panic!("{:?}", row.record)
+    };
+    assert_eq!(*fields[&0].value, number(1.));
+    assert_eq!(*fields[&1].value, Value::Array(vec![title]));
+}
+
+/// The memory limit of a query must not depend on fields that a count leaves out.
+#[test]
+fn a_count_reads_more_wide_rows_than_one_array_holds() {
+    const ROWS: u32 = 5_000;
+    let columns = (0..20).map(|n| format!("c{n:02}:number;"));
+    let columns = columns.collect::<String>();
+    for statement in ["", "const other=s.tags.length;"] {
+        let mut app = Survey::source(&format!(
+            r#"
+            import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+            interface State {{ items:{{{columns}}}[]; tags:Default<{{title:string}}[],[]>; }}
+            export const Board=pattern((s:PatternState<State>)=>{{
+              {statement}
+              return {{list:s.items.filter(i=>i.c00>0).length}};
+            }});"#
+        ));
+        let names = (0..20).map(|n| format!("c{n:02}"));
+        let names = names.collect::<Vec<_>>();
+        let one = app.value(number(1.));
+        let fields = names.iter().map(|name| (name.as_str(), one.clone()));
+        let first = app.supply("items", 1, &fields.collect::<Vec<_>>());
+        let other = app.world.rows[&first].clone();
+        for n in 1..ROWS {
+            let mut id = [2; 32];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            let id = Id::from_bytes(id);
+            app.world.rows.insert(RowKey { id, ..first }, other.clone());
+        }
+        let mut counts = EvalCounters::default();
+        let output = app.query_with_budget(app.list(), &mut counts, 100_000_000);
+        let limit = counts.limit;
+        let output = output.unwrap_or_else(|e| panic!("{statement} {e:?} {limit:?}"));
+        assert_eq!(*output.rows[0].record.value, number(ROWS.into()));
+    }
+}

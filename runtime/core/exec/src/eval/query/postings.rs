@@ -214,7 +214,7 @@ fn counts(plan: &ExecutablePlan, query: &QueryDef) -> bool {
     {
         return false;
     }
-    super::counts(&plan.functions[function.0 as usize].body, sources)
+    super::counts(plan, *function, sources)
 }
 
 /// A ranked window for one execution at the pinned read position.

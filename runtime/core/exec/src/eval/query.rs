@@ -326,7 +326,7 @@ type GraphOutput = (Rows, PlanTable<Id, QueryCursor>);
 #[derive(Clone)]
 struct NodeUse {
     uses: usize,
-    /// No consumer holds all the rows in one array.
+    /// The number of rows can exceed the limit of one array.
     windowed: bool,
     fused: Option<(usize, (FieldId, Direction))>,
 }
@@ -1628,7 +1628,8 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Apply { sources, function } => {
-                let (args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let counted = counts(self.evaluator.plan, *function, sources);
+                let (args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let (result, _) = self.call_observed(*function, args, &[], inputs)?;
                 let mut site = self.evaluator.plan().header.lineage.0;
                 let ordinal = (graph.len() as u32).to_le_bytes();
@@ -1643,7 +1644,8 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let counted = counts(self.evaluator.plan, *function, sources);
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let guarded = self.append_arguments(&mut args, arguments, params)?;
                 let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
                 self.applied_rows(result, *site, true)
@@ -1717,7 +1719,9 @@ impl Read<'_, '_> {
                 arguments,
                 ..
             } => {
-                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
+                // The shared values can read the elements that this function
+                // leaves out.
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph, false)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 let mut guarded = self.append_arguments(&mut args, fixed, params)?;
                 if !input.is_empty() && !shared.is_empty() {
@@ -1917,18 +1921,18 @@ impl Read<'_, '_> {
 
     /// Passes large relation inputs as ordered keys. The parameter's array
     /// shape and each reference are checked before entering the machine.
+    /// A `counted` input holds only the number of its rows.
     fn query_arrays(
         &mut self,
         function: FunctionId,
         sources: &[QueryEdge],
         graph: &[Rows],
+        counted: bool,
     ) -> Result<(Vec<Datum>, QueryInputs), Refusal> {
         let mut inputs = QueryInputs::default();
         let mut bytes = 0usize;
         self.charge(sources.len())?;
         let mut args = Vec::with_capacity(sources.len());
-        let body = &self.evaluator.plan().functions[function.0 as usize].body;
-        let counted = counts(body, sources);
         for source in sources {
             let rows = &graph[source.node.0 as usize];
             self.charge(rows.len())?;
@@ -3262,7 +3266,8 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
 
 /// Whether a function reads only the length of its one source. No later
 /// instruction can read the array, an element, or the source relation.
-fn counts(body: &Block, sources: &[QueryEdge]) -> bool {
+fn counts(plan: &ExecutablePlan, function: FunctionId, sources: &[QueryEdge]) -> bool {
+    let body = &plan.functions[function.0 as usize].body;
     let Some((first, rest)) = body.instructions.split_first() else {
         return false;
     };
@@ -3299,7 +3304,7 @@ fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
                 || matches!(op, Operator::Window { .. })
                 || matches!(op, Operator::Apply { sources, function }
                     | Operator::ApplyWithArguments { sources, function, .. }
-                    if counts(&plan.functions[function.0 as usize].body, sources))
+                    if counts(plan, *function, sources))
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
             visit_inputs(op, |edge| {
                 let source = &mut demand[edge.node.0 as usize];
