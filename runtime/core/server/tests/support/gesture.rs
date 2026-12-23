@@ -408,15 +408,18 @@ impl Harness {
 
     /// Installs two independent roots under the reader's ordered member input.
     pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
-        Self::members_in(tempfile::tempdir().unwrap(), plan, signers, note_reader).await
+        let dir = tempfile::tempdir().unwrap();
+        Self::members_in(dir, plan, signers, note_reader, None).await
     }
 
-    /// Does the same in a folder that can already hold other spaces.
+    /// Does the same in a folder that can already hold other spaces. Without a
+    /// policy the server accepts no files.
     pub async fn members_in(
         dir: tempfile::TempDir,
         plan: CompiledPlan,
         signers: &[u8],
         note_reader: Option<u8>,
+        policy: Option<commonfabric_core_server::directory::CreationPolicy>,
     ) -> Self {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
@@ -550,7 +553,7 @@ impl Harness {
                 .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
                 .unwrap();
         }
-        let mut app = Self::start(dir, plan, signers).await;
+        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
         app.providers = providers;
         app
     }

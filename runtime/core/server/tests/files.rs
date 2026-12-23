@@ -836,7 +836,13 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
     seed(dir.path(), 1, &home);
     let mut home = Page::new(dir.path(), ([127, 0, 0, 1], 0).into(), 1, &home);
     let shelves = gesture::compile(SHELVES);
-    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None).await;
+    let policy = CreationPolicy {
+        max_file_bytes: 16,
+        max_pending_file_bytes: 18,
+        upload_lifetime_ms: 60_000,
+        ..Default::default()
+    };
+    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None, Some(policy)).await;
     home.addr = app.addr;
     let (_picture, _) = add_picture(&home, 1, "choose").await;
     app.shows(0, "available").await;
