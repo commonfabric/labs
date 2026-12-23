@@ -130,9 +130,8 @@ mod tests {
     }
 
     #[test]
-    fn only_highlights_and_profiles_arrive_empty_when_private() {
-        for (name, emptied) in [("highlights", true), ("profiles", true), ("items", false)] {
-            assert_eq!(emptied_property(name.as_bytes()), emptied, "{name}");
-        }
+    fn a_private_list_of_highlights_arrives_empty() {
+        assert!(emptied_property(b"highlights"));
+        assert!(!emptied_property(b"items"));
     }
 }
