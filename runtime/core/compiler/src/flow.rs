@@ -295,6 +295,7 @@ pub(crate) fn check(
             .value
             .iter()
             .chain(&sink.branch)
+            .chain(&sink.earlier)
             .chain(&sink.destination)
             .any(|read| {
                 read.input

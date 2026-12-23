@@ -1286,3 +1286,35 @@ export const endless = test("endless", t => {
     let report = list_test(TASKS, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn an_endless_loop_in_a_function_of_a_view_refuses_the_query_of_that_view() {
+    let app = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { size: Default<number, 4> };
+const resize = handler<{ size: number }, State>(({ size }, s) => { s.size = size; });
+function halvings(size: number): number {
+  let n = 0;
+  for (let rest = size; rest !== 1; rest = rest / 2) n++;
+  return n;
+}
+export default pattern((s: PatternState<State>) => ({
+  resize: resize(s), size: s.size, halvings: halvings(s.size),
+}));"#;
+    let tests = |size: i32, sees: &str| {
+        format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const endless = test("endless", t => {{
+  const ada = t.owner("Ada");
+  const app = App({{}});
+  return [ada.sees(app.halvings, 2), ada.sends(app.resize, {{ size: {size} }}), {sees}];
+}});"#
+        )
+    };
+    let report = list_test(app, &tests(8, "ada.sees(app.halvings, 3)"));
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    // Halving a negative number never gives 1.
+    let report = list_test(app, &tests(-8, "ada.sees(app.halvings, 3)"));
+    assert_ne!(report.kind, ResultKind::Passed, "{report}");
+    assert!(report.to_string().contains("Limit"), "{report}");
+}

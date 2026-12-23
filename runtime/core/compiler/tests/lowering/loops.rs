@@ -249,6 +249,31 @@ fn a_write_before_the_jump_depends_on_the_passes_before_it() {
     }
 }
 
+/// The record of a write in a child names what the parent bound to the input
+/// that an earlier pass read.
+#[test]
+fn a_childs_write_has_the_reads_its_parent_bound_to_an_earlier_pass() {
+    for jump in ["break", "return"] {
+        let source = format!(
+            r#"import {{UI, handler, pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type State = {{ secret: number; visible: Default<number, 0> }};
+type Parent = {{ secret: Confidential<number, Alice>; visible: Default<number, 0> }};
+const save = handler<void, State>((_, s) => {{ for (;;) {{ s.visible = 1; if (s.secret > 0) {jump}; }} }});
+export const Button = pattern((s: PatternState<State>) => ({{ [UI]: <button onClick={{save(s)}}>Save</button> }}));
+export default pattern((s: PatternState<Parent>) => ({{ [UI]: <Button visible={{s.visible}} secret={{s.secret}} /> }}));"#
+        );
+        let (compiled, _) = linked(&request(&source));
+        let mut flows = compiled.links.iter().flat_map(|child| &child.flows);
+        let write = flows.find(|f| f.sink == "write to visible").unwrap();
+        let mut reads = write.branch.iter().filter(|read| read.read == "secret");
+        let lines: Vec<_> = reads.by_ref().map(|read| read.location.as_str()).collect();
+        assert_eq!(lines.len(), 2, "{jump} {lines:?}");
+        assert!(lines[0].starts_with("main.tsx:5:"), "{lines:?}");
+        assert!(lines[1].starts_with("main.tsx:7:"), "{lines:?}");
+    }
+}
+
 /// Each body runs for a row of the collection that it can remove.
 #[test]
 fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
