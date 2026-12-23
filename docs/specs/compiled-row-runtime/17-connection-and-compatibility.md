@@ -529,11 +529,10 @@ what becomes of it. They are not built.
 
   | Resource | What is counted |
   | --- | --- |
-  | `connections` | New connections |
+  | `connections` | Connections |
   | `requests` | Requests and events |
   | `bytes` | Bytes in either direction |
   | `spaces` | Different spaces opened |
-  | `model-tokens` | Tokens of language models |
 
   A cause states no number and no name. `space` is sent only to a session
   whose principal has a role in the space
@@ -566,7 +565,6 @@ what becomes of it. They are not built.
       | "requests"
       | "bytes"
       | "spaces"
-      | "model-tokens"
       | "unknown";
   }
   ```
