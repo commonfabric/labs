@@ -56,6 +56,13 @@ specification first
 ([the procedure](../../development/cfc-spec-correspondence.md)). That review is
 where a relaxation is argued. It does not happen again in each space.
 
+The recompiled plan keeps the write access and the endorsements of the plan it
+replaces, because the source is the same. A looser label also applies to rows
+that are already stored. Suppose the source says that members may read a note,
+and a compiler wrongly made that "only the author". A later build corrects it,
+and members can then read the old notes too. A note that was computed from the
+author's private data keeps the label it got from that data.
+
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
 Refusing every relaxation is not the way to do it.
@@ -108,12 +115,13 @@ So a runtime update never prompts. The space records what changed, and an owner
 or their agent can read it there.
 
 **The exception is a setting for the most sensitive data.** A pattern, or an
-owner for an instance, may state that a runtime update must never relax its
-labels. An update that would is then held back until an owner decides. All
-instances of a pattern in a space run one plan, so this holds back all of them.
-If the runtime drops the old form in the meantime, the pattern stops there.
-That is the cost of the setting, and why it is off by default and why no
-interface should suggest it for ordinary data.
+owner for an instance, may state that a runtime update must never relax
+anything: a label, who may write, a required confirmation. An update that would
+is then held back until an owner decides. All instances of a pattern in a space
+run one plan, so this holds back all of them. If the runtime drops the old form
+in the meantime, the pattern stops there. That is the cost of the setting, and
+why it is off by default and why no interface should suggest it for ordinary
+data.
 
 ## Finding regressions
 
@@ -205,12 +213,6 @@ they exist:
 
 Before the server can recompile on its own, these questions need an answer:
 
-- **Labels and authority.** The Contextual Flow Control specification treats a
-  recompiled plan as new code, and lets only an owner or a follow authorize new
-  code to write a protected field (§8.15.12). It has to say that the same
-  source, compiled again by the server, keeps the authority and endorsements of
-  the plan it replaces, that a runtime update may relax a label, and whether a
-  relaxation reaches rows already stored.
 - **Plans with no source.** A space can hold a plan without its bundle, and a
   publisher can offer a release without one. The server cannot compile those
   again.

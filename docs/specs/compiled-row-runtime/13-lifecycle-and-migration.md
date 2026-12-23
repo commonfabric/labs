@@ -62,7 +62,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
-| A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | |
+| A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No row is rewritten. The new declaration applies to stored rows too, and a label that a value derived from other data stays |
 
 - **LIFE-6.** A default supplied for old rows carries the declared label of
   its field and none of the integrity that a write by a principal carries.
@@ -168,26 +168,41 @@ source with the plan.
   the core cannot run a plan that a space holds, where a later build will
   not (LIFE-92), or where the build brings a compiler fix that installed
   patterns are to have. It installs the result as an upgrade (LIFE-10)
-  where the plan verifier accepts it and LIFE-12 does not refuse it. A
-  loosened label is not a reason to refuse here, unless LIFE-91 holds: the
-  source is the one the owners accepted, and the maintainers of the
-  runtime are responsible for what a new build makes of it. The input
-  names the host, as a rewind's does (LIFE-87). It acts for no principal
-  and is evidence of no gesture. This holds for a followed lineage too,
-  and it changes nothing in the follow. Where the result is refused, or
-  the bundle does not compile, the space keeps the plan it runs. No person
-  is prompted in either case. The succession (LIFE-62) records the host as
-  what admitted the upgrade, with the list of changes, and owners can read
-  it. Where an upgrade brings new source, the server compares its plan
-  with the stored bundle compiled by the same compiler, so that LIFE-12
-  judges what the source changed and not what the compiler changed.
+  where the plan verifier accepts it and LIFE-12 does not refuse it. Both
+  plans must be known to come from the stored bundle, because a server
+  that this one trusts compiled it, and the new plan must come from a
+  later version of the compiler (PLAN-96, §8.15.12.1). A label, a writer
+  list, a required gesture, or an integrity floor that becomes less strict
+  is not a reason to refuse here, unless LIFE-91 holds: the source is the
+  one the owners accepted, and the maintainers of the runtime are
+  responsible for what a new build makes of it. A looser label also
+  applies to rows already stored, and no row is rewritten. A label that a
+  value has from the data it was computed from stays (§8.12.7). What names
+  the replaced plan holds for the new one (LABEL-120). The input names the
+  host, as a rewind's does (LIFE-87). It acts for no principal and is
+  evidence of no gesture. This holds for a followed lineage too, and it
+  changes nothing in the follow. Where a release's plan is not known to
+  come from its bundle, the server may install the result only as an
+  update of the publisher, while the follow would admit that release. It
+  then loosens nothing, and LABEL-120 does not apply. Where the result is
+  refused, or the bundle does not compile, the space keeps the plan it
+  runs. No person is prompted in either case. The succession (LIFE-62)
+  records the host as what admitted the upgrade, with the list of changes,
+  and owners can read it. Where an upgrade brings new source, LIFE-12
+  judges what it loosens for each relation, verb, and view against the
+  plan the space runs. Where that refuses it, LIFE-12 judges the whole
+  relation, verb, or view against the stored bundle compiled by the same
+  compiler. A change that only the compiler made is then no reason to
+  refuse the new source.
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
-  that a runtime update never loosens a label. Such an update is then not
-  installed in that space until an owner admits it. Because all instances
-  of a lineage in a space run one plan (LIFE-15), the statement on one
-  instance holds back all of them. Where the core no longer runs the plan
-  they hold, they stop until an owner decides. The statement is off by
-  default, and no surface offers it unasked.
+  that a runtime update never loosens anything. This covers all that a
+  comparison of the two plans shows: labels, writers, required gestures,
+  and integrity floors, and a writer that the new plan adds. Such an
+  update is then not installed in that space until an owner admits it.
+  Because all instances of a lineage in a space run one plan (LIFE-15),
+  the statement on one instance holds back all of them. Where the core no
+  longer runs the plan they hold, they stop until an owner decides. The
+  statement is off by default, and no surface offers it unasked.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -197,17 +212,16 @@ source with the plan.
 - **LIFE-93.** A server can compile every bundle it holds with a new build
   and install nothing. The report of such a _blind run_ holds only members
   of fixed lists (kinds of change, compiler error codes, and kinds of
-  language construct) and coarse counts of them. It holds no name,
-  literal, source text, identifier, or hash. It goes to whoever maintains
-  the runtime, and its format is a declared release of information about
-  sources that may be private.
+  language construct) and coarse counts of them over the whole deployment.
+  It holds no name, literal, source text, identifier, or hash. Whoever runs
+  the server turns the report on and names who receives it, and otherwise
+  none is made. A build reports once. The report is a declared release of
+  information about sources that may be private, and §9.6.1 gives its rules
+  and what it still discloses.
 
-  LIFE-90 to LIFE-93 are proposed and not built. The owner has ruled on
-  the direction, which
+  LIFE-90 to LIFE-93 are ruled and not built.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
-  states. What LIFE-90 may do about labels, protected fields, and
-  endorsements is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  states the reasons.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -882,7 +896,9 @@ an outcome, a retry key, and a place in the batch log
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
   label installs, and stored rows carry the tighter label. A compiler that
-  loosens one installs, and does not where the pattern or an instance
+  loosens one installs, and a member reads a stored row that the old label
+  kept closed. A row whose value was computed from its author's private data
+  stays closed. The update does not install where the pattern or an instance
   states LIFE-91. A plan that breaks a bound consumer is not installed, and
   the space keeps serving the old one while the core runs it. A save of
   new source that loosens a label is refused under that same compiler.
