@@ -201,9 +201,10 @@ command in a separate change that lands before stage 5. Otherwise moving CFS to
 permissions will be refused, and the message must name the `chmod` command that
 fixes it.
 
-- [ ] Check the opened file and its directory in
+- [x] Check the opened file and its directory in
       [`keys.rs`](../../runtime/core/cf/src/keys.rs).
-- [ ] Confirm that deployments which mount a key as a secret still start.
+- [x] Confirm that deployments which mount a key as a secret still start. The
+      server reads its own seed in `launch.rs`, which this check does not cover.
 
 ## Order of work
 

@@ -44,12 +44,17 @@ pub fn generate(path: &Path) -> Result<String> {
 fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0; 32]);
     if let Some(file) = path {
-        let bytes = Zeroizing::new(fs::read(file).map_err(|error| {
+        let unavailable = |error: std::io::Error| {
             usage(&format!(
                 "Cannot read the key file {}: {error}",
                 file.display()
             ))
-        })?);
+        };
+        let mut opened = fs::File::open(file).map_err(unavailable)?;
+        #[cfg(unix)]
+        check_private(file, &opened).map_err(unavailable)??;
+        let mut bytes = Zeroizing::new(Vec::new());
+        opened.read_to_end(&mut bytes).map_err(unavailable)?;
         if bytes.len() == 32 {
             seed.copy_from_slice(&bytes);
         } else {
@@ -65,6 +70,38 @@ fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
         *seed = fixed(&text).map_err(|_| usage("CF_SEED is not a key: expected 64 hex digits"))?;
     }
     Ok(seed)
+}
+
+/// Refuses a key that another user can read, change or replace. The mode is
+/// that of the opened file, so the file checked is the file read. In a sticky
+/// directory only a file's owner can replace it.
+#[cfg(unix)]
+fn check_private(
+    path: &Path,
+    file: &fs::File,
+) -> std::io::Result<std::result::Result<(), commonfabric_core_client::Failure>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const STICKY: u32 = 0o1000;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Ok(Err(usage(&format!(
+            "Other users can access the key file {0}. Run `chmod 600 '{0}'`, and replace the key \
+             if someone else could have read it.",
+            path.display()
+        ))));
+    }
+    // The directory that holds the file itself, when the path is a link.
+    let resolved = path.canonicalize()?;
+    let directory = resolved.parent().unwrap_or(Path::new("/"));
+    let mode = fs::metadata(directory)?.permissions().mode();
+    if mode & 0o022 != 0 && mode & STICKY == 0 {
+        return Ok(Err(usage(&format!(
+            "Other users can replace the key file {}. Run `chmod go-w '{}'`.",
+            path.display(),
+            directory.display()
+        ))));
+    }
+    Ok(Ok(()))
 }
 
 /// Says why a key file holds no seed, without repeating any of its content.
