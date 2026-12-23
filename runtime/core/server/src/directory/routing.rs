@@ -5152,7 +5152,7 @@ impl Live {
 }
 
 use commonfabric_core_exec::space_instance::{
-    Presentation, PrincipalId, QueueLimits, QueueSlot, SenderQueueQuota, Subject,
+    Busy, Presentation, PrincipalId, QueueLimits, QueueSlot, SenderQueueQuota, Subject,
 };
 
 /// A snapshot used only to select the queue share. The writer rechecks
@@ -5194,6 +5194,24 @@ impl Ingress {
 
     pub fn refresh(&mut self, live: &Live) {
         self.roles = live.core.queue_roles().collect();
+    }
+
+    /// Charges an event to the share of its principal's role, up to `cap`.
+    pub(super) fn charge(
+        &mut self,
+        actor: PrincipalId,
+        cap: Role,
+        now: u64,
+    ) -> Result<QueueSlot, Busy> {
+        let role = self
+            .roles
+            .get(&Subject::Principal(actor))
+            .max(self.roles.get(&Subject::Everyone))
+            .copied()
+            .unwrap_or(Role::Sender)
+            .min(cap);
+        self.charged = Some(now / 1000);
+        self.events.admit(role, actor, now)
     }
 }
 
@@ -5298,15 +5316,7 @@ impl Shared {
                     peer.refuse(request);
                     return None;
                 };
-                let role = q
-                    .roles
-                    .get(&Subject::Principal(actor))
-                    .max(q.roles.get(&Subject::Everyone))
-                    .copied()
-                    .unwrap_or(Role::Sender)
-                    .min(peer.verified.cap());
-                q.charged = Some(now / 1000);
-                q.events.admit(role, actor, now).map_err(|_| {
+                q.charge(actor, peer.verified.cap(), now).map_err(|_| {
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {
                         client_event_id: m.client_event_id.clone(),

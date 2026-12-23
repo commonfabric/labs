@@ -11,7 +11,8 @@ use super::{
     create::{Shared, Turn, Unavailable},
     routing::{RuleCause, RuleWriter},
 };
-use crate::{HostResult, interconnect::GateRefusal, protocol::ReasonClass};
+use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
+use commonfabric_core_exec::space_instance::Role;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 /// The calling space and the called space.
@@ -181,10 +182,18 @@ impl Shared {
                 Err(error)
             };
         }
+        let charge = || {
+            let mut spaces = self.ingress.lock().unwrap();
+            spaces.get_mut(&id).is_none_or(|space| {
+                space
+                    .charge(delivery.principal(), Role::Owner, now())
+                    .is_ok()
+            })
+        };
         let mut answer = None;
         turn.slot.update(|live| {
             let before = live.application.changed.as_ref().map(|c| c.0);
-            let (mut live, reply) = live.receive_call(delivery, &self.policy)?;
+            let (mut live, reply) = live.receive_call(delivery, &self.policy, charge)?;
             self.finish_sources(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
                 let writer = RuleWriter::new(delivery.principal(), None);

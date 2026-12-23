@@ -802,11 +802,13 @@ impl Live {
     }
 
     /// Runs a call that another space recorded, under the access its caller
-    /// has here now. A repeated delivery gets the recorded outcome.
+    /// has here now. A repeated delivery gets the recorded outcome. `charge`
+    /// returns whether the caller's rate here admits one more event.
     pub(in crate::directory) fn receive_call(
         mut self,
         delivery: &Delivery,
         settings: &CreationPolicy,
+        charge: impl FnOnce() -> bool,
     ) -> HostResult<(Self, Answer)> {
         let call = &delivery.call;
         let actor = delivery.principal();
@@ -867,6 +869,9 @@ impl Live {
                 ReasonClass::NotFound
             };
             return Ok((self, Answer::refused(class)));
+        }
+        if !charge() {
+            return Ok((self, Answer::refused(ReasonClass::Budget)));
         }
         let interface = &installed.plan.interface;
         if settings.requires_review(&installed, handler)

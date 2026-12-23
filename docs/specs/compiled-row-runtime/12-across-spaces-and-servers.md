@@ -334,6 +334,8 @@ over authenticated peer connections as follows:
   2. The called space finds the verb through the caller's interface, as a
      reference in one space does, and checks the acting person's current role
      and access. The person who made the pattern gives the call no authority.
+     The call counts against the rate of SERVER-24 there, and one over it is
+     refused as `budget`.
   3. The calling space records the outcome in the batch that removes the
      call, and answers the sessions that wait for it.
 - **XSPACE-67.** A call carries what the person did and nothing that is

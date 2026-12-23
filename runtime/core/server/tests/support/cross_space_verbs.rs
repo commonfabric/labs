@@ -167,9 +167,13 @@ impl Spaces {
     }
 
     async fn with(board: &str, source: &str) -> Self {
+        Self::configured(serde_json::json!({}), board, source).await
+    }
+
+    async fn configured(mut settings: serde_json::Value, board: &str, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Two spaces and the Home of person 1.
-        let settings = serde_json::json!({"creators": {(did(&id(1))): 3}});
+        settings["creators"] = serde_json::json!({(did(&id(1))): 3});
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (home, board, _) = installed(&server, 10, board).await;
@@ -439,6 +443,27 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     spaces.role(Some(Role::Owner)).await;
     assert_eq!(refused(&spaces.verb("reset", []).await), None);
     spaces.count(100.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_counts_against_the_rate_of_a_sender() {
+    let board = BOARD
+        .replace(
+            "type RequiresOwner,",
+            "type RequiresOwner,type AdmitsSender,",
+        )
+        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,");
+    let settings = serde_json::json!({"sender_role": true, "sender_rate": 0});
+    let mut spaces = Spaces::configured(settings, &board, VIEW).await;
+    spaces.role(Some(Role::Sender)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.role(Some(Role::Writer)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
     spaces.stop().await;
 }
 
