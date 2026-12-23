@@ -12,11 +12,7 @@ import {
   type EndSession,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
-import {
-  didFromDigest,
-  RowDriver,
-  spaceDigest,
-} from "@commonfabric/lib-shell";
+import { didFromDigest, RowDriver, spaceDigest } from "@commonfabric/lib-shell";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 

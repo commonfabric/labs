@@ -403,7 +403,7 @@ An HTML file of the build is served with the content security policy in
 and the inline scripts the file holds. `/.guest` serves the document in which
 the shell places a guest frame. A proxy must pass both through with their
 headers (CLIENT-74, CLIENT-133 in
-[Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
+[Client and rendering](../../../docs/specs/runtime/09-client-and-rendering.md#guest-frames)).
 
 See
 [Connection and compatibility](../../../docs/specs/runtime/17-connection-and-compatibility.md)

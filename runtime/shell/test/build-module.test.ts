@@ -3,11 +3,11 @@ import { fromFileUrl } from "@std/path";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { buildAssets, importMainModule } from "../src/row/build-module.ts";
+import { buildAssets, importMainModule } from "../src/build-module.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 /** A module the test process can import by its path, in place of a build's. */
-const main = new URL("../src/row/build-module.ts", import.meta.url);
+const main = new URL("../src/build-module.ts", import.meta.url);
 
 const manifest = {
   files: [

@@ -3,8 +3,8 @@
 Run `bin/cf dev` from the repository root to serve the application.
 `deno task shell-assets` builds the assets for the server. The entry point in
 [src/entry.ts](src/entry.ts) starts the shell. The
-[browser test](test/shell-browser.test.ts) exercises device linking, an
-action and a reload against a local server.
+[browser test](test/shell-browser.test.ts) exercises device linking, an action
+and a reload against a local server.
 
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
@@ -71,5 +71,5 @@ serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
 host's page directly, so the host sets its own policy, which the guest also runs
 under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
 `default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The [host browser test](test/host-browser.test.ts) runs a
-host page on another origin than the server.
+guest's script. The [host browser test](test/host-browser.test.ts) runs a host
+page on another origin than the server.

@@ -16,11 +16,11 @@ T-CLIENT-34
 T-CLIENT-35
 
 # Client and rendering: a parameter of the URL. Written with CLIENT-132 in
-# runtime/shell/test/row-shell-browser.test.ts, outside any package.
+# runtime/shell/test/shell-browser.test.ts, outside any package.
 T-CLIENT-36
 
 # Client and rendering: the shell's page policy (CLIENT-133). Written in
-# runtime/shell/test/row-entry.test.ts and row-host-browser.test.ts, outside
+# runtime/shell/test/entry.test.ts and host-browser.test.ts, outside
 # any package.
 T-CLIENT-37
 

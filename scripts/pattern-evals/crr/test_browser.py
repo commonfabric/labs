@@ -607,7 +607,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_reaches_a_guest_inside_the_server_holder_document(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <button>Open</button>
               <cf-iframe style="display:block;width:260px;height:150px">
                 <iframe sandbox="allow-scripts" src="/.guest"></iframe>
