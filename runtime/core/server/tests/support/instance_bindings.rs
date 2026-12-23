@@ -667,7 +667,8 @@ export const Page = pattern((s:PatternState<{books:Book[]}>)=>{
     let app = instance(&mut owner, target, &page, 4, &[("books", books)]).await;
     let shown = page.views.active["entry#Page.shown"];
     let read = rows(&mut owner, app, shown, None).await;
-    let count = |rows: &[u8]| rows.windows(5).filter(|part| part == b"a.png").count();
+    let file: Vec<u8> = "a.png".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let count = |rows: &[u8]| rows.windows(10).filter(|part| *part == file).count();
     assert_eq!(count(&read), 4, "{read:?}");
     shows(
         open(&server, 1, app, &page).await,

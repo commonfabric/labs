@@ -178,6 +178,12 @@ export const Work = pattern((s: PatternState<State>) => {
     for input in definition.state.values() {
         tasks.world.inputs.insert(*input, (state.clone(), last));
     }
+    let policy = runtime::WritePolicy {
+        ceiling: tasks.labels.public(),
+        integrity: None,
+    };
+    let destination = runtime::Destination::Field(state.relation, last);
+    tasks.world.destinations.insert(destination, policy);
     tasks.world.partitions.insert(state.clone(), vec![1]);
     tasks.world.rows.insert(state, row);
 

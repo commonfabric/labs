@@ -1056,10 +1056,14 @@ fn a_computed_record_has_the_form_of_the_same_record_in_json() {
     "#,
     );
     let json = r#"{"note":"a","item":{"mark":"b"},"items":[{"mark":"c"},{}]}"#;
-    // The other texts are not JSON, so only `card` returns a record.
+    // The other texts are not JSON, so only `card` returns a record. The
+    // function that makes the first row of the state returns a list.
     for (text, count) in [("a", 1), ("b", 1), ("", 1), (json, 2)] {
         let results = app.compare_executors(text);
-        let records: Vec<_> = results.iter().flatten().collect();
+        let records = results.iter().flatten();
+        let records: Vec<_> = records
+            .filter(|result| matches!(*result.value, Value::Record(_)))
+            .collect();
         assert_eq!(records.len(), count, "{text}: {results:?}");
         assert!(!records.iter().any(|record| wrapped(record)), "{records:?}");
     }
