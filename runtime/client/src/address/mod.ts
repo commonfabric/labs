@@ -136,15 +136,24 @@ export function formatAddress(address: Address): string {
   return output;
 }
 
-/** Encodes the complete address as one component of a product link (ADDR-21). */
+/**
+ * Encodes the complete address as one component, the form ADDR-21 gives a link
+ * to another deployment.
+ */
 export function encodeAddressComponent(address: Address): string {
   return encode(formatAddress(address));
 }
 
-/** Returns the shell route for a canonical address in the current deployment. */
-export function rowPath(address: string, embed: boolean) {
+/**
+ * Returns the path of a canonical address on a page that `host` serves. An
+ * address in a space of that deployment is written without its authority, and
+ * any other as one component (ADDR-21).
+ */
+export function rowPath(address: string, embed: boolean, host: string) {
   const target = encodeAddressComponent(parseAddressStrict(address));
-  return (embed ? "/.embed/" : "/") + target;
+  const own = "cf://" + host + "/";
+  return (embed ? "/.embed/" : "/") +
+    (address.startsWith(own) ? address.slice(own.length) : target);
 }
 
 /** Merges a relative path before decoding escaped slashes (RFC 3986 §5.2). */
@@ -207,4 +216,27 @@ export function parseAddressLenient(input: string, base?: Address): Address {
   const address = parse(input, base);
   formatAddress(address);
   return address;
+}
+
+/**
+ * Reads the canonical address from the path of a page that `host` serves, in
+ * either form of ADDR-21, and throws for any other path. Each component is
+ * compared after percent-decoding, because a carrier can escape more characters
+ * than `rowPath()` does.
+ */
+export function readRowPath(pathname: string, host: string) {
+  const embed = pathname.startsWith("/.embed/");
+  const [first, designation, ...tokens] = pathname
+    .slice(embed ? "/.embed/".length : 1).split("/").map(decode);
+  if (first.startsWith("cf://")) {
+    if (designation !== undefined) refuse();
+    return { address: formatAddress(parseAddressStrict(first)), embed };
+  }
+  const address = formatAddress({
+    authority: parseAuthority(host),
+    space: first,
+    entity: designation === undefined ? null : parseEntity(designation),
+    tokens,
+  });
+  return { address, embed };
 }

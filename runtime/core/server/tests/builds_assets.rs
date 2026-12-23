@@ -325,6 +325,30 @@ async fn t_conn_9_a_tab_finishes_its_build_after_replacement_and_restart() {
 }
 
 #[tokio::test]
+async fn t_addr_11_serves_the_shell_for_both_forms_of_a_space_link() {
+    let dir = tempfile::tempdir().unwrap();
+    deploy(&dir.path().join("public"), "shell");
+    let server = Server::start(dir.path()).await;
+    // None of these requests has an `Accept` header.
+    for path in [
+        "/did:peer:3zQm",
+        "/did:peer:3zQm/~root",
+        "/did:peer:3zQm/orders/release.plan",
+        "/did%3Apeer%3A3zQm/~root?panel=history",
+        "/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm%2F~root",
+        "/.embed/did:peer:3zQm/~root",
+        "/.embed/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm",
+    ] {
+        let (status, body) = get(server.addr, path).await;
+        assert_eq!((status, &body[..]), (200, &b"index.html shell"[..]), "{path}");
+    }
+    for path in ["/did", "/didnt", "/peer:3zQm", "/orders", "/.embed/"] {
+        assert_eq!(get(server.addr, path).await.0, 404, "{path}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn t_conn_9_rejects_incomplete_or_misdirected_inventories_before_listing() {
     for problem in ["length", "path", "media", "missing", "duplicate"] {
         let dir = tempfile::tempdir().unwrap();
