@@ -842,7 +842,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     let names = read("names")?.flatten().unwrap();
     assert!(names.fields.is_empty() && names.sources.is_empty());
     assert_eq!(names.missing, [("names".into(), Missing::Waiting)].into());
-    // The reader tries again when this server can read the space.
+    // The reader tries again once the gate opens the space here.
     assert_eq!(names.basis.busy, [ELSEWHERE].into());
     assert!(!names.basis.current(shared));
     let mut arrival = std::pin::pin!(shared.source_ready(ELSEWHERE));
