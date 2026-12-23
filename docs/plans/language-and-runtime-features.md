@@ -321,6 +321,10 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   server and in a browser.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out. LABEL-84 wants a record that is written with the read.
+- **Rules that read the date.** Start a `once` or `agent` rule whose query reads
+  the date when that date ends. Until then it starts at the next commit in the
+  space, although an open view changes at midnight. `every` is the way to run
+  something each day.
 
 ## Not in this plan
 
