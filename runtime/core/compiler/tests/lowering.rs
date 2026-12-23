@@ -2,8 +2,8 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, ExecutablePlan, FunctionKind, Operation, Scope, TemplateNode, Text, ValueShape,
-    decode_hashed_executable,
+    Attribute, ExecutablePlan, ExportQueryId, FunctionKind, Operation, Scope, TemplateNode, Text,
+    ValueShape, decode_hashed_executable,
 };
 use commonfabric_core_verify::verify_plan;
 use std::time::Duration;
@@ -5966,6 +5966,92 @@ fn component_properties_carry_at_most_32_levels_of_names() {
             .any(|d| d.message.contains("InvalidTemplate")),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn a_mapped_query_can_filter_by_position() {
+    let source = r#"
+        import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+        export const App = pattern((s:PatternState<{rows:Default<{n:number}[],[]>}>)=>({
+            select:(q:{n:number})=>s.rows.filter((row,i)=>row.n===q.n+i).map(row=>row.n)
+        }));
+    "#;
+    accepted(&request(source));
+}
+
+#[test]
+fn an_instance_query_has_a_caller_argument_and_a_named_result() {
+    let source = r#"
+        import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        interface Board {
+            detail: (page: { number: number; start: number }) => { revision: number };
+        }
+        export const App = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+            value:s.board.detail({number:4786, start:0}).revision,
+        }));
+    "#;
+    let mut reserving = request(&source.replace(
+        "interface Board {",
+        "interface Board { another:(q:{n:number})=>number;",
+    ));
+    let mut lock = accepted(&reserving).0.updated_lock;
+    *lock
+        .exports
+        .active
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("interface:"))
+        .unwrap()
+        .1 = 1;
+    reserving.lock = Some(lock);
+    reserving.lock_mode = LockMode::Check;
+    let (_, reserved) = accepted(&reserving);
+    let queries = &reserved.interface.requires.values().next().unwrap().queries;
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[&ExportQueryId(1)].name.current.index_key(), b"[UI]");
+
+    let (_, plan) = accepted(&request(source));
+    let contract = plan.interface.requires.values().next().unwrap();
+    let query = contract
+        .queries
+        .values()
+        .find(|q| q.name.current.index_key() == b"detail")
+        .unwrap();
+    assert_eq!(query.parameters.len(), 1);
+    assert_eq!(
+        plan.interface.record_names[&query.row_type][0].index_key(),
+        b"revision"
+    );
+    let reader = verify_plan(&plan).unwrap();
+    let provider = r#"
+        import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const Board = pattern((s:PatternState<{revision:number}>)=>({
+            detail:(q:{start:number;number:number})=>({title:"Extra",revision:q.number+q.start+s.revision})
+        }));
+    "#;
+    let (_, exact) = accepted(&request(provider));
+    assert!(
+        reader
+            .member_query(query, &verify_plan(&exact).unwrap())
+            .is_some()
+    );
+    for wrong in [
+        provider
+            .replace("number:number", "index:number")
+            .replace("q.number", "q.index"),
+        provider.replace("revision:q.", "version:q."),
+    ] {
+        let (_, different) = accepted(&request(&wrong));
+        assert!(
+            reader
+                .member_query(query, &verify_plan(&different).unwrap())
+                .is_none()
+        );
+    }
+    let argument = query.parameters[0].ty;
+    let mut invalid = plan.clone();
+    let fields = invalid.interface.record_names.get_mut(&argument).unwrap();
+    fields[1] = fields[0].clone();
+    assert!(verify_plan(&invalid).is_err());
 }
 
 #[test]

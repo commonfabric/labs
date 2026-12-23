@@ -702,6 +702,7 @@ interface Workflow {
   name: string;
   on: Record<string, unknown>;
   env?: Record<string, string | number>;
+  concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
 }
 
@@ -1856,6 +1857,14 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
     assertStringIncludes(summary.run!, "binary_sha256");
   }
+});
+
+test("a merge lets the publication in progress finish", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  assertEquals(release.concurrency, {
+    group: "compiled-row-publish-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
 });
 
 test("Watershed receives successful main publications", async () => {
