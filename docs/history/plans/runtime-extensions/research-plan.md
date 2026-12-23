@@ -73,8 +73,9 @@ the product working at every step.
 
 ## Limits of this first round
 
-- Nothing is built or measured by running the runtime. The machine had too
-  little free disk for another Rust build.
+- No new feature is built. Limits and timings of the existing runtime come from
+  `cf test` with binaries built near main, because the machine had too little
+  free disk for another Rust build. A running server was not measured.
 - Sizes from a running instance are counts and file sizes only. No content was
   read.
 - The code was read at labs `c0eef4fdc2` and the CFS `row-runtime` branch at

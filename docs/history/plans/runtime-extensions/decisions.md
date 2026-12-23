@@ -187,8 +187,9 @@ The numbers are steps of the
 - **Settle time (4).** A run waits until changes have settled, for each label
   class separately, and uses the last value.
 
-- **Daily limits.** These wait until the cutover. Until then only the limit of
-  64 firings a second applies.
+- **Daily limits.** These wait until the cutover. Until then two existing limits
+  apply: 64 firings a second for each label class, and 32 steps in a chain of
+  events.
 
 - **Model calls (5, 22).** An author can pass a `key` to ask again although the
   prompt has not changed.

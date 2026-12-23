@@ -313,9 +313,10 @@ order of importance when the limit is reached, and the group (`a.person`).
 There is also a question of whose run it is. `agent` runs as the writer whose
 commit made the request (LANG-137, VIEW-90), and a request waits until a harness
 holds that principal's delegation (EFFECT-62). If an importer writes claims
-under its own principal, the run never starts. Importers must write under a
-delegation from the owner, or the language needs a way to name a standing
-requester.
+under its own principal, the run waits until a harness holds a delegation from
+that principal. Where the owner should be the requester, importers must write
+under a delegation from the owner, or the language needs a way to name a
+standing requester.
 
 ### Is it "too reactive"?
 

@@ -110,9 +110,9 @@ Measured, week of 2026-12-15:
 | --- | --- |
 | Signals | About 4,500 (about 650 a day): 66% mail in, 9% GitHub, the rest chat and other |
 | Completed brief runs: self-check / arrival / other | 80% / 14% / 6% |
-| Of those, wrote at least one card (new or revised) | 35% / 44% |
+| Of the self-checks and the arrivals, wrote at least one card (new or revised) | 35% / 44% |
 | The same, counting only answers that the host accepted | 38% / 67% |
-| By kind of self-check: revisit / card-to-card / recheck | 30% / 46% / 32% |
+| Wrote a card, for each kind of self-check separately: revisit / card-to-card / recheck | 30% / 46% / 32% |
 | Wants held | About 3,300, of which about 500 live: 97% derived, 3% stated or inferred |
 | Live cards | About 50, about 30 KB each. `items.json` is 29 MB and is rewritten whole |
 | Runs with a recorded cost, from the instance's own file | The busiest day took 26% of the week's spend |

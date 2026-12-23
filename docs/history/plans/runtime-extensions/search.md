@@ -162,8 +162,10 @@ const arrive = handler<{ text: string }, State>(({ text }, state, { time }) => {
 });
 ```
 
-Four limits apply as the runtime stands:
+Five limits apply as the runtime stands:
 
+- The example keeps the five best matches and drops the rest. A real handler has
+  to store the overflow for another step.
 - One shared word is enough for `any`, so many candidates are wrong. `covers`
   would fix this, and it must not use statistics over all watches.
 - One event can search 2,000 watches for one message. With five messages it ran

@@ -18,7 +18,7 @@ day. Until the first exists, a handler can do the work when a claim arrives.
 | --- | --- | --- |
 | Size | About 27,000 claims, 11,000 source records and 9,600 persons. 93% of persons are a single record. | One space can hold it |
 | Largest group | About 120 records, or 18 when identifiers with more than 20 holders are ignored | No giant component, so recomputing one group is cheap |
-| Wasted refreshes | About two thirds had no identity-relevant change. All of them together took about two hours a day. | Counters and "last seen" must not be inputs to identity |
+| Wasted refreshes | About two thirds had no identity-relevant change. All refreshes together, with and without such a change, took about two hours a day. | Counters and "last seen" must not be inputs to identity |
 | Real changes | A few dozen records a day | Work per changed group is tiny. Computing everything again after each change is what must be avoided. |
 | Code | 203,091 lines, of which 10,662 are matching rules | Most of it is storage, recomputation, serving and review |
 | Claims in the intention engine | 88% have the kind `notes`. None records what it rests on. | Contradictions can only be found once writers supply a predicate and a value |
@@ -63,7 +63,8 @@ citations missed 17 to 32% of the claims that had changed.
 // Illustrative, not compiled.
 const clashes = standing.flatMap((a) =>
   standing.filter((b) =>
-    b.person === a.person && b.predicate === a.predicate &&
+    b.subject.kind === a.subject.kind && b.subject.key === a.subject.key &&
+    b.predicate.name === a.predicate.name &&
     b.value !== a.value && a.predicate.single && before(a, b)
   ).map((b) => ({ a, b, evidence: digest(a, b) }))      // NEW: digest()
 );

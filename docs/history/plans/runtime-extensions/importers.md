@@ -26,7 +26,7 @@ to wake through a push message.
 
 | Arrangement | Memory | Basis |
 | --- | --- | --- |
-| One process per account, as today | 170 to 850 GB | 17 to 85 MB each, measured on one production instance and multiplied |
+| One process per account, as today | 170 to 850 GB | Physical footprint of 17 to 85 MB each, measured on one production instance and multiplied. Resident memory was higher, 32 to 144 MB. |
 | One open space per account with an outside process subscribed | 12.6 GiB and 120,000 file handles | Calculated from the 15 December load test |
 | Socket in a shared host, state in a parked space | 0.15 to 0.3 GB | Estimated from published figures. It needs a measurement. |
 | Webhook, no socket | None while idle | One row for the cursor and the subscription's expiry |
@@ -83,7 +83,7 @@ const store = handler<{ page: Page<Issue> }, State>(({ page }, state) => {
 
 const poll = handler<void, State>((_, state) => {
   // NEW: the reply arrives as an event for `store`. Tokens never reach the pattern.
-  linear.get<Page<Issue>>(`/issues?after=${state.cursor}`, { reply: store });
+  linear.get<Page<Issue>>(`/issues?after=${encodeURIComponent(state.cursor)}`, { reply: store });
 });
 
 every("10m", poll, { whenEmpty: "double", max: "6h" });   // NEW: schedule with backoff

@@ -21,8 +21,9 @@ docstrings. Public library sources were downloaded, read, and deleted afterward.
 1. **About 10% of the connector code is transport and decoding.**
    `src/lib/connectors/` is 298,621 lines (184,082 code lines), three times the
    size assumed at the start of this work. By my file-level classification, 31k
-   lines are transport or decoding, 33k normalize to the common schema, 25k are
-   authentication, 25k are writes. 146k lines (49%) are storage, reading and
+   lines are transport or decoding, 33k normalize to the common schema, 23k are
+   cursors, dedupe and sync, 25k are authentication, 25k are writes, and 17k
+   derive evidence about people. 146k lines (49%) are storage, reading and
    search, and status, configuration and runner code, which is what the platform
    would supply.
 2. **The irreducible protocol code is mostly not in cfs.** It is in whatsmeow,

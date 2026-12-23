@@ -70,8 +70,9 @@ export default pattern((s: PatternState<Input>) => {
 
 This program compiled and ran in 40 to 50 ms, process start included. The test
 checked the count and used no real model, so the drafts are untested. A model
-request also runs only while someone views its value, so the call that runs a
-program has to count as a viewer. The tool that submits it does not exist yet:
+request also runs only while its value has a consumer, such as a viewer or a
+rule (EFFECT-19), so the call that runs a program has to count as one. The tool
+that submits it does not exist yet:
 
 ```text
 // NEW: fabric_run

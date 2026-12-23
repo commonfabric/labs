@@ -43,7 +43,7 @@ stored counts and sums that no compiled pattern declares.
 | Query over short rows | Runs at | Refused at |
 | --- | --- | --- |
 | One output per row, the shape a `once` rule needs | 12,600 rows | 14,400 rows |
-| Rows where a stored field equals a value | 40,000 | 60,000 |
+| A filter on whether a stored field equals a value, with no matching row | 40,000 | 60,000 |
 | One row joined to many | 4,000 | 6,000 |
 | 200 wants, each tested against every message, as a view | 12 messages | 15 messages |
 | 8,000 wants looked up by key in a handler | 100 messages | not reached |
@@ -151,7 +151,8 @@ Advantages:
 - Cost follows the size of the change
 - One commit per batch. A bulk import gets a slower lane of its own and does not
   delay new messages.
-- The store already keeps a change index, and saved positions between spaces
+- The store already keeps a change index. Saved positions exist between spaces,
+  and a position for each rule would be new.
 
 Limits:
 
@@ -169,7 +170,8 @@ Limits:
 ```ts
 // An ordinary view: matters whose current state no brief has seen.
 const owed = matters.flatMap((m) => {
-  const state = digest(m.bearings, m.openClaims);          // NEW: digest()
+  // NEW: digest(). BRIEF_VERSION names the prompt and the model.
+  const state = digest(BRIEF_VERSION, m.bearings, m.openClaims);
   return briefs.some((b) => b.matter === m && b.state === state)
     ? []
     : [{ matter: m, state, arrival: m.bearings.some((b) => b.asked) }];

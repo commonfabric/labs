@@ -222,7 +222,7 @@ restricted data (Gmail) through a server
 
 | | Form | Size per connector | State between runs |
 |---|---|---|---|
-| Airbyte | 525 of 621 sources have only a YAML manifest; 52 of those add a Python `components.py`; 44 Python, 20 mixed, 22 JVM, 10 unclassified **[computed]** | Manifest: median 35 KB, 90th percentile 162 KB (schemas included). Python: median 18 KB | An opaque JSON state blob, written and read only by the source ([protocol](https://docs.airbyte.com/platform/understanding-airbyte/airbyte-protocol)) |
+| Airbyte | 525 of 621 sources are built on a YAML manifest; 473 of them (76%) have no code, and 52 add a Python `components.py`; 44 Python, 20 mixed, 22 JVM, 10 unclassified **[computed]** | Manifest: median 35 KB, 90th percentile 162 KB (schemas included). Python: median 18 KB | An opaque JSON state blob, written and read only by the source ([protocol](https://docs.airbyte.com/platform/understanding-airbyte/airbyte-protocol)) |
 | Pipedream | JavaScript components, 4,501 source files **[computed]** | Median 1.0 KB, 90th percentile 2.2 KB, sharing per-app modules | Not checked |
 | Nango | TypeScript functions, run on a schedule or when a webhook arrives | Not measured | A typed checkpoint the function saves after each batch; records go to a cache, consumers read changes by cursor ([docs](https://nango.dev/docs/guides/syncs/checkpoints)) |
 | Nylas | One hosted engine | Not public | About 100 accounts per Python process with gevent ([blog](https://www.nylas.com/blog/billions-of-emails-synced-with-python/), undated) |
@@ -232,10 +232,10 @@ restricted data (Gmail) through a server
 Airbyte and Pipedream counts are mine, from the GitHub tree API on 2026-12-22,
 by file path and size.
 
-What transfers: 85% of a large catalog needs no code beyond a description of
-requests, pagination, cursor and schema. The connector itself never holds state
-between runs. The hard cases for wasm or native code are the few with their own
-wire protocol.
+What transfers: about three quarters of a large catalog need no code beyond a
+description of requests, pagination, cursor and schema. The connector itself
+never holds state between runs. The hard cases for wasm or native code are the
+few with their own wire protocol.
 
 ## 3. Bridges at scale
 
@@ -336,7 +336,7 @@ infer that later tooling explains most of the rest. Many of the defects were
 there earlier; it does not show that Wasmtime is worse than engines that were
 searched less.
 
-Critical ones:
+Critical ones, seven of them from 2026:
 
 | Date | CVE | Part |
 |---|---|---|
@@ -497,7 +497,7 @@ handler, with the schema migration the runtime already needs.
 | Design | Per importer | 10,000 | 50,000 | Basis |
 |---|---|---|---|---|
 | OS process | 17 to 85 MB; 250 to 400 MB with a browser | 170 to 850 GB | 0.9 to 4.3 TB | Our own measurement ([importer operations](06-importer-operations.md)); WAHA for the browser |
-| Green thread with live client state | 15 KB for connection and loop alone (Centrifugo tuned plus kernel); 40 KB claimed for whole Rust sessions; 60 to 80 MB for Node sessions | 0.15 to 0.4 GB in Rust; 600 to 800 GB in Node | 0.75 to 2 GB; 3 to 4 TB | Weak in the middle. **[estimated]** 0.1 to 2 MB for a Rust or Go client with its library state |
+| Green thread with live client state | 15 KB for connection and loop alone (Centrifugo tuned plus kernel); 40 KB claimed for whole Rust sessions; 60 to 80 MB for Node sessions | Connection and loop, or a claimed whole Rust session: 0.15 to 0.4 GB. With library state: 1 to 20 GB. Node: 600 to 800 GB | 0.75 to 2 GB. With library state: 5 to 100 GB. Node: 3 to 4 TB | Weak in the middle. **[estimated]** 0.1 to 2 MB for a Rust or Go client with its library state |
 | Live wasm instance per account | At least 125 KB (one 2020 report) plus the guest heap | above 1.25 GB | above 6 GB, and past the 32,000 default pool limit | One source |
 | Socket held by the host, state in the database | 15 to 30 KB **[estimated]**, including kernel memory; add under 1 KB for an inner encrypted transport | 0.15 to 0.3 GB | 0.75 to 1.5 GB | Centrifugo, ISRG, rustls source; needs our own measurement |
 | Webhook only | No memory; one row (cursor, subscription id, expiry) | 0 | 0 | Cost is renewal: 10,000 daily renewals are 0.12 per second **[computed]** |

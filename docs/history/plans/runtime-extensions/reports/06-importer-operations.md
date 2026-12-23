@@ -355,7 +355,7 @@ server](01-engine-and-server.md) covers the engine side in detail.
 | 7 | External HTTPS fetch per connection, with `Link`, `Retry-After` and rate limit headers, paging, uploads | GitHub paging; six connectors share `shared/api_client.py` | Partly: loopback only, headers restricted (`launch/sinks.rs:145-159`, `connectors/http.rs:95-151`) |
 | 8 | Bulk idempotent ingest by external key, with corrections and deletions | All message stores; 450 KB of text per batch now | Partly |
 | 9 | Live messages go ahead of backfill, per account and across accounts | One mirror thread, one ordered session | No |
-| 10 | Blob storage by reference, with fetch on demand | Chat media takes more than 100 times the space of the messages; Gmail raw mail | Partly: blob references exist, no lazy fetch |
+| 10 | Blob storage by reference, with fetch on demand | In both chat services measured with media, the media take more than 100 times the space of the messages; Gmail raw mail | Partly: blob references exist, no lazy fetch |
 | 11 | Cursor and data commit together | Gmail history id, Linear page cursor, Plaid cursor | Yes, if the cursor is a row |
 | 12 | Sinks for sending, attached to the live session, with claim and `unknown` | WhatsApp, Signal, Google Messages, Gmail, calendar | Partly: trait and outbox built, no providers |
 | 13 | Exactly one owner per account, also across restart and between hosts | Google Messages takes the phone's active session; Telegram uses one session | No |
@@ -363,7 +363,7 @@ server](01-engine-and-server.md) covers the engine side in detail.
 | 15 | Pairing and sign-in shown as state that a pattern can render | QR code, bank login, SMART consent | No |
 | 16 | Device push with a pairing credential, and jobs back to the device | Mac runner, web view sources, phone | Partly: a session can call a verb |
 | 17 | A timer that deletes at a time | Signal disappearing messages | No, same gap as 5 |
-| 18 | Limits on time, CPU and memory that stop a run | cfs cannot stop an overrunning thread; 683 MB Gmail refresh | Yes for handlers; not for long-running code |
+| 18 | Limits on time, CPU and memory that stop a run | cfs cannot stop an overrunning thread; 683 MB Gmail refresh | Partly: yes for handlers, not for long-running code |
 | 19 | Protocol code that can be replaced quickly without a server release | The code for web view sources; WhatsApp and Google Messages protocols change | No. An argument for wasm modules, with cryptography native |
 | 20 | Labels assigned at ingest, per row, from the conversation's participants | Shared conversations; the ingest label ruling (LABEL-102) is open | Partly |
 | 21 | Health derived from the last event, not written on a tick | Idle load audit | Design rule |

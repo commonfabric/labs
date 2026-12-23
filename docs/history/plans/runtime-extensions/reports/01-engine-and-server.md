@@ -150,7 +150,7 @@ and is off unless `sender_role` is set in the creation policy.
 | Rule engine that fires them and exports the next due time | built, used only by tests | `exec/src/rules/scheduler.rs:499,575-605` |
 | Durable deadline per space, indexed | built | table `next_due`, `server/src/directory/catalog.rs:80-82,391-423` |
 | Thread that wakes due spaces | built | `server/src/directory/create.rs:568,1810` |
-| Production code that sets a deadline | absent: callers of `Directory::reschedule` are tests | `create.rs:1216` |
+| Production code that sets a deadline | only the retry one second after a scheduled activation failed. Nothing derives a deadline from a rule | `runtime/mod.rs:837`, `create.rs:1216` |
 | Rule firing after the wake | absent: the wake opens the space and nothing else | `create.rs:1820-1828` |
 
 The smallest unit for "wake this at time T" is one row: instance, handler, due
