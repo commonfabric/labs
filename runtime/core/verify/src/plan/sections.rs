@@ -677,6 +677,29 @@ impl Schema<'_> {
                     }),
                 QueryRowSetMode,
             )?;
+            // A function may receive one row of the listing. An array of its
+            // rows would let the function count without the omitted ones.
+            let mut omits = vec![false; query.nodes.len()];
+            omits[node.0 as usize] = true;
+            for (index, node) in query.nodes.iter().enumerate() {
+                let (Operator::Window { from, .. }
+                | Operator::Map { from, .. }
+                | Operator::Filter { from, .. }
+                | Operator::Sort { from, .. }
+                | Operator::Project { from, .. }) = &node.operator
+                else {
+                    continue;
+                };
+                if let Operator::Project { sources, .. } = &node.operator {
+                    require(
+                        sources
+                            .iter()
+                            .all(|edge| omits.get(edge.node.0 as usize) == Some(&false)),
+                        QueryRowSetMode,
+                    )?;
+                }
+                omits[index] |= omits.get(from.node.0 as usize) != Some(&false);
+            }
         }
         for (&id, setters) in &interface.member_setters {
             let contract = self.interface(id)?;

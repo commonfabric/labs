@@ -507,10 +507,13 @@ interface Review { text: string; stars: number }
 interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
 type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
 const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
-export default pattern((s: PatternState<State>) => ({
-  add: add(s),
-  [UI]: <ul>{SOURCE.map(r => <li role="note" aria-label="Review">{r.text}</li>)}</ul>,
-}));"#;
+export default pattern((s: PatternState<State>) => {
+  const all = s.reviews;
+  return {
+    add: add(s),
+    [UI]: <ul>{SOURCE.map(r => <li role="note" aria-label="Review">{r.text}</li>)}</ul>,
+  };
+});"#;
     let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
 import Reviews from "./main.tsx";
 export const own = test("own", t => {
@@ -525,35 +528,35 @@ export const own = test("own", t => {
     ben.sees(control("note", "Review").all.textContent, ["Stale"]),
   ];
 });"#;
-    for (source, expected) in [
-        ("listWithSkip(s.reviews)", r#"["Dry", "Fresh"]"#),
+    for (source, ada, ben) in [
+        ("", r#"["Dry", "Fresh"]"#, r#"["Stale"]"#),
+        (".toReversed()", r#"["Fresh", "Dry"]"#, r#"["Stale"]"#),
         (
-            "listWithSkip(s.reviews).toReversed()",
+            ".toSorted((a, b) => b.stars - a.stars)",
             r#"["Fresh", "Dry"]"#,
+            r#"["Stale"]"#,
         ),
-        (
-            "listWithSkip(s.reviews).toSorted((a, b) => b.stars - a.stars)",
-            r#"["Fresh", "Dry"]"#,
-        ),
-        (
-            "listWithSkip(s.reviews).filter(r => r.stars > 2)",
-            r#"["Fresh"]"#,
-        ),
+        (".filter(r => r.stars > 2)", r#"["Fresh"]"#, "[]"),
         // Ben's later row does not take the last place in Ada's window.
-        ("listWithSkip(s.reviews).slice(-1)", r#"["Fresh"]"#),
+        (".slice(-1)", r#"["Fresh"]"#, r#"["Stale"]"#),
     ] {
-        let tests = tests.replace(r#"["Dry", "Fresh"]"#, expected);
-        let tests = if source.contains("filter") {
-            tests.replace(r#"["Stale"]"#, "[]")
-        } else {
-            tests
-        };
-        let report = list_test(&main.replace("SOURCE", source), &tests);
+        let source = format!("listWithSkip(s.reviews){source}");
+        let tests = tests
+            .replace(r#"["Dry", "Fresh"]"#, ada)
+            .replace(r#"["Stale"]"#, ben);
+        let report = list_test(&main.replace("SOURCE", &source), &tests);
         assert_eq!(report.kind, ResultKind::Passed, "{source}: {report}");
     }
-    // Permission alone omits nothing. A window ahead of the request counts
-    // every row, so a withheld one refuses it.
-    for source in ["s.reviews", "listWithSkip(s.reviews.slice(-3))"] {
+    // Permission alone omits nothing. A window ahead of the request and a
+    // callback that reads the collection need every row, so a withheld one
+    // refuses the list.
+    for source in [
+        "s.reviews",
+        "listWithSkip(s.reviews.slice(-3))",
+        "listWithSkip(s.reviews).filter(() => s.reviews.length > 0)",
+        "listWithSkip(s.reviews).filter(r => s.reviews.every(o => o.stars <= r.stars))",
+        "listWithSkip(all).filter(r => all.indexOf(r) >= 0)",
+    ] {
         let report = list_test(&main.replace("SOURCE", source), tests);
         assert_eq!(report.kind, ResultKind::TestFailed, "{source}: {report}");
         let failure = report.tests[0].failure.as_ref().unwrap();

@@ -781,7 +781,7 @@ impl Runner<'_> {
         let bindings = Default::default();
         let authority = Default::default();
         // A list that may leave out withheld rows is refused without an audit.
-        // A test has no audit log, so the names of those rows stop here.
+        // A test has no audit log, so this one discards the keys of those rows.
         let audit = |_: &RowKey| Ok(());
         let snapshot = || {
             let mut evaluator = Evaluator::new(

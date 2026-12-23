@@ -358,23 +358,32 @@ The [bakery reviews example](../../../patterns/examples/bakery-reviews/main.tsx)
 adds a form and a total for the baker. Its test checks the page of two
 customers and of the baker.
 
-- **Label the values where they enter.** The label on the event's field goes
-  with the text into the row, so each row keeps its own readers. The label on
-  the collection says which readers a stored row may have. Give a draft of
-  the text the same label.
+- **Label the values where they enter.** A row gets its readers from the values
+  that are written into it. The label on the event's field is therefore what
+  keeps a review private. Give a draft of the text the same label, and check
+  the page of a second member in the test.
 - **Each row keeps its label.** The list as a whole has the labels of the rows
   it shows, and of no others. A reader is not told that rows are missing, so
   choose a heading such as "Your reviews" over "All reviews".
 - **Counts and totals need every row.** `s.reviews.length` and a sum with
   `reduce` are refused to a reader who may not read all the rows, even when
-  the collection has the permission. A smaller number would look like the real
-  one. Compute them only for somebody who may read every row, as in
+  the collection has the permission. This also holds inside the list's own
+  callback. A smaller number would look like the real one. Compute them only
+  for somebody who may read every row, as in
   `{viewer === s.baker && <p>{s.reviews.length}</p>}`.
+- **Whole rows are left out, not single fields.** When a reader may read a row
+  but not one of the fields that the list shows, the page is refused.
 - **Filter, sort and shorten afterwards.** `listWithSkip(s.reviews).slice(-20)`
   shows the last twenty reviews that the reader may read.
   `listWithSkip(s.reviews.slice(-20))` needs every review to find the last
   twenty, so one withheld review refuses it.
-- **Use it for a list on the page.** An export cannot use `listWithSkip`.
+- **Write it in the list on the page.** Call `listWithSkip` in the expression
+  that is mapped to elements. A constant or an export cannot hold its result.
+  Keep the list in the pattern that owns the collection. A pattern that is
+  mounted in another one cannot leave out rows yet.
+- **Give every collection that the list reads the permission.** A callback that
+  looks up a name in `s.people` needs `AllowListingSkip` on `people` too. The
+  lookup itself still needs every row of `people`.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
