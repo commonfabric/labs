@@ -92,14 +92,15 @@ export const Clock=pattern((s:PatternState<{links:Default<{url:string}[],[]>}>)=
 /// A page that passes its links to a child pattern, which shows them.
 const LINKS_PARENT: &str = r#"
 import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
-import {Links} from "./links.tsx";
-export const Clock=pattern((s:PatternState<{links:Default<{url:string}[],[]>}>)=>({
+import {Links, type Link} from "./links.tsx";
+export const Clock=pattern((s:PatternState<{links:Default<Link[],[]>}>)=>({
     [UI]:<section><Links links={s.links}/></section>
 }));
 "#;
 const LINKS_CHILD: &str = r#"
 import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
-export const Links=pattern((s:PatternState<{links:{url:string}[]}>)=>({
+export interface Link {url:string}
+export const Links=pattern((s:PatternState<{links:Link[]}>)=>({
     [UI]:<div><i>{`${s.links.length} links`}</i>{s.links.map((link)=><a href={link.url}>Link</a>)}</div>
 }));
 "#;
