@@ -1431,7 +1431,10 @@ fn reconcile(
             catalog.release(id)?;
             return Ok(false);
         }
-        _ => return Err("Missing or inconsistent active registration".into()),
+        Registration::Unknown => {
+            return Err(super::catalog::missing_registrations(root, &[id]).into());
+        }
+        _ => return Err("Inconsistent active registration".into()),
     }
     remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
@@ -2351,7 +2354,7 @@ impl Shared {
             || journal.try_exists()?
             || journal.with_extension("entries").try_exists()?
         {
-            return Err("Unregistered space data".into());
+            return Err(super::catalog::missing_registrations(&root, &[id]).into());
         }
         if i64::try_from(g.created_at_ms).is_err() || !self.catalog.reserve(id, actor.0, limit)? {
             return Ok(Refused);

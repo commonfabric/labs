@@ -46,7 +46,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
@@ -507,10 +507,9 @@ async fn t_space_1_a_start_keeps_spaces_whose_registrations_are_missing() {
             let count = format!("for {missing} of the spaces in ");
             assert!(refusal.contains(&count), "{refusal}");
             for (n, (space, _)) in spaces.iter().enumerate() {
-                let name = hex(space);
-                let shard = format!("records/{}/{}/", &name[..2], &name[2..4]);
-                assert_eq!(refusal.contains(&shard), n + missing >= 2, "{refusal}");
-                assert!(!refusal.contains(&name), "{refusal}");
+                let named = refusal.contains(&registration_shard(*space));
+                assert_eq!(named, n + missing >= 2, "{refusal}");
+                assert!(!refusal.contains(&hex(space)), "{refusal}");
                 let data = sharded_path(&root.join("data"), *space);
                 assert!(data.join("space.sqlite").is_file());
             }
@@ -563,7 +562,11 @@ async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations()
     fs::create_dir_all(key_file.parent().unwrap()).unwrap();
     for sign in [key_file, unfinished[0].join("files.sqlite")] {
         fs::write(&sign, b"sign").unwrap();
-        assert!(Directory::open(&root, policy()).is_err());
+        let Err(refusal) = Directory::open(&root, policy()) else {
+            panic!("The directory opened with {}", sign.display());
+        };
+        let refusal = refusal.to_string();
+        assert!(refusal.contains("for 1 of the spaces"), "{refusal}");
         assert!(unfinished.iter().all(|data| data.is_dir()));
         fs::remove_file(sign).unwrap();
     }
@@ -606,36 +609,101 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
     }
 }
 
+/// The part of a registration's path that a message shows.
+fn registration_shard(space: [u8; 32]) -> String {
+    let name = hex(&space);
+    format!("records/{}/{}/", &name[..2], &name[2..4])
+}
+
 #[tokio::test]
 async fn t_space_1_a_start_with_a_catalog_keeps_spaces_without_a_registration() {
-    // The second catalog is a copy from the time of the creations.
+    // The first catalog has both spaces parked. The second one is a copy from
+    // the time of the creations, and its spaces need recovery at the start.
     for creating in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("directory");
         let spaces = two_stopped_spaces(dir.path()).await;
+        let registrations = spaces.map(|space| sharded_path(&root.join("records"), space.0));
+        let saved = registrations.clone().map(|file| fs::read(file).unwrap());
         let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
-        for (space, _) in spaces {
-            if creating {
-                catalog
-                    .execute(
-                        "INSERT OR REPLACE INTO active VALUES(?,?,1)",
-                        [space, id(1)],
-                    )
-                    .unwrap();
-            }
-            fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+        catalog.execute("DELETE FROM active", []).unwrap();
+        for (space, _) in spaces.iter().filter(|_| creating) {
+            catalog
+                .execute("INSERT INTO active VALUES(?,?,1)", [*space, id(1)])
+                .unwrap();
         }
         drop(catalog);
+        for file in &registrations {
+            fs::remove_file(file).unwrap();
+        }
+        let create = |directory: &Directory, n: usize| {
+            let again = genesis(10 + n as u8, 1, [7, 8][n]).genesis;
+            directory.create(PrincipalId(id(1)), &again)
+        };
         for _ in 0..2 {
             let directory = Directory::open(&root, policy()).unwrap();
-            for (n, space) in [10, 11].into_iter().zip(spaces) {
+            for (n, space) in spaces.iter().enumerate() {
                 let data = sharded_path(&root.join("data"), space.0);
                 assert!(data.join("space.sqlite").is_file());
                 assert!(sharded_path(&root.join("restore"), space.0).is_file());
-                let again = genesis(n, 1, u64::from(n) - 3).genesis;
-                let answer = directory.create(PrincipalId(id(1)), &again);
-                assert!(!matches!(answer, Ok(CreateResult::Created { .. })));
+                let refusal = create(&directory, n).unwrap_err().to_string();
+                let shard = registration_shard(space.0);
+                assert_eq!(refusal.contains(&shard), !creating, "{refusal}");
             }
+        }
+
+        // A running server serves the spaces once they are registered again.
+        let directory = Directory::open(&root, policy()).unwrap();
+        for (file, bytes) in registrations.iter().zip(saved) {
+            fs::write(file, bytes).unwrap();
+        }
+        for (n, space) in spaces.iter().enumerate() {
+            let found = async {
+                loop {
+                    if let Ok(CreateResult::Created { space_instance, .. }) = create(&directory, n)
+                    {
+                        break space_instance;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            assert_eq!(timeout(LIMIT, found).await.unwrap(), space.1);
+        }
+        drop(directory);
+        let server = Server::start(dir.path(), 99).await;
+        for space in spaces {
+            subscribe(&mut server.connect(2).await, space, 2).await;
+        }
+        server.stop().await;
+    }
+}
+
+// A server of the earlier format can have written the space, and one of an
+// unknown format cannot be read.
+#[tokio::test]
+async fn t_space_1_a_start_keeps_an_unregistered_space_of_another_format() {
+    for format in ["5", "999"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let [(space, _), _] = two_stopped_spaces(dir.path()).await;
+        remove_catalog(&root);
+        fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+        fs::remove_dir_all(root.join("restore")).unwrap();
+        let database = sharded_path(&root.join("data"), space).join("space.sqlite");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute(
+            "UPDATE meta SET v=CAST(? AS BLOB) WHERE k='format'",
+            [format],
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let Err(refusal) = Directory::open(&root, policy()) else {
+                panic!("The directory opened with format {format}");
+            };
+            let refusal = refusal.to_string();
+            assert!(refusal.contains(&registration_shard(space)), "{refusal}");
+            assert!(database.is_file());
         }
     }
 }

@@ -300,8 +300,9 @@ type Space = ([u8; 32], [u8; 32]);
 
 async fn subscribe(s: &mut Socket, (space, instance): Space, view: u32) -> FirstMessage {
     let result = exchange(s, subscription(space, instance, view)).await;
-    let ServerMessage::First(m) = ServerMessage::decode(&result).unwrap() else {
-        panic!("Subscription refused")
+    let result = ServerMessage::decode(&result).unwrap();
+    let ServerMessage::First(m) = result else {
+        panic!("Subscription refused: {result:?}")
     };
     assert_eq!(&m.dictionaries.identifiers[4..36], &instance);
     assert_eq!(m.sub_id, view);

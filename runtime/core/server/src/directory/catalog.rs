@@ -17,7 +17,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::{
-    fmt::Write,
     fs,
     path::Path,
     sync::Mutex,
@@ -619,13 +618,21 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
 /// space only under its registration, so the directory keeps files that have
 /// none and does not open.
 pub(super) fn unregistered(root: &Path) -> HostResult<String> {
-    let records = root.join("records");
     let mut missing = vec![];
     for id in entries(&root.join("data"))? {
-        if matches!(read_registration(root, id)?, Registration::Unknown) {
-            missing.push(layout::sharded_path(Path::new("records"), id));
+        if matches!(read_registration(root, id)?, Registration::Unknown)
+            && !super::create::unfinished(root, id)?
+        {
+            missing.push(id);
         }
     }
+    Ok(missing_registrations(root, &missing))
+}
+
+/// Tells an operator what to do about `missing`, whose files have no
+/// registration.
+pub(super) fn missing_registrations(root: &Path, missing: &[SpaceId]) -> String {
+    let records = root.join("records");
     let mut message = format!(
         "No registration in {} for {} of the spaces in {}",
         records.display(),
@@ -633,9 +640,11 @@ pub(super) fn unregistered(root: &Path) -> HostResult<String> {
         root.join("data").display(),
     );
     // The two shards find a file and keep its identifier out of the log.
-    for (n, path) in missing.iter().take(5).enumerate() {
+    for (n, id) in missing.iter().take(5).enumerate() {
+        let path = layout::sharded_path(Path::new("records"), *id);
         let shard = path.parent().expect("sharded path").display();
-        write!(message, "{} {shard}/…", if n == 0 { ":" } else { "," })?;
+        let separator = if n == 0 { ":" } else { "," };
+        message.push_str(&format!("{separator} {shard}/…"));
     }
     if missing.len() > 5 {
         message.push_str(", …");
@@ -644,7 +653,7 @@ pub(super) fn unregistered(root: &Path) -> HostResult<String> {
         ". Nothing was removed. Restore the files of `records` from the backup that \
          holds `data`, or move the directories of spaces that you do not want out of `data`.",
     );
-    Ok(message)
+    message
 }
 
 fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
