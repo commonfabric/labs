@@ -34,12 +34,14 @@ fn deployment(revocations: Arc<dyn chain::Revocations>) -> Deployment {
     Deployment::new(key(1), config).unwrap()
 }
 
-fn delegation() -> Delegation {
+/// Key 2 lets key 3 represent it on `host`.
+fn delegation(host: &Deployment) -> Delegation {
     let start = now() - 1000;
     let signer = key(3).did().clone();
     Delegation::issue(
         &key(2),
         signer,
+        Some(host.key.did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -50,7 +52,7 @@ fn delegation() -> Delegation {
 
 /// Opens a session of key 3, which represents key 2.
 fn open(host: &Deployment) -> Option<(Lease, Nonce)> {
-    let link = delegation();
+    let link = delegation(host);
     let challenge = open_bytes(&NONCE, host.key.did().as_str(), AUTHORITY);
     let message = Open {
         kind: ClientKind::Row,
@@ -82,7 +84,7 @@ fn admit(host: &Deployment) -> Option<Lease> {
         public_key: Box::new(*key(3).public_key()),
     };
     let delegation = SessionDelegation {
-        chain: vec![delegation().encode().unwrap()],
+        chain: vec![delegation(host).encode().unwrap()],
         ..Default::default()
     };
     host.admit_routed(
@@ -93,6 +95,7 @@ fn admit(host: &Deployment) -> Option<Lease> {
         &ClientKind::Row,
         AUTHORITY,
         None,
+        Some(host.key.did()),
         true,
     )
     .ok()

@@ -136,6 +136,7 @@ async function handshake(root = new SigningKey()) {
   const device = await DeviceIdentity.link(
     disk(),
     () => Promise.resolve(root),
+    key.did,
     BigInt(Date.now() + 60_000),
     () => Promise.resolve(),
   );
@@ -592,6 +593,7 @@ describe("Compiled-row shell", () => {
     const linked = DeviceIdentity.link(
       disk(),
       () => Promise.resolve(root),
+      server.identity,
       BigInt(Date.now() + 60_000),
       () => Promise.resolve(),
       undefined,
@@ -826,6 +828,7 @@ describe("Compiled-row shell", () => {
     const linked = await DeviceIdentity.link(
       storage,
       () => Promise.resolve(root),
+      new SigningKey().did,
       expires,
       () => Promise.resolve(),
       () => now,
@@ -842,6 +845,7 @@ describe("Compiled-row shell", () => {
     const storage = disk();
     const seed = new Uint8Array(32).fill(0x98);
     const root = new SigningKey(seed);
+    const server = new SigningKey();
     let prompts = 0;
     const prompt = () => {
       prompts++;
@@ -851,6 +855,7 @@ describe("Compiled-row shell", () => {
     await DeviceIdentity.link(
       storage,
       prompt,
+      server.did,
       BigInt(Date.now() + 60000),
       (verb, bytes) => {
         expect(verb).toBe("record-delegation");
@@ -877,7 +882,6 @@ describe("Compiled-row shell", () => {
       ).principal,
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
-    const server = new SigningKey();
     const nonce = new Uint8Array(16);
     const handshake = restored.open(origin, server.did, {
       kind: "challenge",
@@ -966,6 +970,7 @@ describe("Compiled-row shell", () => {
     const agent = new SigningKey(deviceSeed);
     const link = issueDelegation(owner, {
       delegate: agent.did,
+      server: new SigningKey().did,
       kind: "acts-for",
       scope: fullScope,
       notBefore: 1n,
