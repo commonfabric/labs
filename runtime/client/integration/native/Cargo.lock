@@ -159,6 +159,7 @@ dependencies = [
  "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]

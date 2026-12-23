@@ -939,9 +939,130 @@ for (const input of [[NaN], [Infinity], [1e39], [-0, 1 + 2 ** -27]]) {
   });
 }
 
+/** Runs a conversion that throws for text or bytes that it cannot convert. */
+function converted(evaluate: () => unknown): unknown {
+  try {
+    return evaluate();
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) {
+      return { fault: error.name };
+    }
+    throw error;
+  }
+}
+
+let seed = 1;
+/** Picks up to twelve entries of a list, the same ones in every run. */
+function pick<T>(from: readonly T[]): T[] {
+  const next = () => (seed = seed * 48271 % 2147483647);
+  return Array.from({ length: next() % 13 }, () => from[next() % from.length]);
+}
+
+const base64Samples = [
+  "Zm9vYmFy",
+  "-_8=",
+  "+/8=",
+  "\u00a0AA=",
+  "\u0141A==",
+  "AAAA\r\n\fAA",
+  "AA= =",
+  "AA\t==",
+  "AA==\u000b",
+];
+const hexSamples = ["", "00fF", "0", "0g", "00 ff", "\uff100"];
+const utf8Samples = [
+  [0xef, 0xbb, 0xbf],
+  [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf],
+  // The first and the last character of each length, and those beside the
+  // surrogates.
+  ...[
+    "\x7f",
+    "\x80\u07ff",
+    "\u0800\uffff",
+    "\ud7ff\ue000",
+    "\u{10000}\u{10ffff}",
+  ]
+    .map((text) => [...new TextEncoder().encode(text)]),
+];
+for (let index = 0; index < 32; index++) {
+  base64Samples.push(pick([..."AB9/+-_===== \t\n!"]).join(""));
+  base64Samples.push(pick([..."Aaz09"]).join("") + "=".repeat(index % 4));
+  hexSamples.push(pick([..."09afAF09afAFg "]).join(""));
+  // Lead bytes, continuations and bytes that never occur in UTF-8.
+  utf8Samples.push(pick([
+    ...[0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xbf, 0xbb, 0xc0],
+    ...[0xc2, 0xdf, 0xe0, 0xe2, 0xed, 0xef, 0xf0, 0xf1, 0xf4, 0xf5, 0xff],
+  ]));
+}
+for (const text of base64Samples) {
+  for (const url of [false, true]) {
+    const alphabet = url ? "base64url" : "base64";
+    add(
+      "bytes",
+      "fromBase64",
+      [text, url],
+      () => converted(() => Uint8Array.fromBase64(text, { alphabet })),
+    );
+  }
+}
+for (const text of hexSamples) {
+  add(
+    "bytes",
+    "fromHex",
+    [text],
+    () => converted(() => Uint8Array.fromHex(text)),
+  );
+}
+// The hash pads its last block of 64 bytes, which also holds the length.
+const hashSamples = [0, 55, 56, 63, 64, 65, 1_000].map((length) =>
+  new Uint8Array(length).fill(length)
+);
+for (
+  const bytes of [
+    ...utf8Samples.map((sample) => Uint8Array.from(sample)),
+    ...hashSamples,
+  ]
+) {
+  // The vectors check the hash against an implementation of its own.
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  add("bytes", "sha256", [bytes], () => hash);
+}
+for (const sample of utf8Samples) {
+  const bytes = Uint8Array.from(sample);
+  add("bytes", "toHex", [bytes], () => bytes.toHex());
+  for (const url of [false, true]) {
+    const alphabet = url ? "base64url" : "base64";
+    for (const omitPadding of [false, true]) {
+      add(
+        "bytes",
+        "toBase64",
+        [bytes, url, omitPadding],
+        () => bytes.toBase64({ alphabet, omitPadding }),
+      );
+    }
+  }
+  for (const fatal of [false, true]) {
+    for (const ignoreBOM of [false, true]) {
+      add(
+        "bytes",
+        "decode",
+        [bytes, fatal, ignoreBOM],
+        () =>
+          converted(() =>
+            new TextDecoder("utf-8", { fatal, ignoreBOM }).decode(bytes)
+          ),
+      );
+    }
+  }
+}
+for (const text of [...stringSamples, "\udc00\ud83d", "\ufeffA"]) {
+  add("bytes", "encode", [text], () => new TextEncoder().encode(text));
+}
+
 /** Preserve JS values JSON cannot represent on its own. */
 function jsonValue(value: unknown): unknown {
   if (value === undefined) return { kind: "undefined" };
+  if (value instanceof Uint8Array) return { bytes: value.toHex() };
   if (typeof value === "bigint") return { bigint: value.toString() };
   if (typeof value === "number") {
     const bytes = new DataView(new ArrayBuffer(8));
