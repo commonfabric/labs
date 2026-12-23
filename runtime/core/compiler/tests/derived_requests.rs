@@ -299,7 +299,7 @@ fn tasks_plan() -> ExecutablePlan {
 fn issue_checks_field_overrides_and_nested_bindings() {
     let mut p = tasks_plan();
     let q = p.rules.values().next().unwrap().query;
-    let funcs = p.queries[&q].dependencies(&p).1;
+    let funcs = p.queries[&q].dependencies(&p).functions;
     let field = funcs
         .iter()
         .flat_map(|f| &p.functions[f.0 as usize].effects.reads.fields)

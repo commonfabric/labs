@@ -168,6 +168,32 @@ pub enum Delegation {
     Revoke { home: String, id: String },
 }
 
+/// One of the caller's own agent requests.
+#[derive(Args)]
+pub struct AgentRequest {
+    /// Request ID, as `cf agent ls` prints it
+    pub id: String,
+    /// The queue's instance address, for a request the home does not list
+    #[arg(long, value_hint = clap::ValueHint::Url)]
+    pub queue: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Agent {
+    /// List your agent requests
+    Ls {
+        /// List your requests in this queue instance instead of the home's
+        #[arg(long, value_hint = clap::ValueHint::Url)]
+        queue: Option<String>,
+    },
+    /// Show one of your requests with its prompt, progress and result
+    Show(AgentRequest),
+    /// Stop a waiting or running request, for good
+    Cancel(AgentRequest),
+    /// Delete a completed or canceled request with its prompt and result
+    Remove(AgentRequest),
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Audience {
     Members,
@@ -347,6 +373,9 @@ pub enum IndexCommand {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List, read, cancel and remove your agent requests
+    #[command(subcommand)]
+    Agent(Agent),
     /// Share, find and take patterns through the pattern index
     Index(IndexArgs),
     /// Start a loopback server and set up the developer's home

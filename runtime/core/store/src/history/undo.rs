@@ -11,7 +11,7 @@ use crate::{
     log::{self, EventOutcome, Header, PriorRowChange, PriorRowState, RebuiltState},
     members::Role,
     schema::{Index, Value},
-    sequencer::{ChangeWindow, EventOverlay, read_changes},
+    sequencer::{ChangeWindow, DeriveHook, EventOverlay, read_changes},
 };
 
 use super::{
@@ -51,10 +51,13 @@ pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> 
 }
 
 /// Commits the history operation and its released result as one client event.
+/// The hook writes the text index entries of the changed rows. Without one
+/// the commit unpublishes the indexes over their collections.
 pub fn undo_event(
     store: &mut Store,
     target: u64,
     event: &crate::space::SpaceEvent<'_>,
+    derive: Option<&mut dyn DeriveHook>,
     release: impl FnOnce(&UndoReport) -> crate::space::SpaceResult,
 ) -> Result<UndoReport> {
     let input = Input {
@@ -65,7 +68,7 @@ pub fn undo_event(
         author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
-    super::commit_event(store, event, overlay, policy, release(&report))?;
+    super::commit_event(store, event, overlay, policy, derive, release(&report))?;
     Ok(report)
 }
 
