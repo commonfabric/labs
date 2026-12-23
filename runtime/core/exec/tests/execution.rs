@@ -16,7 +16,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
-use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interpret};
+use commonfabric_core_reference::plan_exec::{
+    self as oracle, Environment, LibraryOp, interpret, interpret_query,
+};
 
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
@@ -2634,6 +2636,40 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         .unwrap();
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
+
+    // The host left out a row. A listing and a lookup of another row still work.
+    // A total and a lookup of the row itself are refused.
+    world.rows.remove(&key(&identity, 3));
+    let mut strict = plan.clone();
+    strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
+    let strict = verify_plan(&strict).unwrap();
+    let elsewhere = RowKey {
+        relation: source,
+        ..key(&identity, 3)
+    };
+    for (withheld, plan, query, admitted) in [
+        (key(&identity, 3), &verified, QUERY, true),
+        (key(&identity, 3), &verified, lookup, true),
+        (key(&identity, 3), &strict, QUERY, false),
+        (elsewhere, &strict, QUERY, true),
+        (key(&identity, 1), &verified, lookup, false),
+    ] {
+        world.omitted = [(withheld.clone(), ())].into();
+        let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
+            query,
+            &[],
+            &mut labels,
+            65536,
+            &mut Default::default(),
+        );
+        let result = result.map(|read| read.rows.len());
+        let expected = if admitted {
+            Ok(1)
+        } else {
+            Err(commonfabric_core_exec::Refusal::Refused)
+        };
+        assert_eq!(result, expected, "{withheld:?}, {query:?}");
+    }
 }
 
 #[test]
@@ -4695,6 +4731,12 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
                     .collect(),
             })
         }
+        Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
+            oracle::Value::Reference(oracle::Reference::Row(oracle::RowKey {
+                relation: row.relation,
+                id: row.id,
+            }))
+        }
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
@@ -4706,13 +4748,51 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
+/// The library operations that the compared functions call.
+fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_verify::BootstrapLibraryOp::*;
+    [
+        (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
+        (StringLess, LibraryOp::String("less")),
+        (StringGreater, LibraryOp::String("greater")),
+        (StringRepeat, LibraryOp::String("repeat")),
+    ]
+    .map(|(id, operation)| (LibraryOpId(id as u32), operation))
+    .into()
+}
+
+fn oracle_query(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> oracle::Run {
+    interpret_query(
+        evaluator.plan(),
+        query,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            origin: Default::default(),
+            world: &oracle_world(evaluator.world),
+            clearance: evaluator.session.clearance(),
+            reader: None,
+            library: &oracle_library(),
+            identity: evaluator.identity,
+            ingress: 0,
+        },
+        labels,
+        1_000_000,
+    )
+    .unwrap()
+}
+
 fn oracle_run(
     evaluator: &Evaluator<'_>,
     function: FunctionId,
     args: &[Datum],
     labels: &mut LabelDictionary,
 ) -> oracle::Run {
-    use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
     interpret(
         evaluator.plan(),
         function,
@@ -4722,13 +4802,7 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &[
-                (Op::StringLength, "length"),
-                (Op::StringLess, "less"),
-                (Op::StringGreater, "greater"),
-            ]
-            .map(|(op, name)| (LibraryOpId(op as u32), oracle::LibraryOp::String(name)))
-            .into(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -4748,12 +4822,19 @@ fn assert_query_matches(
     let output = evaluator
         .query(query, args, labels, 1_000_000, &mut Default::default())
         .unwrap();
-    let expected = oracle_run(evaluator, reader, args, labels).result.unwrap();
-    let actual = Datum::new(
-        Value::Array(output.rows.iter().map(|row| row.record.clone()).collect()),
-        output.existence,
-    );
-    assert_eq!(oracle_value(&actual), expected);
+    let mut records: Vec<_> = output.rows.iter().map(|row| row.record.clone()).collect();
+    let list = |records: &Vec<Datum>| {
+        let list = Value::Array(records.clone());
+        oracle_value(&Datum::new(list, output.existence.clone()))
+    };
+    let expected = oracle_query(evaluator, query, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
+    // A function that reads the list gives each row the label of all of it.
+    for record in &mut records {
+        record.label = labels.join_ids(&output.existence, &record.label).unwrap();
+    }
+    let expected = oracle_run(evaluator, reader, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
     output.rows
 }
 
@@ -8087,3 +8168,7 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_labels.rs"]
+mod row_labels;

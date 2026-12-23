@@ -14,6 +14,11 @@ T-CLIENT-35
 # runtime/shell/test/row-shell-browser.test.ts, outside any package.
 T-CLIENT-36
 
+# Client and rendering: the shell's page policy (CLIENT-133). Written in
+# runtime/shell/test/row-entry.test.ts and row-host-browser.test.ts, outside
+# any package.
+T-CLIENT-37
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2
@@ -34,3 +39,11 @@ T-SERVER-19
 # Identity and delegation: a device linked by the holder of a root key.
 # Run by the product that holds the root key (CFS), against this server.
 T-IDENT-17
+
+# Across spaces and servers: an event that waits for another server. Written
+# with XSPACE-66 in runtime/core/server/src/directory/remote/tests.rs.
+T-XSPACE-19
+
+# Labels: what one row of a list reveals about another. Run by
+# exec/tests/execution/row_labels.rs.
+T-LABEL-44

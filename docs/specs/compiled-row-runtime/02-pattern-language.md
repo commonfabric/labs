@@ -1279,7 +1279,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   writer in the space scope and that user in the user scope
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
-  that holds a refusal's reason, and a refused event is not sent again. An
+  that holds a refusal's reason, and a refused event is not sent again. The
+  error carries the label of what the refusal depends on (LABEL-32), as the
+  result carries that of what the verb returned. An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.
@@ -1534,16 +1536,34 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of a literal with a value typed as a literal union or with the tag of a
   tagged union; a `switch` over such a value; the truth of a value whose
   type includes `undefined` or `null`; `?.` and `??`; and a guard of the
-  authoring module (LANG-91, LANG-92). After an `if` whose guarded branch
+  authoring module (LANG-91, LANG-92). The first value of a `let` with a
+  written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
   the block has the narrowing of the other branch. What is narrowed is a
-  `const`, a parameter, a `let` that no closure assigns, or a field read
-  from one of these through constant property names. An assignment to the
-  binding or to the field ends its narrowing. The narrowing of a field
-  read through a row also ends at the next write, and at the next call of
-  a function that writes (LANG-73), because the field may then hold
-  another value. Comparing distinct literal types by `===` or `!==` is
-  a type error even where both widen to the same base type.
+  variable, a parameter, or a field read from one of these through constant
+  property names. An assignment to the binding ends its narrowing, unless
+  the assigned value has the narrowed type too. A function expression that
+  assigns the binding ends its narrowing also, and so does each later call of
+  a function that changes a variable outside it. Inside a function
+  expression, only what is never assigned keeps its narrowing. Inside a
+  function declaration, nothing from outside is narrowed, because a call
+  can come before the test. The narrowing of a field ends at the next
+  write, at the next assignment to any field, and at the next call of a
+  function that writes (LANG-73) or changes a variable or a record outside it,
+  because the field may then hold another value. A field of an event keeps its
+  narrowing, because nothing can change an event. The right side of `&&` or `||` runs after the test on
+  its left, so a change there ends the narrowing by that test. Comparing
+  distinct literal types by `===` or `!==` is a type error even where both
+  widen to the same base type.
+  - In a loop, a narrowing from before the loop holds if it also holds at the
+    end of every round, because the next round starts there. So a variable
+    that the loop assigns, or a field when the loop writes, has its declared
+    type at the start of the body, unless every round ends with the narrowing.
+    An error at such a variable or field names it as changed by the loop. The
+    author can test the value in the loop, or read it into a `const` before the
+    loop.
+  - After a loop, a narrowing holds if it holds on every way out of it, also at
+    each `break`.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
   that type (PLAN-5). Of a tagged union that has not been narrowed, an

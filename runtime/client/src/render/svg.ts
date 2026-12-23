@@ -20,11 +20,18 @@ export const svgTags = new Set([
 
 const coordinate = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
-/** Accepts only literal geometry and paint, with no CSS functions. */
+/**
+ * Accepts literal geometry and paint with no CSS functions, and what names or
+ * hides the drawing for assistive technology.
+ */
 function valid(name: string, value: string) {
   switch (name) {
     case "aria-hidden":
       return value === "true" || value === "false";
+    case "aria-label":
+      return true;
+    case "role":
+      return /^(?:img|none|presentation)$/.test(value);
     case "fill":
     case "stroke":
       return /^(?:#[a-f0-9]{3,4}|#[a-f0-9]{6}|#[a-f0-9]{8}|[a-z]+)$/i.test(

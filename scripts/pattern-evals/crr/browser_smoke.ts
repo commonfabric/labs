@@ -94,13 +94,25 @@ async function settle(page: Page) {
   });
 }
 
-function scope(page: Page, guest?: boolean) {
-  const main = page.locator(mainSelector);
-  return guest ? main.frameLocator("cf-iframe iframe").locator("body") : main;
+// A server that restricts the scripts of the shell's page serves a document
+// in which the shell places each guest. An older checkout has none, and its
+// shell embeds the guest itself.
+async function servesHolder(page: Page, origin: string) {
+  const response = await page.request.get(origin + "/.guest");
+  const policy = response.headers()["content-security-policy"];
+  await response.dispose();
+  return policy?.startsWith("sandbox") ?? false;
 }
 
-function expected(page: Page, outcome: Probe["expect"]) {
-  const root = scope(page, outcome.guest);
+function scope(page: Page, held: boolean, guest?: boolean) {
+  const main = page.locator(mainSelector);
+  if (!guest) return main;
+  const frame = main.frameLocator("cf-iframe iframe");
+  return (held ? frame.frameLocator("iframe") : frame).locator("body");
+}
+
+function expected(page: Page, held: boolean, outcome: Probe["expect"]) {
+  const root = scope(page, held, outcome.guest);
   return ("button" in outcome
     ? root.getByRole("button", { name: outcome.button, exact: true })
     : root.getByText(outcome.text, { exact: true }))
@@ -109,10 +121,11 @@ function expected(page: Page, outcome: Probe["expect"]) {
 
 async function act(
   page: Page,
+  held: boolean,
   step: Probe["steps"][number],
   fromGuest: boolean,
 ) {
-  const root = scope(page, step.guest);
+  const root = scope(page, held, step.guest);
   const match = { name: step.name, exact: true };
   // A preceding guest action can still be updating a native control.
   const settled = !step.guest && !fromGuest;
@@ -211,6 +224,7 @@ function observeGuest(page: Page) {
 
 async function probeInteraction(
   page: Page,
+  held: boolean,
   item: SmokeItem,
 ): Promise<Interaction> {
   const probe = item.probe;
@@ -232,7 +246,7 @@ async function probeInteraction(
   ) {
     return result("unverified", "guest_frame_not_unique");
   }
-  const outcome = expected(page, probe.expect);
+  const outcome = expected(page, held, probe.expect);
   const refusal = page.locator(refusalSelector).filter({ visible: true });
   let observation: Awaited<ReturnType<typeof observeGuest>> | undefined;
   let phase: "act" | "settle" | "guest" = "settle";
@@ -248,7 +262,7 @@ async function probeInteraction(
       }
       if (final && trigger) observation = await observeGuest(page);
       phase = "act";
-      await act(page, step, fromGuest);
+      await act(page, held, step, fromGuest);
       phase = "settle";
       if (step.guest) fromGuest = true;
       completed++;
@@ -423,7 +437,9 @@ async function measureViewport(
   );
 
   const guestFrames: ViewportMetrics["guestFrames"] = [];
-  for (const frame of page.mainFrame().childFrames()) {
+  for (const outer of page.mainFrame().childFrames()) {
+    // A guest has no frames of its own, so a nested frame is the guest.
+    const [frame = outer] = outer.childFrames();
     const m = await frame.evaluate(() => {
       const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
       const docEl = document.documentElement;
@@ -541,6 +557,7 @@ function checkViewport(
 
 async function capture(
   page: Page,
+  held: boolean,
   item: SmokeItem,
   name: "desktop" | "mobile",
 ) {
@@ -551,7 +568,9 @@ async function capture(
   await settle(page);
   const guests = await page.locator(mainSelector + " cf-iframe").all();
   for (const guest of guests) {
-    const element = await guest.locator("iframe").elementHandle();
+    const outer = guest.locator("iframe");
+    const inner = held ? outer.contentFrame().locator("iframe") : outer;
+    const element = await inner.elementHandle();
     const frame = await element?.contentFrame();
     if (!frame) throw new Error("Guest frame detached while mounting");
     await frame.waitForLoadState();
@@ -626,6 +645,7 @@ async function main() {
       };
       let record;
       try {
+        const held = await servesHolder(page, manifest.serverOrigin);
         await page.goto(item.url, {
           waitUntil: "domcontentloaded",
         });
@@ -640,8 +660,8 @@ async function main() {
         await page.locator(mainSelector + " > cf-theme")
           .or(page.locator(refusalSelector).filter({ visible: true }))
           .first().waitFor({ state: "attached" });
-        const desktop = await capture(page, item, "desktop");
-        const mobile = await capture(page, item, "mobile");
+        const desktop = await capture(page, held, item, "desktop");
+        const mobile = await capture(page, held, item, "mobile");
         const opening = item.probe?.guestAfterClick
           ? { ...item, expectGuest: false }
           : item;
@@ -665,12 +685,12 @@ async function main() {
         if (!errors.length) {
           await page.setViewportSize(desktop.viewport);
           await settle(page);
-          interaction = await probeInteraction(page, item);
+          interaction = await probeInteraction(page, held, item);
           if (
             interaction.completed &&
             interaction.reason !== "unexpected_navigation"
           ) {
-            const target = scope(page, item.probe?.expect.guest);
+            const target = scope(page, held, item.probe?.expect.guest);
             interaction.after = (await target.ariaSnapshot().catch(() => ""))
               .slice(0, 4000);
           }

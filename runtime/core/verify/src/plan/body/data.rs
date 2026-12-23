@@ -206,6 +206,49 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let contract = s.interface(interface)?;
+                    if kind == LibraryOpId::MEMBER_WINDOW {
+                        let required = contract.outputs.get(&field).ok_or(InvalidBinding)?;
+                        require(
+                            self.body.function.kind == FunctionKind::Pure
+                                && s.plan.interface.requires.contains_key(&interface)
+                                && matches!(s.ty(required.ty.ty)?, TypeDef::Array { .. })
+                                && !required.ty.optional
+                                && required.ty.requires_integrity.is_none(),
+                            InvalidBinding,
+                        )?;
+                        let (&count, predicate) = rest.split_first().ok_or(OperandType)?;
+                        require(
+                            self.ty(count)? == &TypeDef::Int
+                                && matches!(self.value(count)?.tag, Tag::Index(0..=4096)),
+                            OperandType,
+                        )?;
+                        match predicate {
+                            [] => {}
+                            [column, needle] => {
+                                let Tag::Index(id) = self.value(*column)?.tag else {
+                                    return Err(OperandType);
+                                };
+                                let TypeDef::Array { element } = s.ty(required.ty.ty)? else {
+                                    return Err(InvalidBinding);
+                                };
+                                let TypeDef::Record { fields } = s.ty(*element)? else {
+                                    return Err(OperandType);
+                                };
+                                let field = fields.get(&id).ok_or(OperandType)?;
+                                require(
+                                    !field.optional
+                                        && field.requires_integrity.is_none()
+                                        && s.ty(field.ty)? == &TypeDef::String
+                                        && self.ty(*column)? == &TypeDef::Int
+                                        && self.ty(*needle)? == &TypeDef::String,
+                                    OperandType,
+                                )?;
+                            }
+                            _ => return Err(OperandType),
+                        }
+                        self.exact_result(Some(required.ty.ty))?;
+                        return Ok(0);
+                    }
                     if kind == LibraryOpId::MEMBER_QUERY {
                         require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
                         let contract = s

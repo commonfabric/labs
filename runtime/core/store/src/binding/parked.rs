@@ -13,9 +13,16 @@ pub struct ParkedRead {
 impl ParkedRead {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().canonicalize()?;
-        if lock::sidecar(&path, "-wal").try_exists()?
-            && !lock::sidecar(&path, "-shm").try_exists()?
-        {
+        // An empty WAL holds nothing to recover. A connection that parks the
+        // space empties the WAL before it deletes the index, and one that
+        // opens the space creates the index before it writes to the WAL.
+        let index = lock::sidecar(&path, "-shm");
+        let has_content = || match std::fs::metadata(lock::sidecar(&path, "-wal")) {
+            Ok(wal) => Ok(wal.len() != 0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        if !index.try_exists()? && has_content()? && !index.try_exists()? {
             return Err(Error::Format("WAL requires recovery before a parked read"));
         }
         // SQLite pins the WAL read mark across checkpoints. An immutable
@@ -27,7 +34,7 @@ impl ParkedRead {
             return Err(Error::Format("Parked space requires migration"));
         }
         // Pin the SQLite read mark before inspecting committed WAL frames.
-        db.record_wal_validation(wal::inspect(&path, false)?);
+        db.record_wal_validation(wal::inspect(&path)?);
         let head = crate::sequencer::check_positions(&db)?;
         let catalog = Catalog::load(&db)?;
         Ok(Self {

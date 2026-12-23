@@ -40,9 +40,26 @@ struct PressEvent<'a> {
     kept: Option<(Toggle, bool)>,
 }
 
+/// What a part of the view gives to the element around it.
+#[derive(Default)]
+struct Shown {
+    text: String,
+    /// Its share of an accessible name. Text hidden from assistive technology
+    /// is absent, and a drawing gives its label.
+    name: String,
+}
+
+impl Shown {
+    fn push(&mut self, next: Self) {
+        self.text.push_str(&next.text);
+        self.name.push_str(&next.name);
+    }
+}
+
 /// Slots belong to the nearest rendered element. A fragment or the active
 /// arm of a region passes the parent's slots through to its children.
 struct Slots<'a> {
+    /// The accessible name of the children in the default slot.
     own: String,
     collapsible: bool,
     toggle: Option<PressEvent<'a>>,
@@ -254,12 +271,15 @@ impl<'a> Tree<'a> {
         t: TemplateId,
         node: &'a TemplateNode,
         mut parent: Option<&mut Slots<'a>>,
-    ) -> Result<String> {
+    ) -> Result<Shown> {
         let mut default_text = |text: String| {
             if let Some(slots) = &mut parent {
                 slots.own.push_str(&text);
             }
-            Ok(text)
+            Ok(Shown {
+                name: text.clone(),
+                text,
+            })
         };
         let (tag, attributes, events, children) = match node {
             TemplateNode::Text { value } => return default_text(text(value)),
@@ -280,7 +300,7 @@ impl<'a> Tree<'a> {
                     _ => return Err("invalid region selector".into()),
                 };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
-                    return Ok(String::new());
+                    return Ok(Shown::default());
                 };
                 return self.visit(row, child, &self.plan.templates[&child].root, parent);
             }
@@ -306,9 +326,9 @@ impl<'a> Tree<'a> {
                     .projection
                     .get(&(query, slot))
                     .ok_or("missing list projection")?;
-                let mut content = String::new();
+                let mut content = Shown::default();
                 for item_row in &output.rows {
-                    content.push_str(&self.visit(
+                    content.push(self.visit(
                         item_row,
                         *item,
                         &self.plan.templates[item].root,
@@ -321,7 +341,7 @@ impl<'a> Tree<'a> {
             TemplateNode::Application { .. }
             | TemplateNode::MemberView { .. }
             | TemplateNode::Guest { .. } => {
-                return Ok(String::new());
+                return Ok(Shown::default());
             }
         };
         let attr = |name: &str| -> Result<Option<String>> {
@@ -330,10 +350,19 @@ impl<'a> Tree<'a> {
                 .map(|attr| self.display(row, t, attr))
                 .transpose()
         };
-        if attr("hidden")?.is_some_and(|s| s != "false")
-            || attr("aria-hidden")?.as_deref() == Some("true")
-        {
-            return Ok(String::new());
+        if attr("hidden")?.is_some_and(|s| s != "false") {
+            return Ok(Shown::default());
+        }
+        if attr("aria-hidden")?.as_deref() == Some("true") {
+            // Assistive technology finds no control here. The text is still
+            // on the screen.
+            let found = self.controls.len();
+            let text = self.children(row, t, children, None)?.text;
+            self.controls.truncate(found);
+            return Ok(Shown {
+                text,
+                name: String::new(),
+            });
         }
         // An absent or undefined attribute is false.
         let flag = |name: &str| -> Result<bool> {
@@ -413,8 +442,9 @@ impl<'a> Tree<'a> {
             }
             .into()
         });
+        // A blank `aria-label` leaves the name to the content.
+        let label = attr("aria-label")?.filter(|l| !l.trim().is_empty());
         // The component shows its label where no child text overrides it.
-        let label = attr("aria-label")?;
         let shown = match tag_name.as_str() {
             "cf-chip" | "cf-list-item" => attr("label")?.filter(|l| !l.is_empty()),
             _ => None,
@@ -458,11 +488,16 @@ impl<'a> Tree<'a> {
             tag_name.as_str(),
             "cf-collapsible" | "cf-chip" | "cf-list-item"
         );
-        let content = self.children(row, t, children, slotted.then_some(&mut slots))?;
+        let mut content = self.children(row, t, children, slotted.then_some(&mut slots))?;
         let own = slots.own;
+        let inner = std::mem::take(&mut content.name);
+        content.name = match &label {
+            Some(label) if tag_name == "svg" => label.clone(),
+            _ => inner.clone(),
+        };
         if let Some(parent) = parent {
             match slot.as_deref() {
-                None | Some("") => parent.own.push_str(&content),
+                None | Some("") => parent.own.push_str(&content.name),
                 Some("trigger") if parent.collapsible && !disabled_item => {
                     let trigger = &mut self.controls[index];
                     if trigger.role.is_empty() {
@@ -483,7 +518,7 @@ impl<'a> Tree<'a> {
         let named = match tag_name.as_str() {
             "cf-chip" | "cf-list-item" if own.trim().is_empty() => shown.unwrap_or_default(),
             "cf-chip" | "cf-list-item" => own,
-            _ => content.clone(),
+            _ => inner,
         };
         let node = &mut self.controls[index];
         node.name = label
@@ -492,7 +527,7 @@ impl<'a> Tree<'a> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        node.content.clone_from(&content);
+        node.content.clone_from(&content.text);
         if removable {
             // The chip's remove button is named after the chip.
             let name = format!("Remove {}", node.name).trim_end().to_string();
@@ -518,13 +553,13 @@ impl<'a> Tree<'a> {
         t: TemplateId,
         children: &'a [TemplateNode],
         mut slots: Option<&mut Slots<'a>>,
-    ) -> Result<String> {
-        let mut result = String::new();
+    ) -> Result<Shown> {
+        let mut result = Shown::default();
         for (slot_index, child) in children.iter().enumerate() {
             self.path.push(slot_index);
             let content = self.visit(row, t, child, slots.as_deref_mut())?;
             self.path.pop();
-            result.push_str(&content);
+            result.push(content);
         }
         Ok(result)
     }
@@ -747,7 +782,7 @@ impl Runner<'_> {
             Draft::Field(name.clone())
         };
         let key = (actor, index, draft);
-        let (binding, payload) = if let Some(v) = &value {
+        let (bindings, payload) = if let Some(v) = &value {
             if tag == "cf-principal-input"
                 && v.as_str()
                     .is_none_or(|s| commonfabric_core_identity::parse_mldsa65_did(s).is_err())
@@ -755,17 +790,26 @@ impl Runner<'_> {
                 return Ok(None);
             }
             self.staged.insert(key.clone(), v.clone());
-            let Some(binding) = events
-                .get(&Text::from("input"))
-                .or_else(|| events.get(&Text::from("cf-input")))
-                .or_else(|| events.get(&Text::from("change")))
-                .or_else(|| events.get(&Text::from("cf-change")))
-            else {
-                return Ok(None);
+            let bound = |name: &str| events.get(&Text::from(name));
+            // In the browser, a text component announces an edit as `cf-input`
+            // and then lets the native `input` event through.
+            let component = matches!(tag.as_str(), "cf-input" | "cf-textarea");
+            let bindings = match (bound("cf-input"), bound("input")) {
+                (Some(edit), Some(native)) if component => vec![edit, native],
+                (edit, native) => {
+                    let Some(binding) = native
+                        .or(edit)
+                        .or_else(|| bound("change"))
+                        .or_else(|| bound("cf-change"))
+                    else {
+                        return Ok(None);
+                    };
+                    vec![binding]
+                }
             };
-            (binding, &[][..])
+            (bindings, &[][..])
         } else if send {
-            (&events[&Text::from("cf-send")], &["message"][..])
+            (vec![&events[&Text::from("cf-send")]], &["message"][..])
         } else if let Some(binding) = events
             .get(&Text::from("click"))
             .or_else(|| events.get(&Text::from("submit")))
@@ -776,89 +820,105 @@ impl Runner<'_> {
             } else {
                 &[]
             };
-            (binding, fields)
+            (vec![binding], fields)
         } else {
             (
-                events
-                    .get(&Text::from("cf-submit"))
-                    .ok_or("no activation binding")?,
+                vec![
+                    events
+                        .get(&Text::from("cf-submit"))
+                        .ok_or("no activation binding")?,
+                ],
                 &["value"][..],
             )
         };
-        let (handler, review) = match &binding.target {
-            EventBindingTarget::Handler { handler } => (*handler, None),
-            EventBindingTarget::Reviewed {
-                handler,
-                node,
-                discloses,
-            } if matches!(action, Activation::Press) => {
-                let definition = &plan.templates[template];
-                let (_, contract) = definition
-                    .reviewed_action(*node, &plan.constants)
-                    .ok_or("missing reviewed action declaration")?;
-                let owner = if definition.view == view {
-                    self.instances[index].id
-                } else {
-                    *row.id.as_bytes()
-                };
-                let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
-                for hole in discloses {
-                    let value = tree.hole(row, *template, *hole)?;
-                    let ty = definition.holes[hole].ty;
-                    let Some(shown) =
-                        commonfabric_core_exec::cfc::disclosure_text(&plan, ty, value)
-                    else {
-                        return Ok(Some(execution::refused(ReasonClass::Evidence)));
+        // Every event reads the row as the edit found it, and the first one
+        // refused ends the edit.
+        let mut gestures = vec![];
+        for binding in bindings {
+            let (handler, review) = match &binding.target {
+                EventBindingTarget::Handler { handler } => (*handler, None),
+                EventBindingTarget::Reviewed {
+                    handler,
+                    node,
+                    discloses,
+                } if matches!(action, Activation::Press) => {
+                    let definition = &plan.templates[template];
+                    let (_, contract) = definition
+                        .reviewed_action(*node, &plan.constants)
+                        .ok_or("missing reviewed action declaration")?;
+                    let owner = if definition.view == view {
+                        self.instances[index].id
+                    } else {
+                        *row.id.as_bytes()
                     };
-                    disclosed.insert(hole.0.to_string(), shown);
-                }
-                (
-                    *handler,
-                    Some(gesture::Surface::Template {
-                        hash: template_hash(definition).map_err(debug)?,
-                        node: *node,
-                        owner,
-                        contract,
-                        disclosed,
-                    }),
-                )
-            }
-            _ => return Err("unresolved control binding".into()),
-        };
-        let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize] else {
-            return Err("expected an event row".into());
-        };
-        let mut args = PlanTable::new();
-        for (&id, argument) in &binding.arguments {
-            let datum = match argument {
-                EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
-                EventArgument::Constant { value } => tree.constant(*value)?,
-                EventArgument::Payload { name } => {
-                    let v = match (&value, payload) {
-                        (Some(v), _) => Some(v),
-                        (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
-                        (_, fields) if fields.iter().any(|f| name.index_key() == f.as_bytes()) => {
-                            self.staged.get(&key)
-                        }
-                        _ => None,
+                    let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
+                    for hole in discloses {
+                        let value = tree.hole(row, *template, *hole)?;
+                        let ty = definition.holes[hole].ty;
+                        let Some(shown) =
+                            commonfabric_core_exec::cfc::disclosure_text(&plan, ty, value)
+                        else {
+                            return Ok(Some(execution::refused(ReasonClass::Evidence)));
+                        };
+                        disclosed.insert(hole.0.to_string(), shown);
                     }
-                    .ok_or_else(|| format!("missing field {}", text(name)))?;
-                    value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                    (
+                        *handler,
+                        Some(gesture::Surface::Template {
+                            hash: template_hash(definition).map_err(debug)?,
+                            node: *node,
+                            owner,
+                            contract,
+                            disclosed,
+                        }),
+                    )
                 }
-                _ => return Err("unresolved event argument".into()),
+                _ => return Err("unresolved control binding".into()),
             };
-            args.insert(id.0, datum);
+            let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize] else {
+                return Err("expected an event row".into());
+            };
+            let mut args = PlanTable::new();
+            for (&id, argument) in &binding.arguments {
+                let datum = match argument {
+                    EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
+                    EventArgument::Constant { value } => tree.constant(*value)?,
+                    EventArgument::Payload { name } => {
+                        let v = match (&value, payload) {
+                            (Some(v), _) => Some(v),
+                            (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
+                            (_, fields)
+                                if fields.iter().any(|f| name.index_key() == f.as_bytes()) =>
+                            {
+                                self.staged.get(&key)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                    }
+                    _ => return Err("unresolved event argument".into()),
+                };
+                args.insert(id.0, datum);
+            }
+            gestures.push((
+                handler,
+                Datum::new(Value::Record(args), tree.public.clone()),
+                review,
+            ));
         }
-        let disposition = self.send(
-            actor,
-            index,
-            handler,
-            Datum::new(Value::Record(args), tree.public),
-            review,
-        )?;
-        if matches!(disposition, Disposition::Committed { .. }) && send && value.is_none() {
+        let mut outcome = None;
+        for (handler, argument, review) in gestures {
+            let disposition = self.send(actor, index, handler, argument, review)?;
+            let committed = matches!(disposition, Disposition::Committed { .. });
+            outcome = Some(disposition);
+            if !committed {
+                break;
+            }
+        }
+        if matches!(outcome, Some(Disposition::Committed { .. })) && send && value.is_none() {
             self.staged.remove(&key);
         }
-        Ok(Some(disposition))
+        Ok(outcome)
     }
 }

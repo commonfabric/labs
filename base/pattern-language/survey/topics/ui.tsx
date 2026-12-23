@@ -83,7 +83,6 @@ interface Board extends Filing {
   links: PerSpace<Default<LinkItem[], []>>;
   mentions: PerSpace<Default<Mention[], []>>;
   shown: PerUser<Private<Default<number, 50>>>;
-  needle: PerSession<Private<Default<string, "">>>;
   query: PerSession<Private<Default<string, "">>>;
   mode: PerSession<Default<"activity" | "words", "activity">>;
   selectedNumber: PerSession<Private<Default<number, 0>>>;
@@ -221,12 +220,9 @@ const mention = handler<
 );
 
 type Input = { detail: { value: string } };
-const setQuery = handler<Input, Pick<Board, "query" | "needle">>(
-  ({ detail }, state) => {
-    state.query = detail.value;
-    state.needle = detail.value.trim().toLowerCase();
-  },
-);
+const setQuery = handler<Input, Pick<Board, "query">>(({ detail }, state) => {
+  state.query = detail.value;
+});
 const setTitle = handler<Input, Pick<Board, "title">>(({ detail }, state) => {
   state.title = detail.value;
 });
@@ -268,12 +264,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
     shown,
     selectedNumber,
     query,
-    needle,
     mode,
     authorName,
     commentDraft,
   } = state;
-  const searching = mode === "words" && needle !== "";
+  const searching = mode === "words" && query.trim() !== "";
   // Apply the mode check to the bounded window so it runs once per card.
   const activity = topics.map((topic) => ({
     topic,
@@ -281,7 +276,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
   })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((_row) =>
     !searching
   );
-  const textHits = searchText(topics, needle, {
+  const textHits = searchText(topics, query, {
     fields: (row) => [row.title, row.body],
     weights: [2, 1],
     prefix: true,

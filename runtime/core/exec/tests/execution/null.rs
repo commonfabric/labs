@@ -48,6 +48,21 @@ fn null_and_absence_stay_apart_in_every_operator() {
         ("return word(x || 'b')", ["'a'", "'b'", "'b'", "'b'"]),
         ("return word(x || null)", ["'a'", "null", "null", "null"]),
         ("return word(x && 'b')", ["'b'", "''", "null", "absent"]),
+        ("return null || 'b'", ["b"; 4]),
+        (
+            "const y = null; return y || word(x)",
+            ["'a'", "''", "null", "absent"],
+        ),
+        ("const y = x ? undefined : null; return y || 'b'", ["b"; 4]),
+        (
+            "return word((null || null) || x)",
+            ["'a'", "''", "null", "absent"],
+        ),
+        ("return word(null && x)", ["null"; 4]),
+        (
+            "const y = null; if (y !== null) return 'other'; return word(y)",
+            ["null"; 4],
+        ),
         ("return x ? 'yes' : 'no'", ["yes", "no", "no", "no"]),
         ("return !x ? 'yes' : 'no'", ["no", "yes", "yes", "yes"]),
         (
@@ -75,6 +90,27 @@ fn null_and_absence_stay_apart_in_every_operator() {
             ["false", "true", "true", "true"],
         ),
         ("const y = x; return String(x === y)", ["true"; 4]),
+        // A guard leaves `null` alone in one branch.
+        (
+            "const y = x === null ? x : null; return word(y)",
+            ["null"; 4],
+        ),
+        (
+            "const y = x === null ? x : 'b'; return word(y)",
+            ["'b'", "'b'", "null", "'b'"],
+        ),
+        (
+            "const y = x === 'a' ? undefined : null; return y === null ? 'null' : word(y)",
+            ["absent", "null", "null", "null"],
+        ),
+        (
+            "const y = x === 'a' ? undefined : null; return y !== null ? word(y) : word(y)",
+            ["absent", "null", "null", "null"],
+        ),
+        (
+            "const y: string | null = x === undefined ? 'c' : x; return word(y ?? undefined)",
+            ["'a'", "''", "null", "'c'"],
+        ),
         (
             "const y = x ?? null; return String(x === y)",
             ["true", "true", "true", "false"],

@@ -118,8 +118,6 @@ impl<'a> Provider<'a> {
                     )
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
-                    && (evaluator.world.inputs.contains_key(input)
-                        || plan.inputs[input].default.is_some())
                 {
                     provider.array(evaluator, labels, *input, collection)?;
                 }
@@ -135,6 +133,16 @@ impl<'a> Provider<'a> {
         input: InputId,
         collection: Id,
     ) -> HostResult<()> {
+        // Projected member arrays remain with their checked occurrence.
+        // The query resolves those inputs as it enters the corresponding node.
+        // A withheld member has no value here, and only the query knows whether
+        // a guard covers the read.
+        if evaluator.world.member_arrays.contains_key(&input)
+            || !evaluator.world.inputs.contains_key(&input)
+                && evaluator.plan().inputs[&input].default.is_none()
+        {
+            return Ok(());
+        }
         let array = checked(evaluator.input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
@@ -907,6 +915,7 @@ impl BrowserBindings {
                         id,
                         interface,
                         &mut mark,
+                        demand.is_some(),
                     )?
                 } else {
                     None
@@ -953,6 +962,9 @@ impl BrowserBindings {
                     interface,
                     mark,
                 );
+                reader
+                    .declaration()
+                    .input_arguments(name, id, interface, &mut parent.world)?;
                 continue;
             };
             let contract = &consumer.interface.requires[&interface];
@@ -1108,7 +1120,9 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if site.methods(&consumer).next().is_some() {
+                let dictionary = if site.methods(&consumer).next().is_some()
+                    || site.windows(&consumer).next().is_some()
+                {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {
@@ -1126,6 +1140,10 @@ impl BrowserBindings {
                     &caller,
                 )?);
             }
+            // Members withheld above still need their reasons.
+            reader
+                .declaration()
+                .input_arguments(name, id, interface, &mut parent.world)?;
         }
         Ok(arguments)
     }
@@ -1219,7 +1237,16 @@ pub(super) fn resolve_external_handles(
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
-                    external, homes, verified, world, session, labels, id, interface, &mut mark,
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                    targets_read.is_some(),
                 )?,
                 None => None,
             };

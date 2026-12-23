@@ -18,6 +18,7 @@ describe("add-topics-benchmarks", () => {
     snapshot: { generated: "board-a" },
     browser: {
       [key + "cold"]: timing,
+      [key + "openWarm"]: timing,
       [key + "reload"]: timing,
       [key + "switchCold"]: timing,
       [key + "switchNext"]: timing,
@@ -57,7 +58,7 @@ describe("add-topics-benchmarks", () => {
       const { metrics } = parseBenchmarkReport(
         addTopicsBenches(history.join(""), report(readable), 4800),
       );
-      expect(metrics.size).toBe(readable.length + 5);
+      expect(metrics.size).toBe(readable.length + 6);
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +

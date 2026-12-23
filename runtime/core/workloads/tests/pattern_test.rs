@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
-use commonfabric_core_workloads::pattern_test::{ResultKind, run_test_plan};
+use commonfabric_core_workloads::pattern_test::{Report, ResultKind, run_test_plan};
 
 #[test]
 fn control_steps_use_the_web_presentation() {
@@ -110,6 +110,116 @@ export const query = test("follows provider rows and caller arguments", t=>{
 }
 
 #[test]
+fn instance_arrays_preserve_order_multiplicity_and_the_position_of_a_filter() {
+    let app = r#"import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Row={repo:string;title:string};
+export const App=pattern((s:PatternState<{board:InstanceRef<{items:Row[]}>}>)=>{
+    const prefix=s.board.items.slice(0,2);
+    const reversed=prefix.toReversed();
+    return {reversed:reversed.at(0)?.title ?? "empty",
+    titles:s.board.items.map(r=>r.title),
+    first:s.board.items.slice(0,1).at(0)?.title ?? "empty",
+    match:s.board.items.filter(r=>r.repo==="labs").slice(0,1).at(0)?.title ?? "empty",
+    prefix:s.board.items.slice(0,1).filter(r=>r.repo==="labs").length,
+};});"#;
+    let board = r#"import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+type Row={repo:string;title:string;extra:number};
+type State={rows:PerSpace<Default<Row[],[]>>};
+const replace=handler<{rows:Row[]},State>(({rows},s)=>{for(const r of s.rows.slice()) s.rows.remove(r);for(const r of rows)s.rows.push(r);});
+export const Board=pattern((s:PatternState<State>)=>({
+    replace:replace(s),
+    items:s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const arrays=test("preserves the order of the provider",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [
+        ada.sees(app.first,"empty"),
+        ada.sends(board.replace,{rows:[{title:"Other",repo:"cfs",extra:1},{title:"Found",repo:"labs",extra:2},{title:"Found",repo:"labs",extra:2}]}),
+        ada.sees(app.titles,["Other","Found","Found"]),
+        ada.sees(app.first,"Other"),
+        ada.sees(app.reversed,"Found"),
+        ada.sees(app.match,"Found"),
+        ada.sees(app.prefix,0),
+        ada.sends(board.replace,{rows:[{title:"Found",repo:"labs",extra:2},{title:"Other",repo:"cfs",extra:1}]}),
+        ada.sees(app.titles,["Found","Other"]),
+        ada.sees(app.prefix,1),
+        ada.sends(board.replace,{rows:[]}),
+        ada.sees(app.match,"empty"),
+        ada.sees(app.titles,[]),
+    ];
+});"#;
+    for board in [
+        board.to_string(),
+        board.replace("=>({\n    replace:replace(s),\n    items:s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo})),\n})",
+        "=>{const items=s.rows.map(r=>({title:r.title,extra:r.extra,repo:r.repo}));return {replace:replace(s),items};}"),
+    ] {
+        let plan = compile_test_bundle(&CompileRequest {
+            entry: "main.test.ts".into(),
+            modules: [
+                ("main.test.ts".into(), test.into()),
+                ("board.ts".into(), board),
+                ("app.ts".into(), app.into()),
+            ]
+            .into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            edits: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let report = run_test_plan(&plan, 4786, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+#[test]
+fn an_optional_singleton_array_keeps_one_wrapper() {
+    let app = r#"import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{items?:{title:string}[]}>;
+export const App=pattern((s:PatternState<{board:Board}>)=>{
+    const items:{title:string}[]=s.board.items ?? [];
+    return {title:items.at(0)?.title ?? "absent"};
+});"#;
+    let board = r#"import {pattern,type PatternState,handler,type PerSpace,type Default} from "@commonfabric/pattern-language";
+type State={on:PerSpace<Default<boolean,false>>};
+const flip=handler<void,State>((_,s)=>{s.on=!s.on;});
+export const Board=pattern((s:PatternState<State>)=>({
+    flip:flip(s),
+    items:s.on?[{other:1,title:"present"}]:undefined,
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const optional=test("retains a present optional value",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [ada.sees(app.title,"absent"),ada.sends(board.flip,undefined),ada.sees(app.title,"present"),ada.sends(board.flip,undefined),ada.sees(app.title,"absent")];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_stored_instance_reference_reads_the_selected_board_after_a_change() {
     let app = r#"import {handler, pattern, myRole, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{revision:number}>;
@@ -185,15 +295,16 @@ export const select = test("reads the selected board", t=>{
 // XSPACE-47. An instance that a handler creates answers the same reads as one
 // bound at setup.
 #[test]
-fn a_created_instance_answers_queries() {
+fn a_created_instance_answers_queries_and_windows() {
     let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
 type CardState={title:string;notes:string[]};
 export const Card=pattern((s:PatternState<CardState>)=>({
     title:s.title,
     other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    all:s.notes.map(n=>({text:n})),
     [UI]:<p>{s.title}</p>,
 }));
-type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[];all:{text:string}[]}>;
 type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
 const create=handler<{title:string},State>(({title},s)=>{
     const card:Ref=Card({title,notes:["one","two","three"]});
@@ -203,6 +314,7 @@ export const Main=pattern((s:PatternState<State>)=>({
     create:create(s),
     titles:s.cards.map(r=>r.card.title),
     found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+    second:s.cards.map(r=>r.card.all.slice(1,2).at(0)?.text ?? "none"),
 }));
 "#;
     let tests = r#"import {test} from "@commonfabric/pattern-language/test";
@@ -214,6 +326,7 @@ export const created=test("reads a created card",t=>{
         ada.sends(main.create,{title:"Rye"}),
         ada.sees(main.titles,["Rye"]),
         ada.sees(main.found,["one three"]),
+        ada.sees(main.second,["two"]),
     ];
 });"#;
     let report = list_test(main, tests);
@@ -320,6 +433,52 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
     );
 }
 
+#[test]
+fn a_loop_reads_what_its_last_round_assigned() {
+    let main = r##"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = { out: Default<string, ""> };
+const next = (text: string): string | undefined => text === "" ? undefined : text.slice(1);
+const run = (text: string): string => {
+  let rest = next(text);
+  if (rest === undefined) return "nothing";
+  let longest = rest;
+  let out = "";
+  for (const word of ["x", "yyy", "zz"]) {
+    out += rest === undefined ? "-" : rest + ".";
+    rest = rest === undefined ? rest : next(rest);
+    if (word.length > longest.length) longest = word;
+  }
+  let last = next(text);
+  if (last === undefined) return "nothing";
+  for (const letter of ["v", "w"]) {
+    out += last + ",";
+    last = letter;
+  }
+  let mode: "first" | "rest" = "first";
+  for (const letter of ["x", "y", "z"]) {
+    out += mode === "first" ? letter : "," + letter;
+    mode = "rest";
+  }
+  return out + longest;
+};
+const go = handler<{ text: string }, State>(({ text }, s) => { s.out = run(text); });
+export const App = pattern((s: PatternState<State>) => ({ out: s.out, go: go(s) }));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const loops = test("loops", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.go, { text: "" }),
+    ada.sees(app.out, "nothing"),
+    ada.sends(app.go, { text: "ab" }),
+    ada.sees(app.out, "b..-b,v,x,y,zyyy"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),
@@ -338,6 +497,35 @@ fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test
 
 fn list_test(source: &str, tests: &str) -> commonfabric_core_workloads::pattern_test::Report {
     run_test_plan(&compile_list(source, tests), 42, None)
+}
+
+#[test]
+fn a_nested_export_preserves_the_selected_row_handle() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+interface Item { title:string }
+type State={items:PerSpace<Default<Item[],[]>>; chosen:PerSpace<Default<string,"">>};
+const add=handler<{title:string},State>((e,s)=>{s.items.push({title:e.title});});
+const choose=handler<{item:Item},State>((e,s)=>{
+  const current=s.items.find(r=>r===e.item);
+  if(current===undefined) throw new Error("Missing item");
+  s.chosen=current.title;
+});
+function entry(row:Item) {return {title:row.title,meta:{address:row}};}
+export const Board=pattern((s:PatternState<State>)=>({
+  add:add(s), choose:choose(s), chosen:s.chosen,
+  listing:s.items.map(r=>entry(r)).toSorted((a,b)=>a.title < b.title ? -1 : 1)
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Board} from "./main.tsx";
+export const selection=test("passes a nested handle to a verb",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    return [ada.sends(board.add,{title:"one"}),ada.sends(board.add,{title:"two"}),
+        ada.sends(board.choose,({read})=>({item:read(board.listing)[1].meta.address})),
+        ada.sees(board.chosen,"two")];
+});"#;
+    let report = list_test(main, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]
@@ -375,6 +563,46 @@ export const items = test("items", t => {
     ada.presses(button("Pear")),
     ada.sees(list.chosen, "Pear"),
     ada.sees(control("group", "Names").textContent, "Pear"),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn hidden_text_is_shown_but_names_no_control_and_a_drawing_gives_its_name() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { shut: Default<boolean, false>; chosen: Default<string, ""> };
+const choose = handler<{ name: string }, State>((e, s) => {
+  s.chosen = e.name;
+  s.shut = true;
+});
+export default pattern((s: PatternState<State>) => {
+  const pick = choose(s);
+  return { chosen: s.chosen, [UI]: <main>
+    <p role="note"><span aria-hidden="true">*</span>3 loads</p>
+    <button aria-label="" onClick={() => pick({ name: "add" })}><b aria-hidden>+</b>Add</button>
+    <button onClick={() => pick({ name: "delete" })}>
+      <svg role="img" aria-label="Delete"><circle r="4"/></svg>
+    </button>
+    <div aria-hidden={s.shut}><button onClick={() => pick({ name: "in" })}><i aria-label=" ">In</i>side</button></div>
+    <div role="group"><a href="/milk" aria-label="Milk"> </a>3 loads of milk</div>
+  </main> };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const names = test("names", t => {
+  const ada = t.owner("Ada");
+  const list = List({});
+  return [
+    ada.sees(control("note", "3 loads").textContent, "*3 loads"),
+    ada.sees(button("Inside").count, 1),
+    ada.sees(control("group", "3 loads of milk").count, 1),
+    ada.presses(button("Add")),
+    ada.sees(list.chosen, "add"),
+    ada.presses(button("Delete")),
+    ada.sees(list.chosen, "delete"),
+    ada.sees(button("Inside").count, 0),
   ];
 });"#;
     let report = list_test(main, tests);
@@ -552,4 +780,672 @@ export const nulls = test("null decides outputs and views", (t) => {
 });"#;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_listing_leaves_out_the_rows_a_member_may_not_see() {
+    let main = r#"import {type AllowListingSkip, type Confidential, type CurrentPrincipal,
+  type Default, handler, listWithSkip, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Review { text: string; stars: number }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>> }
+type Added = { text: Confidential<string, Own>; stars: Confidential<number, Own> };
+const add = handler<Added, State>(({text, stars}, s) => { s.reviews.push({text, stars}); });
+export default pattern((s: PatternState<State>) => {
+  const all = s.reviews;
+  return {
+    add: add(s),
+    [UI]: <ul>{SOURCE.map(r => <li role="note" aria-label="Review">{r.text}</li>)}</ul>,
+  };
+});"#;
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, {text: "Dry", stars: 2}),
+    ada.sends(app.add, {text: "Fresh", stars: 5}),
+    ben.sends(app.add, {text: "Stale", stars: 1}),
+    ada.sees(control("note", "Review").all.textContent, ["Dry", "Fresh"]),
+    ben.sees(control("note", "Review").all.textContent, ["Stale"]),
+  ];
+});"#;
+    for (source, ada, ben) in [
+        ("", r#"["Dry", "Fresh"]"#, r#"["Stale"]"#),
+        (".toReversed()", r#"["Fresh", "Dry"]"#, r#"["Stale"]"#),
+        (
+            ".toSorted((a, b) => b.stars - a.stars)",
+            r#"["Fresh", "Dry"]"#,
+            r#"["Stale"]"#,
+        ),
+        (".filter(r => r.stars > 2)", r#"["Fresh"]"#, "[]"),
+        // Ben's later row does not take the last place in Ada's window.
+        (".slice(-1)", r#"["Fresh"]"#, r#"["Stale"]"#),
+    ] {
+        let source = format!("listWithSkip(s.reviews){source}");
+        let tests = tests
+            .replace(r#"["Dry", "Fresh"]"#, ada)
+            .replace(r#"["Stale"]"#, ben);
+        let report = list_test(&main.replace("SOURCE", &source), &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{source}: {report}");
+    }
+    // Permission alone omits nothing. A window ahead of the request and a
+    // callback that reads the collection need every row, so a withheld one
+    // refuses the list.
+    for source in [
+        "s.reviews",
+        "listWithSkip(s.reviews.slice(-3))",
+        "listWithSkip(s.reviews).filter(() => s.reviews.length > 0)",
+        "listWithSkip(s.reviews).filter(r => s.reviews.every(o => o.stars <= r.stars))",
+        "listWithSkip(all).filter(r => all.indexOf(r) >= 0)",
+    ] {
+        let report = list_test(&main.replace("SOURCE", source), tests);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{source}: {report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(failure.step.starts_with("ada.sees"), "{source}: {report}");
+        assert_eq!(
+            failure.detail, "projection refused: Refused",
+            "{source}: {report}"
+        );
+    }
+}
+
+/// Two rules in sequence: a posted review is summarized by an agent run, and
+/// the settled run files its summary. Neither internal event is a test step.
+const REVIEWS: &str = r#"import {agent, handler, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Review = { text: string };
+type State = { reviews: Default<Review[], []>; queued: Default<{ text: string }[], []>; filed: Default<{ line: string }[], []> };
+const post = handler<{ text: string }, State>(({ text }, s) => { s.reviews.push({ text }); });
+const queue = handler<{ text: string }, State>(({ text }, s) => { s.queued.push({ text }); });
+const file = handler<{ line: string }, State>(({ line }, s) => { s.filed.push({ line }); });
+export default pattern((s: PatternState<State>) => {
+  const queueReview = queue(s);
+  const fileLine = file(s);
+  return {
+    post: post(s), queueReview, fileLine, queued: s.queued, filed: s.filed,
+    sent: s.reviews.map(review => once(queueReview, { text: review.text })),
+    runs: s.queued.map(item => {
+      const run = agent<{ line: string }>({ prompt: ["Summarize", item.text] });
+      const done = once(fileLine, run.result !== undefined ? { line: run.result.line } : undefined);
+      return { pending: run.pending, error: run.error, done: done.pending };
+    }),
+  };
+});"#;
+
+#[test]
+fn a_pipeline_of_rules_runs_without_sending_its_internal_events() {
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const pipeline = test("files a summary of each review", t => {
+  const ada = t.owner("Ada");
+  const app = Reviews({});
+  return [
+    mock("harness", { ok: '{"line":"good crumb"}' }),
+    ada.sends(app.post, { text: "The crumb was good." }),
+    ada.sees(app.queued, [{ text: "The crumb was good." }]),
+    ada.sees(app.runs, [{ pending: true, done: true }]),
+    wait({ seconds: 1 }),
+    ada.sees(app.runs, [{ pending: false, done: false }]),
+    ada.sees(app.filed, [{ line: "good crumb" }]),
+  ];
+});"#;
+    let report = list_test(REVIEWS, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    let unsent = REVIEWS.replace(
+        "once(queueReview, { text: review.text })",
+        "({ pending: review.text === \"\" })",
+    );
+    let report = list_test(&unsent, tests);
+    assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+    let step = &report.tests[0].failure.as_ref().unwrap().step;
+    assert!(step.contains("app.queued"), "{report}");
+}
+
+/// Runs `steps` against `body`, which exports what the steps name.
+fn rule_test(handlers: &str, body: &str, steps: &str) -> Report {
+    rule_test_with("", handlers, body, steps)
+}
+
+/// `actors` declares more of them.
+fn rule_test_with(actors: &str, handlers: &str, body: &str, steps: &str) -> Report {
+    let source = format!(
+        r#"import {{agent, handler, once, pattern, type Default, type PatternState, type PerUser}} from "@commonfabric/pattern-language";
+type State = {{ items: Default<{{ name: string }}[], []>; copies: Default<{{ name: string }}[], []>; done: Default<{{ name: string }}[], []> }};
+const add = handler<{{ name: string }}, State>(({{ name }}, s) => {{ s.items.push({{ name }}); }});
+{handlers}
+export default pattern((s: PatternState<State>) => {{
+  const addItem = add(s);
+  {body}
+}});"#
+    );
+    let tests = format!(
+        r#"import {{mock, test, wait}} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  {actors}
+  const app = Rules({{}});
+  return [{steps}];
+}});"#
+    );
+    list_test(&source, &tests)
+}
+
+const COPY: &str = r#"const copy = handler<{ name: string }, State>(({ name }, s) => { s.copies.push({ name }); });
+const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({ name }); });
+const addMany = handler<{ names: string[] }, State>(({ names }, s) => {
+  for (const name of names) s.items.push({ name });
+});"#;
+
+#[test]
+fn an_event_is_sent_once_for_each_row() {
+    let report = rule_test(
+        COPY,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: s.items.map(item => once(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ben.sends(app.addItem, { name: "plum" }),
+    ada.sends(app.addItem, { name: "pear" }),
+    wait({ hours: 1 }),
+    ben.sees(app.copies, [{ name: "fig" }, { name: "plum" }, { name: "pear" }]),
+    ada.sees(app.sent, rows => rows.every(row => !row.pending))"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_refused_event_reads_as_an_error_and_is_not_sent_again() {
+    let handlers = r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  if (name === "fig") throw new Error("no figs");
+  s.copies.push({ name });
+});"#;
+    let body = r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: s.items.map(item => once(copyItem, { name: item.name })) };"#;
+    let report = rule_test(
+        handlers,
+        body,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sees(app.sent, [{ pending: false, error: "handler" }]),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.copies, [{ name: "plum" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // The refusal explains a later failure.
+    let report = rule_test(
+        handlers,
+        body,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sees(app.copies, [{ name: "fig" }])"#,
+    );
+    let detail = &report.tests[0].failure.as_ref().unwrap().detail;
+    assert!(
+        detail.contains("the event of `once(copyItem)` was refused handler"),
+        "{report}"
+    );
+}
+
+/// The follow-up writes a field of the user scope, which shows whose it was.
+#[test]
+fn a_call_that_depends_on_a_refusal_is_sent_for_the_same_member() {
+    let source = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string }[], []>; told: PerUser<Default<string, "">> };
+const add = handler<{ name: string }, State>(({ name }, s) => { s.items.push({ name }); });
+const check = handler<{ name: string }, State>(({ name }) => { if (name === "fig") throw new Error("no figs"); });
+const tell = handler<{ name: string }, State>(({ name }, s) => { s.told = name; });
+export default pattern((s: PatternState<State>) => {
+  const checkItem = check(s);
+  const tellMember = tell(s);
+  return { add: add(s), checkItem, tellMember, told: s.told, sent: s.items.map(item => {
+    const checked = once(checkItem, { name: item.name });
+    const told = once(tellMember, checked.error !== undefined ? { name: item.name } : undefined);
+    return { error: checked.error, told: told.pending };
+  }) };
+});"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Rules({});
+  return [
+    ada.sends(app.add, { name: "fig" }),
+    ada.sees(app.sent, [{ error: "handler", told: false }]),
+    ada.sees(app.told, "fig"),
+    ben.sends(app.add, { name: "plum" }),
+    ben.sees(app.told, ""),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Only staff may read the note, which the handler reads for every name but one.
+#[test]
+fn a_refusal_carries_the_label_of_what_the_handler_read() {
+    let source = r#"import {handler, once, pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+type State = { staff: Principal[]; items: Default<{ name: string }[], []>; note: Confidential<Default<string, "">, Staff>; log: Confidential<Default<string, "">, Staff> };
+const add = handler<{ name: string }, State>(({ name }, s) => { s.items.push({ name }); });
+const set = handler<{ note: string }, State>(({ note }, s) => { s.note = note; });
+const check = handler<{ name: string }, State>(({ name }, s) => {
+  if (name === "sold") throw new Error("sold");
+  if (s.note === "closed") throw new Error("closed");
+  s.log = name;
+});
+export default pattern((s: PatternState<State>) => {
+  const checkItem = check(s);
+  return { add: add(s), set: set(s), checkItem, items: s.items,
+    errors: s.items.map(item => ({ error: once(checkItem, { name: item.name }).error })) };
+});"#;
+    let run = |note: &str, name: &str, last: &str| {
+        let tests = format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {{
+  const owner = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const app = Rules({{ staff: [sam] }});
+  return [
+    sam.sends(app.set, {{ note: "{note}" }}),
+    sam.sends(app.add, {{ name: "{name}" }}),
+    lin.sees(app.items, [{{ name: "{name}" }}]),
+    {last},
+  ];
+}});"#
+        );
+        list_test(source, &tests)
+    };
+    for (note, error) in [("closed", r#""handler""#), ("open", "undefined")] {
+        let seen = format!("sam.sees(app.errors, [{{ error: {error} }}])");
+        let report = run(note, "fig", &seen);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+        let seen = r#"lin.sees(app.errors, [{ error: "handler" }])"#;
+        let report = run(note, "sold", seen);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+        let report = run(
+            note,
+            "fig",
+            "lin.sees(app.errors, rows => rows.length === 1)",
+        );
+        let failure = report.tests[0].failure.as_ref().expect("a refused read");
+        assert!(failure.detail.starts_with("query refused"), "{report}");
+    }
+}
+
+/// The server refuses it as well, because a rule's event has no creator.
+#[test]
+fn a_rules_event_cannot_create_an_instance() {
+    let source = r#"import {handler, once, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from "@commonfabric/pattern-language";
+interface Card { title: string }
+export const Note = pattern((s: PatternState<{ title: string }>): { title: string; [UI]: JSX.Element } => ({ title: s.title, [UI]: <p>{s.title}</p> }));
+type State = { names: Default<{ name: string }[], []>; cards: Default<{ item: InstanceRef<Card> }[], []> };
+const add = handler<{ name: string }, State>(({ name }, s) => { s.names.push({ name }); });
+const make = handler<{ title: string }, State>(({ title }, s) => {
+  const item: InstanceRef<Card> = Note({ title });
+  s.cards.push({ item });
+});
+export default pattern((s: PatternState<State>) => {
+  const makeCard = make(s);
+  return { add: add(s), makeCard, titles: s.cards.map(card => card.item.title),
+    sent: s.names.map(row => ({ error: once(makeCard, { title: row.name }).error })) };
+});"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const app = Rules({});
+  return [
+    ada.sends(app.makeCard, { title: "One" }),
+    ada.sends(app.add, { name: "Two" }),
+    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.titles, ["One"]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The order of the calls decides which rule runs first. An event that a held
+/// event causes is sent in both orders.
+#[test]
+fn events_over_the_allowance_wait_for_the_next_second() {
+    let names = serde_json::to_string(&(0..65).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let names = names.unwrap();
+    let copied = "copied: s.items.map(item => once(copyItem, { name: item.name }))";
+    let finished = "finished: s.copies.map(item => once(finishItem, { name: item.name }))";
+    for (first, second) in [(copied, finished), (finished, copied)] {
+        let report = rule_test(
+            COPY,
+            &format!(
+                r#"const copyItem = copy(s);
+  const finishItem = finish(s);
+  return {{
+    addItem, copyItem, finishItem, addMany: addMany(s), copies: s.copies, done: s.done,
+    {first},
+    {second},
+  }};"#
+            ),
+            &format!(
+                r#"ada.sends(app.addMany, {{ names: {names} }}),
+    ada.sees(app.copies, rows => rows.length === 64),
+    ada.sees(app.copied, rows => rows.filter(row => row.pending).length === 1),
+    wait(999),
+    ada.sees(app.copies, rows => rows.length === 64),
+    wait(1),
+    ada.sees(app.copies, rows => rows.length === 65),
+    ada.sees(app.done, rows => rows.length === 65)"#
+            ),
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{first} first: {report}");
+    }
+}
+
+/// Ada's call for the last of the 65 items waits for the next second.
+const READ_AT_THE_ALLOWANCE: &str = r#"const finishItem = finish(s);
+  return { addItem, addMany: addMany(s), finishItem, done: s.done,
+    sent: s.items.map(item => once<PerUser<boolean>>(finishItem, { name: item.name })) };"#;
+
+fn read_at_the_allowance(actors: &str, then: &str) {
+    let names = serde_json::to_string(&(0..65).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let steps = format!(
+        r#"ben.sends(app.addMany, {{ names: {} }}),
+    wait(5000),
+    ben.sees(app.done, rows => rows.length === 65),
+    ada.sees(app.sent, rows => rows.length === 65),
+    ben.sees(app.done, rows => rows.length === 129),
+    ben.sends(app.addMany, {{ names: ["plum"] }}),
+    {then}
+    ben.sees(app.done, rows => rows.length === 130),
+    wait(1000),
+    ben.sees(app.done, rows => rows.length === 132)"#,
+        names.unwrap()
+    );
+    let report = rule_test_with(actors, COPY, READ_AT_THE_ALLOWANCE, &steps);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A read sends every event of the calls that it reads, also when it is
+/// repeated for the ones that it left held.
+#[test]
+fn a_read_that_is_repeated_sends_the_events_that_appeared_since() {
+    read_at_the_allowance("", "");
+}
+
+/// Both sessions leave an event held, and the first repeated read sends both.
+#[test]
+fn a_repeated_read_sends_the_events_that_another_session_left_held() {
+    read_at_the_allowance(
+        r#"const phone = ada.session("phone");"#,
+        "phone.sees(app.sent, rows => rows.length === 66),",
+    );
+}
+
+/// Three chains send more events than the allowance of a second, so some of
+/// their events are held on the way to the limit. Two chains use all of it.
+#[test]
+fn a_rule_that_causes_itself_stops_at_the_hop_limit() {
+    let handlers = r#"const repeat = handler<{ name: string }, State>(({ name }, s) => { s.items.push({ name }); });
+const tell = handler<{ name: string }, State>(({ name }, s) => { s.done.push({ name }); });
+const addMany = handler<{ names: string[] }, State>(({ names }, s) => {
+  for (const name of names) s.items.push({ name });
+});"#;
+    let body = r#"const repeatItem = repeat(s);
+  const tellItem = tell(s);
+  return { addMany: addMany(s), repeatItem, tellItem, items: s.items, done: s.done, sent: s.items.map(item => {
+    const sent = once(repeatItem, { name: item.name });
+    const told = once(tellItem, sent.error !== undefined ? { name: item.name } : undefined);
+    return { error: sent.error, told: told.error };
+  }) };"#;
+    for (chains, names, at_once) in [
+        (1, r#"["fig"]"#, 33),
+        (2, r#"["fig", "plum"]"#, 66),
+        (3, r#"["fig", "plum", "pear"]"#, 67),
+    ] {
+        let rows = 33 * chains;
+        let report = rule_test(
+            handlers,
+            body,
+            &format!(
+                r#"ada.sends(app.addMany, {{ names: {names} }}),
+    ada.sees(app.items, rows => rows.length === {at_once}),
+    wait(5000),
+    ada.sees(app.items, rows => rows.length === {rows}),
+    ada.sees(app.sent, rows => rows.filter(row => row.error === "budget").length === {chains}),
+    ada.sees(app.sent, rows => rows.every(row => row.error === row.told)),
+    ada.sees(app.done, [])"#
+            ),
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{names}: {report}");
+    }
+}
+
+/// The events of both chains that are over the limit wait for the next second.
+/// Ada has a call of their own for the row that Ben adds before that.
+#[test]
+fn a_call_outside_a_chain_does_not_count_toward_its_hop_limit() {
+    let report = rule_test(
+        COPY,
+        r#"const copyItem = copy(s);
+  const finishItem = finish(s);
+  return {
+    addItem, copyItem, finishItem, addMany: addMany(s), done: s.done,
+    sent: s.items.map(item => ({ error: once(addItem, item.name === "fig" ? { name: item.name } : undefined).error })),
+    told: s.items.map(item => ({ error: once<PerUser<boolean>>(finishItem, item.name === "note" ? { name: item.name } : undefined).error })),
+  };"#,
+        r#"ada.sends(app.addMany, { names: ["fig", "fig"] }),
+    ben.sends(app.addItem, { name: "note" }),
+    ada.sees(app.sent, rows => rows.every(row => row.error === undefined)),
+    wait(1000),
+    ada.sees(app.sent, rows => rows.filter(row => row.error === "budget").length === 2),
+    ada.sees(app.told, rows => rows.every(row => row.error === undefined)),
+    ada.sees(app.done, [{ name: "note" }, { name: "note" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_user_scope_event_is_sent_on_that_users_first_read() {
+    let report = rule_test(
+        COPY,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: once<PerUser<boolean>>(copyItem, s.items.length > 0 ? { name: "seen" } : undefined) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sees(app.copies, [{ name: "seen" }]),
+    ben.sees(app.copies, [{ name: "seen" }]),
+    ben.sees(app.sent, sent => !sent.pending),
+    ben.sees(app.copies, [{ name: "seen" }, { name: "seen" }]),
+    ben.sees(app.sent, sent => !sent.pending),
+    ben.sees(app.copies, [{ name: "seen" }, { name: "seen" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
+    let body =
+        r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
+    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+        let report = rule_test(
+            "",
+            body,
+            &format!(
+                r#"ada.sends(app.addItem, {{ name: "fig" }}),
+    wait({{ hours: 1 }}),
+    ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
+    mock("harness", {reply}),
+    ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
+    wait(1),
+    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+            ),
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+
+    let report = rule_test(
+        "",
+        body,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    wait(1),
+    ada.sees(app.runs, [{ pending: false }])"#,
+    );
+    let detail = &report.tests[0].failure.as_ref().unwrap().detail;
+    assert!(
+        detail.contains("`agent` call waits for a reply"),
+        "{report}"
+    );
+}
+
+#[test]
+fn replies_go_to_the_runs_of_a_list_in_row_order() {
+    let report = rule_test(
+        COPY,
+        r#"return { addItem, addMany: addMany(s), runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#,
+        r#"ada.sends(app.addMany, { names: ["a", "b", "c", "d", "e"] }),
+    mock("harness", { ok: '"1"' }), mock("harness", { ok: '"2"' }), mock("harness", { ok: '"3"' }),
+    mock("harness", { ok: '"4"' }), mock("harness", { ok: '"5"' }),
+    wait(1),
+    ada.sees(app.runs, [{ result: "1" }, { result: "2" }, { result: "3" }, { result: "4" }, { result: "5" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A run is a request of the member whose step caused it, and each member may
+/// ask the harness.
+#[test]
+fn every_member_can_start_an_agent_run() {
+    let report = rule_test(
+        "",
+        r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#,
+        r#"mock("harness", { ok: '"sweet"' }),
+    ben.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.runs, [{ pending: true, error: undefined }]),
+    wait(1),
+    ada.sees(app.runs, [{ pending: false, result: "sweet" }]),
+    ben.sees(app.runs, [{ pending: false, result: "sweet" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// An answered run no longer explains a later failure.
+#[test]
+fn a_report_names_a_waiting_agent_run_only_while_it_waits() {
+    for (replies, waits) in [
+        ("", true),
+        (r#"mock("harness", { ok: '"sweet"' }), "#, false),
+    ] {
+        let report = rule_test(
+            "",
+            r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#,
+            &format!(
+                r#"ada.sends(app.addItem, {{ name: "fig" }}),
+    {replies}wait(1),
+    ada.sees(app.runs, [])"#
+            ),
+        );
+        let detail = &report.tests[0].failure.as_ref().unwrap().detail;
+        let named = detail.contains("`agent` call waits for a reply");
+        assert_eq!(named, waits, "{report}");
+    }
+}
+
+/// `told` is a field of the user scope, which shows who sent each event.
+#[test]
+fn a_held_event_is_sent_for_the_member_who_caused_it() {
+    let source = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string }[], []>; told: PerUser<Default<string, "">> };
+const add = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.items.push({ name }); });
+const tell = handler<{ name: string }, State>(({ name }, s) => { s.told = name; });
+export default pattern((s: PatternState<State>) => {
+  const tellMember = tell(s);
+  return { add: add(s), tellMember, told: s.told, sent: s.items.map(item => once(tellMember, { name: item.name })) };
+});"#;
+    let names = serde_json::to_string(&(0..65).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let names = names.unwrap();
+    let tests = format!(
+        r#"import {{test, wait}} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Rules({{}});
+  return [
+    ada.sends(app.add, {{ names: {names} }}),
+    ben.sends(app.add, {{ names: ["plum"] }}),
+    ada.sees(app.sent, rows => rows.filter(row => row.pending).length === 2),
+    ben.sees(app.told, ""),
+    wait(1000),
+    ada.sees(app.sent, rows => rows.every(row => !row.pending)),
+    ben.sees(app.told, "plum"),
+    ada.sees(app.told, "item 64"),
+  ];
+}});"#
+    );
+    let report = list_test(source, &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Ben reads `copied` and never `finished`, whose calls stay unsent for them.
+#[test]
+fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {
+    let names = serde_json::to_string(&(0..65).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let names = names.unwrap();
+    let report = rule_test(
+        COPY,
+        r#"const copyItem = copy(s);
+  const finishItem = finish(s);
+  return {
+    addItem, copyItem, finishItem, addMany: addMany(s), copies: s.copies, done: s.done,
+    copied: s.items.map(item => once<PerUser<boolean>>(copyItem, { name: item.name })),
+    finished: s.items.map(item => once<PerUser<boolean>>(finishItem, { name: item.name })),
+  };"#,
+        &format!(
+            r#"ada.sends(app.addMany, {{ names: {names} }}),
+    ben.sees(app.copied, rows => rows.length === 65),
+    ada.sees(app.copies, rows => rows.length === 128),
+    ada.sees(app.done, rows => rows.length === 64),
+    wait(1000),
+    ada.sees(app.copies, rows => rows.length === 130),
+    ada.sees(app.done, rows => rows.length === 65)"#
+        ),
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_rule_that_faults_fails_the_step_that_caused_it() {
+    let send = r#"ada.sends(app.addItem, { name: "fig" })"#;
+    let body = |event: &str| {
+        format!(
+            "const copyItem = copy(s);
+  return {{ addItem, copyItem, sent: s.items.map(item => once(copyItem, {{ name: {event} }})) }};"
+        )
+    };
+    let handler = COPY.replacen(
+        "s.copies.push({ name })",
+        "s.copies.push({ name: name.repeat(-1) })",
+        1,
+    );
+    for (handlers, body, expected) in [
+        (
+            handler.as_str(),
+            body("item.name"),
+            "the event of `once(copyItem)`: fault: Range",
+        ),
+        (
+            COPY,
+            body("item.name.repeat(-1)"),
+            "`once(copyItem)` could not run because",
+        ),
+    ] {
+        let report = rule_test(handlers, &body, send);
+        let failure = report.tests[0].failure.as_ref().expect("a failed step");
+        assert_eq!(failure.step, send, "{report}");
+        assert!(failure.detail.contains(expected), "{report}");
+    }
 }

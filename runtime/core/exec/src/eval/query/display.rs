@@ -82,6 +82,17 @@ impl Read<'_, '_> {
         {
             let body = &plan.functions[function.0 as usize].body;
             self.charge(body.instructions.len())?;
+            // Shared values keep their normal checks, and so must meet the
+            // same restrictions as the function that uses them.
+            if let Operator::Project { arguments, .. } = &query.nodes[end].operator
+                && let Some(shared) = QueryArgument::shared_function(arguments)
+            {
+                let body = &plan.functions[shared.0 as usize].body;
+                self.charge(body.instructions.len())?;
+                if display_reads(body, &Default::default()).is_none() {
+                    return Ok(mask);
+                }
+            }
             mask.reads = display_reads(body, &holes).map(|slots| {
                 Rc::new(crate::runtime::DisplayReads {
                     slots,
