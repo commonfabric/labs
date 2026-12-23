@@ -25,6 +25,8 @@ enum Expected {
     ReturnAfterRead,
     WriteRefused,
     Throw,
+    /// An assignment that would leave a hole in an array.
+    Hole,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,12 +186,17 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 let count = if let PublicWrites(n) = expected { n } else { 0 };
                 assert_eq!(run.changes.len(), count, "{input:?}");
             }
-            Throw => {
+            Throw | Hole => {
                 assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
-                assert_eq!(
-                    run.result.unwrap_err().fault,
-                    RunFault::FailedAssertion("stop".into())
-                );
+                let RunFault::FailedAssertion(reason) = run.result.unwrap_err().fault else {
+                    panic!("{input:?}");
+                };
+                let expected = if matches!(expected, Throw) {
+                    "stop"
+                } else {
+                    "Assign an index from 0 to the length of the array. An array has no holes"
+                };
+                assert_eq!(reason, expected.into());
                 assert!(run.changes.is_empty());
             }
             WriteRefused => {
@@ -495,6 +502,74 @@ fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
     ] {
         check_jump(&format!("const one: number = 1; {body}"), true);
     }
+}
+
+#[test]
+fn a_write_depends_on_the_index_and_the_elements_of_a_changed_array() {
+    let value = "(s.gate ? s.secret : 0)";
+    for (body, skips) in [
+        // The rest of the event runs only if the array has the index.
+        (
+            format!("const a = [0, 0]; a[{value}] = 1; s.visible = 1;"),
+            false,
+        ),
+        (
+            format!("const a = [0, 0]; a[{value}] = 1; if (a[0] === 0) return; s.visible = 1;"),
+            true,
+        ),
+        (
+            format!("const a = [1, 2]; if (a[{value}] === 2) return; s.visible = 1;"),
+            true,
+        ),
+        (
+            format!(
+                "const a = [1, 2]; a.splice({value}, 1); if (a[0] === 1) return; s.visible = 1;"
+            ),
+            true,
+        ),
+        (
+            format!("const a = [1, 2]; a.fill(0, {value}); if (a[0] === 1) return; s.visible = 1;"),
+            true,
+        ),
+        (
+            format!(
+                "const a = [0]; a.unshift({value}); if (a.shift() === 1) return; s.visible = 1;"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "const a = [{value}, 0]; a.reverse(); if (a.pop() === 1) return; s.visible = 1;"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "const a = [2, 1 - {value}]; a.sort((x, y) => x - y); if (a[0] === 0) return; s.visible = 1;"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "const todo = [{value}]; while (todo.length > 0) {{ if (todo.pop() === 1) return; }} s.visible = 1;"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "const grid = [[0]]; const row = grid[0]; if (row !== undefined) row[0] = {value}; if (grid[0]?.[0] === 1) return; s.visible = 1;"
+            ),
+            true,
+        ),
+    ] {
+        check_jump(&body, skips);
+    }
+    // An index past the end stops the event, and the cause names no value.
+    let body = format!("const a: number[] = []; a[{value}] = 1; s.visible = 1;");
+    let handler = Handler::guarded(&body);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    handler.check(OPEN_ONE, true, Hole);
 }
 
 #[test]
