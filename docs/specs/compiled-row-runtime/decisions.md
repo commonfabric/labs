@@ -166,7 +166,7 @@ and an implementer does not settle one silently.
 | Q15 | Where are patterns published and found, and how does that relate to successor versions? | 13 |
 | Q16 | May an owner read more of a space's past online than the times of its positions? | 19, 13 |
 | Q17 | Which services outside a space must the new deployment serve at its first release, and under which credential? | 24, 11 |
-| Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 23 |
+| Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation that is not an agent's, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
