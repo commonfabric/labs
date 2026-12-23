@@ -470,9 +470,7 @@ fn calls_use_their_own_arguments_and_alias_writes_invalidate_guards() {
 
 #[test]
 fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
-    let mut req = request(
-        "switch(s.gate ? 'on' as const : 'off' as const){case 'on':return;case 'off':return;}",
-    );
+    let mut req = request("let count=0;const all=[count++];");
     let source = req.modules.get_mut("main.tsx").unwrap();
     *source=source.replace("export const App","const save=handler<void,State>((_,s)=>{s.visible=s.gate?s.secret:1;});export const App")
         .replace("copy:copy(s)","copy:copy(s),save:save(s)");

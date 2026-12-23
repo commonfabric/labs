@@ -232,6 +232,36 @@ fn a_case_can_return_before_the_end_of_the_function() {
 }
 
 #[test]
+fn a_block_can_end_the_function() {
+    for body in [
+        "{ if (text === 'a') return '1'; return '2'; }",
+        "{ { if (text === 'a') { return '1'; } } { return '2'; } }",
+        "{ switch (text) { case 'a': return '1'; default: return '2'; } }",
+        "let r = '2'; { if (text === 'a') r = '1'; } { return r; }",
+    ] {
+        returns("string", body, ["1", "2", "2"]);
+        returns("string | undefined", body, ["1", "2", "2"]);
+    }
+    let error = "function f(text: string): string { { if (text === 'c') return '3'; } { throw new Error('no'); } }";
+    check_with(
+        error,
+        "log += text === 'c' ? f(text) : text;",
+        ["a", "b", "3"],
+    );
+}
+
+#[test]
+fn a_switch_can_follow_a_test_that_excludes_a_variant() {
+    for body in [
+        "const p = stepOf(text); if (p.kind === 'stop') return 's'; switch (p.kind) { case 'add': return digit(p.by); case 'skip': return digit(p.by); }",
+        "const p = stepOf(text); switch (p.kind) { case 'stop': return 's'; case 'add': case 'skip': break; } switch (p.kind) { case 'add': return digit(p.by); case 'skip': return digit(p.by); }",
+        "const p = stepOf(text); if (p.kind === 'stop') return 's'; let r = ''; switch (p.kind) { case 'add': r = digit(p.by); break; case 'skip': r = digit(p.by); break; } return r;",
+    ] {
+        returns("string", body, ["3", "4", "s"]);
+    }
+}
+
+#[test]
 fn a_function_needs_no_return_where_its_end_is_not_reached() {
     for body in [
         "if (text === 'a') { return '1'; } else if (text === 'b') { return '2'; } else { return '3'; }",
@@ -255,6 +285,9 @@ fn a_function_with_an_optional_result_returns_undefined_at_its_end() {
         "switch (text) { case 'a': return '1'; }",
         "for (const c of ['a']) { if (c === text) return '1'; }",
         "while (true) { if (text === 'a') return '1'; break; }",
+        "if (text !== 'a') return; return '1';",
+        "switch (text) { case 'a': return '1'; default: return; }",
+        "{ if (text === 'a') { return '1'; } return; }",
     ] {
         returns("string | undefined", body, ["1", "-", "-"]);
     }
