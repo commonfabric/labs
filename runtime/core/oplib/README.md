@@ -74,7 +74,9 @@ roots use the pinned software implementation.
 - `collections::run_array_with_callback` supplies the callback's arguments and
   the operation's fuel budget to the caller's evaluator.
   `collections::parse_json` likewise takes the caller's validator for the
-  declared output type.
+  declared output type. `collections::read_json` parses without one and reports
+  how far it read when it fails. `ExecutablePlan::parse_json` uses it to read a
+  declared type.
 - Persistent collection admission, embedding requests, and language lowering
   belong to the surrounding runtime. Local Map and Set keys use scalar identity.
   Literal and regexp replacement each take a template or a pure callback. Date

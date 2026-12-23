@@ -1,6 +1,8 @@
 //! Execution-profile operation names mapped to the shared operation library.
 
-use commonfabric_core_ir::plan::{Constant, Text};
+use commonfabric_core_ir::plan::{
+    Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
+};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
@@ -84,6 +86,33 @@ impl LibraryOp {
                 )
             }
         }
+    }
+}
+
+/// Runs a JSON operation whose constant operand is the shape of its type.
+pub(super) fn json(
+    plan: &ExecutablePlan,
+    op: LibraryOpId,
+    value: &Datum,
+    shape: ConstantId,
+    label: &TimedLabel,
+    fuel: &mut Fuel,
+) -> Result<Value, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    if op == LibraryOpId::JSON_STRINGIFY {
+        let value = value.value.to_literal().ok_or(RunFault::InvalidValue)?;
+        return plan
+            .stringify_json(shape, value, fuel)
+            .map(Value::Text)
+            .map_err(library_fault);
+    }
+    let Value::Text(text) = &*value.value else {
+        return Err(RunFault::InvalidValue);
+    };
+    match plan.parse_json(shape, text, fuel) {
+        Ok(value) => Ok(Value::literal(&value, label)),
+        Err(JsonError::Refused(message)) => Err(RunFault::FailedAssertion(message)),
+        Err(JsonError::Operation(error)) => Err(library_fault(error)),
     }
 }
 

@@ -21,12 +21,17 @@ fn array_index(key: &[u16]) -> Option<u32> {
 
 pub(super) fn enumerate(fields: &mut Fields, fuel: &mut Fuel) -> Result<()> {
     fuel.charge((fields.len() * 256) as u64)?;
+    order(fields);
+    Ok(())
+}
+
+/// Puts the fields in the order in which JavaScript enumerates them.
+pub(super) fn order(fields: &mut Fields) {
     super::stable_sort_by(fields, |(a, _), (b, _)| {
         array_index(a)
             .unwrap_or(u32::MAX)
             .cmp(&array_index(b).unwrap_or(u32::MAX))
     });
-    Ok(())
 }
 
 pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
