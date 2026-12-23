@@ -81,7 +81,10 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
   space with no directory entry does not exist to any message. A server
   that stops before the entry is written removes the file when it starts,
-  so a second `create` finds nothing in its way.
+  so a second `create` finds nothing in its way. It removes only a file that
+  holds what these steps write and nothing later. A server that has to build
+  its index from the entries, and finds any other file without an entry, does
+  not start. It removes nothing and reports how many entries are missing.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
   with the same content and changes nothing. A server knows a genesis by
@@ -397,7 +400,10 @@ struct MembershipChange {
   limit, and for an identifier that has a space, is each refused, the last
   with the reason that a message naming an identifier no space has gets
   (SPACE-7). The server is stopped between the file and the directory entry:
-  after a restart no file remains and a `create` succeeds.
+  after a restart no file remains and a `create` succeeds. The entries of two
+  spaces with members are taken away, together with the index: the server
+  does not start, both files remain, and with the entries back it serves both
+  spaces.
 - **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
   an event, and an `outcome` query, each naming an identifier with no
   space, return the refusal of DATA-61, and the directory and the data

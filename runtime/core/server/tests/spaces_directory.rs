@@ -349,6 +349,166 @@ fn t_space_1_crash_before_publication_removes_the_whole_unpublished_store() {
     ));
 }
 
+/// Two spaces with a reader each, on a server that has stopped.
+async fn two_stopped_spaces(dir: &Path) -> [Space; 2] {
+    let server = Server::start(dir, 99).await;
+    let (mut owner, first) = setup(&server).await;
+    let second = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    for (n, space) in [(1, first), (2, second)] {
+        let verb = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, space, n, verb).await;
+    }
+    server.stop().await;
+    [first, second]
+}
+
+fn remove_catalog(root: &Path) {
+    for name in ["catalog.sqlite", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
+        let file = root.join(name);
+        if file.exists() {
+            fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+fn move_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(from, to).unwrap();
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_keeps_spaces_whose_registrations_are_missing() {
+    // The registrations that are missing, and whether anything but the
+    // databases came back from the backup.
+    for (missing, empty, journals) in [(2, false, true), (2, true, true), (2, true, false)]
+        .into_iter()
+        .chain([(1, true, true)])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let spaces = two_stopped_spaces(dir.path()).await;
+        let saved = dir.path().join("saved");
+        remove_catalog(&root);
+        move_tree(&root.join("records"), &saved.join("records"));
+        if empty {
+            fs::create_dir(root.join("records")).unwrap();
+        }
+        if missing == 1 {
+            let kept = |root: &Path| sharded_path(&root.join("records"), spaces[0].0);
+            fs::create_dir_all(kept(&root).parent().unwrap()).unwrap();
+            fs::copy(kept(&saved), kept(&root)).unwrap();
+        }
+        if !journals {
+            move_tree(&root.join("restore"), &saved.join("restore"));
+        }
+        // Another start finds the same files and gives the same answer.
+        for _ in 0..2 {
+            let Err(refusal) = Directory::open(&root, policy()) else {
+                panic!("The directory opened with {missing} registrations missing");
+            };
+            let refusal = refusal.to_string();
+            let count = format!("for {missing} of the spaces in ");
+            assert!(refusal.contains(&count), "{refusal}");
+            for (n, (space, _)) in spaces.iter().enumerate() {
+                let name = hex(space);
+                let shard = format!("records/{}/{}/", &name[..2], &name[2..4]);
+                assert_eq!(refusal.contains(&shard), n + missing >= 2, "{refusal}");
+                assert!(!refusal.contains(&name), "{refusal}");
+                let data = sharded_path(&root.join("data"), *space);
+                assert!(data.join("space.sqlite").is_file());
+            }
+        }
+
+        for name in ["records", "restore"] {
+            if saved.join(name).exists() {
+                let _ = fs::remove_dir_all(root.join(name));
+                fs::rename(saved.join(name), root.join(name)).unwrap();
+            }
+        }
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        for (n, space) in [10, 11].into_iter().zip(spaces) {
+            let found = create(&mut owner, &genesis(n, 1, u64::from(n) - 3)).await;
+            assert_eq!(found, space.1);
+            // Only a member can read the space.
+            let mut reader = server.connect(2).await;
+            subscribe(&mut reader, space, 2).await;
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let spaces = two_stopped_spaces(dir.path()).await;
+    remove_catalog(&root);
+    // A creation can stop before it makes the database, in it, or after it
+    // wrote the genesis.
+    let unfinished = [12, 13, 14].map(|n| sharded_path(&root.join("data"), id(n)));
+    for data in &unfinished {
+        fs::create_dir_all(data).unwrap();
+    }
+    fs::write(unfinished[1].join("space.sqlite"), b"").unwrap();
+    let store = Store::open(unfinished[2].join("space.sqlite")).unwrap();
+    let founder = PrincipalId(id(1));
+    let start = core::Genesis {
+        first_owner: founder,
+        space_id: id(14),
+        created_at_ms: 8,
+        root_lineage: None,
+    };
+    drop(core::SpaceInstance::create(store, start, false).unwrap());
+    // Its genesis key shows that a creation has finished, and a file that
+    // creation does not make shows that a space was in use.
+    let key_file = sharded_path(&root.join("restore"), id(14)).with_extension("pub");
+    fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+    for sign in [key_file, unfinished[0].join("files.sqlite")] {
+        fs::write(&sign, b"sign").unwrap();
+        assert!(Directory::open(&root, policy()).is_err());
+        assert!(unfinished.iter().all(|data| data.is_dir()));
+        fs::remove_file(sign).unwrap();
+    }
+
+    drop(Directory::open(&root, policy()).unwrap());
+    assert!(unfinished.iter().all(|data| !data.exists()));
+    for (space, _) in spaces {
+        assert!(sharded_path(&root.join("data"), space).is_dir());
+    }
+}
+
+#[tokio::test]
+async fn t_space_1_a_creation_mark_does_not_remove_a_space_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let spaces = two_stopped_spaces(dir.path()).await;
+    // A catalog copied during the creations, beside later databases.
+    let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+    for (space, _) in spaces {
+        catalog
+            .execute(
+                "INSERT OR REPLACE INTO active VALUES(?,?,1)",
+                [space, id(1)],
+            )
+            .unwrap();
+        fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+    }
+    drop(catalog);
+    let directory = Directory::open(&root, policy()).unwrap();
+    for (n, space) in [10, 11].into_iter().zip(spaces) {
+        assert!(
+            sharded_path(&root.join("data"), space.0)
+                .join("space.sqlite")
+                .is_file()
+        );
+        assert!(sharded_path(&root.join("restore"), space.0).is_file());
+        let again = genesis(n, 1, u64::from(n) - 3).genesis;
+        let answer = directory.create(PrincipalId(id(1)), &again);
+        assert!(!matches!(answer, Ok(CreateResult::Created { .. })));
+    }
+}
+
 fn resolve(addr: SocketAddr, space: [u8; 32]) -> Vec<u8> {
     Resolve {
         request_id: 9,

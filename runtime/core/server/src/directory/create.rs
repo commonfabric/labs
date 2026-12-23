@@ -1165,8 +1165,8 @@ impl Directory {
             .open(root.join("writer.lock"))?;
         let lock = WriterLock::acquire(file)?;
         let import = root.join("records").try_exists()?;
-        if root.join("data").try_exists()? && !root.join("records").try_exists()? {
-            return Err("Missing directory records".into());
+        if !import && root.join("data").try_exists()? {
+            return Err(super::catalog::unregistered(&root)?.into());
         }
         for name in ["records", "data", "restore"] {
             let dir = root.join(name);
@@ -1398,7 +1398,7 @@ fn reconcile(
             publish(root, id, &Registration::Deleted)?.sync_all()?;
         }
         Registration::Deleted => (),
-        Registration::Unknown if active.creating => {
+        Registration::Unknown if active.creating && unfinished(root, id)? => {
             remove_unpublished(root, id)?;
             catalog.release(id)?;
             return Ok(false);
@@ -1443,7 +1443,43 @@ fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> 
     persist(&path, &serde_json::to_vec(record)?)
 }
 
+/// Whether an unregistered space has only the files that its creation writes
+/// before it registers the space. The genesis key is kept once the creation
+/// has finished, the journal's entries begin with the first event, and the
+/// first batch moves the store's positions. A store that does not open is
+/// taken for a space in use.
+pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
+    let journal = layout::locate(&root.join("restore"), id)?;
+    for later in ["pub", "entries"] {
+        if journal.with_extension(later).try_exists()? {
+            return Ok(false);
+        }
+    }
+    let path = layout::locate(&root.join("data"), id)?;
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    let mut files = 0;
+    for file in fs::read_dir(&path)? {
+        let name = file?.file_name();
+        if !name.as_encoded_bytes().starts_with(b"space.sqlite") {
+            return Ok(false);
+        }
+        files += 1;
+    }
+    let file = path.join("space.sqlite");
+    if !file.try_exists()? {
+        return Ok(files == 0);
+    }
+    let positions = Store::open(&file).and_then(|store| store.read(|s| s.image_positions()));
+    Ok(positions.is_ok_and(|p| p == Default::default()))
+}
+
 pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
+    eprintln!(
+        "Removing the files of a creation that did not finish: space={}",
+        crate::auth::redacted_space(&id)
+    );
     remove_data(root, id)?;
     let path = layout::locate(&root.join("restore"), id)?;
     if path.try_exists()? {

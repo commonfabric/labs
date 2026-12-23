@@ -103,16 +103,30 @@ restore journal at `restore/ab/cd/<id>`. Each leaf uses the full 64-character
 lowercase hexadecimal ID. Readers also accept flat entries directly under each
 tree. A deleted space keeps its registration tombstone.
 
-Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
-backup. Copy and restore each space directory whole, so `space.sqlite`, its
-`-wal` file and its `-synced` file come from one moment. A space whose log is
-older than its `-synced` file does not open. A directory without a catalog
-requires a one-time scan to import registrations and recover writers. Subsequent
-starts reconcile only marked writers, interrupted creations and deletions, and
-pending effects. Disabling connectors leaves pending effects marked for
-recovery. The catalog also holds creator counts, revocations, one-shot wake
-deadlines and follow subscriptions. Deleting the catalog loses schedules and
-subscriptions.
+A backup of a stopped deployment holds the whole of `data/spaces`: `records`,
+`data`, `restore`, and `catalog.sqlite` with its SQLite sidecars. Restore them
+together. The server serves a space only under its registration in `records`,
+and the journal in `restore` holds what an older database must not forget. Copy
+and restore each space directory whole, so `space.sqlite`, its `-wal` file and
+its `-synced` file come from one moment. A space whose log is older than its
+`-synced` file does not open.
+
+A start fails and removes nothing if `records` is absent, or if there is no
+catalog and a space in `data` has no registration. The message says how many
+registrations are missing and names the directories under `records` where up to
+five of them belong. Restore `records` from the backup that holds `data` and
+start again. If you do not want one of the spaces, move its directory out of
+`data` instead. A creation that stopped before its registration has no content.
+The next start removes its files and logs this. With a catalog, the server
+starts, does not serve a space whose registration is missing, and keeps its
+files.
+
+A directory without a catalog requires a one-time scan to import registrations
+and recover writers. Subsequent starts reconcile only marked writers,
+interrupted creations and deletions, and pending effects. Disabling connectors
+leaves pending effects marked for recovery. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates

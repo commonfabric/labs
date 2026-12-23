@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 use std::{
+    fmt::Write,
     fs,
     path::Path,
     sync::Mutex,
@@ -525,19 +526,56 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
             _ => return Err("Missing imported record".into()),
         }
     }
+    let mut unpublished = vec![];
+    let mut deleted = vec![];
     for id in entries(&root.join("data"))? {
-        if !tx
-            .prepare("SELECT 1 FROM active WHERE space_id=?")?
-            .exists([id])?
-        {
-            if matches!(read_registration(root, id)?, Registration::Unknown) {
-                super::create::remove_unpublished(root, id)?;
-            } else {
-                super::create::remove_data(root, id)?;
-            }
+        match read_registration(root, id)? {
+            Registration::Active { .. } => {}
+            Registration::Unknown if super::create::unfinished(root, id)? => unpublished.push(id),
+            Registration::Unknown => return Err(unregistered(root)?.into()),
+            _ => deleted.push(id),
         }
     }
+    // Every space with content is registered, so the rest can go.
+    for id in unpublished {
+        super::create::remove_unpublished(root, id)?;
+    }
+    for id in deleted {
+        super::create::remove_data(root, id)?;
+    }
     Ok(())
+}
+
+/// Tells an operator which registrations are missing. The server serves a
+/// space only under its registration, so the directory keeps files that have
+/// none and does not open.
+pub(super) fn unregistered(root: &Path) -> HostResult<String> {
+    let records = root.join("records");
+    let mut missing = vec![];
+    for id in entries(&root.join("data"))? {
+        if matches!(read_registration(root, id)?, Registration::Unknown) {
+            missing.push(layout::sharded_path(Path::new("records"), id));
+        }
+    }
+    let mut message = format!(
+        "No registration in {} for {} of the spaces in {}",
+        records.display(),
+        missing.len(),
+        root.join("data").display(),
+    );
+    // The two shards find a file and keep its identifier out of the log.
+    for (n, path) in missing.iter().take(5).enumerate() {
+        let shard = path.parent().expect("sharded path").display();
+        write!(message, "{} {shard}/…", if n == 0 { ":" } else { "," })?;
+    }
+    if missing.len() > 5 {
+        message.push_str(", …");
+    }
+    message.push_str(
+        ". Nothing was removed. Restore the files of `records` from the backup that \
+         holds `data`, or move the directories of spaces that you do not want out of `data`.",
+    );
+    Ok(message)
 }
 
 fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
