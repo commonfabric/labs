@@ -902,6 +902,20 @@ impl<'a> Evaluator<'a> {
         Ok(value)
     }
 
+    /// Reads an input that holds a list, for a view that shows its elements.
+    /// An absent list has none.
+    pub fn list_input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
+        let input = self.input(id, labels)?;
+        let mut list = match &*input.value {
+            Value::Array(_) => return Ok(input),
+            Value::Some(list) => list.clone(),
+            Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
+            _ => return Err(Refusal::InvalidInput),
+        };
+        list.label = cfc::observe(labels, &list.label, &input.label)?;
+        Ok(list)
+    }
+
     /// Reads and labels a verified data constant.
     pub fn constant(&self, id: ConstantId, labels: &LabelDictionary) -> Result<Datum, Refusal> {
         self.constant_with_label(id, &labels.public())
