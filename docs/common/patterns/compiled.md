@@ -458,6 +458,84 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Send an event for each row
+
+`once(verb, event)` inside a `map` calls a verb once for each row of a stored
+list. The change of the row causes the call, so nobody has to have the page
+open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  cake: string;
+  ready: boolean;
+}
+
+interface State {
+  greeting: Default<string, "Good news">;
+  orders: Default<Order[], []>;
+  notices: Default<{ text: string }[], []>;
+}
+
+const notify = handler<{ text: string }, State>(({ text }, s) => {
+  s.notices.push({ text });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const send = notify(s);
+  return {
+    send,
+    notices: s.notices,
+    waiting: s.orders.map((order) =>
+      once(
+        send,
+        order.ready
+          ? { text: `${s.greeting}: your ${order.cake} is ready.` }
+          : undefined,
+      ).pending
+    ),
+  };
+});
+```
+
+The call runs as the person whose change caused it. Members can share a list in
+which one of them may not read every row, or not every result of a call. Write
+the callback so that this does not stop the other rows:
+
+- **Read only the row and single values.** The callback above reads its order,
+  and `s.greeting`, which is one stored value. Each row is then evaluated on
+  its own. An order that the person may not read, or whose text cannot be
+  computed, sends no event, and every other order does. Once the order can be
+  read and its text computed, the next change in the space sends the event, as
+  the person who made that change.
+- **Keep other lists out of the callback.** A row that the order refers to, such
+  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
+  list such as `s.cakes` inside the callback joins all rows. One row that the
+  person may not read then stops every event, and each event has the readers of
+  the whole list. Where each row needs a text made from another list, let the
+  handler that changes that list also store the text in a single field, and read
+  the field.
+- **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
+  `flatMap` before the call also joins all rows.
+- **Compute texts inside the callback.** In a list that the pattern returns, as
+  `waiting` above, a constant that is computed before the `map` and used in the
+  callback joins all rows too. A list on the page does not have this limit.
+- **Keep the work for one row small in a long list.** Each of up to eight
+  orders may do as much work as a call without a list. The orders of a longer
+  list divide the work of eight equally. With 1,000 orders, each can put
+  together a text of about 2,600 characters, and with 10,000 orders one of about
+  250. Orders that not every reader of the list may see are done last, with the
+  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
+  a long stored text unchanged instead of building a new one around it.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,
