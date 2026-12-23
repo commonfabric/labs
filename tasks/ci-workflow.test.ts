@@ -1877,24 +1877,23 @@ test("Watershed receives successful main publications", async () => {
   ) assertStringIncludes(condition, "github.event.workflow_run." + guard);
 });
 
-test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
+test("the Topics engine is timed on the machine that the charted report describes", async () => {
   const { jobs } = await parsedWorkflow("benchmarks.yml");
-  const row = jobs["compiled-row"].steps!;
-  const measurement = row.find((step) => step.run?.includes("topics-figures"))!;
-  assertEquals(measurement["working-directory"], "runtime/core");
+  const steps = jobs.benchmarks.steps!;
+  const measurement = steps.find((step) =>
+    step.run?.includes("topics-figures")
+  )!;
   assertStringIncludes(measurement.run!, "cargo test --release --locked");
   assertStringIncludes(
     measurement.run!,
-    '--test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"',
+    'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +
+      "bench-results/results.json",
   );
-  const upload = row.find((step) =>
-    step.uses?.startsWith("actions/upload-artifact@")
+  const upload = steps.find((step) =>
+    step.with?.name === "compiled-row-bench-results"
   )!;
   assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
-  assertEquals(upload.with?.name, "compiled-row-bench-results");
-  const deno = jobs.benchmarks.steps!.find((step) =>
-    step.run?.includes("deno bench")
-  )!;
+  const deno = steps.find((step) => step.run?.includes("deno bench"))!;
   assert(
     !/runtime\/(runner|piece|memory)\/|base\/data-model\//.test(deno.run!),
   );
