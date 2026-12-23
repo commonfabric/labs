@@ -63,6 +63,48 @@ record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
 message costs time. Keep loopback, simulated latency and measurements on the deployed
 site separate.
 
+## Limits on the work of an action
+
+`deno task work-limits` fails when a main action in Topics, FabriChat, Lunch
+Poll or Home does more work than its limit in
+[`work-limits.json`](../../runtime/client/bench/work-limits.json). CI runs it
+on each pull request that changes the server, the compiler, one of those apps
+or the check's own files.
+
+[The script](../../runtime/client/scripts/work-limits.ts) compiles each app
+from the checkout, fills it with generated data at two sizes and restarts the
+server. Two people then open the app, and the first of them performs each action
+once. In Home, one person opens the app twice. The larger poll has 11 members,
+of whom two open it. For each action the script counts:
+
+- `rowsRead`, `rowsDecoded` and `steps` (SQLite virtual machine instructions in
+  read statements), from the server's `CF_WORK_LOG`. Each is the sum over the
+  connection that reads for pages and the connection that writes.
+- `syncs`, from the same log. Only the connection that writes counts them.
+- `messages` and `bytes`: the request, and every message that either open page
+  receives because of it.
+
+Bytes can exceed their limit by 2%. The other counts cannot exceed it at all.
+The counts do not depend on the speed of the machine, so a debug build gives
+the same result as a release build.
+
+When a change needs more work, run `deno task work-limits --update`, commit the
+new limits and state the increase in the pull request. When a change needs less
+work, the check passes and lists the lower counts. Update the limits then too,
+so that the gain is kept. `--app topics` measures one app.
+
+The check does not see these changes:
+
+- Work in the server's memory. The server loads most lists of these apps into
+  memory when the first person opens the app, and later filters and sorts them
+  there. After that, the database counts come mainly from search, writes and
+  the server's own records. A slower filter in an app changes no count unless
+  it also changes what is sent.
+- The number of requests that the page makes. The check does not open a browser
+  and sends one request for each action.
+- Work that the server does outside a request, and signing in.
+- Time.
+
 ## Report the measured boundary
 
 Record the revision, resolved runtime posture, machine and tool versions, fixture

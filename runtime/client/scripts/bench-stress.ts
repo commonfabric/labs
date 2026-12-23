@@ -35,7 +35,7 @@ const args = (...values: ResultValue[]) =>
 const detail = (value: string) =>
   args({ kind: "record", fields: new Map([[0, text(value)]]) });
 /** The handler takes a color enum followed by a typed option row reference. */
-function vote(relation: number, option: string, color: number) {
+export function vote(relation: number, option: string, color: number) {
   const writer = new FrameWriter();
   writer.u32(2);
   writer.u32(0);

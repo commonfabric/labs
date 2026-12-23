@@ -5,9 +5,9 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-Today no scheduled benchmark times a page or a shipped app. Tests check that some
-views of the Topics app use an index, but no check fails when an action in an app
-does more work or takes longer.
+`deno task work-limits` fails a pull request that makes a main action in one of
+four apps do more work. A nightly run compares the Topics page with an accepted
+version. No scheduled benchmark times a page of another shipped app.
 
 ## Goals
 
@@ -156,7 +156,7 @@ The order puts first what people use most and what nothing measures today.
 
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
-| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages and syncs of each request (`CF_WORK_LOG`). Database steps and messages must be added. |
+| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Built: `deno task work-limits`, described in [Benchmarks](../development/BENCHMARKS.md#limits-on-the-work-of-an-action). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI takes the first set today, but nothing reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
@@ -191,8 +191,8 @@ Each step is one item. Steps on one line can be built at the same time.
    charted report.
    In parallel, let CI file a Topic: the network login in `commonfabric/infra`, the
    signing key, and the job that posts. A test post to a test board proves it.
-2. Work limits for the four apps (1). Nightly server timings (3). Compile and
-   install timings (6).
+2. Nightly server timings (3). Compile and install timings (6). The work limits
+   (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow
    growth (7).
 4. A person's first visit (5). Several people at once (4). Many watchers (8).

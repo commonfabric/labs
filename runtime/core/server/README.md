@@ -189,10 +189,11 @@ space. The server appends one JSON line for each request: its kind (`subscribe`,
 `window`, `event` or `other`), its time in `micros` from acquiring the worker
 with the space turn held to its outcome (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
-`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
-the space's projection reader while the request was served, and under `writer`
-the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection and auxiliary
+`rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
+machine instructions in read statements) that the store binding counted on the
+space's projection reader while the request was served, and under `writer` the
+`rows_read`, `read_steps`, `pages_read`, `bytes_read`, `bytes_written`, `syncs`
+and `transactions` it counted on the space's writer connection and auxiliary
 projection readers. A line holds no content of the space. The setting has no
 field in the configuration file and is read once at startup.
 

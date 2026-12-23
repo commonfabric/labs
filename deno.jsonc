@@ -59,6 +59,7 @@
     "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
     "bench-topics-guard": "deno run -A --frozen runtime/client/scripts/bench-topics-guard.ts",
+    "work-limits": "deno run -A --frozen runtime/client/scripts/work-limits.ts",
     "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
     "check-bench-workflow": "deno run --allow-read ./tasks/check-bench-workflow.ts",
     "check-test-aliases": "deno run --allow-read --allow-run=git ./tasks/check-test-aliases.ts",
