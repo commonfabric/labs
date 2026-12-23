@@ -50,19 +50,20 @@ const LIMIT = 8640000000000000;
 const DAYS = 100000001;
 
 /**
- * Refuses a number that stands for no date. The functions here make none, but
- * an event or a program outside can send one.
+ * Refuses a number that stands for no date, after `day`, `local` or `near` has
+ * checked its range. The functions here make none, but an event or a program
+ * outside can send one.
  */
-function valid(value: number, most: number): number {
-  if (!(Number.isInteger(value) && Math.abs(value) <= most)) {
-    throw new Error("Invalid date or time");
-  }
+function valid(value: number): number {
+  if (!Number.isInteger(value)) throw new Error("Invalid date or time");
   return value;
 }
 
 /** The date of a day. */
 function civil(days: number): { year: number; month: number; day: number } {
-  const z = valid(days, DAYS) + 719468;
+  // `day` cannot check it here, because a helper cannot call itself and the
+  // argument of `day` comes from here.
+  const z = valid(days >= -DAYS && days < DAYS ? days : 0 / 0) + 719468;
   const era = Math.floor(z / 146097);
   const d = z - era * 146097;
   const y = Math.floor(
@@ -125,9 +126,8 @@ function dateText(days: number): string {
 
 /** The date and time to the second. */
 function localText(value: number): string {
-  const local = valid(value, LIMIT + DAY);
-  const days = Math.floor(local / DAY);
-  const second = Math.floor((local - days * DAY) / 1000);
+  const days = Math.floor(valid(local(value)) / DAY);
+  const second = Math.floor((value - days * DAY) / 1000);
   return dateText(days) + "T" + digits(Math.floor(second / 3600), 2) + ":" +
     digits(Math.floor(second / 60) % 60, 2) + ":" + digits(second % 60, 2);
 }
@@ -294,9 +294,18 @@ function mail(text: string, unknown: number): number {
   let plain = text;
   // Comments can hold comments. Mail programs write the name of the zone.
   if (text.includes("(")) {
-    for (const _depth of [1, 2, 3]) {
-      if (plain.includes("(")) plain = plain.replace(/\([^()]*\)/g, " ");
+    let depth = -1;
+    plain = "";
+    // A backslash takes the meaning from a bracket. It stays in the text,
+    // because it is an error outside a comment.
+    for (const opened of text.replace(/\\./g, "\\").split("(")) {
+      const closed = opened.split(")");
+      depth += 2 - closed.length;
+      if (depth === 0) plain += " " + (closed.at(-1) ?? "");
+      // Nothing in a date contains a bracket, so this text is refused below.
+      if (depth < 0) plain += ")";
     }
+    if (depth !== 0) return 0 / 0;
   }
   const comma = plain.indexOf(",");
   let line = plain.slice(comma + 1).trim();
@@ -317,7 +326,8 @@ function mail(text: string, unknown: number): number {
     : "Mon";
   const month = named(words.at(start + 1) ?? "", MONTHS);
   if (
-    named(weekday.slice(0, 3), WEEKDAYS) < 0 || weekday.length > 9 || month < 0
+    named(weekday.slice(0, 3), WEEKDAYS) < 0 ||
+    !/^[a-z]{3,9}$/i.test(weekday) || month < 0
   ) return 0 / 0;
   const digits = words.at(start + 2) ?? "";
   const year = count(digits, 2, 6) +
@@ -591,7 +601,7 @@ export function Instant_subtract(instant: number, duration: Duration): number {
 }
 
 export function Instant_toString(instant: number): string {
-  return localText(instant) + fractionText(instant) + "Z";
+  return localText(near(instant)) + fractionText(instant) + "Z";
 }
 
 export function Instant_toZonedDateTimeISO(
@@ -638,7 +648,7 @@ export function PlainDate_day(days: number): number {
 
 /** From 1 for Monday to 7 for Sunday. */
 export function PlainDate_dayOfWeek(days: number): number {
-  const since = valid(days, DAYS) + 3;
+  const since = valid(day(days)) + 3;
   return since - Math.floor(since / 7) * 7 + 1;
 }
 
@@ -778,7 +788,7 @@ export function PlainDateTime_toZonedDateTime(
 
 /** The seconds ahead of UTC. A stored zone can be one that no table has. */
 function ahead(at: Zoned): number {
-  const offset = TimeZone.offset(at.zone, valid(at.instant, LIMIT));
+  const offset = TimeZone.offset(at.zone, valid(near(at.instant)));
   if (offset === undefined) throw new Error("Unknown time zone");
   return offset;
 }

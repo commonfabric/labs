@@ -152,6 +152,19 @@ fn decode_reads_the_dates_of_mail_as_instants() {
             "Wed, 23 Dec 2026 10:00:00 +0100 (Zurich (winter))",
             "2026-12-23T09:00:00Z",
         ),
+        (
+            "Wed, 23 Dec 2026 10:00:00 +0100 (a (b (c (d (e)))))",
+            "2026-12-23T09:00:00Z",
+        ),
+        (
+            r"(a) Wed (b), 23 (\)) Dec 2026 10:00:00 +0100 (\()",
+            "2026-12-23T09:00:00Z",
+        ),
+        ("Wed, 23 Dec 2026 10:00:00 +0100 (CET", NO_DATE),
+        ("Wed, 23 Dec 2026 10:00:00 +0100 CET)", NO_DATE),
+        ("Wed, 23 Dec 2026 10:00:00 +0100) (CET", NO_DATE),
+        ("Wed), 23 Dec 2026 10:00:00 +0100 (CET)", NO_DATE),
+        (r"Wed, 23 Dec 2026 10:00:00 \+0100", NO_DATE),
         ("Dec 23, 2026 10:00", NO_DATE),
         ("23/12/2026", NO_DATE),
     ] {
@@ -274,4 +287,44 @@ fn a_duration_can_be_a_result_or_a_stored_row() {
     app.set_input("day", number(5.0));
     app.send("move", vec![number(31.0)]);
     assert_eq!(app.output("day"), text("1970-03-04"));
+}
+
+/// Each type has its own range, and its numbers are whole.
+#[test]
+fn a_number_from_outside_that_is_no_date_ends_the_event() {
+    let mut app = pattern(
+        r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+        type Written = { instant?: Temporal.Instant; day?: Temporal.PlainDate; local?: Temporal.PlainDateTime };
+        type State = { text: Default<string, ""> };
+        const write = handler<Written, State>(({ instant, day, local }, s) => {
+            if (instant !== undefined) s.text = instant.toString();
+            if (day !== undefined) s.text = day.toString();
+            if (local !== undefined) s.text = local.toString();
+        });
+        export default pattern((s: PatternState<State>) => ({ write: write(s), text: s.text }));"#,
+    );
+    // The fields of the event are in the order of their names.
+    for (field, last, written) in [
+        (0, 100_000_000.0, "+275760-09-13"),
+        (1, 8_640_000_000_000_000.0, "+275760-09-13T00:00:00Z"),
+        (2, 8_640_000_086_399_999.0, "+275760-09-13T23:59:59.999"),
+    ] {
+        let event = |app: &Survey, value: f64| {
+            let mut fields = vec![Value::Undefined; 3];
+            fields[field] = number(value);
+            let fields = fields.into_iter().enumerate();
+            Value::Record(fields.map(|(at, v)| (at as u32, app.value(v))).collect())
+        };
+        let good = event(&app, last);
+        app.invoke("write", good, app.labels.public()).unwrap();
+        assert_eq!(app.output("text"), text(written));
+        for value in [last + 1.0, 0.5, f64::NAN] {
+            let bad = event(&app, value);
+            assert!(
+                app.invoke("write", bad, app.labels.public()).is_err(),
+                "{field} {value}"
+            );
+        }
+        assert_eq!(app.output("text"), text(written));
+    }
 }

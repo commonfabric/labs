@@ -376,8 +376,9 @@ value instead of parsing the text again.
 ## Read and compute with dates
 
 Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
-`Temporal.PlainDate` a day without a time or a zone, and
-`Temporal.ZonedDateTime` an instant with the time zone in which to read it.
+`Temporal.PlainDate` a day without a time or a zone, `Temporal.PlainDateTime` a
+day and a time without a zone, and `Temporal.ZonedDateTime` an instant with the
+time zone in which to read it.
 Declare a field with one of them, and compute with `add`, `until` and the other
 methods. `decode` reads a text that may not be a date, such as the `Date` header
 of a mail:
@@ -452,11 +453,16 @@ texts that you wrote yourself.
 - Instants keep milliseconds.
 - One event can read the dates of about 100 mails, and has little budget left
   after that. Send a longer page in several events.
+- A time zone that the runtime does not know fails: the view above would be
+  unavailable. A handler that stores the name of a zone from outside can call
+  `toZonedDateTimeISO` with it first, which refuses the event.
 - A caller outside a pattern, such as the command line, sends and gets an instant
-  as its milliseconds since 1970, and a plain date as its days since 1970.
-- When a new version of a pattern needs a date and time where it had a day, add a
-  field. A field that changes between these types keeps its stored numbers, which
-  then mean another date.
+  as its milliseconds since 1970, a plain date as its days since 1970, and a
+  zoned date and time as `{ instant, zone }`.
+- Instants, plain dates, and plain dates with a time are stored as numbers that
+  count different things. When a new version of a pattern changes a field from
+  one of these types to another, the stored numbers stay and mean another date,
+  and nothing reports it. Add a new field instead.
 
 LANG-165 lists the members that a pattern has.
 

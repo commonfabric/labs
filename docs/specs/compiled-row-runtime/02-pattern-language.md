@@ -1878,9 +1878,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     no effect, such as `days` for an instant, is a compile error, and so is a
     duration without parts. `until` and `since` give `{ days }`.
   - `from` takes a string, and a text that it cannot read ends the event as a
-    `throw` does. There are no options: a day that a month does not have becomes
-    its last day, and a local time that a zone skips or repeats is resolved as
-    `"compatible"` says.
+    `throw` does. It does not read an offset with a fraction of a second. There
+    are no options: a day that a month does not have becomes its last day, and a
+    local time that a zone skips or repeats is resolved as `"compatible"` says.
   - There is no `Temporal.Now`. A handler reads the time of its event from its
     context.
 - **LANG-166.** The four types can be the type of a field, an event, an input, an
