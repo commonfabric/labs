@@ -4,6 +4,8 @@ use super::*;
 
 mod golden;
 mod operands;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod wire;
 
 const ROW: TypeId = TypeId(7);

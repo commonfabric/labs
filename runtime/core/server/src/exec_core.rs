@@ -1496,6 +1496,11 @@ impl BrowserBindings {
         }) {
             return decline(ReasonClass::Invalid);
         }
+        if let Some(disposition) =
+            run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
+        {
+            return finish(disposition);
+        }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor) {
@@ -1590,18 +1595,22 @@ impl BrowserBindings {
             Ok(()) => {
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted
+                persisted.map(|()| None)
             }
         };
-        if let Err(error) = staged {
-            if error.is::<binding::Error>() {
-                return Err(error);
+        let refusal = match staged {
+            Ok(refusal) => refusal,
+            Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) => {
+                self.report_event(verified.hash(), request, &*error);
+                Some(refused(ReasonClass::Policy))
             }
+        };
+        if let Some(disposition) = refusal {
             // The other events of the batch must neither fail with this one
             // nor read the changes it had already applied to the projection.
             worlds.invalidate_instance(request.target.instance);
-            self.report_event(verified.hash(), request, &*error);
-            return decline(ReasonClass::Policy);
+            return finish(disposition);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);
