@@ -54,7 +54,7 @@ pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};
 pub use handle::ClientHandle;
-pub use journal::{Journal, LabeledOutcome};
+pub use journal::{Journal, LabeledOutcome, Retirement, Unrecorded};
 pub use read::{Delivery, FollowHandle, Read};
 pub use retry::{BusyKind, BusyNotice, BusyRetry};
 pub use session::{Client, ClientConfig, Credentials};

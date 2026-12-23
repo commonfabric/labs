@@ -7,7 +7,7 @@ pub(crate) use compose::{Program, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
-pub(crate) use demand::Responses;
+pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -31,6 +31,7 @@ use crate::queue::journal;
 use crate::{
     HostResult,
     auth::did,
+    connectors::OutboxDispatcher,
     exec_core::{ExecSpaceCore, Receipts},
     lifecycle::now,
     protocol::Positions,
@@ -55,7 +56,12 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 pub(super) use event::Setter;
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 pub(super) use subscription::Subscription;
 pub(crate) use subscription::delivered_file;
 pub(super) use subscription::{Fanout, Preview, Released};
@@ -75,6 +81,9 @@ pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
+    /// When to look for old requests in the restore journal again.
+    next_sweep: Option<Instant>,
+
     pub space: RefCell<Option<ExecSpaceCore>>,
     pub(super) pages: RefCell<Arc<cursor::Pages>>,
     pub(super) writer: std::sync::Weak<Peer>,
@@ -123,6 +132,8 @@ pub(super) struct Worker {
     pub receipts: Receipts,
     pub pending: bool,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
+    /// Subscriptions with a request over the rate, and when it can be sent.
+    held_demand: BTreeMap<(super::SpaceId, u32), u64>,
     composition: super::CompositionPolicy,
     record_delegate_authors: bool,
 }
@@ -249,6 +260,21 @@ impl Worker {
         ))
     }
 
+    /// Calls `read` with the checked plan of `installed`. A plan that uses
+    /// other plans is checked together with them, from `store`.
+    pub(super) fn verified<T>(
+        &self,
+        store: Option<&Store>,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        if installed.plan.sub_plans.is_empty() {
+            return read(&self.checked(installed)?.verified());
+        }
+        let assets = self.assets(store?, installed.hash).ok()?;
+        read(&assets.root(installed.hash)?.installed.verified())
+    }
+
     pub(super) fn assets(
         &self,
         store: &Store,
@@ -349,6 +375,25 @@ impl Worker {
         Ok(())
     }
 
+    /// Removes old requests from the restore journal (SERVER-48): when the space
+    /// opens with a connector, and once a day while it sends requests. While more
+    /// are left, each turn that sends requests removes some.
+    pub(super) fn sweep_journal(&mut self, dispatcher: &OutboxDispatcher, policy: &CreationPolicy) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        if self.next_sweep.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let retention = policy
+            .journal_retention_ms
+            .unwrap_or(30 * DAY.as_millis() as u64);
+        let before = (now() as i64).saturating_sub_unsigned(retention);
+        let more = dispatcher.sweep_journal(before).unwrap_or_else(|error| {
+            crate::auth::log_error("Cannot remove old entries of the restore journal", error);
+            false
+        });
+        self.next_sweep = (!more).then(|| Instant::now() + DAY);
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -404,6 +449,7 @@ impl Worker {
         reservations(store)?;
         Ok(Self {
             journal: None,
+            next_sweep: None,
             space_id: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
@@ -439,6 +485,7 @@ impl Worker {
             receipts,
             pending: false,
             refresh_demand: Default::default(),
+            held_demand: Default::default(),
             composition: policy.composition,
             record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
@@ -483,7 +530,8 @@ struct HistoricalRender {
 }
 
 struct Projection {
-    missing_requests: Vec<RuleId>,
+    /// Collects the requests that views of this projection compute.
+    requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
@@ -706,6 +754,22 @@ impl Live {
 }
 
 impl Execution<'_> {
+    /// Calls `read` with the checked plan of `installed` and of the plans that
+    /// it uses.
+    pub(super) fn verified<T>(
+        &self,
+        installed: &InstancePlan,
+        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
+    ) -> Option<T> {
+        match self.member_asset {
+            Some(asset) => read(&asset.installed.verified()),
+            None => {
+                let store = self.core.map(|core| core.store());
+                self.application.verified(store, installed, read)
+            }
+        }
+    }
+
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1749,7 +1813,7 @@ impl Execution<'_> {
             })
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
-        let mut missing_requests = vec![];
+        let mut requests = None;
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1811,32 +1875,31 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if installed.branch.is_none()
-                && plan.rules.iter().any(|(&id, rule)| {
-                    matches!(rule.trigger, RuleTrigger::Demand { .. })
-                        && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                })
-            {
+            if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                let (expiry, missing) = Responses {
-                    identity: &self.application.identity,
-                    effects: &self.application.effects,
-                    can_write: &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                let host = std::rc::Rc::new(self.verified(installed, |verified| {
+                    Some(Requests::new(
+                        verified,
+                        &policy,
+                        &store,
+                        &caller,
+                        &self.application.effects,
+                        &|installer| {
+                            self.core
+                                .and_then(|core| core.role(installer))
+                                .is_some_and(|r| r.can_write())
+                        },
+                    ))
+                })?);
+                provider_expiry.include(host.expiry(&world));
+                world.requests = Some(host.clone());
+                // A branch sends no request (LIFE-21), so a view waits for a
+                // response that the branch does not have.
+                if installed.branch.is_some() {
+                    host.wait_over_rate();
+                } else {
+                    requests = Some(host);
                 }
-                .join_responses(
-                    &commonfabric_core_verify::verify_plan(plan).ok()?,
-                    &policy,
-                    &store,
-                    &caller,
-                    &mut world,
-                    &mut labels,
-                )?;
-                provider_expiry.include(expiry);
-                missing_requests = missing;
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
@@ -1854,31 +1917,17 @@ impl Execution<'_> {
             }
             let home_inputs = if fallback.needs_binding() {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                // A linked consumer needs the same verified imports for its
-                // Home parameters as it does for the view itself.
-                let assets;
-                let checked;
-                let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
-                    asset.installed.verified()
-                } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-                    assets = self
-                        .application
-                        .assets(self.core?.store(), installed.hash)
-                        .ok()?;
-                    assets.root(installed.hash)?.installed.verified()
-                } else {
-                    checked = self.application.checked(installed)?;
-                    checked.verified()
-                };
-                fallback
-                    .bind(
-                        &verified,
-                        &mut world,
-                        &caller,
-                        &self.application.identity,
-                        &mut labels,
-                    )
-                    .ok()?
+                self.verified(installed, |verified| {
+                    fallback
+                        .bind(
+                            verified,
+                            &mut world,
+                            &caller,
+                            &self.application.identity,
+                            &mut labels,
+                        )
+                        .ok()
+                })?
             } else {
                 BTreeMap::new()
             };
@@ -1968,7 +2017,7 @@ impl Execution<'_> {
             mounted.classes = classes;
         }
         Some(Projection {
-            missing_requests,
+            requests,
             page,
             mount_members,
             preview_rows,

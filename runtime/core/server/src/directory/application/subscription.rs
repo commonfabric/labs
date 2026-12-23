@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, PlanTable, RuleId, ViewId},
+    plan::{PlanHash, PlanTable, ViewId},
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::labels::LabelStore;
@@ -47,7 +47,7 @@ impl Pending {
 }
 
 pub(crate) struct Subscription {
-    pub(in crate::directory) missing_requests: Vec<RuleId>,
+    pub(in crate::directory) missing_requests: Vec<super::Missing>,
     pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) window: Window,

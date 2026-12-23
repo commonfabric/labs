@@ -482,6 +482,7 @@ impl<'p> Body<'_, 'p> {
         if matches!(
             operation,
             Operation::Issue { .. }
+                | Operation::Request { .. }
                 | Operation::Embedding { .. }
                 | Operation::ReasonOf { .. }
                 | Operation::PrincipalOf { .. }

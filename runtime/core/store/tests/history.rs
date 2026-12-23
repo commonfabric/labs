@@ -935,8 +935,9 @@ fn owner_and_retention_bounds() {
     assert_eq!(undo(&mut s, 2, input(5)).unwrap().skipped.len(), 1);
 }
 
+/// Numbers new events after those that a test numbers by hand.
 fn outbox(s: Store) -> Outbox {
-    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 0, |_| Ok(())).unwrap())
+    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 100, |_| Ok(())).unwrap())
         .unwrap()
 }
 
@@ -963,7 +964,8 @@ fn bind_effect(s: &mut Store) {
     .unwrap();
 }
 
-/// The restore journal copies each attempt and compares how many there are.
+/// The restore journal copies each attempt and compares how many there are. It
+/// leaves out a request that has ended and whose time is over.
 #[test]
 fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -973,13 +975,14 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     effects.outbox.push(effect());
     submit(&mut s, 2, effects);
     // No dispatcher has installed its tables yet.
-    assert!(outbox::attempts(&s).unwrap().is_empty());
-    assert_eq!(outbox::count_attempts(&s).unwrap(), [0, 0]);
+    assert!(outbox::attempts(&s, 0).unwrap().is_empty());
+    assert_eq!(outbox::count_attempts(&s, 0).unwrap(), [0, 0]);
 
     let key = effect().idempotency_key;
     bind_effect(&mut s);
     let mut queue = outbox(s);
-    assert_eq!(outbox::count_attempts(queue.store()).unwrap(), [0, 0]);
+    let count = |queue: &Outbox, over| outbox::count_attempts(queue.store(), over).unwrap();
+    assert_eq!(count(&queue, 0), [0, 0]);
     let sent = |response, retry| Egress {
         response,
         recorded_at_ms: 12,
@@ -994,7 +997,7 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
             .unwrap();
         let started = queue.attempt(key, number).unwrap().unwrap();
         assert_eq!((started.number, started.egress), (number, None));
-        let counts = outbox::count_attempts(queue.store()).unwrap();
+        let counts = count(&queue, 0);
         assert_eq!(counts, [u64::from(number), ended]);
 
         queue
@@ -1002,12 +1005,26 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
             .unwrap();
         let attempt = queue.attempt(key, number).unwrap().unwrap();
         assert_eq!(attempt.egress, Some(end));
-        let counts = outbox::count_attempts(queue.store()).unwrap();
+        let counts = count(&queue, 0);
         assert_eq!(counts, [u64::from(number), ended + 1]);
     }
-    let named = outbox::attempts(queue.store()).unwrap();
-    assert_eq!(named, [(key, 1), (key, 2)]);
+    let named = |queue: &Outbox, over| outbox::attempts(queue.store(), over).unwrap();
+    assert_eq!(named(&queue, 0), [(key, 1), (key, 2)]);
     assert_eq!(queue.attempt(key, 3).unwrap(), None);
+
+    // The space has not yet passed the answer on, so the request goes on.
+    let expires = effect().expires_at_ms;
+    assert_eq!(outbox::ended(queue.store(), key).unwrap(), None);
+    assert_eq!(count(&queue, expires), [2, 2]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue
+        .settle(&request, OutboxResponse::Ok(vec![22]))
+        .unwrap();
+    let ended = outbox::ended(queue.store(), key).unwrap();
+    assert_eq!(ended, Some([10, expires]));
+    assert_eq!(count(&queue, expires - 1), [2, 2]);
+    assert_eq!(count(&queue, expires), [0, 0]);
+    assert!(named(&queue, expires).is_empty());
 }
 
 #[test]
