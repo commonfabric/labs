@@ -33,7 +33,7 @@ use commonfabric_core_store::{
     members::{Role, Subject},
     schema::{Value, projection::Edit},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use socket::{Socket, hex, key};
 use std::net::SocketAddr;
@@ -61,16 +61,75 @@ export const Files=pattern((s:PatternState<State>)=>{
 });
 "#;
 
-struct Site {
+/// A pattern installed as the root of a space of the running server.
+struct Page {
     addr: SocketAddr,
+    space: u8,
     root: [u8; 32],
     administrative: [u8; 32],
     shared: u32,
     view: u32,
     hash: PlanHash,
     verbs: std::collections::BTreeMap<String, u32>,
+}
+
+struct Site {
+    page: Page,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl std::ops::Deref for Site {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
+impl std::ops::DerefMut for Site {
+    fn deref_mut(&mut self) -> &mut Page {
+        &mut self.page
+    }
+}
+
+/// Installs `compiled` as the root of `space`, which principal 1 owns. A
+/// space that exists keeps what it has.
+fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
+    if installed::path(path, space).exists() {
+        return;
+    }
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let file = path.join(format!("{}.plan", hex(hash)));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    };
+    let libraries = compiled
+        .links
+        .iter()
+        .map(|link| write(&link.plan_hash, &link.plan_bytes))
+        .collect::<Vec<_>>();
+    let root = write(&compiled.plan_hash, &compiled.plan_bytes);
+    installed::seed(
+        path,
+        space,
+        &plan,
+        PlanAssets::with_libraries(&[root], &libraries).unwrap(),
+        &[1, 2, 3],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            ..Default::default()
+        },
+    );
+    let mut store = Store::open(installed::path(path, space)).unwrap();
+    store
+        .set_member(
+            Subject::Principal(PrincipalId(installed::id(3))),
+            Some(Role::Reader),
+        )
+        .unwrap();
+    store.park().unwrap();
 }
 
 impl Site {
@@ -110,65 +169,11 @@ impl Site {
         policy: CreationPolicy,
         compiled: &CompiledPlan,
     ) -> Self {
-        let plan = decode_executable(&compiled.plan_bytes).unwrap();
-        let view = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
-        let shared = compiled.updated_lock.views.active[&format!("{}.shared", compiled.root)];
-        let verbs = plan
-            .interface
-            .verbs
-            .iter()
-            .map(|(k, v)| (String::from_utf16(&v.name.current.to_utf16()).unwrap(), k.0))
-            .collect();
-        let file = path.join("files.plan");
-        std::fs::write(&file, &compiled.plan_bytes).unwrap();
-        let libraries = compiled
-            .links
-            .iter()
-            .map(|link| {
-                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
-                std::fs::write(&file, &link.plan_bytes).unwrap();
-                file
-            })
-            .collect::<Vec<_>>();
-        let assets = PlanAssets::with_libraries(&[file], &libraries).unwrap();
-        if !installed::path(path, 7).exists() {
-            installed::seed(
-                path,
-                7,
-                &plan,
-                assets,
-                &[1, 2, 3],
-                Bootstrap {
-                    inputs: bundle::singleton_inputs(&compiled.updated_lock),
-                    ..Default::default()
-                },
-            );
-            let mut store = Store::open(installed::path(path, 7)).unwrap();
-            store
-                .set_member(
-                    Subject::Principal(PrincipalId(installed::id(3))),
-                    Some(Role::Reader),
-                )
-                .unwrap();
-            store.park().unwrap();
-        }
-        let store = Store::open(installed::path(path, 7)).unwrap();
-        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
-            .unwrap()
-            .as_bytes();
-        let root = *store
-            .reader()
-            .unwrap()
-            .read(|s| s.root_instance())
-            .unwrap()
-            .unwrap()
-            .id
-            .as_bytes();
-        store.park().unwrap();
+        seed(path, 7, compiled);
         let public = path.join("public");
         std::fs::create_dir_all(&public).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let page = Page::new(path, listener.local_addr().unwrap(), 7, compiled);
         let (stop, done) = oneshot::channel();
         let task = tokio::spawn(serve_directory(
             listener,
@@ -181,16 +186,43 @@ impl Site {
                 let _ = done.await;
             },
         ));
+        Self { page, stop, task }
+    }
+}
+
+impl Page {
+    /// Reads the installed root while no server holds the store.
+    fn new(path: &std::path::Path, addr: SocketAddr, space: u8, compiled: &CompiledPlan) -> Self {
+        let store = Store::open(installed::path(path, space)).unwrap();
+        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
+            .unwrap()
+            .as_bytes();
+        let root = *store
+            .reader()
+            .unwrap()
+            .read(|s| s.root_instance())
+            .unwrap()
+            .unwrap()
+            .id
+            .as_bytes();
+        store.park().unwrap();
+        let views = &compiled.updated_lock.views.active;
+        let verbs = decode_executable(&compiled.plan_bytes)
+            .unwrap()
+            .interface
+            .verbs
+            .iter()
+            .map(|(k, v)| (String::from_utf16(&v.name.current.to_utf16()).unwrap(), k.0))
+            .collect();
         Self {
             addr,
+            space,
             root,
             administrative,
-            shared,
-            view,
+            shared: views[&format!("{}.shared", compiled.root)],
+            view: views[&format!("{}.[UI]", compiled.root)],
             hash: PlanHash(compiled.plan_hash),
             verbs,
-            stop,
-            task,
         }
     }
 
@@ -214,7 +246,7 @@ impl Site {
                             }
                             _ => continue,
                         };
-                        locations.push(json!({"space":hex(&installed::id(7)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
+                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
                     }
                 }
             }
@@ -226,7 +258,7 @@ impl Site {
         let (socket, token) = socket::open_engine(format!("ws://{}/ws", self.addr), signer).await;
         let (socket, first) = socket::subscription(
             socket,
-            installed::id(7).to_vec(),
+            installed::id(self.space).to_vec(),
             self.root.to_vec(),
             false,
             self.view,
@@ -248,7 +280,7 @@ impl Site {
             self.addr,
             data.len(),
             hex(&token),
-            hex(&installed::id(7))
+            hex(&installed::id(self.space))
         );
         stream.write_all(headers.as_bytes()).await.unwrap();
         stream.write_all(data).await.unwrap();
@@ -265,7 +297,7 @@ impl Site {
     async fn invoke(&self, socket: &mut Socket, name: &str, file: Option<Argument>) -> Outcome {
         let mut event = socket::browser_event(
             socket,
-            7,
+            self.space,
             self.hash,
             &getrandom::u64().unwrap().to_le_bytes().repeat(2),
         );
@@ -294,6 +326,38 @@ impl Site {
                     assert_eq!(reason.class(), ReasonClass::Invalid, "{name}");
                 }
                 return item.kind;
+            }
+        }
+    }
+
+    /// Gives up the signer's own role in the space of this page.
+    async fn leave(&self, socket: &mut Socket) {
+        use commonfabric_core_exec::space_instance::SpaceVerb;
+        let id = vec![11; 32];
+        let leave = ClientMessage::Event(commonfabric_core_server::protocol::EventMessage {
+            space: installed::id(self.space).to_vec(),
+            instance: self.administrative.to_vec(),
+            handler: SpaceVerb::Leave.id() as u32,
+            created_at_ms: socket::browser_event(socket, self.space, self.hash, &id).created_at,
+            client_event_id: id.clone(),
+            plan: None,
+            arguments: SpaceVerb::Leave.arguments(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        socket
+            .send(Message::Binary(leave.encode().unwrap().into()))
+            .await
+            .unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
+                panic!()
+            };
+            if let Some(item) = frame.outcomes.iter().find(|o| o.client_event_id == id) {
+                assert!(matches!(item.kind, Outcome::Committed { .. }), "{item:?}");
+                return;
             }
         }
     }
@@ -416,28 +480,7 @@ async fn t_effect_20_upload_and_recheck_each_fetch() {
         404
     );
     // Revoke this session's access without replacing the connection or its token.
-    use commonfabric_core_exec::space_instance::SpaceVerb;
-    let leave = ClientMessage::Event(commonfabric_core_server::protocol::EventMessage {
-        space: file.space.to_vec(),
-        instance: site.administrative.to_vec(),
-        handler: SpaceVerb::Leave.id() as u32,
-        client_event_id: vec![11; 32],
-        plan: None,
-        created_at_ms: socket::browser_event(&viewer, 7, site.hash, &[11; 32]).created_at,
-        arguments: SpaceVerb::Leave.arguments(),
-        evidence: None,
-        session_values: vec![],
-        owning_row: None,
-        dependencies: vec![],
-    });
-    viewer
-        .send(Message::Binary(leave.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let ServerMessage::Frame(frame) = socket::receive(&mut viewer).await else {
-        panic!()
-    };
-    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    site.leave(&mut viewer).await;
     refused(&site, view_token, &locations[0]).await;
     for remaining in [1, 0] {
         assert!(matches!(
@@ -494,6 +537,96 @@ async fn t_effect_20_upload_and_recheck_each_fetch() {
             .unwrap()
             .is_some_and(|v| v > 0)
     );
+}
+
+const COVER: &str = r#"
+import { type BlobRef, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State={ picture?:BlobRef };
+const choose=handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
+const clear=handler<void,State>((_,s)=>{s.picture=undefined;});
+export const Cover=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s.picture, choose:choose(s), clear:clear(s), [UI]:<p>Cover</p>}));
+"#;
+
+const SHELF: &str = r#"
+import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Cover={ picture?:BlobRef };
+type State={ books:Default<{cover:InstanceRef<Cover>}[],[]> };
+const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{s.books.push({cover});});
+export const Shelf=pattern((s:PatternState<State>)=>({add:add(s), shared:s.books.map(b=>({file:b.cover.picture})), [UI]:<p>Shelf</p>}));
+"#;
+
+#[tokio::test]
+async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let mut store = Store::open(installed::path(dir.path(), 8)).unwrap();
+    store
+        .set_member(Subject::Principal(PrincipalId(installed::id(2))), None)
+        .unwrap();
+    store.park().unwrap();
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(SHELF)).await;
+    site.view = site.shared;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (mut author, _) = add_picture(&cover, 1, "choose").await;
+
+    let (mut owner, owner_token, _) = site.connect(1).await;
+    // A session can name an instance after the server has shown it to it.
+    let resolve = Resolve {
+        request_id: 5,
+        address: format!(
+            "cf://{}/{}/cfrow1:{}",
+            site.addr,
+            key(8).did(),
+            hex(&cover.root)
+        ),
+    };
+    owner
+        .send(Message::Binary(resolve.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let Message::Binary(reply) = owner.next().await.unwrap().unwrap() else {
+        panic!()
+    };
+    let resolved = ResolvedMessage::decode(&reply).unwrap().result;
+    assert!(matches!(resolved, Resolved::Found { .. }), "{resolved:?}");
+    let instance = Argument::ExternalInstance {
+        space: installed::id(8),
+        instance: cover.root,
+    };
+    let outcome = site.invoke(&mut owner, "add", Some(instance)).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0].to_string();
+    let requests = (0..8).map(|_| site.post(token, "fetch", at.as_bytes(), ""));
+    for (status, _, body) in futures_util::future::join_all(requests).await {
+        assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    }
+    let range = "Range: bytes=1-3\r\n";
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), range).await;
+    assert_eq!((status, body.as_slice()), (206, b"ict".as_slice()));
+
+    let (_stranger, stranger_token, rows) = site.connect(2).await;
+    assert!(site.locations(&rows).is_empty());
+    refused(&site, stranger_token, &locations[0]).await;
+
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+
+    let (_owner, second, rows) = site.connect(1).await;
+    assert_eq!(site.locations(&rows), locations);
+    assert_eq!(site.post(second, "fetch", at.as_bytes(), "").await.0, 200);
+    let outcome = cover.invoke(&mut author, "clear", None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    refused(&site, second, &locations[0]).await;
+    refused(&site, owner_token, &locations[0]).await;
+    drop((author, owner, viewer));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
 }
 
 fn restrict(path: &std::path::Path, readers: &[u8]) {
@@ -563,14 +696,14 @@ async fn refused(site: &Site, token: [u8; 32], at: &Json) {
     assert_eq!((status, body), (absent, empty));
 }
 
-async fn add_picture(site: &Site, signer: u8, verb: &str) -> (Socket, Json) {
+async fn add_picture(site: &Page, signer: u8, verb: &str) -> (Socket, Json) {
     let (mut writer, token, _) = site.connect(signer).await;
     let data = b"picture";
     let (status, _, body) = site.post(token, "upload", data, "").await;
     assert_eq!(status, 200);
     let reply: Json = serde_json::from_slice(&body).unwrap();
     let file = BlobRef {
-        space: installed::id(7),
+        space: installed::id(site.space),
         hash: commonfabric_core_ir::bundle::content_hash(data),
         media_type: "image/png".into(),
         size: 7,

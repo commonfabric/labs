@@ -36,7 +36,7 @@ use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
     encode_executable, executable_hash,
 };
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::{binding::Store, schema::BlobRef};
 use commonfabric_core_verify::InstalledPlan;
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -57,6 +57,10 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    directory::{
+        Peer, Shared, Turn,
+        files::{Located, Location},
+    },
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -2087,11 +2091,49 @@ async fn fetch_file(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+/// Finds the file at `at`, and keeps the turn of `space` in which it was found.
+/// Another request can hold a space that the value reads. This waits for that
+/// request and evaluates the value again.
+async fn locate_file(
+    state: &HttpState,
+    directory: &Arc<Shared>,
+    space: [u8; 32],
+    peer: &Arc<Peer>,
+    at: Location,
+) -> Result<(Turn, BlobRef), StatusCode> {
+    const ATTEMPTS: usize = 8;
+    let at = Arc::new(at);
+    for _ in 0..ATTEMPTS {
+        let mut turn = open_turn(directory, space)
+            .await
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let (shared, peer, at) = (directory.clone(), peer.clone(), at.clone());
+        let (turn, found) = state
+            .lookup(move || {
+                let found = shared.locate(&mut turn, &peer, &at);
+                (turn, found)
+            })
+            .await
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        match found {
+            Located::Found(file) => return Ok((turn, file)),
+            Located::Refused => return Err(StatusCode::NOT_FOUND),
+            Located::Busy(spaces) => {
+                drop(turn);
+                for space in spaces {
+                    drop(open_turn(directory, space).await);
+                }
+            }
+        }
+    }
+    Err(StatusCode::SERVICE_UNAVAILABLE)
+}
+
 async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
-    let at = crate::directory::files::Location {
+    let at = Location {
         instance: decode(&request.instance)?,
         row: decode(&request.row)?,
         view: request.view,
@@ -2099,11 +2141,22 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
-        return Some(unavailable());
+    let space = decode(&request.space)?;
+    let (mut turn, file) = match locate_file(state, &directory, space, &peer, at).await {
+        Ok(found) => found,
+        Err(StatusCode::SERVICE_UNAVAILABLE) => return Some(unavailable()),
+        Err(_) => return None,
     };
+    if file.space != space {
+        // Two requests that each held both turns could wait for each other.
+        drop(turn);
+        turn = match open_turn(&directory, file.space).await {
+            Some(turn) => turn,
+            None => return Some(unavailable()),
+        };
+    }
     let (media, bytes) = state
-        .lookup(move || directory.fetch(turn, &peer, at))
+        .lookup(move || directory.bytes(&mut turn, &peer, file))
         .await
         .ok()??;
     let size = bytes.len();

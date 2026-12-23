@@ -3,7 +3,7 @@
 
 use super::{
     CreationPolicy, Peer, SpaceId,
-    create::{Shared, Turn},
+    create::{Live, Shared, Turn},
     views::Demand,
 };
 use crate::{
@@ -21,13 +21,21 @@ use commonfabric_core_store::{
 };
 use hmac::Mac;
 use rusqlite::{Connection, params};
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
 pub(crate) struct Delivery {
     pub request: SubscribeMessage,
     pub file: BlobRef,
     pub hash: commonfabric_core_ir::plan::PlanHash,
     pub controls: super::application::Controls,
+}
+
+/// What a request for a file found at the place it names.
+pub(crate) enum Located {
+    Found(BlobRef),
+    /// Other requests held the turns of these spaces, which the value reads.
+    Busy(BTreeSet<SpaceId>),
+    Refused,
 }
 
 pub(crate) struct Location {
@@ -253,14 +261,29 @@ impl Shared {
         )))
     }
 
-    pub(crate) fn fetch(
-        &self,
-        mut turn: Turn,
-        peer: &Peer,
-        at: Location,
-    ) -> Option<(String, Vec<u8>)> {
-        turn.slot.wake(self, turn.id).ok()?;
-        let live = turn.slot.live.as_ref()?;
+    /// Evaluates the value at `at` for the peer and gives the file it holds
+    /// now, which can belong to another space (EFFECT-59).
+    pub(crate) fn locate(self: &Arc<Self>, turn: &mut Turn, peer: &Peer, at: &Location) -> Located {
+        if turn.slot.wake(self, turn.id).is_err() {
+            return Located::Refused;
+        }
+        let Some(live) = turn.slot.live.as_mut() else {
+            return Located::Refused;
+        };
+        let file = self.evaluate(live, turn.id, peer, at);
+        let busy = live.application.busy_sources.get_mut().clone();
+        if let Err(error) = self.finish_sources(live) {
+            crate::auth::log_error("Cannot release a file's sources", error);
+            return Located::Refused;
+        }
+        match file {
+            Some(file) => Located::Found(file),
+            None if busy.is_empty() => Located::Refused,
+            None => Located::Busy(busy),
+        }
+    }
+
+    fn evaluate(&self, live: &Live, space: SpaceId, peer: &Peer, at: &Location) -> Option<BlobRef> {
         peer.verified.live(now()).ok()?;
         if !peer.active() || !peer.read_access(live)?.can_read() {
             return None;
@@ -278,19 +301,18 @@ impl Shared {
                 &mut Dictionaries::default(),
                 false,
             )?;
-            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
-            (current == sent && current.space == turn.id).then(|| current.clone())
+            let current = fresh.application.as_ref()?.file(request.sub_id, at)?;
+            (current == sent).then(|| current.clone())
         };
-        let file = live
-            .subscribers
+        live.subscribers
             .get(&peer.id)
             .and_then(|watcher| {
                 watcher.demands.iter().find_map(|(&sub, demand)| {
-                    let sent = demand.application.as_ref()?.file(sub, &at)?;
+                    let sent = demand.application.as_ref()?.file(sub, at)?;
                     let request = SubscribeMessage {
                         sub_id: sub,
                         request_id: demand.request,
-                        space: turn.id.to_vec(),
+                        space: space.to_vec(),
                         instance: at.instance.to_vec(),
                         view: demand.view,
                         parameters: demand.parameters.clone(),
@@ -303,14 +325,33 @@ impl Shared {
                 })
             })
             .or_else(|| {
-                let delivery = live.engine.as_ref()?.delivered_file(peer, &at)?;
+                let delivery = live.engine.as_ref()?.delivered_file(peer, at)?;
                 verify(
                     delivery.request,
                     None,
                     &delivery.file,
                     Some((delivery.hash, delivery.controls)),
                 )
-            })?;
+            })
+    }
+
+    /// Reads the bytes of `file` from the space of `turn`, where the peer
+    /// needs a role that reads at this moment.
+    pub(crate) fn bytes(
+        &self,
+        turn: &mut Turn,
+        peer: &Peer,
+        file: BlobRef,
+    ) -> Option<(String, Vec<u8>)> {
+        if file.space != turn.id {
+            return None;
+        }
+        turn.slot.wake(self, turn.id).ok()?;
+        let live = turn.slot.live.as_ref()?;
+        peer.verified.live(now()).ok()?;
+        if !peer.active() || !peer.read_access(live)?.can_read() {
+            return None;
+        }
         let db = connector(live.core.store()).ok()?;
         let bytes = db
             .query_row(
