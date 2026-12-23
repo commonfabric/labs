@@ -4773,6 +4773,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLength, LibraryOp::String("length")),
         (StringIndex, LibraryOp::String("index")),
         (StringSplit, LibraryOp::String("split")),
+        (NumberIsNaN, LibraryOp::Numeric("isNaN")),
         (MathTrunc, LibraryOp::Numeric("trunc")),
         (MathMin, LibraryOp::Numeric("min")),
         (MathMax, LibraryOp::Numeric("max")),
