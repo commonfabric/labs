@@ -2303,7 +2303,8 @@ impl Read<'_, '_> {
         if relation.is_some_and(|rel| rel != key.relation) {
             return Err(Refusal::InvalidInput);
         }
-        self.existence(key.relation)?;
+        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        self.observe(&label)?;
         if !self.evaluator.in_scope(key) {
             return Ok(None);
         }
