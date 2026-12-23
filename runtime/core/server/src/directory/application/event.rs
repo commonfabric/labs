@@ -2864,6 +2864,17 @@ impl Execution<'_> {
                 _ => true,
             });
         }
+        if self
+            .core
+            .is_some_and(|core| run.stores_foreign_file(&core.space_id()))
+        {
+            // The receipt of an undisclosed run does not tell that it failed.
+            return if disposition == Disposition::Undisclosed {
+                declined(disposition)
+            } else {
+                Err(ReasonClass::Policy)
+            };
+        }
         let mut effects = Effects::default();
         if let Input::Issue(_, rule, ..) = input
             && let RulePrincipal::Writer {

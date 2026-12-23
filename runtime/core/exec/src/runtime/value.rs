@@ -321,6 +321,15 @@ impl Datum {
 }
 
 impl Value {
+    /// Reports whether this value holds a file kept by a space other than
+    /// `space`, at any depth.
+    pub(super) fn holds_foreign_file(&self, space: &[u8; 32]) -> bool {
+        matches!(self, Self::Blob(file) if file.space != *space)
+            || self
+                .children()
+                .any(|child| child.value.holds_foreign_file(space))
+    }
+
     /// Collects shape properties in one traversal of the immediate children.
     fn shape(&self) -> (usize, bool, bool) {
         let mut height = 0;

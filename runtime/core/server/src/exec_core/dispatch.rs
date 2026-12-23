@@ -696,6 +696,9 @@ impl Transaction<'_, '_> {
             {
                 return Err("Unbound provider session".into());
             }
+            if next.stores_foreign_file(&host.roots.space) {
+                return Err("File of another space".into());
+            }
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));

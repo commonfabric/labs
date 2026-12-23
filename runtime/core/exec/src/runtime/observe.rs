@@ -32,6 +32,20 @@ impl VisibleRun {
 }
 
 impl Run {
+    /// Reports whether the handler stored a file whose bytes belong to a
+    /// space other than `space`. EFFECT-56 refuses such an event. The host
+    /// checks this before it stages anything the run changed.
+    pub fn stores_foreign_file(&self, space: &[u8; 32]) -> bool {
+        self.changes.iter().any(|entry| match &entry.change {
+            Change::Set(_, _, value) => value.value.holds_foreign_file(space),
+            Change::Create(_, row) => row
+                .fields
+                .values()
+                .any(|value| value.value.holds_foreign_file(space)),
+            _ => false,
+        })
+    }
+
     /// Projects a trusted run record for a caller, sink, or other viewer.
     pub fn visible_to(
         &self,

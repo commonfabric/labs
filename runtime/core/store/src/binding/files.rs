@@ -1,9 +1,26 @@
 //! Counts live fields separately from retained row history. The connector
 //! can reclaim bytes only after the writer commits the last removal.
 
-use super::{Database, Result, Row, Store};
-use crate::schema::Value;
+use super::{Database, Result, Row, Snapshot, Store};
+use crate::schema::{BlobRef, RelationKey, Value};
 use std::collections::BTreeMap;
+
+/// Yields each file reference the values hold, at any depth.
+fn files<'a>(values: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a BlobRef> {
+    let mut pending: Vec<_> = values.into_iter().collect();
+    std::iter::from_fn(move || {
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Blob(file) => return Some(&**file),
+                Value::Record(fields) => pending.extend(fields.values()),
+                Value::Array(items) => pending.extend(items.iter().flatten()),
+                Value::Union(_, Some(v)) => pending.push(v),
+                _ => {}
+            }
+        }
+        None
+    })
+}
 
 pub(super) fn change(db: &Database, before: Option<&Row>, after: Option<&Row>) -> Result<()> {
     change_values(
@@ -20,29 +37,17 @@ pub(crate) fn change_values<'a>(
 ) -> Result<()> {
     let mut claims = BTreeMap::<[u8; 32], i64>::new();
     let mut delta = BTreeMap::<[u8; 32], i64>::new();
-    for (value, sign) in before
-        .into_iter()
-        .map(|v| (v, -1))
-        .chain(after.into_iter().map(|v| (v, 1)))
+    for (file, sign) in files(before)
+        .map(|file| (file, -1))
+        .chain(files(after).map(|file| (file, 1)))
     {
-        let mut pending = vec![value];
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Blob(file) => {
-                    if sign > 0 {
-                        crate::space::genesis::check_space(db, file.space)?;
-                    }
-                    if let Some(upload) = &file.upload {
-                        *claims.entry(upload.id).or_default() += sign;
-                    }
-                    *delta.entry(file.hash).or_default() += sign;
-                }
-                Value::Record(fields) => pending.extend(fields.values()),
-                Value::Array(items) => pending.extend(items.iter().flatten()),
-                Value::Union(_, Some(v)) => pending.push(v),
-                _ => {}
-            }
+        if sign > 0 {
+            crate::space::genesis::check_space(db, file.space)?;
         }
+        if let Some(upload) = &file.upload {
+            *claims.entry(upload.id).or_default() += sign;
+        }
+        *delta.entry(file.hash).or_default() += sign;
     }
     for (id, n) in claims {
         if n > 0 {
@@ -65,6 +70,32 @@ pub(crate) fn change_values<'a>(
         }
     }
     Ok(())
+}
+
+impl Snapshot<'_> {
+    /// Reports whether the writes hold a file whose bytes are in the store
+    /// of another space, which no value of this space may (EFFECT-56). The
+    /// caller refuses the event. A write that got as far as the transaction
+    /// would fail it, together with every other event of the batch.
+    pub(crate) fn foreign_files<'a>(
+        &self,
+        rows: impl IntoIterator<Item = (RelationKey, &'a Row)>,
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<bool> {
+        let mut candidates = Vec::new();
+        for (relation, row) in rows {
+            if self.catalog.schema(relation)?.can_hold_files() {
+                candidates.extend(row.fields.values());
+            }
+        }
+        candidates.extend(values);
+        let mut files = files(candidates).peekable();
+        if files.peek().is_none() {
+            return Ok(false);
+        }
+        let space = crate::space::genesis::space(self.db)?;
+        Ok(space.is_some_and(|space| files.any(|file| file.space != space)))
+    }
 }
 
 impl Store {

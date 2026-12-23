@@ -61,16 +61,75 @@ export const Files=pattern((s:PatternState<State>)=>{
 });
 "#;
 
-struct Site {
+/// A pattern installed as the root of a space of the running server.
+struct Page {
     addr: SocketAddr,
+    space: u8,
     root: [u8; 32],
     administrative: [u8; 32],
     shared: u32,
     view: u32,
     hash: PlanHash,
     verbs: std::collections::BTreeMap<String, u32>,
+}
+
+struct Site {
+    page: Page,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl std::ops::Deref for Site {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.page
+    }
+}
+
+impl std::ops::DerefMut for Site {
+    fn deref_mut(&mut self) -> &mut Page {
+        &mut self.page
+    }
+}
+
+/// Installs `compiled` as the root of `space`, which principal 1 owns. A
+/// space that exists keeps what it has.
+fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
+    if installed::path(path, space).exists() {
+        return;
+    }
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let file = path.join(format!("{}.plan", hex(hash)));
+        std::fs::write(&file, bytes).unwrap();
+        file
+    };
+    let libraries = compiled
+        .links
+        .iter()
+        .map(|link| write(&link.plan_hash, &link.plan_bytes))
+        .collect::<Vec<_>>();
+    let root = write(&compiled.plan_hash, &compiled.plan_bytes);
+    installed::seed(
+        path,
+        space,
+        &plan,
+        PlanAssets::with_libraries(&[root], &libraries).unwrap(),
+        &[1, 2, 3],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            ..Default::default()
+        },
+    );
+    let mut store = Store::open(installed::path(path, space)).unwrap();
+    store
+        .set_member(
+            Subject::Principal(PrincipalId(installed::id(3))),
+            Some(Role::Reader),
+        )
+        .unwrap();
+    store.park().unwrap();
 }
 
 impl Site {
@@ -110,65 +169,11 @@ impl Site {
         policy: CreationPolicy,
         compiled: &CompiledPlan,
     ) -> Self {
-        let plan = decode_executable(&compiled.plan_bytes).unwrap();
-        let view = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
-        let shared = compiled.updated_lock.views.active[&format!("{}.shared", compiled.root)];
-        let verbs = plan
-            .interface
-            .verbs
-            .iter()
-            .map(|(k, v)| (String::from_utf16(&v.name.current.to_utf16()).unwrap(), k.0))
-            .collect();
-        let file = path.join("files.plan");
-        std::fs::write(&file, &compiled.plan_bytes).unwrap();
-        let libraries = compiled
-            .links
-            .iter()
-            .map(|link| {
-                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
-                std::fs::write(&file, &link.plan_bytes).unwrap();
-                file
-            })
-            .collect::<Vec<_>>();
-        let assets = PlanAssets::with_libraries(&[file], &libraries).unwrap();
-        if !installed::path(path, 7).exists() {
-            installed::seed(
-                path,
-                7,
-                &plan,
-                assets,
-                &[1, 2, 3],
-                Bootstrap {
-                    inputs: bundle::singleton_inputs(&compiled.updated_lock),
-                    ..Default::default()
-                },
-            );
-            let mut store = Store::open(installed::path(path, 7)).unwrap();
-            store
-                .set_member(
-                    Subject::Principal(PrincipalId(installed::id(3))),
-                    Some(Role::Reader),
-                )
-                .unwrap();
-            store.park().unwrap();
-        }
-        let store = Store::open(installed::path(path, 7)).unwrap();
-        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
-            .unwrap()
-            .as_bytes();
-        let root = *store
-            .reader()
-            .unwrap()
-            .read(|s| s.root_instance())
-            .unwrap()
-            .unwrap()
-            .id
-            .as_bytes();
-        store.park().unwrap();
+        seed(path, 7, compiled);
         let public = path.join("public");
         std::fs::create_dir_all(&public).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let page = Page::new(path, listener.local_addr().unwrap(), 7, compiled);
         let (stop, done) = oneshot::channel();
         let task = tokio::spawn(serve_directory(
             listener,
@@ -181,16 +186,43 @@ impl Site {
                 let _ = done.await;
             },
         ));
+        Self { page, stop, task }
+    }
+}
+
+impl Page {
+    /// Reads the installed root while no server holds the store.
+    fn new(path: &std::path::Path, addr: SocketAddr, space: u8, compiled: &CompiledPlan) -> Self {
+        let store = Store::open(installed::path(path, space)).unwrap();
+        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
+            .unwrap()
+            .as_bytes();
+        let root = *store
+            .reader()
+            .unwrap()
+            .read(|s| s.root_instance())
+            .unwrap()
+            .unwrap()
+            .id
+            .as_bytes();
+        store.park().unwrap();
+        let views = &compiled.updated_lock.views.active;
+        let verbs = decode_executable(&compiled.plan_bytes)
+            .unwrap()
+            .interface
+            .verbs
+            .iter()
+            .map(|(k, v)| (String::from_utf16(&v.name.current.to_utf16()).unwrap(), k.0))
+            .collect();
         Self {
             addr,
+            space,
             root,
             administrative,
-            shared,
-            view,
+            shared: views[&format!("{}.shared", compiled.root)],
+            view: views[&format!("{}.[UI]", compiled.root)],
             hash: PlanHash(compiled.plan_hash),
             verbs,
-            stop,
-            task,
         }
     }
 
@@ -214,7 +246,7 @@ impl Site {
                             }
                             _ => continue,
                         };
-                        locations.push(json!({"space":hex(&installed::id(7)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
+                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
                     }
                 }
             }
@@ -226,7 +258,7 @@ impl Site {
         let (socket, token) = socket::open_engine(format!("ws://{}/ws", self.addr), signer).await;
         let (socket, first) = socket::subscription(
             socket,
-            installed::id(7).to_vec(),
+            installed::id(self.space).to_vec(),
             self.root.to_vec(),
             false,
             self.view,
@@ -248,7 +280,7 @@ impl Site {
             self.addr,
             data.len(),
             hex(&token),
-            hex(&installed::id(7))
+            hex(&installed::id(self.space))
         );
         stream.write_all(headers.as_bytes()).await.unwrap();
         stream.write_all(data).await.unwrap();
@@ -263,13 +295,29 @@ impl Site {
     }
 
     async fn invoke(&self, socket: &mut Socket, name: &str, file: Option<Argument>) -> Outcome {
+        let outcome = self.send(socket, self.verbs[name], None, file).await;
+        if let Outcome::Refused { reason } = &outcome {
+            assert_eq!(reason.class(), ReasonClass::Invalid, "{name}");
+        }
+        outcome
+    }
+
+    /// Sends an exported verb, or the handler of a mounted control when `plan`
+    /// names the plan that shows the control.
+    async fn send(
+        &self,
+        socket: &mut Socket,
+        handler: u32,
+        plan: Option<[u8; 32]>,
+        file: Option<Argument>,
+    ) -> Outcome {
         let mut event = socket::browser_event(
             socket,
-            7,
+            self.space,
             self.hash,
             &getrandom::u64().unwrap().to_le_bytes().repeat(2),
         );
-        event.handler = commonfabric_core_ir::plan::HandlerId(self.verbs[name]);
+        event.handler = commonfabric_core_ir::plan::HandlerId(handler);
         let id = event.id.clone();
         let ClientMessage::Event(mut message) =
             ClientMessage::decode(&commonfabric_core_abi::Core::encode_event(&event).unwrap())
@@ -277,7 +325,7 @@ impl Site {
         else {
             panic!()
         };
-        message.plan = None;
+        message.plan = plan;
         message.arguments = encode_arguments(&file.into_iter().map(|v| (0, v)).collect()).unwrap();
         socket
             .send(Message::Binary(
@@ -290,9 +338,6 @@ impl Site {
                 panic!()
             };
             if let Some(item) = frame.outcomes.into_iter().find(|o| o.client_event_id == id) {
-                if let Outcome::Refused { reason } = &item.kind {
-                    assert_eq!(reason.class(), ReasonClass::Invalid, "{name}");
-                }
                 return item.kind;
             }
         }
@@ -496,6 +541,82 @@ async fn t_effect_20_upload_and_recheck_each_fetch() {
     );
 }
 
+const HOME: &str = r#"
+import { type BlobRef, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State={ picture?:BlobRef };
+const choose=handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
+export const Home=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s.picture, choose:choose(s), [UI]:<p>Home</p>}));
+"#;
+
+const ALBUM: &str = r#"
+import { type BlobRef, type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI, type Wish } from "@commonfabric/pattern-language";
+type Held={ file?:BlobRef };
+type Entry={ name:string; picture?:BlobRef; own:PerUser<Default<Held,{}>>; open:PerSession<Default<Held,{}>> };
+type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]> };
+const write=handler<void,Pick<State,"entries">>((_,s)=>{s.entries.push({name:"written"});});
+const row=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.entries.push({name:"row",picture:file});});
+const user=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.own={file};});
+const session=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.open={file};});
+export const Album=pattern((s:PatternState<State>)=>({
+ shared:s.entries.map(e=>e.name), available:s.picture!==undefined,
+ write:write(s), row:row(s), user:user(s), session:session(s),
+ [UI]:<div>
+  <button onClick={write(s)}>Write</button><button onClick={row(s)}>Row</button>
+  <button onClick={user(s)}>User</button><button onClick={session(s)}>Session</button>
+  {s.entries.map(e=><p>{e.name}{e.own.file===undefined?"":"own"}{e.open.file===undefined?"":"open"}</p>)}
+ </div>,
+}));
+"#;
+
+#[tokio::test]
+async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = gesture::compile(HOME);
+    let album = gesture::compile(ALBUM);
+    seed(dir.path(), 1, &home);
+    let site = Site::install(dir.path(), 60_000, &album).await;
+    let home = Page::new(dir.path(), site.addr, 1, &home);
+    let (_picture, _) = add_picture(&home, 1, "choose").await;
+    let refused = Outcome::Refused {
+        reason: ReasonClass::Policy.into(),
+    };
+    let handlers = &album.updated_lock.handlers.active;
+    for mounted in [false, true] {
+        let (mut owner, _, _) = site.connect(1).await;
+        for name in ["write", "row", "user", "session", "write"] {
+            let outcome = if mounted {
+                let handler = handlers[&format!("entry#{name}")];
+                site.send(&mut owner, handler, Some(site.hash.0), None)
+                    .await
+            } else {
+                site.send(&mut owner, site.verbs[name], None, None).await
+            };
+            if name == "write" {
+                assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+            } else {
+                assert_eq!(outcome, refused, "{name}, mounted: {mounted}");
+            }
+        }
+    }
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let rows = store
+        .reader()
+        .unwrap()
+        .read(|s| {
+            Ok(s.relations()
+                .into_iter()
+                .map(|relation| s.scan_relation(relation))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .count())
+        })
+        .unwrap();
+    assert_eq!(rows, 4);
+}
+
 fn restrict(path: &std::path::Path, readers: &[u8]) {
     use commonfabric_core_kernel::{Atom, Label};
     use commonfabric_core_store::labels::LabelStore;
@@ -563,14 +684,14 @@ async fn refused(site: &Site, token: [u8; 32], at: &Json) {
     assert_eq!((status, body), (absent, empty));
 }
 
-async fn add_picture(site: &Site, signer: u8, verb: &str) -> (Socket, Json) {
+async fn add_picture(site: &Page, signer: u8, verb: &str) -> (Socket, Json) {
     let (mut writer, token, _) = site.connect(signer).await;
     let data = b"picture";
     let (status, _, body) = site.post(token, "upload", data, "").await;
     assert_eq!(status, 200);
     let reply: Json = serde_json::from_slice(&body).unwrap();
     let file = BlobRef {
-        space: installed::id(7),
+        space: installed::id(site.space),
         hash: commonfabric_core_ir::bundle::content_hash(data),
         media_type: "image/png".into(),
         size: 7,

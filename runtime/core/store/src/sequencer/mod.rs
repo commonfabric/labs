@@ -1292,6 +1292,15 @@ fn decide(
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
     }
+    if view.base.snapshot().foreign_files(
+        overlay
+            .upserts
+            .iter()
+            .map(|(relation, row)| (*relation, row)),
+        overlay.owned.iter().map(|write| &write.value.value),
+    )? {
+        return Ok(Some(RefusalReason::class(ReasonClass::Policy)));
+    }
     Ok(checker
         .as_deref_mut()
         .and_then(|checker| checker.check(event, view, overlay).err()))
