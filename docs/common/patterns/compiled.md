@@ -436,9 +436,16 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
 `text.match(/a(b)/)?.[1] ?? ""`.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
 
 The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
 lists the methods of texts, numbers, arrays and records, and which of them the

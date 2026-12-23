@@ -236,6 +236,21 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Whether every value of the type is true in a condition.
+    pub(crate) fn always_true(&self) -> bool {
+        matches!(
+            self,
+            Self::Row(..)
+                | Self::Ref(_)
+                | Self::Record(_)
+                | Self::Match(_)
+                | Self::Tuple(_)
+                | Self::Array(..)
+                | Self::Map(..)
+                | Self::Set(_)
+                | Self::Bytes
+        )
+    }
     /// Reports whether the type says that a value is there. A type parameter
     /// can stand for a type whose values can be absent.
     pub(crate) fn excludes_absence(&self) -> bool {
@@ -268,7 +283,7 @@ impl Ty {
             _ => self.clone(),
         }
     }
-    fn string_enum(&self) -> bool {
+    pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
     pub(crate) fn nullable_view(&self) -> bool {

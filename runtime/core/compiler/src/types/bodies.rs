@@ -407,7 +407,7 @@ impl<'a> Checker<'a, '_> {
         for (path, ty) in prior.facts.iter() {
             let (root, fields) = path;
             if fields.is_empty() && self.sources[root.0.as_str()].stable.contains(&root.1)
-                || self.in_event(path)
+                || self.fixed(path)
             {
                 self.flow.facts.insert(path.clone(), ty.clone());
             }
@@ -473,7 +473,7 @@ impl<'a> Checker<'a, '_> {
     }
     /// Checks the condition that decides whether a loop goes on.
     fn test_round(&mut self, test: &'a Expression<'a>) -> Result<()> {
-        self.expr(test, None)?;
+        self.test(test)?;
         let facts = self.flow.facts.clone();
         self.narrow(test, false)?;
         arrive(&mut self.breaks, &self.flow.facts);
@@ -590,7 +590,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 IfStatement(i) => {
                     let reads = c.session_reads;
-                    c.expr(&i.test, None)?;
+                    c.test(&i.test)?;
                     let guard = c.session_guard;
                     c.session_guard |= reads != c.session_reads;
                     let original = c.flow.facts.clone();

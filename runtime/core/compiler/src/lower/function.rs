@@ -1534,9 +1534,14 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::BinaryExpression(b)
                 if matches!(b.operator.as_str(), "===" | "!==")
-                    && matches!(b.right.get_inner_expression(),Expression::Identifier(id) if id.name=="undefined" && self.graph.symbol(&f.file,id).is_none()) =>
+                    && (self.undefined(f, &b.right) || self.undefined(f, &b.left)) =>
             {
-                let v = self.expr(f, &b.left)?;
+                let tested = if self.undefined(f, &b.right) {
+                    &b.left
+                } else {
+                    &b.right
+                };
+                let v = self.expr(f, tested)?;
                 let ty = self.ty(TypeDef::Bool);
                 // A helper is compiled for the types of its arguments, so a
                 // parameter that may be absent can hold a type that never is.
@@ -1709,14 +1714,7 @@ impl<'a> Lower<'a, '_> {
                 self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
             }
             Expression::StaticMemberExpression(m)
-                if m.property.name == "length"
-                    && let object = self
-                        .graph
-                        .checked(&f.file, m.object.get_inner_expression().span())?
-                        .present()
-                    // A record can have a field with this name.
-                    && !matches!(object, Ty::Match(_) | Ty::Union(_))
-                    && object.fields().is_none() =>
+                if m.property.name == "length" && self.is_measured(f, &m.object)? =>
             {
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
@@ -1878,6 +1876,13 @@ impl<'a> Lower<'a, '_> {
                 )
             }
             Expression::LogicalExpression(l) => {
+                let condition = matches!(self.graph.checked(&f.file, s), Ok(Ty::Bool));
+                if condition && l.operator.as_str() != "??" && self.undefined(f, &l.left) {
+                    return match l.operator.as_str() {
+                        "&&" => self.condition(f, &l.left),
+                        _ => self.condition(f, &l.right),
+                    };
+                }
                 if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
                     let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
                     return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
@@ -1902,6 +1907,14 @@ impl<'a> Lower<'a, '_> {
                 "unsupported expression, use a scalar or a resolved helper",
             )),
         }
+    }
+
+    /// Whether `e.length` counts something. A record can have a field with this
+    /// name, and a match has it as one of its parts.
+    fn is_measured(&self, f: &Frame, e: &Expression) -> Result<bool> {
+        let span = e.get_inner_expression().span();
+        let of = self.graph.checked(&f.file, span)?.present();
+        Ok(of.string_enum() || !matches!(of, Ty::Match(_) | Ty::Union(_)) && of.fields().is_none())
     }
 
     /// An arm with no instructions only needs the forwarded slots.

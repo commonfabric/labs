@@ -1557,35 +1557,39 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `T extends X` holds when the argument is assignable to `X`. Callback
   parameters receive their expected types from the other arguments before
   the compiler infers the callback's result. No plan holds a generic function.
-- **LANG-106.** A type is narrowed, from a test to the end of the branch
-  the test guards, by these forms and no others: a comparison with
-  `undefined` or `null` by `===` or `!==`; a comparison by `===` or `!==`
-  of a literal with a value typed as a literal union or with the tag of a
-  tagged union; a `switch` over such a value; the truth of a value whose
-  type includes `undefined` or `null`; `?.` and `??`; and a guard of the
-  authoring module (LANG-91, LANG-92). The first value of a `let` with a
-  written union type narrows it too. After an `if` whose guarded branch
-  always ends in `return`, `throw`, `break`, or `continue`, the rest of
+- **LANG-106.** A type is narrowed, from a test to the end of the branch the
+  test guards, by these forms and no others: a comparison with `undefined` or
+  `null` by `===` or `!==`; a comparison by `===` or `!==` of a literal with a
+  value typed as a literal union or with the tag of a tagged union; a `switch`
+  over such a value; the truth of a value whose type includes `undefined` or
+  `null`; `?.` and `??`; and a guard of the authoring module (LANG-91,
+  LANG-92). A test that finds a value through an optional chain also narrows
+  the receivers of its `?.`, so `r` is there after `if (r?.name === text)`,
+  and a last field that the test finds is there too. The first value of a
+  `let` with a written union type narrows it too. After an `if` whose guarded
+  branch always ends in `return`, `throw`, `break`, or `continue`, the rest of
   the block has the narrowing of the other branch. Where a test leaves no
-  case, as in the last `else` of a chain over every case, the code never
-  runs and the tested value has its declared type there. The records around
-  the value stay narrowed, unless only their declared types give it another
-  case. What is narrowed is a
-  variable, a parameter, or a field read from one of these through constant
-  property names. An assignment to the binding ends its narrowing, unless
-  the assigned value has the narrowed type too. A function expression that
-  assigns the binding ends its narrowing also, and so does each later call of
-  a function that changes a variable outside it. Inside a function
-  expression, only what is never assigned keeps its narrowing. Inside a
-  function declaration, nothing from outside is narrowed, because a call
-  can come before the test. The narrowing of a field ends at the next
-  write, at the next assignment to any field, and at the next call of a
-  function that writes (LANG-73) or changes a variable or a record outside it,
-  because the field may then hold another value. A field of an event keeps its
-  narrowing, because nothing can change an event. The right side of `&&` or `||` runs after the test on
-  its left, so a change there ends the narrowing by that test. Comparing
-  distinct literal types by `===` or `!==` is a type error even where both
-  widen to the same base type.
+  case, as in the last `else` of a chain over every case, the code never runs
+  and the tested value has its declared type there. The records around the
+  value stay narrowed, unless only their declared types give it another case.
+  What is narrowed is a variable, a parameter, or a field read from one of
+  these through constant property names, and also a group of a match and an
+  element of a tuple read by a constant number. An assignment to the binding
+  ends its narrowing, unless the assigned value has the narrowed type too. A
+  function expression that assigns the binding ends its narrowing also, and so
+  does each later call of a function that changes a variable outside it.
+  Inside a function expression, only what is never assigned keeps its
+  narrowing. Inside a function declaration, nothing from outside is narrowed,
+  because a call can come before the test. The narrowing of a field ends at
+  the next write, at the next assignment to any field, and at the next call of
+  a function that writes (LANG-73) or changes a variable or a record outside
+  it, because the field may then hold another value. A field of an event and a
+  group of a match keep their narrowing, because nothing can change them. The
+  right side of `&&` or `||` runs after the test on its left, so a change
+  there ends the narrowing by that test. In a condition only the truth of the
+  operands of `&&` and `||` counts, so they need no type in common, as in
+  `if (found && count > 1)`. Comparing distinct literal types by `===` or
+  `!==` is a type error even where both widen to the same base type.
   - In a loop, a narrowing from before the loop holds if it also holds at the
     end of every round, because the next round starts there. So a variable
     that the loop assigns, or a field when the loop writes, has its declared
@@ -1716,18 +1720,22 @@ declarations. Compiling a pattern requires no TypeScript type check.
     for `m.index ?? 0` after `text.match`.
   - The text of a group has the type `string` if the group takes part in every
     match of the literal. It has the type `string | undefined` if a match can
-    leave it out, as in `/a(b)?/` and `/(a)|(b)/`. The same holds for the texts
-    that `split(regexp)` takes from the groups.
+    leave it out, as in `/a(b)?/` and `/(a)|(b)/`. `split(regexp)` puts the texts
+    of the groups into its array. If a match can leave one of them out, each
+    element of the array has the type `string | undefined`.
   - `??` keeps `null` (LANG-96), so a fallback for a missing match is written
     `text.match(/a/g) || []`. An optional chain gives `undefined`, as in
     `text.match(/(a)/)?.[1] ?? ""`.
-  - A match is a value of the function that made it. It cannot be a field, an
-    event's argument, or the type of a parameter, and it has no methods of an
-    array. The texts read from it have no such limits.
+  - A match is a local value. It cannot be stored, sent in an event or
+    returned by a pattern, its type cannot be written, and it has no methods of
+    an array. The texts read from it have no such limits.
   - A `const`, also one of a module, can hold a literal or
     `new RegExp("a", "g")` with constant texts. In JavaScript such an
     expression with the flag `g` keeps a position from one call of `test` or
     `exec` to the next, so these calls are compile errors.
+  - A regular expression reads a text of at most 4,096 UTF-16 code units. A
+    longer one ends the event with a `Range` fault. `matchAll` puts a copy of
+    the text into each match as `m.input`, and is charged for it.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of

@@ -46,7 +46,8 @@ impl<'a> Checker<'a, '_> {
                 Some(Argument::StringLiteral(text)) => text.value.as_str(),
                 _ => "",
             };
-            return Ok(T::Regex(matches::Regex::new(text(0), text(1)).into()));
+            let regex = matches::Regex::new(text(0), text(1)).map_err(|why| self.error(s, why))?;
+            return Ok(T::Regex(regex.into()));
         }
         if !matches!(id.name.as_str(), "Map" | "Set" | "Error") {
             return Err(self.bad(s, &format!("unsupported constructor {}", id.name)));
@@ -1271,21 +1272,20 @@ impl<'a> Checker<'a, '_> {
                 let ty = self.expr(index, None)?;
                 self.match_text(groups, &ty, index.span())?
             }
-            (T::String | T::Text | T::Literal(_), "split", [separator, ..])
-                if matches!(self.expr(separator, None)?, T::Regex(_)) =>
-            {
+            (T::String | T::Text | T::Literal(_), "split" | "replaceAll", [pattern, ..]) => {
                 let result = self.standard(obj, n, args, s, expected)?;
-                match self.expr(separator, None)? {
-                    T::Regex(regex) if !regex.certain() => T::String.optional().array(),
+                match self.checked_type(pattern) {
+                    Some(T::Regex(regex)) if n == "split" && !regex.certain() => {
+                        T::String.optional().array()
+                    }
+                    Some(T::Regex(regex)) if n == "replaceAll" && !regex.global => {
+                        return Err(self.error(
+                            pattern.span(),
+                            "`replaceAll` needs a regular expression with the flag g, such as /a/g",
+                        ));
+                    }
                     _ => result,
                 }
-            }
-            (T::String | T::Text | T::Literal(_), "replaceAll", [search, _]) if matches!(self.expr(search, None)?, T::Regex(regex) if !regex.global) =>
-            {
-                return Err(self.error(
-                    search.span(),
-                    "`replaceAll` needs a regular expression with the flag g, such as /a/g",
-                ));
             }
             (T::Headers(fields), "get", [name]) => {
                 let ty = self.expr(name, None)?;

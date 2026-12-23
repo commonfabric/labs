@@ -1,7 +1,7 @@
 //! The types of regular expressions and of their matches (LANG-152).
 
 use super::*;
-use commonfabric_core_oplib::collections::regexp_groups;
+use commonfabric_core_oplib::{Fault, collections::regexp_groups};
 
 /// A regular expression literal as the types see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,12 +19,23 @@ pub(crate) struct Group {
 }
 
 impl Regex {
-    /// Reads the groups of a literal. One that the operation library refuses
-    /// has none here, and lowering reports it.
-    pub fn new(source: &str, flags: &str) -> Self {
+    /// Reads the groups of a literal, or says why the operation library refuses
+    /// it.
+    pub fn new(source: &str, flags: &str) -> std::result::Result<Self, &'static str> {
         let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-        let groups = regexp_groups(&units(source), &units(flags)).unwrap_or_default();
-        Self {
+        let groups =
+            regexp_groups(&units(source), &units(flags)).map_err(|fault| match fault {
+                Fault::Syntax => {
+                    "This is not a regular expression that a pattern can use. It takes the flags \
+                     g, i, m, s, u and v, but no lookahead, lookbehind or `\\1`, and with the flag i \
+                     only ASCII letters"
+                }
+                _ => {
+                    "This regular expression is too large. It can have 256 UTF-16 code units and \
+                     16 groups, and a count such as {1000} repeats what it counts"
+                }
+            })?;
+        Ok(Self {
             groups: groups
                 .into_iter()
                 .map(|group| Group {
@@ -33,7 +44,7 @@ impl Regex {
                 })
                 .collect(),
             global: flags.contains('g'),
-        }
+        })
     }
 
     /// Whether every text that a match or a split gives is present.
