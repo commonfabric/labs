@@ -325,8 +325,8 @@ back the next one until it ends, so a step that hangs there would otherwise stop
 every later build from reaching Watershed for the six hours that GitHub allows a
 job. `MIRROR_TIMEOUT_MINUTES` there is not a step's bound. The step that
 downloads WebKit's packages passes it to `timeout`, which stops `apt` when the
-runner's mirrors are slow, and the next step then installs from Ubuntu's own
-server.
+runner's mirrors are slow. Only when that download fails or is stopped does the
+next step install from Ubuntu's own server.
 
 ## Serial Test Files
 
