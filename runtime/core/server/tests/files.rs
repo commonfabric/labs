@@ -34,7 +34,7 @@ use commonfabric_core_store::{
     members::{Role, Subject},
     schema::{Value, projection::Edit},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use socket::{Socket, hex, key};
 use std::net::SocketAddr;
@@ -710,6 +710,34 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
     assert_eq!(owned, 0);
 }
 
+/// Finds `instance` of `space` by its address. A session can name only an
+/// instance that the server sent to it.
+async fn resolve(page: &Page, socket: &mut Socket, space: u8, instance: &[u8; 32]) {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let resolve = Resolve {
+        request_id: 5,
+        address: format!(
+            "cf://{}/{}/cfrow1:{}",
+            page.addr,
+            key(space).did(),
+            hex(instance)
+        ),
+    };
+    socket
+        .send(Message::Binary(resolve.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let resolved = loop {
+        let Message::Binary(reply) = socket.next().await.unwrap().unwrap() else {
+            continue;
+        };
+        if let Some(message) = ResolvedMessage::decode(&reply) {
+            break message.result;
+        }
+    };
+    assert!(matches!(resolved, Resolved::Found { .. }), "{resolved:?}");
+}
+
 /// Keeps the files and the calls it receives.
 const SHELF: &str = r#"
 import { type BlobRef, type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
@@ -754,6 +782,7 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
     let home = Page::new(dir.path(), site.addr, 1, &home);
     let (_picture, _) = add_picture(&home, 1, "choose").await;
     let mut owner = site.with_picture().await;
+    resolve(&site, &mut owner, 7, &shelf).await;
     let link = site.verbs["link"];
     let outcome = site
         .send(&mut owner, link, None, Some(Argument::Handle(shelf)))
