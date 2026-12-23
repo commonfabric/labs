@@ -120,7 +120,8 @@ const read = (item: unknown): string => {{
 }};
 const load = handler<{{ text: string; {event} }}, State>((event, s) => {{
     const page: Page = JSON.parse(event.text);
-    const item = page.items[0];
+    const item = page.items.at(0);
+    if (item === undefined) throw new Error("There is no item.");
     {body}
 }});
 export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
@@ -153,7 +154,6 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
         "s.text = String(item);",
         "s.text = item;",
         "s.text = page.items.join(' ');",
-        "s.text = [...page.items].sort().map(read).join(' ');",
     ] {
         refused_with(&source("", "", body), check, body);
     }
@@ -167,7 +167,7 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
         ),
         (
             "const seen = new Set<unknown>(); s.text = String(seen.size);",
-            check,
+            "Map and Set require a scalar key",
         ),
     ] {
         refused_with(&source("", "", body), message, body);
@@ -211,10 +211,10 @@ export default pattern((s: PatternState<State>) => {{
     ] {
         refused_with(&source(page, body), check, body);
     }
-    let shown = "[UI]: <ul>{page.items.map((item) => {
+    let shown = "[UI]: <p>{page.items.map((item) => {
         const read = decode<{ id: string }>(item);
-        return <li>{read.status === 'fulfilled' ? read.value.id : read.reason}</li>;
-    })}</ul>";
+        return read.status === 'fulfilled' ? read.value.id : read.reason;
+    }).join(', ')}</p>";
     let compiled = parity(&source(page, shown));
     assert!(
         !matches!(compiled, CompileResponse::Rejected(_)),

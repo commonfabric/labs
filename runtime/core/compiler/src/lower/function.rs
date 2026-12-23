@@ -2246,6 +2246,7 @@ impl<'a> Lower<'a, '_> {
                     value.trace,
                 )
             }
+            TypeDef::Opaque => return Err(f.fail(UNKNOWN)),
             _ => return Err(f.fail("expected a printable scalar")),
         })
     }
@@ -2406,6 +2407,7 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }

@@ -5,6 +5,7 @@ use super::*;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
 use commonfabric_core_verify::InstalledPlan;
 

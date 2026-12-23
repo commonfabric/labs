@@ -1303,7 +1303,7 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
         ),
         (
             "const both: unknown[] = [x, 1]; return JSON.stringify(both)",
-            Some("`unknown` covers every value"),
+            Some(unknown),
         ),
         ("return x ?? 1", Some("`unknown` covers every value")),
         (
