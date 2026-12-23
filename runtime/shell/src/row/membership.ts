@@ -3,8 +3,11 @@
 import { parseAddressStrict } from "@commonfabric/client/address";
 import type { Column, RowDelivery } from "@commonfabric/client/protocol";
 import {
+  describeSettled,
   type DeviceConnection,
   didFromDigest,
+  invokeSettled,
+  resolveSettled,
   type RowDriver,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
@@ -36,7 +39,10 @@ export async function directoryFor(
   did = principal,
 ) {
   const { driver } = await connect(did);
-  const result = await driver.resolve(`cf://${location.host}/${did}/~root`);
+  const result = await resolveSettled(
+    driver,
+    `cf://${location.host}/${did}/~root`,
+  );
   if (
     result.kind !== "found" || result.target.kind !== "instance" ||
     result.space !== spaceDigest(did)
@@ -146,7 +152,7 @@ export async function openDirectory(
   principal: string,
   instance: string,
 ) {
-  const description = await driver.describe(instance);
+  const description = await describeSettled(driver, instance);
   return personalDirectory({
     principal,
     description,
@@ -161,7 +167,8 @@ export async function openDirectory(
         e.kind === "verb" && e.name === name
       );
       if (!verb) throw new Error("Missing directory verb " + name);
-      return driver.invoke(
+      return invokeSettled(
+        driver,
         driver.event(verb.id, args, eventId, {
           instance: verb.origin?.instance ?? instance,
           planHash: verb.origin?.planHash ?? description.planHash,
