@@ -307,7 +307,7 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(({text,pair:[first]})=>text+first)",
         "s.items.filter(i=>i.at>5).map(i=>i.text)",
         "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=>i.text)",
-        "s.items.toSorted((a,b)=>b.at-a.at).map(i=>principalOf(i,\"authored-by\"))",
+        "s.items.toSorted((a,b)=>b.at-a.at).map(i=>({by:principalOf(i,\"authored-by\")}))",
         // An upgrade compares the comparator, and installed plans have this one.
         "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).length",
     ] {
