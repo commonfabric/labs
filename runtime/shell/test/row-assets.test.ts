@@ -2283,52 +2283,73 @@ describe("row-assets", () => {
       });
       for (let i = 0; i < 8; i++) await cli("call", board + "/file", batch);
       // Temporary diagnostic: opens the board with and without the policy.
-      const report: string[] = [];
+      const began = performance.now();
       let wrong = 0;
-      page.on("console", (m) => report.push("  console " + m.text()));
+      const say = (text: string) =>
+        console.log(
+          `DIAG ${Math.round(performance.now() - began)} ` +
+            text.replaceAll("\n", " / ").slice(0, 600),
+        );
+      page.on("console", (m) => say("console " + m.type() + " " + m.text()));
+      page.on("pageerror", (e) => say("pageerror " + e.message));
+      page.on(
+        "requestfailed",
+        (r) => say("requestfailed " + r.url() + " " + r.failure()?.errorText),
+      );
       for (const keep of [true, false, true, false]) {
+        say(`visit policy=${keep}`);
         await page.goto("about:blank");
-        await page.route("**/*", async (route) => {
-          if (keep || route.request().resourceType() !== "document") {
-            return await route.fallback();
-          }
-          const response = await route.fetch();
-          const headers = response.headers();
-          delete headers["content-security-policy"];
-          await route.fulfill({ response, headers });
-        });
-        await open(board);
-        const field = input(page, "Search");
-        const rows = page.locator("aside li button");
-        await rows.nth(49).waitFor();
-        const start = performance.now();
-        await field.pressSequentially("lun");
-        await settled(page);
-        let found = -1;
-        for (let n = 0; n < 100; n++) {
-          const list = await rows.allTextContents();
-          const words = await page.getByRole("button", { name: "Words" })
-            .getAttribute("aria-pressed");
-          const ms = Math.round(performance.now() - start);
-          if (n % 20 === 0 || list.length === 1) {
-            report.push(
-              `policy=${keep} look=${n} ms=${ms} words=${words} ` +
-                `input=${await field.inputValue()} rows=${list.length} ` +
-                `first=${list[0]}`,
-            );
-          }
-          if (list.length === 1 && list[0].startsWith("#1 Lunch")) {
-            found = n;
-            break;
-          }
-          await page.waitForTimeout(50);
+        if (!keep) {
+          await page.route("**/*", async (route) => {
+            if (route.request().resourceType() !== "document") {
+              return await route.fallback();
+            }
+            const response = await route.fetch();
+            const headers = response.headers();
+            delete headers["content-security-policy"];
+            await route.fulfill({
+              status: response.status(),
+              headers,
+              body: await response.text(),
+            });
+          });
         }
-        if (found !== 0) wrong++;
-        await field.clear();
-        await settled(page);
-        await page.unrouteAll({ behavior: "wait" });
+        try {
+          await open(board);
+          const field = input(page, "Search");
+          const rows = page.locator("aside li button");
+          await rows.nth(49).waitFor();
+          say("board shown");
+          const look = async () => {
+            const list = await rows.allTextContents();
+            const words = await page.getByRole("button", { name: "Words" })
+              .getAttribute("aria-pressed");
+            say(
+              `words=${words} input=${await field.inputValue()} ` +
+                `rows=${list.length} first=${list[0]}`,
+            );
+            return list.length === 1 && list[0].startsWith("#1 Lunch");
+          };
+          await field.pressSequentially("lun");
+          say("typed");
+          await settled(page);
+          let good = await look();
+          if (!good) wrong++;
+          for (let n = 0; n < 10 && !good; n++) {
+            await page.waitForTimeout(500);
+            good = await look();
+          }
+          await field.clear();
+          await settled(page);
+          say("cleared");
+        } catch (error) {
+          wrong++;
+          say("failed " + error);
+          say("url " + page.url());
+          say("body " + await page.locator("body").innerText());
+        }
+        await page.unrouteAll({ behavior: "ignoreErrors" });
       }
-      console.log("DIAGNOSTIC\n" + report.join("\n"));
       expect(wrong).toBe(0);
       await open(board);
       const search = input(page, "Search");
