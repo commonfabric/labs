@@ -60,7 +60,14 @@ pub enum Reference {
     },
 }
 
-pub(super) type ScanRows = Rc<Vec<(RowKey, TimedLabel)>>;
+/// The rows of a query that a function receives without an array value.
+#[derive(Clone)]
+pub(crate) enum ScanRows {
+    /// Reads of an element or of a slice produce values.
+    Keys(Rc<Vec<(RowKey, TimedLabel)>>),
+    /// Only the length can be read.
+    Count(usize),
+}
 
 /// Mutable storage shared by aliases. The index points into insertion order.
 pub(super) struct LocalCollection {

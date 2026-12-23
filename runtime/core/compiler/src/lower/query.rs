@@ -338,9 +338,8 @@ impl<'a> Lower<'a, '_> {
         if self.plan.inputs[&slot.input].wish.is_some() {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
-        // A function takes at most 4,096 rows by value. It reads a longer list
-        // of references from the store. A field costs less to read by value.
-        let mut by_reference = reduction;
+        // Reading a field by reference costs a lookup in the store.
+        let mut by_reference = false;
         // A stage holds one expression over its row, or over two for an order.
         // The function evaluator takes a callback with an index or with more
         // than one statement.

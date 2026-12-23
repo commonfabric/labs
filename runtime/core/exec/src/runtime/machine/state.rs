@@ -14,7 +14,9 @@ use commonfabric_core_kernel::{
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
     eval::EventOrigin,
-    runtime::{Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World},
+    runtime::{
+        Change, Destination, Read, Reference, Row, RowKey, ScanRows, SnapshotReader, Staged, World,
+    },
 };
 
 impl Machine<'_, '_, '_> {
@@ -243,7 +245,10 @@ impl Machine<'_, '_, '_> {
         if len > super::MAX_ELEMENTS {
             let mut rows = Vec::with_capacity(len);
             rows.extend(entries);
-            return Ok(Slot::scan(rows.into(), self.operation_label()?));
+            return Ok(Slot::scan(
+                ScanRows::Keys(rows.into()),
+                self.operation_label()?,
+            ));
         }
         let items = entries
             .map(|(key, label)| Datum::new(Value::Reference(Reference::Row(key)), label))

@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder, ScanRows};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -314,6 +314,7 @@ type GraphOutput = (Rows, PlanTable<Id, QueryCursor>);
 #[derive(Clone)]
 struct NodeUse {
     uses: usize,
+    /// No consumer holds all the rows in one array.
     windowed: bool,
     fused: Option<(usize, (FieldId, Direction))>,
 }
@@ -951,7 +952,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = node_uses(query);
+        let mut demand = node_uses(self.evaluator.plan, query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -1893,9 +1894,19 @@ impl Read<'_, '_> {
         let mut bytes = 0usize;
         self.charge(sources.len())?;
         let mut args = Vec::with_capacity(sources.len());
+        let body = &self.evaluator.plan().functions[function.0 as usize].body;
+        let counted = counts(body, sources);
         for source in sources {
             let rows = &graph[source.node.0 as usize];
             self.charge(rows.len())?;
+            if counted {
+                inputs.scans.push((args.len(), ScanRows::Count(rows.len())));
+                args.push(Datum::new(
+                    Value::Array(Vec::new()),
+                    self.observation.clone(),
+                ));
+                continue;
+            }
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
                 return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
@@ -1918,7 +1929,9 @@ impl Read<'_, '_> {
                     )?;
                     Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
                 })?;
-                inputs.scans.push((args.len(), Rc::new(keys)));
+                inputs
+                    .scans
+                    .push((args.len(), ScanRows::Keys(Rc::new(keys))));
                 Vec::new()
             } else {
                 crate::map_vec(rows, |row| row.record.clone())
@@ -3169,8 +3182,26 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     edges
 }
 
+/// Whether a function reads only the length of its one source. No later
+/// instruction can read the array, an element, or the source relation.
+fn counts(body: &Block, sources: &[QueryEdge]) -> bool {
+    let Some((first, rest)) = body.instructions.split_first() else {
+        return false;
+    };
+    sources.len() == 1
+        && matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
+        && rest.iter().all(|step| match &step.operation {
+            Operation::Constant { .. } | Operation::NumberCompare { .. } => true,
+            Operation::Convert { value, .. } => value.0 != 0,
+            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
+            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
+            _ => false,
+        })
+        && matches!(body.exit, Exit::Return { value: Some(id) } if id.0 != 0)
+}
+
 /// How the nodes up to the output use each other. The output counts as one use.
-fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
     let end = query.output.node.0 as usize;
     let mut demand = vec![
         NodeUse {
@@ -3188,6 +3219,9 @@ fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
             // A final one-to-one map feeds a paged output directly.
             let windowed = demand[index].windowed
                 || matches!(op, Operator::Window { .. })
+                || matches!(op, Operator::Apply { sources, function }
+                    | Operator::ApplyWithArguments { sources, function, .. }
+                    if counts(&plan.functions[function.0 as usize].body, sources))
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
             visit_inputs(op, |edge| {
                 let source = &mut demand[edge.node.0 as usize];

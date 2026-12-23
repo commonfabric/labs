@@ -1,4 +1,4 @@
-//! A list has the same query wherever the pattern body leaves it alone.
+//! Which lists and counts of a collection become queries.
 
 use super::request;
 use commonfabric_core_compiler::{CompileResponse, compile_in_process};
@@ -7,8 +7,8 @@ use commonfabric_core_ir::plan::{
 };
 use std::collections::BTreeSet;
 
-/// Each stays a query, so that it can use an index and update by row.
-const QUERIES: [&str; 62] = [
+/// Each is a query, so that it can use an index and update by row.
+const LISTS: [&str; 51] = [
     "s.items.map(i=>i.text)",
     "s.items.map(i=>({text:i.text,at:i.at}))",
     "s.items.map(({text,at})=>({text,at}))",
@@ -25,7 +25,6 @@ const QUERIES: [&str; 62] = [
     "s.items.map(i=>i)",
     "s.songs.map(i=>({song:i}))",
     "s.songs.map(i=>i.length)",
-    "s.songs.filter(i=>i.length>100).length",
     "s.songs.toSorted((a,b)=>a.length-b.length).map(i=>i.title)",
     "s.songs.map(i=>i.next===undefined?i:i.next)",
     "s.songs.map(i=>i.next?i.next:i)",
@@ -37,19 +36,10 @@ const QUERIES: [&str; 62] = [
     "s.items.filter(i=>!!i).map(i=>i.text)",
     "s.items.filter(i=>line(i)!==\"\").map(i=>i.text)",
     "s.items.filter(i=>i.done).filter(i=>i.at>2).map(i=>i.text)",
-    "s.items.filter(i=>i.done).length",
-    "s.items.filter(({done})=>done).length",
-    "s.items.filter(i=>i.note!==undefined&&i.note.length>2).length",
-    "s.items.filter(i=>i.labels.includes(i.group)).length",
-    "s.items.some(i=>i.done)",
-    "s.items.every(i=>line(i)!==\"\")",
     "s.items.toReversed().map(i=>i.text)",
     "s.items.toSorted((a,b)=>b.at-a.at).map(i=>i.text)",
     "s.items.toSorted(({at:a},{at:b})=>b-a).map(i=>i.text)",
     "s.items.toSorted((a,b)=>newer(a,b)).map(i=>i.text)",
-    "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).length",
-    "s.items.toSorted(({at:a},{at:b})=>b-a).length",
-    "s.items.toSorted(newer).some(i=>i.done)",
     "s.items.toSorted((a,b)=>b.at-a.at).slice(0,20)",
     "s.items.toSorted((a,b)=>b.at-a.at).slice(0,20).map(i=>i.text)",
     "s.items.slice(0,20).map(i=>i.text)",
@@ -72,6 +62,20 @@ const QUERIES: [&str; 62] = [
     "s.songs.filter(i=>!isRefused(i.title)).map(i=>i.title)",
     "s.linked.map(i=>isUnavailable(i.link)?\"\":i.link.title)",
     "s.linked.filter(i=>!isUnavailable(i.link)).map(i=>i.name)",
+];
+
+/// Each is a query whose last step reads only the number of its rows.
+const COUNTS: [&str; 11] = [
+    "s.songs.filter(i=>i.length>100).length",
+    "s.items.filter(i=>i.done).length",
+    "s.items.filter(({done})=>done).length",
+    "s.items.filter(i=>i.note!==undefined&&i.note.length>2).length",
+    "s.items.filter(i=>i.labels.includes(i.group)).length",
+    "s.items.some(i=>i.done)",
+    "s.items.every(i=>line(i)!==\"\")",
+    "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).length",
+    "s.items.toSorted(({at:a},{at:b})=>b-a).length",
+    "s.items.toSorted(newer).some(i=>i.done)",
     "s.linked.filter(i=>!isUnavailable(i.link)).length",
 ];
 
@@ -170,30 +174,77 @@ fn operators(plan: &ExecutablePlan) -> Vec<std::mem::Discriminant<Operator>> {
         .collect()
 }
 
+/// Calculates a value that no list uses.
+const BESIDE: [&str; 3] = [
+    "const other=20;",
+    "const other=[s.current.trim()];",
+    "const other=s.tags.map(t=>t.title);",
+];
+
 #[test]
-fn a_list_keeps_its_query_beside_a_value_that_it_does_not_use() {
+fn an_expression_over_a_collection_is_a_query_where_its_stages_allow_it() {
     let function = *operators(&plan("", FUNCTIONS[0])).last().unwrap();
-    let mut wrong = vec![];
-    let queries = QUERIES.map(|list| (list, true));
-    for (list, query) in queries
-        .into_iter()
-        .chain(FUNCTIONS.map(|list| (list, false)))
-    {
+    let queries = LISTS.iter().chain(&COUNTS).map(|list| (list, true));
+    let functions = FUNCTIONS.iter().map(|list| (list, false));
+    for (list, query) in queries.chain(functions) {
+        let whole = operators(&plan("", list)).contains(&function);
+        assert_eq!(!whole, query, "{list}");
+    }
+}
+
+#[test]
+fn a_count_keeps_its_query_beside_a_value_that_it_does_not_use() {
+    for list in COUNTS {
         let alone = operators(&plan("", list));
-        if alone.contains(&function) == query {
-            wrong.push(("", list));
-        }
-        for statement in [
-            "const other=20;",
-            "const other=[s.current.trim()];",
-            "const other=s.tags.map(t=>t.title);",
-        ] {
-            if operators(&plan(statement, list)) != alone {
-                wrong.push((statement, list));
-            }
+        for statement in BESIDE {
+            assert_eq!(
+                operators(&plan(statement, list)),
+                alone,
+                "{statement} {list}"
+            );
         }
     }
-    assert_eq!(wrong, []);
+}
+
+/// Readers outside the pattern depend on the shape that an output has.
+#[test]
+fn a_list_beside_a_calculated_value_is_one_array_unless_a_query_must_serve_it() {
+    let is_array = |plan: &ExecutablePlan| {
+        let TypeDef::Row { fields } = &plan.types[output(plan).output.row_type.0 as usize] else {
+            panic!()
+        };
+        let types = fields
+            .values()
+            .map(|field| &plan.types[field.ty.0 as usize]);
+        types
+            .collect::<Vec<_>>()
+            .iter()
+            .all(|ty| matches!(ty, TypeDef::Array { .. }))
+    };
+    for (list, array) in [
+        ("s.items.map(i=>i.text)", true),
+        ("s.items.map(i=>({text:i.text,at:i.at}))", true),
+        ("s.items.filter(i=>i.at>s.limit).map(i=>i.text)", true),
+        ("s.items.toSorted((a,b)=>b.at-a.at).map(i=>i.text)", true),
+        (
+            "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
+            false,
+        ),
+        ("s.items.toSorted((a,b)=>b.at-a.at).slice(0,20)", false),
+        (
+            "s.items.toSorted((a,b)=>b.at-a.at).slice(0,20).map(i=>i.text)",
+            true,
+        ),
+    ] {
+        assert!(!is_array(&plan("", list)), "{list}");
+        for statement in BESIDE {
+            assert_eq!(
+                is_array(&plan(statement, list)),
+                array,
+                "{statement} {list}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -250,14 +301,15 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(({text,pair:[first]})=>text+first)",
         "s.items.filter(i=>i.at>5).map(i=>i.text)",
         "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=>i.text)",
+        "s.items.filter(i=>i.at>5).length",
+        "s.items.some(i=>i.at>5)",
     ] {
         assert!(!by_reference(list), "{list}");
     }
     for list in [
         "s.items.map(i=>line(i))",
         "s.items.toSorted((a,b)=>newer(a,b)).map(i=>i.text)",
-        "s.items.filter(i=>i.at>5).length",
-        "s.items.some(i=>i.at>5)",
+        "s.items.filter(i=>line(i)!==\"\").length",
     ] {
         assert!(by_reference(list), "{list}");
     }
@@ -285,18 +337,16 @@ fn a_list_that_reads_a_whole_collection_says_so_at_the_list() {
             "The filter scans the collection.",
         ),
     ] {
-        for statement in ["", "const other=s.current.trim();"] {
-            let CompileResponse::Analyzed { diagnostics, .. } = build(statement, list) else {
-                panic!("{statement} {list}")
-            };
-            let [notice] = diagnostics.as_slice() else {
-                panic!("{statement} {list} {diagnostics:?}")
-            };
-            assert_eq!(
-                (notice.rule.as_str(), notice.message.as_str()),
-                ("VIEW-11", message)
-            );
-        }
+        let CompileResponse::Analyzed { diagnostics, .. } = build("", list) else {
+            panic!("{list}")
+        };
+        let [notice] = diagnostics.as_slice() else {
+            panic!("{list} {diagnostics:?}")
+        };
+        assert_eq!(
+            (notice.rule.as_str(), notice.message.as_str()),
+            ("VIEW-11", message)
+        );
     }
     let indexed = "s.items.filter(i=>i.group===s.current).map(i=>i.text)";
     let CompileResponse::Analyzed { diagnostics, .. } = build("", indexed) else {

@@ -1,4 +1,4 @@
-//! A list reads and labels its rows the same beside a value that it does not use.
+//! Rows, counts and labels of a list, alone and beside a value that it does not use.
 
 use super::{Survey, number, text};
 use commonfabric_core_exec::{Datum, Refusal, RowKey, Value, eval::EvalCounters};
@@ -78,14 +78,13 @@ impl Survey {
 }
 
 #[test]
-fn a_list_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
+fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
     for list in [
-        "s.items.map(i=>i.text)",
-        "s.items.map(i=>({text:i.text,here:i.group===s.current}))",
         "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
         "s.items.filter(i=>i.at>1).length",
         "s.items.some(i=>i.at>2)",
-        "s.items.toSorted((a,b)=>b.at-a.at).slice(0,s.limit).map(i=>i.text)",
+        "s.items.every(i=>i.at>2)",
+        "s.items.toSorted((a,b)=>b.at-a.at).slice(1).length",
         "s.items.map((i,n)=>`${n} ${i.text}`)",
         "s.items.filter(i=>{const at=i.at;return at>1;}).map(i=>i.text)",
     ] {
@@ -115,19 +114,31 @@ fn a_list_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
 #[test]
 fn a_list_reads_more_rows_than_one_array_holds() {
     const ROWS: u32 = 5_000;
-    for statement in ["", "const other=s.tags.length;"] {
-        for (list, rows, last) in [
-            ("s.items.map(i=>i.text)", ROWS as usize, text("one")),
-            (
-                "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
-                ROWS as usize,
-                text("one"),
-            ),
-            ("s.items.filter(i=>i.at>0).length", 1, number(5_000.)),
-            ("s.items.filter(({at})=>at>0).length", 1, number(5_000.)),
-            ("s.items.some(i=>i.at>0)", 1, Value::Bool(true)),
-            ("s.items.every(i=>i.at<0)", 1, Value::Bool(false)),
-        ] {
+    let all = ROWS as usize;
+    let equal = "s.items.filter(i=>i.group===s.current).map(i=>i.text)";
+    let one = [
+        ("s.items.filter(i=>i.at>0).length", number(5_000.)),
+        ("s.items.filter(({at})=>at>0).length", number(5_000.)),
+        (
+            "s.items.toSorted((a,b)=>b.at-a.at).slice(3).length",
+            number(4_997.),
+        ),
+        ("s.items.some(i=>i.at>0)", Value::Bool(true)),
+        ("s.items.every(i=>i.at<0)", Value::Bool(false)),
+    ];
+    let one = one.map(|(list, value)| (list, 1, value));
+    let lists = [
+        ("s.items.map(i=>i.text)", all, text("one")),
+        (equal, all, text("one")),
+    ];
+    for (statement, lists) in [
+        ("", [lists.to_vec(), one.to_vec()].concat()),
+        (
+            "const other=s.tags.length;",
+            [lists[1..].to_vec(), one.to_vec()].concat(),
+        ),
+    ] {
+        for (list, rows, last) in lists {
             let mut app = board(statement, list);
             let first = app.item(1, "one", 1., "a");
             let other = app.world.rows[&first].clone();

@@ -543,6 +543,10 @@ impl<'a> Lower<'a, '_> {
                     .error(file, cb.span(), "PLAN-4", "expected a comparator"));
             }
         };
+        if body.params.items.len() != 2 {
+            let message = "use a comparator with two parameters";
+            return Err(self.graph.error(file, cb.span(), "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         let mut elements = function::Allocations::default();
         if let Some(ComparatorArray { caller, array, .. }) = &mut source {
