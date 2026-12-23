@@ -276,7 +276,7 @@ fn compatible_interface(
         (query_work(expected), supplied.queries.len()),
         (verb_work(expected), supplied.verbs.len()),
     ] {
-        work += names.saturating_mul(1 + candidates);
+        work = names.saturating_mul(1 + candidates).saturating_add(work);
     }
     budget.charge(1 + scan_work(work))?;
     if expected.allow_skip && !supplied.allow_skip {
