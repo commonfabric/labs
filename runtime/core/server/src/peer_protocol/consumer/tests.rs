@@ -605,12 +605,16 @@ async fn a_source_that_stops_reading_is_still_heard() {
     write_frame(&mut stream, &refused).await.unwrap();
     assert!(consumer.refused(1).await);
 
-    // One that says nothing either is given up.
+    // One that says nothing either, on a stream that stays open, is given up
+    // after a lease.
     consumer.view.need(key(2));
+    let _silent = consumer.streams.recv().await.unwrap();
+    for _ in 0..14 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(consumer.pending(2).await);
+    }
+    assert!(consumer.streams.is_empty());
     consumer.streams.recv().await.unwrap();
-    let start = Instant::now();
-    consumer.streams.recv().await.unwrap();
-    assert!(start.elapsed() <= LEASE + Duration::from_secs(1));
 }
 
 /// XSPACE-24. A plan that comes after the lease cannot bring its image back.
