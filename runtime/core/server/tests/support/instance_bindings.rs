@@ -3116,3 +3116,139 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
     );
     server.stop().await;
 }
+
+// Each listed instance keeps its own answer when one has a list that is too
+// large. None of them has the optional member.
+#[tokio::test]
+async fn each_listed_instance_keeps_its_own_missing_and_unavailable_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card={title:string;items:{title:string}[];note?:string};
+export const Page=pattern((s:PatternState<{entries:{card:InstanceRef<Card>}[]}>)=>({
+    [UI]:<div>{s.entries.map(e=><p>{
+        `${e.card.title} ${isUnavailable(e.card.items) ? "gone" : e.card.items.length} ${e.card.note ?? "none"}`
+    }</p>)}</div>
+}));
+"#;
+    let list = pattern(&mut owner, space, source, 1).await;
+    let relation = list.relations.active["entry#Page.entries"];
+    let field = list.fields[&relation].active["card"];
+    let mut entries = vec![];
+    for (n, title, rows) in [(10, "small", 1), (20, "large", 4097)] {
+        let leaf = pattern(&mut owner, space, LEAF, n).await;
+        let Value::Array(one) = items(&leaf, title) else {
+            unreachable!()
+        };
+        let rows = Value::Array(vec![one[0].clone(); rows]);
+        let bindings = [("title", text(title)), ("items", rows)];
+        let made = instance(&mut owner, space, &leaf, n + 1, &bindings).await;
+        entries.push(Some(Value::Record([(field, Value::Ref(made.1))].into())));
+    }
+    let bindings = [("entries", Value::Array(entries))];
+    let app = instance(&mut owner, space, &list, 40, &bindings).await;
+    let first = shows(open(&server, 1, app, &list).await, "small 1 none");
+    let table = [first.rows, first.dictionaries.identifiers].concat();
+    assert!(contains_value(&table, text("large gone none")));
+    server.stop().await;
+}
+
+const WRAPPER: &str = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page}));
+"#;
+
+#[tokio::test]
+async fn a_skipping_list_shows_the_members_its_spreads_inherit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {pattern,listWithSkip,type AllowListingSkip,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Entry={card:InstanceRef<{title:string}>};
+export const Page=pattern((s:PatternState<{entries:AllowListingSkip<Entry[]>}>)=>({
+    [UI]:<div>{listWithSkip(s.entries).map(e=><p>{e.card.title}</p>)}</div>
+}));
+"#;
+    let list = pattern(&mut owner, space, source, 1).await;
+    let relation = list.relations.active["entry#Page.entries"];
+    let field = list.fields[&relation].active["card"];
+    let card = pattern(&mut owner, space, CARD, 2).await;
+    let wrapper = pattern(&mut owner, space, WRAPPER, 3).await;
+    let mut entries = vec![];
+    for (n, title) in [(10, "first"), (20, "second")] {
+        let leaf = instance(&mut owner, space, &card, n, &[("title", text(title))]).await;
+        let page = [("page", Value::Ref(leaf.1))];
+        let spread = instance(&mut owner, space, &wrapper, n + 1, &page).await;
+        entries.push(Some(Value::Record([(field, Value::Ref(spread.1))].into())));
+    }
+    let bindings = [("entries", Value::Array(entries))];
+    let app = instance(&mut owner, space, &list, 30, &bindings).await;
+    let first = shows(open(&server, 1, app, &list).await, "first");
+    let table = [first.rows, first.dictionaries.identifiers].concat();
+    assert!(contains_value(&table, text("second")));
+    server.stop().await;
+}
+
+// The provider's declared label covers its list whether or not the list is
+// within the size limit. A reader outside the label sees the same for both.
+#[tokio::test]
+async fn a_list_keeps_its_providers_declared_label() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let body = r#"<p>{isUnavailable(s.card.items) ? "gone" : `${s.card.items.length} rows`}</p>"#;
+    let direct = pattern(
+        &mut owner,
+        space,
+        &page("{items:{title:string}[]}", body),
+        1,
+    )
+    .await;
+    let listed = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Entry={card:InstanceRef<{items:{title:string}[]}>};
+export const Page=pattern((s:PatternState<{entries:Entry[]}>)=>({
+    [UI]:<div>{s.entries.map(e=><p>{
+        isUnavailable(e.card.items) ? "gone" : `${e.card.items.length} rows`
+    }</p>)}</div>
+}));
+"#;
+    let listed = pattern(&mut owner, space, listed, 2).await;
+    let source = r#"
+import {pattern,type PatternState,type Confidential} from "@commonfabric/pattern-language";
+type Item={title:string};
+type Team=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Out={items:Confidential<Item[],Team>};
+export const Page=pattern<{items:Item[]},Out>(s=>({items:s.items.filter(r=>r.title==="row")}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let leaf = pattern(&mut owner, space, &source, 3).await;
+    let relation = listed.relations.active["entry#Page.entries"];
+    let field = listed.fields[&relation].active["card"];
+    for (n, rows, shown) in [(10, 1, "1 rows"), (20, 4097, "gone")] {
+        let Value::Array(one) = items(&leaf, "row") else {
+            unreachable!()
+        };
+        let rows = Value::Array(vec![one[0].clone(); rows]);
+        let made = instance(&mut owner, space, &leaf, n, &[("items", rows)]).await;
+        let card = Value::Ref(made.1);
+        let entry = Value::Record([(field, card.clone())].into());
+        let entries = [("entries", Value::Array(vec![Some(entry)]))];
+        let pages = [
+            (
+                instance(&mut owner, space, &direct, n + 1, &[("card", card)]).await,
+                &direct,
+            ),
+            (
+                instance(&mut owner, space, &listed, n + 2, &entries).await,
+                &listed,
+            ),
+        ];
+        for (app, lock) in pages {
+            shows(open(&server, 1, app, lock).await, shown);
+            shows(open(&server, 2, app, lock).await, "gone");
+        }
+    }
+    server.stop().await;
+}
