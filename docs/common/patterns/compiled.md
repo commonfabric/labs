@@ -290,6 +290,13 @@ fields, for example with `state.items.map(item => ({ title: item.title }))`.
 A raw stored row reference and a record containing its title have different
 types. Recompile the provider to publish names and keyed result shapes.
 
+A list, an argument or a result of a query in such an interface has one record
+type. For notes with a text or an image, declare
+`{ kind: "text" | "image"; body?: string; width?: number }[]`, or one list for
+each type. The compiler refuses an interface whose list or query mixes record
+types, also in an optional field, because no instance could supply it. A single
+value can have several record types, and so can a list in a pattern's own state.
+
 A direct prefix slice with a literal bound can run at the provider. A
 simple string equality before the slice can run there too, preserving
 the order of the two operations. This limits the data that crosses the

@@ -665,9 +665,15 @@ impl Projected<'_> {
         let classes = std::cell::RefCell::new(BTreeSet::new());
         let mut counts = BTreeMap::new();
         let mut fallback = BTreeSet::new();
+        let mut expiry = ProviderExpiry::default();
+        let time = query.policy.time;
         query.store.read_accounted(|s| {
             for r in relations {
                 let k = key(self.plan, r);
+                // The page may read only a window of these rows, so take the next
+                // expiry from the store. It can be that of another instance's row.
+                let end = s.next_expiry(k, (time as i64).saturating_sub(1))?;
+                expiry.include(ProviderExpiry::row(end, time));
                 let owner = directory.collection_instance(r);
                 if !s.uses_derived_labels(k, &owner)? {
                     fallback.insert(r);
@@ -726,6 +732,7 @@ impl Projected<'_> {
             }
         }
         projection.inspected.extend(counts);
+        projection.expiry = projection.expiry.into_iter().chain(expiry.0).min();
         if !fallback.is_empty() {
             demand::include_targets(self.plan, &mut fallback);
             fallback
@@ -1166,6 +1173,11 @@ impl Worlds {
 }
 
 impl Projection {
+    /// The next expiry of a loaded row after an evaluation at `time`.
+    pub(super) fn next_expiry(&self, time: u64) -> ProviderExpiry {
+        ProviderExpiry::row(self.expiry, time)
+    }
+
     // Hold the reservation through evaluation. A larger result competes
     // only for the additional bytes and cannot evict another reader.
     fn reserve(&mut self) -> bool {

@@ -965,6 +965,32 @@ export const converts = test("converts", t => {
 }
 
 #[test]
+fn a_view_shows_an_optional_list_that_a_check_found_present() {
+    let main = r##"import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { tags?: string[] };
+const set = handler<{ tags?: string[] }, State>(({ tags }, s) => { s.tags = tags; });
+export const App = pattern((s: PatternState<State>) => ({
+  set: set(s),
+  [UI]: <div role="group" aria-label="Tags">{s.tags ? <ul>{s.tags.map((tag) => <li>{tag};</li>)}</ul> : <p>none</p>}</div>,
+}));"##;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const shows = test("shows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(control("group", "Tags").textContent, "none"),
+    ada.sends(app.set, { tags: ["a", "b"] }),
+    ada.sees(control("group", "Tags").textContent, "a;b;"),
+    ada.sends(app.set, {}),
+    ada.sees(control("group", "Tags").textContent, "none"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_loop_reads_what_its_last_round_assigned() {
     let main = r##"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
 type State = { out: Default<string, ""> };
