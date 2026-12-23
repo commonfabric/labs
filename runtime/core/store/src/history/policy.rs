@@ -79,6 +79,9 @@ fn resolve(key: PolicyKey, definition: &PolicyDef) -> Result<Declaration> {
                     sender: Some(principal(atom)?),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: principal(atom)?,
+                },
                 atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                     subject: principal(atom)?,
                 },
@@ -91,11 +94,13 @@ fn resolve(key: PolicyKey, definition: &PolicyDef) -> Result<Declaration> {
 }
 
 // LABEL-53. A proposed conjunction must entail the live confidentiality
-// clauses and retain every integrity requirement.
+// clauses and retain or strengthen every integrity requirement.
 fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<()> {
     let old = resolve(key, current)?;
     let new = resolve(key, proposed)?;
-    if !can_write(&old.label, &new.label) || !old.floor.iter().all(|p| new.floor.contains(p)) {
+    if !can_write(&old.label, &new.label)
+        || !labels::retains_floor(&current.integrity, &proposed.integrity)
+    {
         return Err(Error::PolicyLoosening(key));
     }
     Ok(())
