@@ -196,7 +196,7 @@ cf read "$app/count"
   that other users can read or write. It also refuses one that they can replace,
   because they own or can write to a directory or link on the way to it. The
   message says what to change. A sticky directory such as `/tmp` is accepted when
-  the administrator owns it.
+  you or the administrator own it.
   A file in any other form, such as the PEM key files of the earlier tools,
   is refused with exit status 2 and a message that names the file and says
   which form it is in, without showing its content.
@@ -652,7 +652,8 @@ can be sent back unchanged. The Rust client returns such text as
     waits for the next request or `connect`. It does not retry on a timer.
     A read that was cut off runs once more, and so does a write that was not
     journaled. `call_reviewed` and `read_row` do not. A follow sends the status
-    `interrupted`, then a new first window when the connection is back.
+    `interrupted`, then a new first window when the connection is back. The same
+    happens when the host reads so slowly that a follow misses changes.
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a

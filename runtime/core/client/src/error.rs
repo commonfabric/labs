@@ -28,6 +28,10 @@ pub enum ClientError {
         retry_after_ms: Option<u32>,
         message: String,
     },
+    /// The caller read a subscription too slowly and missed deliveries. The
+    /// connection is unaffected, and a new subscription starts afresh.
+    #[error("Subscription queue overflow")]
+    SubscriptionOverflow,
     #[error("Event ID already journaled. Use outcome or replay. ({0})")]
     JournalAlreadyUsed(String),
     #[error("Unknown journal event {0}")]

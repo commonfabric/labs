@@ -412,8 +412,8 @@ impl Session {
     }
 
     /// Streams a view until the deployment ends it. With recovery, a lost
-    /// connection interrupts the follow, which then starts again from a new
-    /// first window.
+    /// connection or an overflowed queue interrupts the follow, which then
+    /// starts again from a new first window.
     async fn follow(&self, id: u64, message: &Value) -> Result<()> {
         let requested = requested_view(message)?;
         if !self.options.recover {
@@ -443,7 +443,12 @@ impl Session {
                     };
                     if !client.is_connected() {
                         self.discard(number).await;
-                    } else if !ClientError::is_lost_connection(error.as_ref()) {
+                    } else if !ClientError::is_lost_connection(error.as_ref())
+                        && !matches!(
+                            error.downcast_ref(),
+                            Some(ClientError::SubscriptionOverflow)
+                        )
+                    {
                         return Err(error);
                     }
                     Some(error)
