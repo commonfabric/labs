@@ -18,7 +18,9 @@
 //! little-endian length and then that many bytes. Towards the host a frame
 //! is one CRAB v1 message. Towards the router it is a [`HostMsg`]: a CRAB
 //! message, or a refusal of the whole stream, which is the stream's last
-//! frame. The layout is the one `cf-crab-wire`'s `link` module defines on
+//! frame. A CRAB `closing` with the reason `authority` is also a last frame:
+//! a delegation of the session is revoked, so the client's whole session is
+//! over. The layout is the one `cf-crab-wire`'s `link` module defines on
 //! the router.
 
 use std::{
