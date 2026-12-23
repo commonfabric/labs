@@ -2324,8 +2324,9 @@ fn a_request_that_was_not_sent_starts_no_agent_later() {
     ben.sends(app.add, { text: "fig" }),
     ben.sends(app.add, { text: "plum" }),
     ben.sends(app.remove, { text: "plum" }),
-    eve.sends(app.add, { text: "plum" }),
     // The limit counts the call's events as well as its requests.
+    wait(1000), wait(1000),
+    eve.sends(app.add, { text: "plum" }),
     wait(1000), wait(1000), wait(1000),
     ben.sees(app.topics, ["fruit", "fruit"]),
     ben.sees(app.runs, ["sorted", "none"])"#;
