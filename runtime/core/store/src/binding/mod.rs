@@ -48,7 +48,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use commonfabric_core_ir::plan::{
@@ -546,11 +549,19 @@ pub struct Store {
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
+    unlogged: u64,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
     projection: bool,
+}
+
+/// Numbers the openings of a store and the transactions that change rows
+/// outside the batch log. No number repeats within the process.
+fn next_unlogged() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn installation_key(lineage: LineageId) -> String {
@@ -619,7 +630,6 @@ impl Store {
     /// Opens a private deployment database shared only with its snapshot
     /// readers. SQLite keeps both the rollback journal and temp tables in RAM.
     pub fn open_in_memory() -> Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!("file:cf-space-{name}?mode=memory&cache=shared"));
@@ -642,6 +652,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
             wal_budget_rollbacks: 0,
+            unlogged: next_unlogged(),
             reference_publisher: None,
             lock: None,
             projection: false,
@@ -755,6 +766,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges,
             wal_budget_rollbacks: 0,
+            unlogged: next_unlogged(),
             reference_publisher: None,
             lock: Some(lock),
             projection: false,
@@ -1352,6 +1364,7 @@ impl Store {
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
+        let unlogged = Cell::new(false);
         let result = self.transact_bounded(frames, |db, catalog| {
             let writer = Writer {
                 db,
@@ -1362,6 +1375,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
@@ -1388,6 +1402,10 @@ impl Store {
         });
         if let Some(publication) = publication {
             publication.finish(&result);
+        }
+        // An error can follow the commit, so a failed transaction counts too.
+        if unlogged.get() {
+            self.unlogged = next_unlogged();
         }
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
@@ -1420,6 +1438,14 @@ impl Store {
             self.catalog = catalog;
         }
         Ok(value)
+    }
+
+    /// A number that moves with each transaction that changes rows outside the
+    /// batch log. A reader that follows the log misses those changes, so it
+    /// reads the rows again when the number differs. Two openings of a store
+    /// in one process never give the same number.
+    pub fn unlogged_row_writes(&self) -> u64 {
+        self.unlogged
     }
 
     /// Identifies this open writer across a handoff to another thread.
@@ -1746,6 +1772,7 @@ impl Store {
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
                 wal_budget_rollbacks: 0,
+                unlogged: next_unlogged(),
                 reference_publisher: None,
                 lock: None,
                 projection: true,
@@ -1899,6 +1926,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Whether this transaction changed rows without a batch record.
+    unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
