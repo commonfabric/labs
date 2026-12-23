@@ -237,9 +237,9 @@ mod tests {
         let source = format!(
             r#"
 import {{agent,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
-type Card={{title:string;detail:(q:{{prefix:string}})=>string}};
+type Card={{title:string;items:{{name:string}}[];detail:(q:{{prefix:string}})=>string}};
 type Task={{text:string;card?:InstanceRef<Card>}};
-interface State {{tasks:Default<Task[],[]>; names:Default<{{name:string}}[],[]>; saved:Default<{{note:string}}[],[]>; offer:Wish<string,"space","label">}}
+interface State {{pinned:InstanceRef<Card>; tasks:Default<Task[],[]>; names:Default<{{name:string}}[],[]>; saved:Default<{{note:string}}[],[]>; offer:Wish<string,"space","label">}}
 const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push({{note:text}});}});
 export const Tasks=pattern((s:PatternState<State>)=>{{
  const send=save(s);
@@ -344,5 +344,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
         ] {
             assert!(once("", event).1.is_none(), "{event}");
         }
+        let (plan, reads) = once("", "{text:s.pinned.items.slice(0,2).at(0)?.name??\"\"}");
+        let mut contracts = plan.interface.requires.keys();
+        assert!(contracts.any(|&id| plan.reads_window(id, None)));
+        assert!(reads.is_none());
     }
 }

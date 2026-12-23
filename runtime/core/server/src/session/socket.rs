@@ -393,6 +393,15 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn description_suffix_bytes(signed: bool) -> usize {
+    if signed {
+        // Field 16 carries the space key with a tag and a length.
+        1 + size_of::<u32>() + size_of::<commonfabric_core_identity::PublicKey>()
+    } else {
+        0
+    }
+}
+
 fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
     bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
@@ -986,6 +995,7 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
     if let Some(welcome) = &lease.interaction.welcome {
@@ -2191,6 +2201,16 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn only_signed_descriptions_need_room_for_the_space_key() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let mut bytes = vec![0; 22];
+        let start = bytes.len();
+        append_field(&mut bytes, 16, key.public_key());
+        assert_eq!(description_suffix_bytes(true), bytes.len() - start);
+        assert_eq!(description_suffix_bytes(false), 0);
+    }
 
     #[test]
     fn resolve_matches_normalized_authorities() {

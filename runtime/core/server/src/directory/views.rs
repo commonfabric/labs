@@ -402,9 +402,16 @@ impl InstancePlan {
         access: Role,
         peer: &super::Peer,
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        names: &mut crate::describe::Names,
     ) -> Option<Described> {
-        let mut description =
-            crate::describe::describe_plan(m, access, self.hash, &self.plan, self.lock.as_deref())?;
+        let mut description = crate::describe::describe_plan(
+            m,
+            access,
+            self.hash,
+            &self.plan,
+            self.lock.as_deref(),
+            names,
+        )?;
         for export in &mut description.exports {
             if export.callable.is_some()
                 && (!super::follow::permits(
@@ -657,7 +664,13 @@ impl Live {
                             instance: *entity,
                         };
                         if !p
-                            .describe(&m, role, peer, &self.core)?
+                            .describe(
+                                &m,
+                                role,
+                                peer,
+                                &self.core,
+                                &mut crate::describe::Names::numeric(),
+                            )?
                             .exports
                             .iter()
                             .any(|e| e.id == *export && e.kind == *what)
@@ -719,7 +732,13 @@ impl Live {
                         instance: entity,
                     };
                     if !p
-                        .describe(&m, role, peer, &self.core)?
+                        .describe(
+                            &m,
+                            role,
+                            peer,
+                            &self.core,
+                            &mut crate::describe::Names::numeric(),
+                        )?
                         .exports
                         .iter()
                         .any(|e| e.id == export && e.kind == what)

@@ -127,14 +127,25 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Effect {
-    Pure,
+/// What a function changes that its caller can see, as a set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Effect(u8);
+impl Effect {
+    pub const PURE: Self = Self(0);
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
-    Local,
-    State,
+    pub const LOCAL: Self = Self(1);
+    pub const STATE: Self = Self(4);
+
+    pub fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+    const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 use Ty as T;
 
@@ -408,6 +419,10 @@ pub(crate) struct Source<'a> {
     parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
+    /// The variables that assignments write, by the position of the assignment.
+    assigned: Map<u32, SymbolId>,
+    /// The variables that a function inside their own function assigns.
+    captured: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -430,6 +445,8 @@ impl<'a> Source<'a> {
             parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
+            assigned: Map::new(),
+            captured: Set::new(),
             forbidden: vec![],
             calls: Map::new(),
         }
@@ -457,12 +474,21 @@ impl<'a> Source<'a> {
                 None
             }
             AstKind::IdentifierReference(id) => {
-                if let Some(s) = id
-                    .reference_id
-                    .get()
-                    .and_then(|r| scopes.get_reference(r).symbol_id())
+                if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
+                    && let Some(s) = reference.symbol_id()
                 {
                     self.refs.insert(id.span.start, s);
+                    if reference.is_write() {
+                        self.assigned.insert(id.span.start, s);
+                        let declared = scopes.symbol_scope_id(s);
+                        if scopes
+                            .scope_ancestors(reference.scope_id())
+                            .take_while(|scope| *scope != declared)
+                            .any(|scope| scopes.scope_flags(scope).is_function())
+                        {
+                            self.captured.insert(s);
+                        }
+                    }
                 }
                 None
             }
@@ -513,11 +539,51 @@ impl<'a> Source<'a> {
         }
     }
 }
+/// The types that tests and assignments show for variables and fields.
+type FactMap = Map<Path, Ty>;
+
+/// What is known at one place in a function.
+#[derive(Default, Clone)]
+struct Known {
+    facts: FactMap,
+    /// Only a test that the facts exclude leads here.
+    unreachable: bool,
+}
+impl std::ops::Deref for Known {
+    type Target = FactMap;
+    fn deref(&self) -> &FactMap {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for Known {
+    fn deref_mut(&mut self) -> &mut FactMap {
+        &mut self.facts
+    }
+}
+
+/// Keeps what holds on both of two ways to the same place.
+fn meet(known: &mut Known, other: &Known) {
+    if known.unreachable {
+        known.clone_from(other);
+    } else if !other.unreachable {
+        known.retain(|path, ty| other.get(path) == Some(ty));
+    }
+}
+
+/// Adds one more way to a place that several ways reach.
+fn arrive(place: &mut Option<Known>, from: &Known) {
+    match place {
+        _ if from.unreachable => {}
+        Some(known) => meet(known, from),
+        None => *place = Some(from.clone()),
+    }
+}
+
 #[derive(Default, Clone)]
 struct Flow {
-    facts: Map<Path, Ty>,
-    first_write: Option<Span>,
-    first_local: Option<Span>,
+    facts: Known,
+    /// The effects so far, and the first place with the strongest of them.
+    effect: Option<(Effect, Span)>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -566,6 +632,23 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// The number of loops around the code being checked.
+    loops: usize,
+    /// What holds at every `continue` of the innermost loop.
+    continues: Option<Known>,
+    /// What holds at every `break` of the innermost loop or `switch`.
+    breaks: Option<Known>,
+    /// What held before a loop and not at the end of its rounds, by the
+    /// position of the loop.
+    dropped: Map<(String, u32), FactMap>,
+    /// Comparisons in a loop that can only have one result. Checking the loop
+    /// again removes those that depend on what a round does not keep.
+    comparisons: Vec<Diagnostic>,
+    /// The places that change a field, and whether each is a call of a function
+    /// that can also assign captured variables.
+    changes: Map<(String, u32), bool>,
+    /// The parameters that hold the event of a handler.
+    events: Set<Key>,
     // A request depends on the reads of its options and the branch that selects it.
     session_reads: usize,
     session_bindings: Set<Key>,
@@ -604,6 +687,13 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        loops: 0,
+        continues: None,
+        breaks: None,
+        dropped: Map::new(),
+        comparisons: vec![],
+        changes: Map::new(),
+        events: Set::new(),
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
