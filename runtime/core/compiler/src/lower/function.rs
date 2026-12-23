@@ -2890,7 +2890,9 @@ impl<'a> Lower<'a, '_> {
             Statement::BlockStatement(b) => {
                 for st in &b.body {
                     if f.ended() {
-                        return Err(f.fail(
+                        return Err(self.plan_error(
+                            &f.file,
+                            st.span(),
                             "unreachable statement after `return`, `throw`, `break` or `continue`",
                         ));
                     }

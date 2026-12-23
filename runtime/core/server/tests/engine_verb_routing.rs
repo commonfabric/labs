@@ -330,6 +330,37 @@ async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler
 }
 
 #[tokio::test]
+async fn an_endless_loop_is_refused_and_the_next_event_runs() {
+    let source = BOARD
+        .replace("file: file(s),", "file: file(s), close: close(s),")
+        .replace(
+            r#"s.title = "Filed";"#,
+            r#"s.title = "Filed"; for (;;) { if (s.title === "Closed") break; }"#,
+        );
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let mut caller = board_caller(addr).await;
+    for (id, name) in [(1, "file"), (2, "close"), (3, "file")] {
+        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
+        event.handler = HandlerId(lock.exports.active[&format!("verb:entry#Topics.{name}")]);
+        event.arguments.clear();
+        send(&mut caller, &event).await;
+        let outcome = receipt(&mut caller, &event).await;
+        if name == "file" {
+            assert!(
+                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Budget),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+    drop(caller);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")

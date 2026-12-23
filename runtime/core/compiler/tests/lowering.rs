@@ -11217,3 +11217,6 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
             .is_some()
     );
 }
+
+#[path = "lowering/loops.rs"]
+mod loops;
