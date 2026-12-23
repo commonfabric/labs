@@ -43,8 +43,13 @@ impl Pipeline {
         QueryEdge { node, row_type }
     }
 
+    /// Shares one scan of a relation between its readers. The scan that omits
+    /// withheld rows stays apart, because a count in the list's callback needs
+    /// every row.
     fn scan(&mut self, relation: RelationId, ty: TypeId) -> QueryEdge {
-        if let Some(edge) = self.scans.get(&(relation, ty)) {
+        if let Some(edge) = self.scans.get(&(relation, ty))
+            && Some(edge.node) != self.skip
+        {
             return edge.clone();
         }
         self.inputs.insert(ViewInput::Relation { relation });
@@ -1800,6 +1805,54 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// Reports what the verifier would refuse in a listing, at the list's site.
+    fn check_skip(&self, file: &str, site: Span, pipe: &Pipeline) -> Result<()> {
+        if pipe.nodes.iter().any(|node| {
+            !matches!(
+                node.operator,
+                Operator::Scan { .. }
+                    | Operator::Window { .. }
+                    | Operator::Project { .. }
+                    | Operator::Map { .. }
+                    | Operator::Filter { .. }
+                    | Operator::Sort { .. }
+            )
+        }) {
+            return Err(self.plan_error(
+                file,
+                site,
+                "combine listWithSkip only with filter, toSorted, toReversed, slice and map",
+            ));
+        }
+        for input in &pipe.inputs {
+            if let ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } = input
+                && !self.plan.relations[relation].allow_skip
+            {
+                let name = self
+                    .lock
+                    .relations
+                    .active
+                    .iter()
+                    .find(|(_, id)| **id == relation.0)
+                    .and_then(|(path, _)| path.rsplit(['.', '/']).next())
+                    .unwrap_or("the collection");
+                return Err(self.plan_error(
+                    file,
+                    site,
+                    format!(
+                        "a list with listWithSkip needs `AllowListingSkip<T>` on every \
+                         collection that it reads: declare `{name}` with it"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -2090,6 +2143,14 @@ impl<'a> Lower<'a, '_> {
                 if pipe.skip.replace(edge.node).is_some() {
                     return Err(self.plan_error(&file, site, "request skip once per listing"));
                 }
+                if !matches!(
+                    self.plan.types[edge.row_type.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ) {
+                    return Err(self.plan_error(&file, site, "pass stored rows to listWithSkip"));
+                }
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
@@ -2202,6 +2263,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(vec![]);
         };
         if aliases.is_empty()
+            || pipe.skip.is_some()
             || f.has_writes()
             || pipe.unsafe_replay.is_some()
             || !pipe.guards.is_empty()
@@ -2522,10 +2584,11 @@ impl<'a> Lower<'a, '_> {
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         self.check_list_replay(&f.file, &pipe)?;
         let query = QueryId(view.0);
+        let last = self.pipeline_labels(query, &mut pipe);
         if let Some(source) = pipe.skip {
+            self.check_skip(&f.file, c.span, &pipe)?;
             self.plan.interface.listing_reads.insert(query, source);
         }
-        let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
             write: false,
             direct: None,
