@@ -408,6 +408,11 @@ fn operations() -> Vec<Operation> {
             key: v(),
             owner: Some(v()),
         },
+        Operation::Request {
+            rule: RuleId(0),
+            arguments: vec![v(), v()],
+            owner: Some(v()),
+        },
     ]
 }
 

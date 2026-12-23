@@ -2457,14 +2457,7 @@ impl<'a> Lower<'a, '_> {
             if !presentation
                 && pipeline.is_none()
                 && collection_output
-                && !self
-                    .graph
-                    .facts
-                    .issue_attributes
-                    .keys()
-                    .any(|(module, start)| {
-                        module == file && (e.span().start..e.span().end).contains(start)
-                    })
+                && !self.contains_request(&f, e)
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -3640,6 +3633,7 @@ fn block_operands(
                 | UnionGet { .. }
                 | UnionNew { .. }
                 | ArrayReverse { .. }
+                | Request { .. }
                 | Issue { .. }
                 | MyRole { .. }
                 | PrincipalOf { .. }

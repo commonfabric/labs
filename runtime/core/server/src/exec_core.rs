@@ -3696,7 +3696,10 @@ impl ExecSpaceCore {
         &self,
         id: SessionId,
         sub: u32,
-    ) -> Option<(&BrowserSubscription, &[RuleId])> {
+    ) -> Option<(
+        &BrowserSubscription,
+        &[crate::directory::application::Missing],
+    )> {
         self.bindings
             .peers
             .get(&id)?

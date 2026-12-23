@@ -822,7 +822,10 @@ impl Analysis<'_> {
             functions.extend(function.calls.iter().copied());
             if function.body.contains_op(|op| match op {
                 _ if !self.steps.charge(1) => true,
-                Operation::MyRole { .. } | Operation::ReasonOf { .. } => true,
+                Operation::MyRole { .. }
+                | Operation::ReasonOf { .. }
+                | Operation::Issue { .. }
+                | Operation::Request { .. } => true,
                 Operation::Library { op, .. } => !is_pure(*op) && op.member_parts().is_none(),
                 _ => false,
             }) {

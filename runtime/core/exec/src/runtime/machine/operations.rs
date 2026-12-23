@@ -1287,6 +1287,11 @@ impl Machine<'_, '_, '_> {
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => self.request(frame, *rule, arguments, *owner, calls)?,
             Embedding { sink, text } => {
                 let mut input = self.arg(frame, *text)?;
                 let binding = self
@@ -1384,6 +1389,135 @@ impl Machine<'_, '_, '_> {
 
     fn relational(&mut self, request: impl FnOnce() -> Read) -> Step<Option<Slot>> {
         Ok(Some(Slot::immutable(self.read(request)?)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn request(
+        &mut self,
+        _frame: &Frame<'_>,
+        _rule: RuleId,
+        _arguments: &[ValueId],
+        _owner: Option<ValueId>,
+        _calls: usize,
+    ) -> Step<Value> {
+        Err(Failure::policy_unavailable())
+    }
+
+    /// Computes a request from the rule's own query, then reads the stored
+    /// response under its key. The caller supplies only rows, never a payload.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request(
+        &mut self,
+        frame: &Frame<'_>,
+        rule: RuleId,
+        arguments: &[ValueId],
+        owner: Option<ValueId>,
+        calls: usize,
+    ) -> Step<Value> {
+        use crate::{
+            outbox::native::{self, Request},
+            requests::{Asked, Reply},
+        };
+        use commonfabric_core_ir::identity::Id;
+        let Some(host) = &self.environment.world.requests else {
+            return Err(Failure::policy_unavailable());
+        };
+        let output = self.plan.reply(rule).ok_or_else(Failure::invalid_plan)?;
+        let owner = match owner {
+            Some(slot) => {
+                let row = self.arg(frame, slot)?;
+                let Value::Reference(Reference::Row(key)) = &*row.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Some(key.id)
+            }
+            None => None,
+        };
+        let arguments = self.frozen_args(frame, arguments)?;
+        let selected = try_map(&arguments, |row| match &*row.value {
+            Value::Reference(Reference::Row(key)) => Ok(key.clone()),
+            _ => Err(Failure::invalid_value()),
+        })?;
+        let rows = self.query(
+            self.plan.rules[&rule].query,
+            arguments,
+            &Cardinality::Many,
+            calls,
+        )?;
+        let Value::Array(rows) = &*rows.value else {
+            return Err(Failure::invalid_value());
+        };
+        let [row] = rows.as_slice() else {
+            return Err(Failure::invalid_value());
+        };
+        let Value::Record(fields) = &*row.value else {
+            return Err(Failure::invalid_value());
+        };
+        let payload = fields.get(&0).ok_or_else(Failure::invalid_value)?;
+        let disclosure =
+            native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
+        self.operand(&disclosure)?;
+        // A prompt that could not be computed is not sent (VIEW-80).
+        if row.has_failure() {
+            return Err(Failure::unavailable());
+        }
+        let mut label = self.operation_label()?;
+        let reply = if Request::idle(payload) {
+            Reply::Idle
+        } else if label != self.labels.public() && !Request::is_generation(payload) {
+            Reply::Settled(Err("Denied".into()))
+        } else if let Some(mut request) = Request::encode(payload, self.labels) {
+            request.label = label.clone();
+            self.charge(request.bytes.len() as u64)?;
+            match host.key(rule, &request, self.labels) {
+                Err(error) => Reply::Settled(Err(error.into())),
+                Ok(key) => {
+                    let asked = Asked {
+                        rule,
+                        response: Id::from_bytes(key.row_id(self.environment.identity)),
+                        key,
+                        rows: selected,
+                        owner,
+                        label: label.clone(),
+                    };
+                    let stored = crate::RowKey {
+                        relation: RelationId(rule.0),
+                        id: asked.response,
+                    };
+                    if self.trace_reads {
+                        self.overlay.reads.rows.insert(stored.clone());
+                    }
+                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                        self.operand(&row.existence)?;
+                        for field in row.fields.values() {
+                            self.operand(&field.label)?;
+                        }
+                        label = self.operation_label()?;
+                        if !self
+                            .labels
+                            .can_access_id(self.environment.session.clearance(), &label)?
+                        {
+                            return Err(Failure::read_refused());
+                        }
+                        let reply = request
+                            .reply(row, &label)
+                            .ok_or_else(Failure::invalid_value)?;
+                        if !matches!(reply, Reply::Settled(Ok(_))) {
+                            host.unsettled(asked);
+                        }
+                        reply
+                    } else {
+                        match host.absent(asked, self.environment.world, self.labels) {
+                            Ok(()) => Reply::Pending,
+                            Err(error) => Reply::Settled(Err(error.into())),
+                        }
+                    }
+                }
+            }
+        } else {
+            Reply::Settled(Err("Destination".into()))
+        };
+        Ok(reply.record(self.plan, output, &label))
     }
 
     /// Pattern reference equality includes labels on bound inputs. Compare
