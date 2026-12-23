@@ -1398,51 +1398,7 @@ impl Schema<'_> {
                         return Err(InvalidTemplate);
                     };
                     let value = self.attribute_constant(*value)?;
-                    if name.index_key() == b"aria-hidden" && matches!(value, Literal::Bool { .. }) {
-                        continue;
-                    }
-                    let text = literal_text(value).ok_or(InvalidTemplate)?;
-                    let valid = match name.index_key() {
-                        b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
-                        b"aria-label" => true,
-                        b"role" => matches!(text.as_str(), "img" | "none" | "presentation"),
-                        b"fill" | b"stroke" => {
-                            !text.is_empty()
-                                && (text.bytes().all(|b| b.is_ascii_alphabetic())
-                                    || text.strip_prefix('#').is_some_and(|v| {
-                                        matches!(v.len(), 3 | 4 | 6 | 8)
-                                            && v.bytes().all(|b| b.is_ascii_hexdigit())
-                                    }))
-                        }
-                        b"stroke-linecap" => matches!(text.as_str(), "butt" | "round" | "square"),
-                        b"stroke-linejoin" => matches!(text.as_str(), "round" | "bevel" | "miter"),
-                        b"opacity" => is_svg_number(&text) && is_unit_decimal(&text),
-                        b"viewBox" | b"points" => {
-                            let mut values = text
-                                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                                .filter(|v| !v.is_empty());
-                            let n = values.clone().count();
-                            (if name.index_key() == b"viewBox" {
-                                n == 4
-                            } else {
-                                n > 0 && n.is_multiple_of(2)
-                            }) && values.all(is_svg_number)
-                        }
-                        b"d" => {
-                            text.starts_with(['M', 'm'])
-                                && text.bytes().all(|b| {
-                                    b.is_ascii_whitespace()
-                                        || b"MmZzLlHhVvCcSsQqTtAaEe0123456789.,+-".contains(&b)
-                                })
-                        }
-                        b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x"
-                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => is_svg_number(
-                            text.strip_suffix('%')
-                                .or_else(|| text.strip_suffix("px"))
-                                .unwrap_or(&text),
-                        ),
-                        _ => false,
-                    };
+                    let valid = drawing_attribute(name, value) == Some(true);
                     require(valid, InvalidTemplate)?;
                 }
                 children
@@ -2858,6 +2814,56 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
         SinkClass::Attribute => true,
         _ => false,
     }
+}
+
+/// Whether an element of a drawing accepts this value of the attribute. The
+/// answer is `None` for a name that no element of a drawing has.
+pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
+    let written = match value {
+        Literal::Bool { value } if name.index_key() == b"aria-hidden" => Some(value.to_string()),
+        value => literal_text(value),
+    };
+    let text = written.as_deref().unwrap_or_default();
+    let valid = match name.index_key() {
+        b"aria-hidden" => matches!(text, "true" | "false"),
+        b"aria-label" => true,
+        b"role" => matches!(text, "img" | "none" | "presentation"),
+        b"fill" | b"stroke" => {
+            !text.is_empty()
+                && (text.bytes().all(|b| b.is_ascii_alphabetic())
+                    || text.strip_prefix('#').is_some_and(|v| {
+                        matches!(v.len(), 3 | 4 | 6 | 8) && v.bytes().all(|b| b.is_ascii_hexdigit())
+                    }))
+        }
+        b"stroke-linecap" => matches!(text, "butt" | "round" | "square"),
+        b"stroke-linejoin" => matches!(text, "round" | "bevel" | "miter"),
+        b"opacity" => is_svg_number(text) && is_unit_decimal(text),
+        b"viewBox" | b"points" => {
+            let mut values = text
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|v| !v.is_empty());
+            let n = values.clone().count();
+            (if name.index_key() == b"viewBox" {
+                n == 4
+            } else {
+                n > 0 && n.is_multiple_of(2)
+            }) && values.all(is_svg_number)
+        }
+        b"d" => {
+            text.starts_with(['M', 'm'])
+                && text.bytes().all(|b| {
+                    b.is_ascii_whitespace() || b"MmZzLlHhVvCcSsQqTtAaEe0123456789.,+-".contains(&b)
+                })
+        }
+        b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x" | b"y" | b"x1"
+        | b"x2" | b"y1" | b"y2" | b"stroke-width" => is_svg_number(
+            text.strip_suffix('%')
+                .or_else(|| text.strip_suffix("px"))
+                .unwrap_or(text),
+        ),
+        _ => return None,
+    };
+    Some(valid && written.is_some())
 }
 
 /// Accepts a name that a pattern may give a parameter of its page's URL. The

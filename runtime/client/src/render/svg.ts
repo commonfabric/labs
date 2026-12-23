@@ -34,7 +34,7 @@ function valid(name: string, value: string) {
     case "aria-hidden":
       return value === "true" || value === "false";
     case "aria-label":
-      return true;
+      return value.isWellFormed();
     case "role":
       return /^(?:img|none|presentation)$/.test(value);
     case "fill":

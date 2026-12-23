@@ -1534,6 +1534,17 @@ impl<'a> Lower<'a, '_> {
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
+                        if vector {
+                            return Err(self.graph.error(
+                                &f.file,
+                                a.span,
+                                "PLAN-7",
+                                format!(
+                                    "A drawing handles no events. Put `{key}` on an element \
+                                     around it."
+                                ),
+                            ));
+                        }
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
@@ -1555,20 +1566,11 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
-                    if key == "style" {
+                    if key == "style" && !vector {
                         self.style(f, p, e)?
                     } else if vector {
-                        let (ty, value) = drawn(e).ok_or_else(|| {
-                            self.graph.error(
-                                &f.file,
-                                e.span(),
-                                "PLAN-7",
-                                format!(
-                                    "`{key}` on `{tag}` takes only a literal, because a drawing \
-                                     cannot change. Choose between two drawings instead."
-                                ),
-                            )
-                        })?;
+                        let (ty, value) = drawn(e)
+                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
                         let ty = self.ty(ty);
                         Attribute::Constant {
                             value: self.constant(ty, value),
@@ -1684,6 +1686,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported attribute value")),
             };
+            if vector
+                && let Attribute::Constant { value } = value
+                && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
+                && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
+            {
+                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+            }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }

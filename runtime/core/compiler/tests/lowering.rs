@@ -2167,6 +2167,32 @@ fn svg_geometry_requires_static_attributes() {
         assert!(plan.constants.iter().any(written), "{text}");
     }
     refused(&line("strokeWidth={true}"), "Type error");
+    for (attributes, message) in [
+        ("class={\"a\"}", "A drawing has no attribute `class`"),
+        ("className=\"a\"", "A drawing has no attribute `class`"),
+        (
+            "transform=\"scale(2)\"",
+            "A drawing has no attribute `transform`",
+        ),
+        (
+            "style={{color:\"red\"}}",
+            "`style` on `line` takes only a literal",
+        ),
+        ("fill={6}", "`fill` on `line` does not accept this value"),
+        ("cx={1e309}", "`cx` on `line` does not accept this value"),
+        (
+            "width=\"-3.\"",
+            "`width` on `line` does not accept this value",
+        ),
+        (
+            "aria-label={\"\\uD800\"}",
+            "`aria-label` on `line` does not accept this value",
+        ),
+    ] {
+        let diagnostic = refused(&line(attributes), "PLAN-7");
+        assert!(diagnostic.message.starts_with(message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 2, "{attributes}");
+    }
 }
 
 #[test]

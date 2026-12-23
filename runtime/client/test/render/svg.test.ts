@@ -37,6 +37,11 @@ describe("svg", () => {
       expect(written("fill", true)).toBeUndefined();
     });
 
+    it("refuses a name with half of a character", () => {
+      expect(written("aria-label", "\uD83C\uDF15")).toBe("\uD83C\uDF15");
+      expect(written("aria-label", "\uD83C")).toBeUndefined();
+    });
+
     it("refuses a number, which the compiler writes as text", () => {
       expect(written("cx", 6)).toBeUndefined();
     });
