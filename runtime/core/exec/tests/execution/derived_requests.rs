@@ -1,7 +1,7 @@
 //! Exercises rules whose events come from stored rows and derived requests.
 use super::*;
 use commonfabric_core_exec::{
-    issues::{self, Event},
+    issues::{self, Event, Failure, Sent},
     outbox::{DerivedRequestKey, derived::request_digest, native::Request},
     requests::{Asked, Host},
 };
@@ -69,6 +69,12 @@ impl Tasks {
     }
 
     fn events(&mut self) -> Vec<Event> {
+        let sent = self.send().unwrap();
+        assert_eq!(sent.failed, []);
+        sent.events
+    }
+
+    fn send(&mut self) -> Result<Sent, Failure> {
         let rule = self.rule(false);
         let alice = session(&self.labels, "alice", 1);
         issues::trigger(
@@ -79,7 +85,6 @@ impl Tasks {
             rule,
             &mut self.labels,
         )
-        .unwrap()
     }
 }
 
@@ -171,7 +176,7 @@ export const Work = pattern((s: PatternState<State>) => {
 "#;
 
 /// Evaluates the rule before and after an answer arrives for each request.
-/// Returns the requests and the events.
+/// Returns the requests and the events, both in the order of their rows.
 fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
     let host = Rc::new(Requests::default());
     tasks.world.requests = Some(host.clone());
@@ -196,7 +201,8 @@ fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
         tasks.world.partitions.insert(key.clone(), vec![1]);
         tasks.world.rows.insert(key, row);
     }
-    let events = tasks.events();
+    let mut events = tasks.events();
+    events.sort_by_key(|event| event.owner);
     assert!(host.0.take().is_empty());
     for event in &events {
         assert_eq!(*first_text(event), Value::Text("spam".into()));
@@ -205,28 +211,62 @@ fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
 }
 
 #[test]
-fn an_answer_and_its_event_carry_the_label_of_the_rows_the_list_read() {
-    let mut responses = BTreeSet::new();
-    for private_row in [false, true] {
-        let mut tasks = Tasks::new(CLASSIFY);
-        let public = tasks.labels.public();
-        let private = Label {
-            confidentiality: vec![vec![Atom::User("alice".into())]],
-            ..Default::default()
-        };
-        let private = tasks.labels.intern(private).unwrap();
-        let label = if private_row { &private } else { &public };
-        tasks.insert(1, label, &[("text", "same")]);
-        tasks.insert(2, &public, &[("text", "same")]);
-        let (asked, events) = answered(&mut tasks);
-        assert_eq!((asked.len(), events.len()), (2, 2));
-        assert!(asked.iter().all(|asked| asked.label == *label));
-        assert!(events.iter().all(|event| event.value.label == *label));
-        // Equal prompts share one request within a label class.
-        assert_eq!(asked[0].response, asked[1].response);
-        responses.insert(asked[0].response);
+fn an_answer_and_its_event_have_the_label_of_their_own_row() {
+    let length = CLASSIFY.replace(
+        "{prompt: task.text}",
+        "{prompt: `${task.text} ${s.tasks.length}`}",
+    );
+    let index = CLASSIFY
+        .replace("map((task) =>", "map((task, index) =>")
+        .replace("{prompt: task.text}", "{prompt: index < 0 ? \"\" : task.text}");
+    for (source, whole) in [(CLASSIFY, false), (&length, true), (&index, true)] {
+        for private_row in [false, true] {
+            let mut tasks = Tasks::new(source);
+            let public = tasks.labels.public();
+            let private = Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                ..Default::default()
+            };
+            let private = tasks.labels.intern(private).unwrap();
+            let first = if private_row { &private } else { &public };
+            let second = if whole { first } else { &public };
+            tasks.insert(1, first, &[("text", "same")]);
+            tasks.insert(2, &public, &[("text", "same")]);
+            let (asked, events) = answered(&mut tasks);
+            let asked_labels: Vec<_> = asked.iter().map(|asked| &asked.label).collect();
+            let event_labels: Vec<_> = events.iter().map(|event| &event.value.label).collect();
+            assert_eq!(asked_labels, [first, second], "{source}");
+            assert_eq!(event_labels, [first, second], "{source}");
+            // Equal prompts share one request within a label class.
+            assert_eq!(
+                asked[0].response == asked[1].response,
+                first == second,
+                "{source}"
+            );
+        }
     }
-    assert_eq!(responses.len(), 2);
+}
+
+/// Bob's task is private to Bob, and Alice's evaluation asks for the others.
+#[test]
+fn a_row_that_the_writer_may_not_read_leaves_the_other_requests_unchanged() {
+    let mut tasks = Tasks::new(CLASSIFY);
+    let public = tasks.labels.public();
+    let bobs = Label {
+        confidentiality: vec![vec![Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    let bobs = tasks.labels.intern(bobs).unwrap();
+    for id in 1..=3 {
+        let label = if id == 2 { &bobs } else { &public };
+        tasks.insert(id, label, &[("text", &format!("text {id}"))]);
+    }
+    let host = Rc::new(Requests::default());
+    tasks.world.requests = Some(host.clone());
+    let sent = tasks.send().unwrap();
+    assert_eq!(sent.failed, [(Id::from_bytes([2; 32]), Failure::Clearance)]);
+    let owners: Vec<_> = host.0.take().iter().map(|asked| asked.owner).collect();
+    assert_eq!(owners, [1, 3].map(|id| Some(Id::from_bytes([id; 32]))));
 }
 
 #[test]

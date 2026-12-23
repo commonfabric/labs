@@ -106,7 +106,8 @@ fn reads_a_list(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
     )
 }
 
-/// `function` with every function that it calls.
+/// `function` with every function that it calls, and those that compute its
+/// model requests. Returns `None` where one of them runs a query over rows.
 fn reachable(plan: &ExecutablePlan, function: FunctionId) -> Option<Vec<&Function>> {
     let mut pending = vec![function];
     let mut seen = PlanKeys::new();
@@ -115,6 +116,17 @@ fn reachable(plan: &ExecutablePlan, function: FunctionId) -> Option<Vec<&Functio
         if seen.insert(id) {
             let function = plan.functions.get(id.0 as usize)?;
             pending.extend(&function.calls);
+            for query in &function.effects.reads.queries {
+                let [node] = &plan.queries.get(query)?.nodes[..] else {
+                    return None;
+                };
+                match &node.operator {
+                    Operator::ApplyWithArguments {
+                        sources, function, ..
+                    } if sources.is_empty() => pending.push(*function),
+                    _ => return None,
+                }
+            }
             found.push(function);
         }
     }

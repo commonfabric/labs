@@ -704,7 +704,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   more row issues one more request. With 100 rows and a budget of 64 requests
   per interval, one commit issues 64, and one commit in the next interval
   issues 36 with no other event.
-- **T-EFFECT-37. Answers stored with no viewer.** A pattern sends the answer
+- **T-EFFECT-23. Answers stored with no viewer.** A pattern sends the answer
   for each row to a verb by `once`. A client adds 100 rows and closes. One
   request is issued for each row, in the commits of T-EFFECT-9, and every
   answer is stored in its row. One more row issues one more request. A failed
