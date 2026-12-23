@@ -1,7 +1,6 @@
 //! Checks which values the operations of a block use.
 
 use super::*;
-use Operation::*;
 
 /// Values from here on belong to a nested block.
 const NESTED: u32 = 1000;
@@ -12,7 +11,7 @@ fn block() -> Block {
         result: None,
         instructions: vec![Instruction {
             result: None,
-            operation: Not {
+            operation: Operation::Not {
                 value: ValueId(NESTED),
             },
         }],
@@ -37,373 +36,373 @@ fn operations() -> Vec<Operation> {
         ValueId(last)
     };
     vec![
-        Constant {
+        Operation::Constant {
             constant: ConstantId(0),
         },
-        Not { value: v() },
-        BoolEq {
+        Operation::Not { value: v() },
+        Operation::BoolEq {
             left: v(),
             right: v(),
         },
-        NumberArithmetic {
+        Operation::NumberArithmetic {
             op: Arithmetic::Add,
             left: v(),
             right: v(),
         },
-        IntArithmetic {
+        Operation::IntArithmetic {
             op: Arithmetic::Add,
             left: v(),
             right: v(),
         },
-        DecimalArithmetic {
+        Operation::DecimalArithmetic {
             op: Arithmetic::Add,
             left: v(),
             right: v(),
             scale: 0,
             rounding: None,
         },
-        NumberCompare {
+        Operation::NumberCompare {
             op: Comparison::Equal,
             left: v(),
             right: v(),
         },
-        IntCompare {
+        Operation::IntCompare {
             op: Comparison::Equal,
             left: v(),
             right: v(),
         },
-        DecimalCompare {
+        Operation::DecimalCompare {
             op: Comparison::Equal,
             left: v(),
             right: v(),
         },
-        NumberNegate { value: v() },
-        IntNegate { value: v() },
-        DecimalNegate { value: v() },
-        Convert {
+        Operation::NumberNegate { value: v() },
+        Operation::IntNegate { value: v() },
+        Operation::DecimalNegate { value: v() },
+        Operation::Convert {
             from: NumericType::Int,
             to: NumericType::Int,
             value: v(),
             loss: ConversionLoss::Fault,
         },
-        Library {
+        Operation::Library {
             op: LibraryOpId(0),
             arguments: vec![v(), v()],
             regex: None,
         },
-        RecordNew {
+        Operation::RecordNew {
             fields: vec![RecordEntry {
                 field: 0,
                 value: v(),
             }],
         },
-        RecordGet {
+        Operation::RecordGet {
             record: v(),
             field: 0,
         },
-        RecordWith {
+        Operation::RecordWith {
             record: v(),
             fields: vec![RecordEntry {
                 field: 0,
                 value: v(),
             }],
         },
-        OptionalNone,
-        OptionalSome { value: v() },
-        OptionalIsSome { value: v() },
-        OptionalGet { value: v() },
-        UnionNew { tag: 0, value: v() },
-        UnionTag { value: v() },
-        UnionGet { union: v(), tag: 0 },
-        EnumEq {
+        Operation::OptionalNone,
+        Operation::OptionalSome { value: v() },
+        Operation::OptionalIsSome { value: v() },
+        Operation::OptionalGet { value: v() },
+        Operation::UnionNew { tag: 0, value: v() },
+        Operation::UnionTag { value: v() },
+        Operation::UnionGet { union: v(), tag: 0 },
+        Operation::EnumEq {
             left: v(),
             right: v(),
         },
-        ArrayNew {
+        Operation::ArrayNew {
             elements: vec![v(), v()],
         },
-        ArrayLen { array: v() },
-        ArrayGet {
+        Operation::ArrayLen { array: v() },
+        Operation::ArrayGet {
             array: v(),
             index: v(),
             out_of_range: OutOfRange::Fault,
         },
-        ArrayPush {
+        Operation::ArrayPush {
             array: v(),
             value: v(),
         },
-        ArraySet {
+        Operation::ArraySet {
             array: v(),
             index: v(),
             value: v(),
         },
-        ArraySlice {
+        Operation::ArraySlice {
             array: v(),
             start: v(),
             end: Some(v()),
         },
-        ArrayConcat {
+        Operation::ArrayConcat {
             arrays: vec![v(), v()],
         },
-        MapNew {
+        Operation::MapNew {
             entries: vec![MapEntry {
                 key: v(),
                 value: v(),
             }],
         },
-        MapGet { map: v(), key: v() },
-        MapSet {
+        Operation::MapGet { map: v(), key: v() },
+        Operation::MapSet {
             map: v(),
             key: v(),
             value: v(),
         },
-        MapHas { map: v(), key: v() },
-        MapDelete { map: v(), key: v() },
-        MapSize { map: v() },
-        MapEntries { map: v() },
-        SetNew {
+        Operation::MapHas { map: v(), key: v() },
+        Operation::MapDelete { map: v(), key: v() },
+        Operation::MapSize { map: v() },
+        Operation::MapEntries { map: v() },
+        Operation::SetNew {
             values: vec![v(), v()],
         },
-        SetAdd {
+        Operation::SetAdd {
             set: v(),
             value: v(),
         },
-        SetHas {
+        Operation::SetHas {
             set: v(),
             value: v(),
         },
-        SetDelete {
+        Operation::SetDelete {
             set: v(),
             value: v(),
         },
-        SetSize { set: v() },
-        SetValues { set: v() },
-        RefEq {
+        Operation::SetSize { set: v() },
+        Operation::SetValues { set: v() },
+        Operation::RefEq {
             left: v(),
             right: v(),
         },
-        RowGet {
+        Operation::RowGet {
             row: v(),
             field: FIELD,
         },
-        RowExists { row: v() },
-        FieldGet { reference: v() },
-        Query {
+        Operation::RowExists { row: v() },
+        Operation::FieldGet { reference: v() },
+        Operation::Query {
             query: QUERY,
             arguments: vec![v(), v()],
             cardinality: Cardinality::Many,
         },
-        RowCreate {
+        Operation::RowCreate {
             relation: RELATION,
             site: SITE,
             record: v(),
         },
-        RowSet {
+        Operation::RowSet {
             row: v(),
             field: FIELD,
             value: v(),
         },
-        RowRemove { row: v() },
-        FieldSet {
+        Operation::RowRemove { row: v() },
+        Operation::FieldSet {
             reference: v(),
             value: v(),
         },
-        CollectionAppend {
+        Operation::CollectionAppend {
             collection: v(),
             value: v(),
         },
-        CollectionInsert {
+        Operation::CollectionInsert {
             collection: v(),
             value: v(),
             before: v(),
         },
-        CollectionMove {
+        Operation::CollectionMove {
             collection: v(),
             occurrence: v(),
             before: Some(v()),
         },
-        CollectionRemove {
+        Operation::CollectionRemove {
             collection: v(),
             occurrence: v(),
         },
-        InstanceCreate {
+        Operation::InstanceCreate {
             sub_plan: SubPlanUseId(0),
             bindings: [(InputId(0), v())].into(),
         },
-        PatternRef {
+        Operation::PatternRef {
             sub_plan: SubPlanUseId(0),
         },
-        PatternBind {
+        Operation::PatternBind {
             reference: v(),
             bindings: [(InputId(0), v())].into(),
         },
-        InstanceCreateRef {
+        Operation::InstanceCreateRef {
             sub_plan: SubPlanUseId(0),
             reference: v(),
             bindings: [(InputId(0), v())].into(),
         },
-        LabelMeets {
+        Operation::LabelMeets {
             value: v(),
             requirement: POLICY,
         },
-        ReasonOf {
+        Operation::ReasonOf {
             input: ParameterId(0),
         },
-        Send {
+        Operation::Send {
             handler: HANDLER,
             event: v(),
         },
-        Enqueue {
+        Operation::Enqueue {
             effect: EFFECT,
             request: v(),
         },
-        SendMember {
+        Operation::SendMember {
             member: v(),
             interface: InterfaceId(0),
             verb: VerbId(0),
             event: v(),
         },
-        SendVerb {
+        Operation::SendVerb {
             reference: v(),
             event: v(),
         },
-        Context {
+        Operation::Context {
             value: ContextValue::Time,
         },
-        LocalGet { local: LocalId(0) },
-        LocalSet {
+        Operation::LocalGet { local: LocalId(0) },
+        Operation::LocalSet {
             local: LocalId(0),
             value: v(),
         },
-        Block {
+        Operation::Block {
             arm: Box::new(arm(v())),
         },
-        If {
+        Operation::If {
             condition: v(),
             yes: Box::new(arm(v())),
             no: Box::new(arm(v())),
         },
-        Switch {
+        Operation::Switch {
             value: v(),
             arms: [(0, arm(v()))].into(),
             default: Some(Box::new(arm(v()))),
         },
-        Loop {
+        Operation::Loop {
             initial: vec![v(), v()],
             body: Box::new(block()),
         },
-        Call {
+        Operation::Call {
             function: FunctionId(0),
             arguments: vec![v(), v()],
         },
-        ToVector { numbers: v() },
-        Distance {
+        Operation::ToVector { numbers: v() },
+        Operation::Distance {
             left: v(),
             right: v(),
             metric: Metric::Cosine,
         },
-        TextSearch {
+        Operation::TextSearch {
             query: QUERY,
             arguments: vec![v(), v()],
         },
-        Nearest {
+        Operation::Nearest {
             query: QUERY,
             arguments: vec![v(), v()],
         },
-        Copy { value: v() },
-        QueryRef {
+        Operation::Copy { value: v() },
+        Operation::QueryRef {
             reference: v(),
             arguments: vec![v(), v()],
             cardinality: Cardinality::Many,
         },
-        ArrayPop { array: v() },
-        ArrayShift { array: v() },
-        ArraySplice {
+        Operation::ArrayPop { array: v() },
+        Operation::ArrayShift { array: v() },
+        Operation::ArraySplice {
             array: v(),
             start: v(),
             delete: v(),
             insert: vec![v(), v()],
         },
-        ArrayReverse { array: v() },
-        ArrayFill {
+        Operation::ArrayReverse { array: v() },
+        Operation::ArrayFill {
             array: v(),
             value: v(),
             start: v(),
             end: Some(v()),
         },
-        ArraySort {
+        Operation::ArraySort {
             array: v(),
             compare: FunctionId(0),
             captures: vec![v(), v()],
         },
-        MapClear { map: v() },
-        SetClear { set: v() },
-        CollectionRead { collection: v() },
-        OutputRead {
+        Operation::MapClear { map: v() },
+        Operation::SetClear { set: v() },
+        Operation::CollectionRead { collection: v() },
+        Operation::OutputRead {
             output: v(),
             cardinality: Cardinality::Many,
         },
-        ReasonIs {
+        Operation::ReasonIs {
             value: v(),
             reason: UnavailableReason::Pending,
         },
-        CollectionPointRead {
+        Operation::CollectionPointRead {
             collection: v(),
             reference: v(),
         },
-        Null,
-        ContextNumber { value: v() },
-        RequireIntegrity {
+        Operation::Null,
+        Operation::ContextNumber { value: v() },
+        Operation::RequireIntegrity {
             value: v(),
             meets: v(),
         },
-        SearchRanks {
+        Operation::SearchRanks {
             keys: v(),
             target: v(),
             spec: SearchSpec::Vector {
                 metric: Metric::Cosine,
             },
         },
-        RowScan { relation: RELATION },
-        RowResolve {
+        Operation::RowScan { relation: RELATION },
+        Operation::RowResolve {
             relation: RELATION,
             row: v(),
         },
-        RowMoveAfter {
+        Operation::RowMoveAfter {
             row: v(),
             previous: v(),
         },
-        Embedding {
+        Operation::Embedding {
             sink: "embed".into(),
             text: v(),
         },
-        BlobType { value: v() },
-        BlobSize { value: v() },
-        BlobEq {
+        Operation::BlobType { value: v() },
+        Operation::BlobSize { value: v() },
+        Operation::BlobEq {
             left: v(),
             right: v(),
         },
-        PrincipalOf {
+        Operation::PrincipalOf {
             kind: 0,
             values: vec![v(), v()],
         },
-        RowProbe {
+        Operation::RowProbe {
             relation: RELATION,
             row: v(),
             field: FIELD,
             reason: None,
         },
-        MyRole {
+        Operation::MyRole {
             viewer: v(),
             reference: Some(v()),
         },
-        RowSeek {
+        Operation::RowSeek {
             relation: RELATION,
             index: SearchIndexId(0),
             values: vec![v(), v()],
             first: false,
         },
-        Issue {
+        Operation::Issue {
             rule: RuleId(0),
             event: v(),
             key: v(),
