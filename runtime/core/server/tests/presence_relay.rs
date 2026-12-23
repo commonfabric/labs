@@ -910,6 +910,7 @@ export const Board = pattern((s:PatternState<State>) => ({
     fn image(view: ViewId, count: f64) -> views::Image {
         let number = |n: f64| views::Field {
             wrapped: false,
+            reason: None,
             value: Some(Value::Number(n.to_bits())),
             labels: vec![Default::default()],
             references: Default::default(),

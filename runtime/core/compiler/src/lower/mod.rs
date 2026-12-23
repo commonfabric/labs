@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty},
+    types::{Field, Fields, Key, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -50,6 +50,8 @@ struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
+    positions: Vec<usize>,
+    mounted: Set<SubPlanUseId>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -375,6 +377,8 @@ pub(crate) fn build(
             entry: root == selected,
             graph,
             applications,
+            positions: Vec::new(),
+            mounted: Set::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),

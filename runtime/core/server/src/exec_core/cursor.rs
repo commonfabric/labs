@@ -631,6 +631,76 @@ pub(crate) fn singletons<'a>(
     })
 }
 
+/// A value and its writable input must belong to the same singleton.
+/// A forwarded field refers to its parent's column instead.
+pub(crate) fn singleton_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    root: &str,
+    name: &str,
+    def: &RelationDef,
+    field: FieldId,
+) -> Option<(InputId, Option<InputId>)> {
+    let slot = |prefix| {
+        lock.exports
+            .active
+            .get(&format!("{prefix}:{root}.{name}"))
+            .copied()
+            .map(InputId)
+    };
+    let input = slot("input")?;
+    plan.inputs.get(&input)?;
+    let writable = slot("state");
+    if let Some(id) = writable {
+        let state = plan.inputs.get(&id)?;
+        if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field: f }
+        } if row_type == def.row_type && f == field)
+        {
+            return None;
+        }
+    }
+    Some((input, writable))
+}
+
+pub(super) fn session_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    inputs: &mut BTreeMap<InputId, FieldUse>,
+) -> super::HostResult<()> {
+    for (root, number, relation, def) in singletons(plan, lock) {
+        if def.scope != Scope::PerSession {
+            continue;
+        }
+        let fields = lock
+            .fields
+            .get(&number)
+            .ok_or("Missing child session fields")?;
+        for (name, &id) in &fields.active {
+            let field = FieldId(id);
+            let Some((input, writable)) = singleton_inputs(plan, lock, root, name, def, field)
+            else {
+                continue;
+            };
+            let binding = FieldUse { relation, field };
+            for id in std::iter::once(input).chain(writable) {
+                // Keep explicit bindings, but let an unbound wish resolve
+                // against its root instead of an empty session column.
+                if id == input && plan.inputs[&input].wish.is_some() {
+                    continue;
+                }
+                if inputs
+                    .insert(id, binding.clone())
+                    .is_some_and(|old| old != binding)
+                {
+                    return Err("Ambiguous child session binding".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What a projection loads for a request: the relations it scans, and the
 /// relation it reads the start of an index of.
 pub(crate) struct Loaded {

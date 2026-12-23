@@ -187,7 +187,11 @@ impl<'a> Lower<'a, '_> {
                 let trace = [self.influence(&inner, "event", m.span, None, true)].into();
                 values.insert(
                     field,
-                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                    inner.push(
+                        self.read_type(&def),
+                        Operation::RowGet { row: row.id, field },
+                        trace,
+                    ),
                 );
             }
             let target = values.remove(&receiver).unwrap();
@@ -567,7 +571,8 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown event field"))?
                             as u32,
                     );
-                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    let want = self.read_type(&fields[&id]);
+                    let value = self.expected(f, &prop.value, want)?;
                     arguments.insert(
                         id,
                         EventArgument::Column {
@@ -977,7 +982,11 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && (self.is_instance(value)
                 || self.plan.types[value.0 as usize] == TypeDef::Blob
-                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+                || deferred
+                    && matches!(
+                        self.plan.types[value.0 as usize],
+                        TypeDef::Principal | TypeDef::Union { .. }
+                    ))
         {
             FieldType {
                 optional: true,
@@ -1269,7 +1278,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),
@@ -1590,14 +1602,19 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;
@@ -1661,9 +1678,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {

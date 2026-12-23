@@ -647,7 +647,19 @@ computation never receives an unavailable value as if it were data.
   holds a value or one of these reasons. A reason is not a value of the
   expression's type: it is not stored in a field, compared, or passed to a
   function. A source's refusal and its being unavailable stay distinct
-  from zero rows through every operator (LABEL-43, XSPACE-1).
+  from zero rows through every operator (LABEL-43, XSPACE-1). Where one
+  function computes several expressions of a view, a failed computation
+  ends only the expression it is part of. That expression has the reason
+  error, with the label of the fault (CORE-58), and so has each variable
+  and collection it could have changed. The other expressions keep their
+  values, and so do the other properties of an object that one of them is
+  part of. A statement that gives no value is part of no expression if it
+  changes nothing, such as a call that only checks its argument, or if it
+  contains a `throw`, since the statements after it may then not run. In a
+  function that computes one row of a list, its failure makes each field
+  of that row unavailable, and elsewhere the view. A fault that no value
+  of the view decides alone, such as exhausted fuel, makes the view
+  unavailable. A handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
@@ -667,7 +679,8 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-83.** A reason carries the label of what decided it: the label of
   the request for pending, of the source for syncing, and of the refused
   value for refused. A reason a viewer may not learn is delivered to that
-  viewer as refused, with no kind and no message.
+  viewer as refused, with no kind and no message. A guard's answer carries
+  the label of the value it asks about, whether or not there is a value.
 - **VIEW-84.** A handler whose event or state input is unavailable is not
   run. Its event is refused, with the reason and the input named as
   LABEL-50 allows. A derived relation stores no row for an unavailable
@@ -1018,7 +1031,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   run and writes nothing. A row-set read over a refused field is refused
   when strict and drops the row under `skip`, and over a pending field is
   pending. A pending result writes nothing to the store. A reason whose
-  label the viewer may not read arrives as refused with no message.
+  label the viewer may not read arrives as refused with no message. In a
+  view, a value whose computation throws shows nothing, a guard on it sees
+  the error, and the other values, including those of other rows, are shown,
+  also where the failed computation gives no value to its row.
+  A list that the failed computation only read keeps its value, and one that
+  it could have changed is unavailable, also where it was reached through a
+  record. A child one of whose inputs failed is not shown, and a parent shows
+  a child's other exports. A viewer who may not read what the computation
+  read is told the same whether it throws or not. A press that sends the
+  failed value is refused.
 - **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
   once for each row of a list, and the verb writes a field of the user scope.
   Two people each add a row, with no subscription open: each event has its

@@ -601,18 +601,19 @@ timing the engine reports, and an audit record.
   same division: a field a row copies keeps its author, and a row never
   gains evidence that only another row carries.
 - **LABEL-119.** The label of a row covers every read that decided that the
-  row is present. That a filter left another row out is part of the label
-  of the whole result only, and nothing under a row's own label says so. A
+  row is present. That a filter left another row out is part of the label of
+  the whole result only, and nothing under a row's own label says so. A
   fault or a reached limit in one row refuses the whole list, and only the
-  label of the whole result covers that. A strict read (LABEL-39) still
-  refuses the whole list when a row of it is withheld. A list that a pattern
-  passes to a child pattern keeps the label of the whole list on each
-  element. So does a request that a row makes: where the list is refused, none
-  of its rows makes a request, so each request depends on all rows. An event
-  that `once` sends from inside a `map` has the label of its own row where the
-  rows are evaluated one at a time
-  ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of the whole
-  list elsewhere.
+  label of the whole result covers that. In a view, a fault in the function
+  of a `map` leaves only that row's value unavailable (VIEW-79), under the
+  label of that row. A strict read (LABEL-39) still refuses the whole list
+  when a row of it is withheld. A list that a pattern passes to a child
+  pattern keeps the label of the whole list on each element. So does a request
+  that a row makes: where the list is refused, none of its rows makes a
+  request, so each request depends on all rows. An event that `once` sends from
+  inside a `map` has the label of its own row where the rows are evaluated one
+  at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
+  the whole list elsewhere.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -740,7 +741,11 @@ none (D6).
   mirror as [Across spaces and servers](12-across-spaces-and-servers.md)
   bounds it.
 - **LABEL-53.** A declared label may only tighten, and "tighter" is judged
-  on confidentiality and on integrity. Raising a required integrity floor is
+  on confidentiality and on integrity. The one exception is a runtime
+  update, which may loosen the label that a build of the compiler gives
+  unchanged source
+  ([LIFE-90](13-lifecycle-and-migration.md#saving-a-pattern)). It is
+  proposed. Raising a required integrity floor is
   never a change to metadata alone: existing rows are verified by a
   migration or checked at each read.
 - **LABEL-86.** Every operation that changes declared policy or restores
@@ -1150,8 +1155,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   differ only in the private task give a reader of the public rows the same
   rows. The evaluator and the reference interpreter give the same labels. A
   copied field keeps its own author and gains no other row's. A fault in one
-  row's function refuses the list. An event that `once` sends for a row has
-  the label of the whole list.
+  row's function refuses the list, except in a view, where it leaves the
+  other rows and their labels as they were. A fault in a view's filter
+  refuses the list under a label that covers the rows before it. An event
+  that `once` sends for a row has the label of the whole list.
 
 ## Interfaces to other modules
 
@@ -1314,6 +1321,7 @@ proposed.
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
+| Authority and labels after a runtime update | [LIFE-90](13-lifecycle-and-migration.md#saving-a-pattern) has the server install a plan compiled again from the same source and lock, with no act of a principal. §8.15.1 identifies a handler by the hash of its verified code, so the plan is new code, and §8.15.12 admits its writers only by a principal or a standing authorization. The owner's direction is that such a plan keeps the write authority and the endorsements of the plan it replaces, and that it may loosen a label. The specification has to say so, and has to say what the server shows, whether a loosened label applies to rows already stored, and what the statement of LIFE-91 binds. |
 | Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession, what of a predecessor's trust and integrity carries, and whether two plans compiled from one bundle need any statement beyond the record that they have one bundle (LIFE-62). |
 | A copy at rest on the viewer's device | [REPLICA-38 and REPLICA-39](30-client-replica.md#what-may-be-kept) keep a delivered row on the device of the session that received it and let a policy forbid that. The specification has to say whether a delivery permits such a copy, how long an unreachable copy may be shown after access ends, and how a policy states that rows are not kept. |
 | A view evaluated by its reader's client | [REPLICA-10](30-client-replica.md#holds) sends a reader a view's input rows and lets the client compute the result, only where no input row is withheld from the reader. The specification has to say whether the change to evaluation on the server, when a withheld row arrives, reveals more than the refusal of a strict read. |

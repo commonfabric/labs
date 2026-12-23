@@ -188,6 +188,8 @@ fn ready(image: ExportImage) -> RemoteLookup {
 struct Peers {
     /// Answers to give once each, before `answer`.
     script: Mutex<VecDeque<RemoteLookup>>,
+    /// Answers for single instances, in place of `answer`.
+    instances: Mutex<BTreeMap<[u8; 32], RemoteLookup>>,
     answer: Mutex<RemoteLookup>,
     requests: UnboundedSender<ImageKey>,
     arrivals: OnceLock<Arrivals>,
@@ -205,7 +207,12 @@ impl RemoteView for Peers {
         assert_eq!(key.space, ELSEWHERE);
         assert!([INSTANCE, SECOND].contains(key.instance.as_bytes()));
         let scripted = self.script.lock().unwrap().pop_front();
-        scripted.unwrap_or_else(|| self.answer.lock().unwrap().clone())
+        scripted
+            .or_else(|| {
+                let instances = self.instances.lock().unwrap();
+                instances.get(key.instance.as_bytes()).cloned()
+            })
+            .unwrap_or_else(|| self.answer.lock().unwrap().clone())
     }
 
     fn need(&self, key: ImageKey) {
@@ -364,6 +371,7 @@ impl Host {
         let (sender, requests) = unbounded_channel();
         let peers = Arc::new(Peers {
             script: Default::default(),
+            instances: Default::default(),
             answer: Mutex::new(answer),
             requests: sender,
             arrivals: Default::default(),
@@ -744,8 +752,8 @@ async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
         })
     };
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    *host.peers.instances.lock().unwrap() = [(INSTANCE, at(1)), (SECOND, at(2))].into();
     for mut viewer in [host.connect(), host.browse()] {
-        *host.peers.script.lock().unwrap() = [at(1), at(2)].into();
         let shown = if viewer.peer.engine {
             host.show(&mut viewer, page).await?
         } else {
@@ -1023,6 +1031,24 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
     assert_eq!(viewer.texts().await, ["Ada"]);
     host.peers.answer(RemoteLookup::Unavailable);
     assert_eq!(viewer.texts().await, ["syncing"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<()> {
+    let mut failed = profile("Ada", 1);
+    let name = failed.fields.get_mut("name").unwrap();
+    name.value = None;
+    name.reason = Some(commonfabric_core_ir::plan::UnavailableReason::Error);
+    let host = Host::new(ready(failed)).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    host.peers.answer(ready(profile("Grace", 2)));
+    assert_eq!(viewer.texts().await, ["Grace"]);
     Ok(())
 }
 
