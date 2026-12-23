@@ -1,0 +1,334 @@
+import { expect } from "@std/expect";
+import { dirname, join } from "@std/path";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { compilerPath } from "./check-row-patterns.ts";
+import {
+  type Compared,
+  compareRowPlans,
+  type Difference,
+  report,
+  warnings,
+} from "./compare-row-plans.ts";
+
+const SHELF = `
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{ boxes: number }>) => ({
+  boxes: s.boxes,
+}));
+`;
+
+const LABELLED = `
+import {
+  type AnyOf,
+  type Confidential,
+  pattern,
+  type PatternState,
+  type RequiresIntegrity,
+} from "@commonfabric/pattern-language";
+type Person<S> = {
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: S;
+};
+type Readers = readonly [AnyOf<readonly [Person<"alice">, Person<"bob">]>];
+interface State {
+  secret: Confidential<number, Readers>;
+  checked: RequiresIntegrity<number, "Approval">;
+}
+export default pattern((s: PatternState<State>) => ({ checked: s.checked }));
+`;
+
+/** Writes a pattern tree with one entry, and removes it after `use`. */
+async function withTree(
+  use: (root: string) => Promise<void>,
+  source = SHELF,
+) {
+  const root = await Deno.makeTempDir();
+  try {
+    const main = join(root, "patterns/dev/shelf/main.ts");
+    await Deno.mkdir(dirname(main), { recursive: true });
+    await Deno.writeTextFile(main, source);
+    await use(root);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+/**
+ * Writes a compiler that edits the source with the sed expression `edit`
+ * before it compiles, which stands for a compiler that makes another plan of
+ * the same source.
+ */
+async function editing(
+  root: string,
+  edit: string,
+  compiler: string,
+): Promise<string> {
+  const program = join(root, "compiler.sh");
+  await Deno.writeTextFile(
+    program,
+    `#!/bin/sh
+set -e
+copy=$(mktemp -d)
+trap 'rm -r "$copy"' EXIT
+shift
+sed '${edit}' "$1" > "$copy/$(basename "$1")"
+entry="$copy/$(basename "$1")"
+shift
+'${compiler}' --compile "$entry" "$@"
+`,
+    { mode: 0o755 },
+  );
+  return program;
+}
+
+const compared = (
+  file: string,
+  differences: Partial<Difference>[],
+  more: Partial<Compared> = {},
+): Compared => ({
+  file,
+  differences: differences.map((difference) => ({
+    plan: "main.ts#Shelf",
+    kind: "reads",
+    urgent: false,
+    part: "query",
+    at: null,
+    ...difference,
+  })),
+  refused: [],
+  ...more,
+});
+
+describe("compare-row-plans", () => {
+  describe("compareRowPlans()", () => {
+    it("finds nothing between a compiler and itself", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const compilers = {
+          before: compiler,
+          after: compiler,
+          comparer: compiler,
+        };
+        expect(await compareRowPlans(root, compilers)).toEqual([
+          { file: "patterns/dev/shelf/main.ts", differences: [], refused: [] },
+        ]);
+      });
+    });
+
+    it("lists what a compiler that makes another plan changed", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const after = await editing(root, "s/number/string/", compiler);
+        const [shelf] = await compareRowPlans(root, {
+          before: compiler,
+          after,
+          comparer: compiler,
+        });
+        const kinds = new Set(shelf.differences.map(({ kind }) => kind));
+        expect(kinds).toEqual(new Set(["interface", "stored data"]));
+        expect(shelf.differences.some(({ urgent }) => urgent)).toBe(false);
+        expect(shelf.failure).toBeUndefined();
+        expect(shelf.relocked).toBeUndefined();
+      });
+    });
+
+    it("lists a label that became looser or tighter on either axis", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const changed = async (edit: string, direction: string) => {
+          const edited = await editing(root, edit, compiler);
+          const [before, after] = direction === "relaxed"
+            ? [compiler, edited]
+            : [edited, compiler];
+          const compilers = { before, after, comparer: compiler };
+          const [{ differences }] = await compareRowPlans(root, compilers);
+          return differences.filter(({ kind }) => kind.endsWith(direction));
+        };
+        const readers = 's/Person<"bob">/Person<"bob">, Person<"carol">/';
+        const checked = 's/RequiresIntegrity<number, "Approval">/number/';
+        for (const direction of ["relaxed", "tightened"]) {
+          const [reader] = await changed(readers, direction);
+          expect(reader.kind).toBe(`confidentiality ${direction}`);
+          expect(reader.urgent).toBe(direction === "relaxed");
+          expect(reader.at).toMatch(/^field .*\.secret$/);
+          const kinds = (await changed(checked, direction))
+            .map(({ kind }) => kind);
+          expect(new Set(kinds)).toEqual(new Set([`integrity ${direction}`]));
+        }
+      }, LABELLED);
+    });
+
+    it("keeps the diagnostic of a source that no longer compiles", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const after = await editing(root, "s/s.boxes/s.crates/", compiler);
+        const [shelf] = await compareRowPlans(root, {
+          before: compiler,
+          after,
+          comparer: compiler,
+        });
+        expect(shelf.failure).toContain("crates");
+        expect(shelf.differences).toEqual([]);
+      });
+    });
+
+    it("says where only another lock lets the source compile", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        // Each label has a number in the lock, and this one goes away.
+        const checked = 's/RequiresIntegrity<number, "Approval">/number/';
+        const after = await editing(root, checked, compiler);
+        const [shelf] = await compareRowPlans(root, {
+          before: compiler,
+          after,
+          comparer: compiler,
+        });
+        expect(shelf.relocked).toContain("PLAN-11");
+        expect(shelf.failure).toBeUndefined();
+        const kinds = shelf.differences.filter(({ urgent }) => urgent)
+          .map(({ kind }) => kind);
+        expect(kinds).toContain("identifier retired");
+      }, LABELLED);
+    });
+
+    it("compares the rest where the base compiler refuses one source", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const other = join(root, "patterns/dev/crate/main.ts");
+        await Deno.mkdir(dirname(other), { recursive: true });
+        await Deno.writeTextFile(other, SHELF.replaceAll("boxes", "lids"));
+        const before = await editing(root, "s/s.boxes/s.crates/", compiler);
+        const [crate, shelf] = await compareRowPlans(root, {
+          before,
+          after: compiler,
+          comparer: compiler,
+        });
+        expect(crate).toEqual({
+          file: "patterns/dev/crate/main.ts",
+          differences: [],
+          refused: [],
+        });
+        expect(shelf.uncompared).toContain("crates");
+      });
+    });
+
+    it("fails where the base compiler refuses every source", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const before = await editing(root, "s/s.boxes/s.crates/", compiler);
+        await expect(
+          compareRowPlans(root, {
+            before,
+            after: compiler,
+            comparer: compiler,
+          }),
+        ).rejects.toThrow("refuses every pattern");
+      });
+    });
+  });
+
+  describe("report()", () => {
+    it("says that every plan is the same", () => {
+      const text = report([compared("a/main.ts", [])], "abc");
+      expect(text).toContain("Every plan is the same.");
+      expect(text).not.toContain("|");
+    });
+
+    it("counts patterns and places, with a relaxed label before the rest", () => {
+      const text = report([
+        compared("a/main.ts", [{ at: "view shelf" }, {
+          kind: "integrity relaxed",
+          urgent: true,
+          part: "caller",
+          at: "export taste",
+        }]),
+        compared("b/main.ts", [{ at: "view x" }, { at: "view y" }]),
+        compared("c/main.ts", []),
+      ], "abc");
+      expect(text).toContain("The plans of 2 differ.");
+      expect(text).toContain("| **integrity relaxed** | caller | 1 | 1 |");
+      expect(text).toContain("| reads | query | 2 | 3 |");
+      expect(text.indexOf("integrity relaxed")).toBeLessThan(
+        text.indexOf("| reads"),
+      );
+      expect(text).toContain(
+        "- `a/main.ts`: main.ts#Shelf, export taste\n",
+      );
+    });
+
+    it("does not count a refused pattern as one that differs", () => {
+      const refused = compared("b/main.ts", [], { failure: "no" });
+      const both = report([compared("a/main.ts", [{}]), refused], "abc");
+      expect(both).toContain("The plans of 1 differ.");
+      expect(both).toContain("A compiler or the verifier refused 1 more.");
+      expect(report([refused], "abc")).not.toContain("Every plan is the same.");
+    });
+
+    it("says of code that it was not looked into, and where that is", () => {
+      const text = report([
+        compared("a/main.ts", [{ kind: "code", part: "page" }, {}]),
+      ], "abc");
+      expect(text).toContain("| code | page | 1 | 1 |");
+      expect(text).toContain("did not look into it");
+      expect(text).not.toContain("### code");
+      expect(text.indexOf("| reads")).toBeLessThan(text.indexOf("| code"));
+    });
+
+    it("lists the first places of a kind and counts the others", () => {
+      const places = Array.from(
+        { length: 50 },
+        (_, n) => ({ at: `view ${n}` }),
+      );
+      const text = report([compared("a/main.ts", places)], "abc", 20);
+      expect(text).toContain("view 19\n");
+      expect(text).not.toContain("view 20\n");
+      expect(text).toContain("- and 30 more");
+      expect(report([compared("a/main.ts", places)], "abc"))
+        .toContain("view 49\n");
+    });
+
+    it("lists every place of an urgent kind", () => {
+      const places = Array.from({ length: 50 }, (_, n) => ({
+        kind: "writers",
+        urgent: true,
+        at: `view ${n}`,
+      }));
+      expect(report([compared("a/main.ts", places)], "abc", 20))
+        .toContain("view 49\n");
+    });
+  });
+
+  describe("warnings()", () => {
+    it("returns nothing for differences that relax and refuse nothing", () => {
+      expect(warnings([
+        compared("a/main.ts", [{ kind: "confidentiality tightened" }]),
+      ])).toEqual([]);
+    });
+
+    it("names the patterns of each relaxed label, failure and refusal", () => {
+      const relaxed = {
+        kind: "confidentiality relaxed",
+        urgent: true,
+        part: "floor",
+      };
+      expect(warnings([
+        compared("a/main.ts", [relaxed, relaxed]),
+        compared("b/main.ts", [relaxed]),
+        compared("c/main.ts", [], { failure: "[D18] refused\nmore" }),
+        compared("d/main.ts", [], {
+          refused: [{ plan: "main.ts#Shelf", reason: "InvalidRule" }],
+        }),
+        compared("e/main.ts", [], { relocked: "[PLAN-11] lock" }),
+        compared("f/main.ts", [], { uncompared: "[D18] refused" }),
+      ])).toEqual([
+        "confidentiality relaxed (floor) in 2 unchanged patterns: a/main.ts, b/main.ts",
+        "installed plan refused in 1 unchanged pattern: d/main.ts",
+        "not compared, refused by the base compiler in 1 unchanged pattern: f/main.ts",
+        "refused by the new compiler in 1 unchanged pattern: c/main.ts",
+        "refused with the lock of an installed pattern in 1 unchanged pattern: e/main.ts",
+      ]);
+    });
+  });
+});

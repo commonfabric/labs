@@ -119,6 +119,18 @@ fn empty_collection(
 }
 
 impl Inputs {
+    /// The checked arguments of an instance that a handler creates.
+    pub fn owned(
+        bindings: BTreeMap<InputId, Binding>,
+        collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+    ) -> Self {
+        Self {
+            bindings,
+            collections,
+            ..Self::default()
+        }
+    }
+
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
         for (&id, default) in &plan.interface.collection_defaults {
@@ -856,11 +868,8 @@ pub(crate) fn collection_owner(
     Ok(collection)
 }
 
-pub(crate) fn attach(
-    plan: &ExecutablePlan,
-    policy: &BrowserPolicy,
-    world: &mut World,
-) -> Option<()> {
+/// Gives every collection input its handle, and every text input its history.
+pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) -> Option<()> {
     for (&input, def) in &plan.inputs {
         if let TypeDef::Reference {
             kind: RefKind::Collection { row_type },
@@ -1001,20 +1010,11 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if let Some(shape) = reader.array_result(field, &provider) {
+            if let Some(shape) = reader.field_result(field, &provider) {
                 crate::exec_core::diagnostics::query_cost(&provider, shape.view);
                 continue;
             }
-            if reader.array_type(field).is_some()
-                || !provider.interface.outputs.iter().any(|(view, out)| {
-                    !provider.interface.sequences.contains(view)
-                        && out.name.accepts(&field.name)
-                        && out.fields.values().any(|column| {
-                            column.name.accepts(&field.name)
-                                && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                        })
-                })
-            {
+            if !reader.copies_field(field, &provider) {
                 return Err(invalid());
             }
         }
@@ -1057,7 +1057,7 @@ fn validate_target(
         return Err(invalid());
     }
     for field in expected.outputs.values() {
-        if let Some(shape) = reader.array_result(field, &provider) {
+        if let Some(shape) = reader.field_result(field, &provider) {
             crate::exec_core::diagnostics::query_cost(&provider, shape.view);
         }
     }

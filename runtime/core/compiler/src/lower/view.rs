@@ -239,9 +239,9 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
-    /// Reports whether a function, or one that it calls, uses an operation
-    /// that the browser build leaves out.
-    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+    /// Reports whether a function, or one that it calls, uses a library
+    /// operation that `test` accepts.
+    fn uses(&self, function: FunctionId, test: impl Fn(LibraryOpId) -> bool) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
@@ -250,16 +250,77 @@ impl<'a> Lower<'a, '_> {
                 let function = &self.plan.functions[id.0 as usize];
                 pending.extend(&function.calls);
                 function.body.operations(&mut |op| {
-                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                    found |= matches!(op, Operation::Library { op, .. } if test(*op));
                 });
             }
         }
         found
     }
 
-    /// Reports whether a handler changes state of the session. Only the
-    /// browser applies such a change (CLIENT-54).
-    pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
+    /// Reports whether a function uses an operation that the browser build
+    /// leaves out.
+    fn server_only(&self, function: FunctionId) -> bool {
+        self.uses(function, |op| Op::server_only(op.0))
+    }
+
+    /// Reports whether a handler takes a member of an instance that a state
+    /// field names.
+    fn takes_member(&self, h: &HandlerDef) -> bool {
+        let mut members = self.projections.values();
+        members.any(|member| h.state.values().any(|input| input == member))
+    }
+
+    /// Reports whether a handler reads a wish or a member of another instance.
+    /// The browser holds neither.
+    fn reads_elsewhere(&self, h: &HandlerDef) -> bool {
+        self.takes_member(h)
+            || self.uses(h.function, |op| op.member_parts().is_some())
+            || h.state
+                .values()
+                .any(|input| self.plan.inputs[input].wish.is_some())
+    }
+
+    /// Refuses a handler that only the server can run if it makes a change of
+    /// `PerSession` state that would be lost (CLIENT-54).
+    pub(super) fn check_session_changes(
+        &self,
+        key: &(String, u32),
+        id: HandlerId,
+        span: Span,
+    ) -> Result<()> {
+        let h = &self.plan.handlers[&id];
+        if self.server_only(h.function) && self.changes_session(h, None) {
+            return Err(self.plan_error(
+                &key.0,
+                span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        // The browser runs no trusted action, whatever it reads.
+        let trusted = self.reviewable(id) || self.graph.facts.record_policies.contains_key(key);
+        if self.takes_member(h) || !trusted && self.reads_elsewhere(h) {
+            let body = &self.plan.functions[h.function.0 as usize].body;
+            if self.changes_session(h, self.plan.session_reset(body, &|_| None)) {
+                return Err(self.plan_error(
+                    &key.0,
+                    span,
+                    "This handler reads a wish or a member of another instance, so only the \
+                     server runs it, and the server does not keep changes to `PerSession` state. \
+                     Store the value in a `PerUser` or `PerSpace` field, or change `PerSession` \
+                     state in another handler. This handler can only set one `PerSession` field \
+                     to its literal default, as its last change and outside a condition.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether a handler changes state of the session, except through
+    /// the parameter `reset`. Only the browser applies such a change
+    /// (CLIENT-54).
+    fn changes_session(&self, h: &HandlerDef, reset: Option<ParameterId>) -> bool {
         let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
         // The type names the row also where a child pattern writes a field of
         // its parent, which is no slot of the child's own state.
@@ -284,7 +345,7 @@ impl<'a> Lower<'a, '_> {
         let mut written = effects.writes_through_parameters.keys();
         effects.creates.iter().chain(&effects.removes).any(session)
             || effects.writes.iter().any(|field| session(&field.relation))
-            || written.any(|param| h.state.get(param).is_some_and(refers))
+            || written.any(|param| Some(*param) != reset && h.state.get(param).is_some_and(refers))
     }
 
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
@@ -294,10 +355,10 @@ impl<'a> Lower<'a, '_> {
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
             || self.plan.interface.member_requirements.contains_key(&id)
-            || h.state.values().any(|id| {
-                self.plan.inputs[id].wish.is_some()
-                    || self.plan.inputs[id].requires_integrity.is_some()
-            })
+            || self.reads_elsewhere(h)
+            || h.state
+                .values()
+                .any(|id| self.plan.inputs[id].requires_integrity.is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -2457,14 +2518,7 @@ impl<'a> Lower<'a, '_> {
             if !presentation
                 && pipeline.is_none()
                 && collection_output
-                && !self
-                    .graph
-                    .facts
-                    .issue_attributes
-                    .keys()
-                    .any(|(module, start)| {
-                        module == file && (e.span().start..e.span().end).contains(start)
-                    })
+                && !self.contains_request(&f, e)
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -2585,6 +2639,7 @@ impl<'a> Lower<'a, '_> {
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
+                    let path = schema::output_path(Some(&self.lock), &path, role);
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
                 if field.attributes.iter().any(|(role, _)| {
@@ -3304,9 +3359,10 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
-// Handler arms and loops forward the frame in slot order. A parameter
-// used anywhere keeps its transfers on every path, including their labels.
-fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
+/// Removes the parameters that a handler uses from `unused`. Handler arms and
+/// loops forward the frame in slot order. A parameter used anywhere keeps its
+/// transfers on every path, including their labels.
+pub(super) fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
     if unused.is_empty() {
         return Ok(());
     }
@@ -3684,6 +3740,14 @@ fn block_operands(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        Request {
+            arguments, owner, ..
+        } => {
+            arguments.iter_mut().for_each(&mut visit);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
         Issue {
             event, key, owner, ..
         } => {

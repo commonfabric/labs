@@ -506,10 +506,12 @@ impl Reconcile<'_> {
     ) -> Result<(), LockError> {
         let mut declared = BTreeSet::new();
         for name in names {
-            require(
-                !name.is_empty() && declared.insert(name.clone()),
-                "empty or duplicate declaration",
-            )?;
+            require(!name.is_empty(), "empty declaration")?;
+            if !declared.insert(name.clone()) {
+                return Err(LockError::Invalid(format!(
+                    "duplicate declaration {name} in {key}"
+                )));
+            }
         }
         // A field label records the spelling for describe. It cannot rename
         // an export or carry its ID across edits. Retire its own ID on change.

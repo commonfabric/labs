@@ -74,6 +74,24 @@ describe("describe", () => {
     expect(decodeDescription(encodeDescription(shadowed))).toEqual(shadowed);
   });
 
+  it("keeps the server's mark on a system pattern", () => {
+    const plain = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (plain.kind !== "described") throw new TypeError("Expected interface");
+    expect(plain.system).toBeUndefined();
+    const marked = { ...plain, system: true as const };
+    const bytes = encodeDescription(marked);
+    expect(decodeDescription(bytes)).toEqual(marked);
+    // The mark is the last field and has no content.
+    expect(bytes.slice(-5).toHex()).toBe("0900000000");
+    const filled = new Uint8Array(bytes.length + 1);
+    filled.set(bytes);
+    filled[bytes.length - 4] = 1;
+    new DataView(filled.buffer).setUint32(6, filled.length - 10, true);
+    expect(() => decodeDescription(filled)).toThrow("Invalid system mark");
+  });
+
   it("round trips an instance contract inside an optional", () => {
     const packet = decodeDescription(
       Uint8Array.fromHex(vectors.reads.delivery.interface),

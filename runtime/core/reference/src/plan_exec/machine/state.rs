@@ -211,6 +211,29 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Checks what each state input requires before any user code runs. An
+    /// absent value meets every requirement here, while a view refuses one whose
+    /// label lacks the integrity. A wish with no binding was checked when it
+    /// resolved.
+    pub(super) fn check_state(&mut self, handler: &HandlerDef, values: &[Datum]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, value) in handler.state.values().zip(values) {
+            let def = plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
+            if def.requires_integrity.is_none()
+                || def.wish.is_some() && !world.inputs.contains_key(input)
+            {
+                continue;
+            }
+            // RULING-PENDING(LABEL-93) Absence is an observation too.
+            self.operand(&value.label)?;
+            self.branch_on()?;
+            if !matches!(*value.value, Value::Undefined) {
+                self.check_integrity(def.requires_integrity, &value.label)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
         let Some(value) = value else {
             return if field.optional {
@@ -341,6 +364,9 @@ impl Machine<'_, '_, '_> {
                     atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                         subject: self.subject(atom)?,
                     },
+                    atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                        principal: self.subject(atom)?,
+                    },
                     _ => return Ok(None),
                 };
                 Ok(Some(integrity_satisfies_floor(
@@ -383,7 +409,7 @@ impl Machine<'_, '_, '_> {
                 .resolve(&value.label)?
                 .integrity()
                 .iter()
-                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                .any(IntegrityAtom::is_authorship)
         {
             return Ok(true);
         }
@@ -454,7 +480,10 @@ impl Machine<'_, '_, '_> {
         for (atom, kind) in policy
             .and_then(|p| p.authorship.as_ref())
             .into_iter()
-            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .map(|a| match a.kind {
+                atom_kind::AUTHORED_FOR => (a, atom_kind::AUTHORED_FOR),
+                _ => (a, atom_kind::AUTHORED_BY),
+            })
             .chain(
                 policy
                     .and_then(|p| p.represented_principal.as_ref())
@@ -492,10 +521,18 @@ impl Machine<'_, '_, '_> {
             if !declared || !self.writer_allowed(&Destination::Field(key.relation, field))? {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            let claim = if kind == atom_kind::AUTHORED_BY {
-                IntegrityAtom::AuthoredBy {
-                    sender: subject,
-                    message_id: None,
+            let claim = if kind != atom_kind::REPRESENTS_PRINCIPAL {
+                match (self.environment.origin, self.environment.delegate) {
+                    (EventOrigin::Session, _) => Some(IntegrityAtom::AuthoredBy {
+                        sender: subject,
+                        message_id: None,
+                    }),
+                    // §4.9.6: a delegate wrote the value for the principal.
+                    (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
+                        principal: subject,
+                        delegate: delegate.into(),
+                    }),
+                    _ => None,
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
@@ -505,7 +542,10 @@ impl Machine<'_, '_, '_> {
                         if self.represented_rows.get(row) == Some(&subject) => {}
                     _ => return Err(RunFault::PolicyUnavailable.into()),
                 }
-                IntegrityAtom::RepresentsPrincipal { subject }
+                // A rule's firing composed the row, so nothing shows that the
+                // principal it runs as put these fields together.
+                (self.environment.origin != EventOrigin::Engine)
+                    .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
             if !creating
                 && column
@@ -517,9 +557,7 @@ impl Machine<'_, '_, '_> {
             {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
-                evidence.push(claim);
-            }
+            evidence.extend(claim);
         }
         // LABEL-108 binds existing authorship to the copied value, independent of its destination.
         if copied && self.environment.origin == EventOrigin::Engine {
@@ -528,7 +566,7 @@ impl Machine<'_, '_, '_> {
                     .resolve(&value.label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .filter(|atom| atom.is_authorship())
                     .cloned(),
             );
         }
@@ -873,10 +911,9 @@ impl Machine<'_, '_, '_> {
         // Authorship and transformations belong to the previous value.
         // A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            matches!(
-                atom,
-                IntegrityAtom::AuthoredBy { .. } | IntegrityAtom::TransformedBy(_)
-            ) || replacement.binary_search(atom).is_ok()
+            atom.is_authorship()
+                || matches!(atom, IntegrityAtom::TransformedBy(_))
+                || replacement.binary_search(atom).is_ok()
         }))
     }
 

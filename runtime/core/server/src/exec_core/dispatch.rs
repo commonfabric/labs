@@ -556,6 +556,8 @@ fn sends(
 }
 
 impl Transaction<'_, '_> {
+    /// Runs the member calls of `run`, and those that they cause. Returns the
+    /// disposition of an event that it refuses for a file of another space.
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -564,7 +566,7 @@ impl Transaction<'_, '_> {
         run: Run,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<()> {
+    ) -> HostResult<Option<Disposition>> {
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -643,7 +645,7 @@ impl Transaction<'_, '_> {
                     dictionary,
                 ))?
             };
-            let (mut session, _) =
+            let (mut session, display) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
@@ -696,6 +698,12 @@ impl Transaction<'_, '_> {
             {
                 return Err("Unbound provider session".into());
             }
+            let space = &host.roots.space;
+            if let Some(disposition) =
+                next.refuse_foreign_files(space, definition, &display, dictionary)
+            {
+                return Ok(Some(disposition));
+            }
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
@@ -706,7 +714,7 @@ impl Transaction<'_, '_> {
                 .edits
                 .persist(self, plan.executable(), &participant.projection, result)?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 

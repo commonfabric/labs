@@ -12,7 +12,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::ViewId;
+use commonfabric_core_ir::plan::{PlanHash, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -61,7 +61,7 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-const PROFILE: &str = r#"
+pub(crate) const PROFILE: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
 "#;
@@ -85,12 +85,48 @@ import {pattern, type PatternState, type Default} from "@commonfabric/pattern-la
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
 "#;
 
+/// Calls a verb of the instance that an event names.
+const RELAY: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default,
+    type Verb} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
+const addProfile = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const greetLast = handler<{},State>((_,s)=>{
+    for (const row of s.profiles) s.greeting=row.profile.name;
+});
+const relay = handler<{people:InstanceRef<{greetLast:Verb<{}>}>},State>(({people})=>{
+    people.greetLast({});
+});
+export default pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), greetLast:greetLast(s), relay:relay(s), greeting:s.greeting
+}));
+"#;
+
+/// Reads two of the three fields that [`ROOM`] exports.
+const ROOMS: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {card:InstanceRef<{room:{name:string;place:string}}>};
+const addCard = handler<Entry,{cards:Default<Entry[],[]>}>(({card},s)=>{s.cards.push({card});});
+export default pattern((s:PatternState<{cards:Default<Entry[],[]>}>)=>({
+    addCard:addCard(s), rooms:s.cards.map(row=>`${row.card.room.name}, ${row.card.room.place}`)
+}));
+"#;
+
+const ROOM: &str = r#"
+import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{name:string;place:string}>)=>({
+    room:{floor:"tiles",name:s.name,place:s.place}
+}));
+"#;
+
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
 const SECOND: [u8; 32] = [0x56; 32];
 
-fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
+pub(crate) fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -109,7 +145,7 @@ fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
 }
 
 /// Returns the image of a profile with one name, which anyone may read.
-fn profile(name: &str, position: u64) -> ExportImage {
+pub(crate) fn profile(name: &str, position: u64) -> ExportImage {
     image(PROFILE, "name", |_| Value::Text(name.into()), position)
 }
 
@@ -138,12 +174,12 @@ fn image(
         role: Role::Reader,
         audience: Label::default(),
         existence: Label::default(),
-        fields: [(name.into(), field)].into(),
+        fields: Arc::new([(name.into(), field)].into()),
         pending: Default::default(),
         members: None,
         sources: vec![],
         hops: 0,
-        plan,
+        plan: Arc::new(plan),
     }
 }
 
@@ -298,20 +334,7 @@ impl Host {
         turn.slot.wake(&directory.shared, home)?;
         let live = turn.slot.live.as_mut().unwrap();
         live.save_system(peer.session, lineage, request, compiled)?;
-        let people = *live
-            .core
-            .instantiate_event(
-                peer.session,
-                lineage,
-                &Default::default(),
-                false,
-                crate::lifecycle::now() as i64,
-                Some((&[33; 32], live.position + 1)),
-            )
-            .unwrap()
-            .instance_id
-            .as_bytes();
-        live.position += 1;
+        let people = instantiate(live, &peer, lineage, 33);
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
@@ -329,6 +352,16 @@ impl Host {
             plan,
             handlers,
         })
+    }
+
+    /// Creates another instance of the pattern, which `client` may name.
+    async fn instance(&self, client: &Client) -> HostResult<[u8; 32]> {
+        let lineage = self.plan.verified().header.lineage;
+        let mut turn = self.directory.shared.turn(self.home).await?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let id = instantiate(live, &client.peer, lineage, 34);
+        client.peer.ids.lock().unwrap().sent(self.home, id);
+        Ok(id)
     }
 
     /// Opens another session of the space's owner.
@@ -491,6 +524,28 @@ impl Host {
     }
 }
 
+/// Commits a new instance of `lineage` as event `key`.
+fn instantiate(
+    live: &mut crate::directory::create::Live,
+    peer: &Peer,
+    lineage: commonfabric_core_ir::plan::LineageId,
+    key: u8,
+) -> [u8; 32] {
+    let created = live
+        .core
+        .instantiate_event(
+            peer.session,
+            lineage,
+            &Default::default(),
+            false,
+            crate::lifecycle::now() as i64,
+            Some((&[key; 32], live.position + 1)),
+        )
+        .unwrap();
+    live.position += 1;
+    *created.instance_id.as_bytes()
+}
+
 /// The space position at which an event committed.
 fn committed(outcome: Outcome) -> u64 {
     match outcome {
@@ -631,26 +686,29 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
             ..profile("Ada", 1)
         })
     };
-    let key = |space, instance| ImageKey {
+    let key = |space, instance, viewer| ImageKey {
         space,
         instance: Id::from_bytes(instance),
-        viewer: PrincipalId([1; 32]),
+        viewer: PrincipalId([viewer; 32]),
         authority: [2; 32],
-        reader: host.plan.verified().hash(),
-        interface: InterfaceId(0),
+        exports: Arc::new(["name".to_owned()].into()),
+        path: [host.home].into(),
     };
     let first = image([0x99; 32], 1);
-    for (second, mixed) in [
-        (image([0x99; 32], 1), false),
-        (image([0x99; 32], 2), true),
+    for (second, viewer, mixed) in [
+        (image([0x99; 32], 1), 1, false),
+        (image([0x99; 32], 2), 1, true),
         // The first image is itself at position 1 of its space.
-        (image(ELSEWHERE, 2), true),
+        (image(ELSEWHERE, 2), 1, true),
+        // The same turn evaluated a view of someone else.
+        (image([0x99; 32], 2), 3, false),
     ] {
+        let keys = [key(ELSEWHERE, INSTANCE, 1), key([0x78; 32], SECOND, viewer)];
         let mut pass = Pass {
             display: true,
+            viewer: Some(keys[1].read_by()),
             ..Default::default()
         };
-        let keys = [key(ELSEWHERE, INSTANCE), key([0x78; 32], SECOND)];
         pass.reads.extend([
             (keys[0].clone(), RemoteLookup::Ready(first.clone())),
             (keys[1].clone(), RemoteLookup::Ready(second.clone())),
@@ -826,6 +884,25 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
 }
 
 #[tokio::test]
+async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostResult<()> {
+    let host = Host::with(RELAY, ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let sender = host.instance(&client).await?;
+    for _ in 0..2 {
+        // The second attempt shows that the first left the event ID unspent.
+        let mut event = host.event("relay", Argument::Handle(host.people), 2);
+        event.instance = sender.to_vec();
+        let outcome = host.settle(&mut client, event).await?;
+        assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() -> HostResult<()> {
     let list = |public: TimedLabel| {
         let tag = |tag: &str| Datum::new(Value::Text(tag.into()), public.clone());
@@ -841,6 +918,24 @@ async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() ->
         let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
         assert_eq!(rejected(outcome), ReasonClass::Unavailable);
     }
+    Ok(())
+}
+
+// DATA-34, XSPACE-38. The other server sends the whole record.
+#[tokio::test]
+async fn a_view_reads_the_fields_of_a_remote_record_by_name() -> HostResult<()> {
+    let room = |public: TimedLabel| {
+        let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
+        let fields = [text("tiles"), text("Laundry"), text("Cellar")];
+        Value::Record((0..).zip(fields).collect())
+    };
+    let host = Host::with(ROOMS, ready(image(ROOM, "room", room, 1))).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(host.settle(&mut client, host.remote("addCard", 1)).await?);
+    assert_eq!(
+        host.subscribe(&mut viewer, "rooms").await?,
+        ["Laundry, Cellar"]
+    );
     Ok(())
 }
 
@@ -887,7 +982,8 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
 #[tokio::test]
 async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<()> {
     let mut failed = profile("Ada", 1);
-    let name = failed.fields.get_mut("name").unwrap();
+    let fields = Arc::get_mut(&mut failed.fields).unwrap();
+    let name = fields.get_mut("name").unwrap();
     name.value = None;
     name.reason = Some(commonfabric_core_ir::plan::UnavailableReason::Error);
     let host = Host::new(ready(failed)).await?;
@@ -969,6 +1065,12 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
         assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected; 2]);
     }
     Ok(())
+}
+
+#[test]
+fn a_directory_that_has_closed_watches_nothing() {
+    let arrivals = Arrivals(Weak::new());
+    assert!(!arrivals.watched(ELSEWHERE, PrincipalId([1; 32]), [2; 32]));
 }
 
 #[test]
