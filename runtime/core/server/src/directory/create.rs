@@ -1899,7 +1899,7 @@ impl Shared {
         spaces: &BTreeSet<SpaceId>,
     ) -> Option<BTreeMap<SpaceId, Turn>> {
         const ATTEMPTS: usize = 8;
-        // The longest wait during which this read keeps other spaces busy.
+        // The longest wait for one more space while this read holds others.
         const LIMIT: Duration = Duration::from_millis(20);
         self.adopt_runtime();
         let mut awaited: Option<Turn> = None;

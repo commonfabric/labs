@@ -2090,16 +2090,31 @@ async fn a_seal_during_a_streams_opening_refuses_it_while_idle() {
 
 /// Uploads one byte to space `n`, returning the HTTP status.
 async fn upload(host: &Host, token: [u8; 32], n: u8) -> u16 {
+    post(host, token, n, "upload", "image/png", "x").await
+}
+
+/// Asks for a file at a place in space `n` that holds none, returning the HTTP
+/// status.
+async fn fetch(host: &Host, token: [u8; 32], n: u8) -> u16 {
+    let space = socket::hex(&id(n));
+    let at = serde_json::json!({
+        "space": space, "instance": space, "row": space, "view": 1, "column": 1, "path": [],
+    });
+    post(host, token, n, "fetch", "application/json", &at.to_string()).await
+}
+
+async fn post(host: &Host, token: [u8; 32], n: u8, path: &str, kind: &str, body: &str) -> u16 {
     let mut stream = TcpStream::connect(host.http).await.unwrap();
-    let head = format!(
-        "POST /api/upload HTTP/1.1\r\nHost: {}\r\nContent-Length: 1\r\n\
+    let request = format!(
+        "POST /api/{path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\
          Authorization: Bearer {}\r\nX-CF-Space: {}\r\n\
-         Content-Type: image/png\r\nConnection: close\r\n\r\nx",
+         Content-Type: {kind}\r\nConnection: close\r\n\r\n{body}",
         host.http,
+        body.len(),
         socket::hex(&token),
         socket::hex(&id(n)),
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
     let mut reply = vec![];
     stream.read_to_end(&mut reply).await.unwrap();
     std::str::from_utf8(&reply[9..12]).unwrap().parse().unwrap()
@@ -2126,6 +2141,7 @@ async fn the_gate_refuses_spaces_to_the_session_socket_and_uploads() {
     let target = (id(10), created(&mut local, 10).await);
     commit(&mut local, target, 1, grant(3)).await;
     assert_eq!(upload(&host, token, 10).await, 200);
+    assert_eq!(fetch(&host, token, 10).await, 404);
     let write = signed(&mut local, target, 2, grant(4)).await;
     timeout(socket::LIMIT, host.gate.drained(space.as_str()))
         .await
@@ -2160,6 +2176,7 @@ async fn the_gate_refuses_spaces_to_the_session_socket_and_uploads() {
             );
         }
         assert_eq!(upload(&host, token, 10).await, 503);
+        assert_eq!(fetch(&host, token, 10).await, 503);
         assert_eq!(host.gate.in_flight(space.as_str()), 0);
         assert_eq!(versions(), before);
     }

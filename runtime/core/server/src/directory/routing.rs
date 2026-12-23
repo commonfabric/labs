@@ -5893,7 +5893,7 @@ pub(super) mod tests {
         connect_writer(host, AuthorityCase::Direct)
     }
 
-    fn connect_writer(
+    pub(in crate::directory) fn connect_writer(
         host: &Deployment,
         case: AuthorityCase,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
@@ -5944,6 +5944,12 @@ pub(super) mod tests {
                     .unwrap(),
                 ),
             )
+        } else if let AuthorityCase::Within(space) = case {
+            let scope = Scope {
+                spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else {
             (vec![], None)
         };
@@ -15015,11 +15021,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[derive(Clone, Copy)]
-    enum AuthorityCase {
+    pub(in crate::directory) enum AuthorityCase {
         Direct,
         ReadsFor(u8, SpaceId),
         Delegate,
         Narrowed,
+        /// A session that covers one space.
+        Within(SpaceId),
         Revoked,
         Independent,
         Deferred,

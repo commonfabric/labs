@@ -311,8 +311,8 @@ impl Shared {
     }
 
     /// Returns the media type and the bytes of the file at `at` in the page's
-    /// `space`, or `None` if the peer may not have it. An error names the
-    /// spaces that a later request needs.
+    /// `space`, or `None` if the peer may not have it. An error means that a
+    /// later request can succeed.
     ///
     /// The value can read other spaces. An attempt that lacks one of them names
     /// it, and the next attempt takes its turn as well. An attempt that names
@@ -323,7 +323,7 @@ impl Shared {
         space: SpaceId,
         peer: Arc<Peer>,
         at: Location,
-    ) -> Option<Result<(String, Vec<u8>), BTreeSet<SpaceId>>> {
+    ) -> Option<Result<(String, Vec<u8>), ()>> {
         const ATTEMPTS: usize = 4;
         let at = Arc::new(at);
         let mut spaces = BTreeSet::from([space]);
@@ -346,20 +346,7 @@ impl Shared {
                 Fetched::Needs(_) | Fetched::Unavailable => break,
             }
         }
-        Some(Err(spaces))
-    }
-
-    /// After how many seconds the peer can repeat a request that `spaces` could
-    /// not answer. A fenced space answers when it has reopened. A delegated
-    /// session learns nothing about a space that it does not cover.
-    pub(crate) fn retry_after(
-        &self,
-        peer: &Peer,
-        spaces: impl IntoIterator<Item = SpaceId>,
-    ) -> u32 {
-        let covered = spaces.into_iter().filter(|id| peer.verified.covers(id));
-        let fenced = covered.filter_map(|id| self.fenced_for_ms(id)).max();
-        fenced.map_or(1, |ms| ms.div_ceil(1000))
+        Some(Err(()))
     }
 
     /// Evaluates the value at `at` for the peer and reads the file it holds,
@@ -437,9 +424,13 @@ impl Shared {
         let Some(file) = self.evaluate(live, id, peer, at) else {
             let mut lacking = worker.busy_sources.take();
             lacking.extend(&worker.remote.borrow().lacking);
+            if lacking.is_empty() {
+                return Fetched::Refused;
+            }
+            // The page can show a server that does not answer beside the file.
+            // The turns of the spaces here can then be enough.
+            lacking.retain(|&space| !self.elsewhere(space));
             return if lacking.is_empty() {
-                Fetched::Refused
-            } else if lacking.iter().any(|&space| self.elsewhere(space)) {
                 Fetched::Unavailable
             } else {
                 Fetched::Needs(lacking)

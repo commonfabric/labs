@@ -2038,13 +2038,13 @@ async fn open_turn(
     (!directory.fenced(space)).then_some(turn)
 }
 
-/// Tells an HTTP client to repeat its request after so many seconds.
-fn unavailable(seconds: u32) -> Response {
+/// Tells an HTTP client to repeat its request.
+fn unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
-            (header::RETRY_AFTER, HeaderValue::from(seconds)),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::RETRY_AFTER, "1"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
     )
         .into_response()
@@ -2079,7 +2079,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Some(turn) = open_turn(&directory, space).await else {
-        return unavailable(directory.retry_after(&peer, [space]));
+        return unavailable();
     };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
@@ -2144,7 +2144,7 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let read = directory.read_file(&state.lookups, space, peer.clone(), at);
     let (media, bytes) = match read.await? {
         Ok(file) => file,
-        Err(spaces) => return Some(unavailable(directory.retry_after(&peer, spaces))),
+        Err(()) => return Some(unavailable()),
     };
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
@@ -2210,7 +2210,7 @@ async fn bootstrap(
     };
     let directory = state.directory.shared.clone();
     let Some(turn) = open_turn(&directory, id).await else {
-        return unavailable(directory.retry_after(&peer, [id]));
+        return unavailable();
     };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),

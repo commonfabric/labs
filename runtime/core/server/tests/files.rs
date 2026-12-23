@@ -897,6 +897,40 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     site.task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn t_effect_20_two_spaces_show_each_others_files_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let site = Site::shelf(dir.path()).await;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let home = Page::new(dir.path(), site.addr, 7, &gesture::compile(HOME));
+    let mut other = Page::beside_root(dir.path(), site.addr, 8, BOOKS);
+    other.view = other.shared;
+    let mut open = Vec::new();
+    let mut readers = Vec::new();
+    for (page, picture) in [(&*site, &cover), (&other, &home)] {
+        open.push(add_picture(picture, 1, "choose").await.0);
+        let (mut owner, ..) = page.connect(1).await;
+        add_link(page, &mut owner, picture).await;
+        let (viewer, token, rows) = page.connect(3).await;
+        let locations = page.locations(&rows);
+        assert_eq!(locations.len(), 1);
+        open.extend([owner, viewer]);
+        readers.push((page, token, locations[0].to_string()));
+    }
+    // Each read starts with the space in which the other one ends.
+    let requests = (0..16).map(|n| {
+        let (page, token, at) = &readers[n % 2];
+        page.post(*token, "fetch", at.as_bytes(), "")
+    });
+    for (status, _, body) in futures_util::future::join_all(requests).await {
+        assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    }
+    drop(open);
+    site.stop().await;
+}
+
 /// Changes the stored references to files of `space` into references to files
 /// of `other`. The store refuses such a write, so it takes the identity of
 /// `other` while it makes this one.
