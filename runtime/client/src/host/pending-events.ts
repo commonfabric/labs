@@ -127,6 +127,17 @@ export class PendingEvents {
     }
   }
 
+  /** The wire images of the events that were never sent, in order. */
+  get unsent(): Bytes[] {
+    const unsent = [];
+    for (const { transmission } of this.#events.values()) {
+      if (transmission && !transmission.attempted && !transmission.held) {
+        unsent.push(transmission.bytes);
+      }
+    }
+    return unsent;
+  }
+
   /** Imports an exact wire image, including fields unknown to this build. */
   restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
     const event = decodeClientMessage(bytes);

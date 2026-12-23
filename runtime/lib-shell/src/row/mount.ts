@@ -7,6 +7,7 @@ import {
   changedReview,
   componentBindings,
   decodeClientMessage,
+  DeploymentUnavailable,
   type EndSession,
   type FileSession,
   fileSession,
@@ -34,7 +35,11 @@ import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
-import { connectDevice, type DeviceConnection } from "./connection.ts";
+import {
+  connectDevice,
+  type DeviceConnection,
+  DeviceHandshakeInterrupted,
+} from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import {
   type Deployment,
@@ -101,7 +106,9 @@ export function holderLocation({ guestHolder }: PatternAssets) {
  *
  * The page moves the view to another connection with `reconnect`, after a
  * renewal or a lost connection. The view subscribes from the positions it
- * holds, and keeps its drawing and the values that belong to this tab.
+ * holds, and keeps its drawing and the values that belong to this tab. Where
+ * the server refuses that subscription, the view removes what it has drawn and
+ * calls `onWithdrawn`.
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -116,7 +123,7 @@ export async function mountPattern(
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
-  callbacks: MountCallbacks = {},
+  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
 ) {
   const settleDetached = (outcome: EventOutcome) => {
     session.settle(outcome).catch(report);
@@ -128,6 +135,7 @@ export async function mountPattern(
   const live = new WebSocketRowTransport();
   let current = connection;
   let closed = false;
+  let moved = false;
   const startWorker = () =>
     openWorkerCore(
       new URL(assets.wasm, location.origin),
@@ -267,6 +275,7 @@ export async function mountPattern(
               e.clientEventId === message.clientEventId
             )
           ) {
+            if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
             callbacks.onSubmit?.();
@@ -283,7 +292,11 @@ export async function mountPattern(
       recoverEvents(recovered) {
         settleRecovered = recovered;
         recovery = session.reconnected(forwardRecovered);
-        return recovery;
+        const { socket } = current;
+        return recovery.catch((error) => {
+          // The next connection checks the actions again.
+          if (socket.readyState === WebSocket.OPEN) throw error;
+        });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
@@ -302,8 +315,13 @@ export async function mountPattern(
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
-      onSubscriptionRefused: () =>
-        report(new Error("Pattern subscription refused")),
+      onSubscriptionRefused() {
+        report(new Error("Pattern subscription refused"));
+        // The person may no longer read what the view shows.
+        if (!moved || closed) return;
+        host.unmount(sub.subId);
+        callbacks.onWithdrawn?.();
+      },
     });
     host.subscribe(sub);
     root.replaceChildren(provider);
@@ -320,12 +338,14 @@ export async function mountPattern(
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
+        // The host gives its waiting events to the journal first.
+        const closing = host.close();
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         alert.remove();
         provider.remove();
-        return host.close();
+        return closing;
       },
       send: live.send.bind(live),
       owns: (id: string) => view.owns(id),
@@ -339,6 +359,7 @@ export async function mountPattern(
         next.engine.continueAfter(current.engine);
         view = next.engine.mount(sub.subId, settleDetached);
         guests.retire();
+        moved = true;
         current = next;
         live.connect(next.socket, view);
         await recovery;
@@ -471,11 +492,12 @@ export interface Mount {
  * A renewed delegation, a lost connection, a session the server did not
  * renew, and a server restart each move the view onto a new session. The view
  * keeps what it has drawn, focus, text not yet committed, and the values that
- * belong to this tab. When the view cannot move, the mount opens the address
- * again and draws it from the start. Either way
- * the journal checks unconfirmed actions and retries eligible ordinary
- * writes under their original identifiers. Reviewed actions require a fresh
- * gesture after a conclusive miss. Any other end of a session ends the
+ * belong to this tab. While the server cannot be reached, the mount keeps the
+ * view and tries again. When the server refuses the view, the mount opens the
+ * address again and draws it from the start. Either way the journal checks
+ * unconfirmed actions and retries eligible ordinary writes under their
+ * original identifiers. Reviewed actions require a fresh gesture after a
+ * conclusive miss. Any other end of a session ends the
  * mount, and `ended` says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
@@ -506,7 +528,7 @@ export async function mountAddress(
   // The number of renewals the current pattern's session opened after.
   let chain = 0;
   let renewals = 0;
-  let moving = false;
+  let moving: Mounted | undefined;
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
@@ -546,8 +568,15 @@ export async function mountAddress(
         message.reason === "expired" ||
         message.reason === "authority" && chain !== renewals
       ) return Promise.resolve();
+    } else if (moving && message.reason === "unavailable") {
+      restartDelay = message.retryAfterMs;
+      return Promise.reject(
+        new DeviceHandshakeInterrupted("Server unavailable"),
+      );
     }
     ending = true;
+    // An action made from now on could not be saved for the next build.
+    release();
     return session.end(message).then(
       (replacing) => {
         if (!replacing) finish({ kind: "ended", message });
@@ -612,8 +641,8 @@ export async function mountAddress(
       // A move in progress decides: it ends on a new session or opens the
       // address again.
       if (
-        pattern === active && active.socket === socket && !moving &&
-        !done && !ending
+        pattern === active && active.socket === socket &&
+        moving !== active && !done && !ending
       ) move(active);
     }, { once: true });
     if (renewal !== renewals) move(active);
@@ -627,22 +656,48 @@ export async function mountAddress(
   }
 
   /**
+   * Opens a session for a view that moves. While the server cannot be reached,
+   * it tries again after intervals that grow.
+   */
+  async function reach(active: Mounted) {
+    for (let backoff = 250;; backoff = Math.min(10_000, backoff * 2)) {
+      await restarted();
+      if (pattern !== active || done || ending) {
+        throw new Error("Row session closed");
+      }
+      try {
+        return await connect();
+      } catch (error) {
+        if (
+          restartDelay === undefined &&
+          !(error instanceof DeviceHandshakeInterrupted) &&
+          !(error instanceof DeploymentUnavailable)
+        ) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    }
+  }
+
+  /**
    * Moves the view onto a session under the device's newest statement and
-   * keeps what it has drawn and the values of this tab. When that session
-   * cannot open, the view opens the address again from the start.
+   * keeps what it has drawn and the values of this tab. When the server
+   * refuses that session, the view opens the address again from the start.
    */
   function move(active: Mounted) {
     const renewal = renewals;
     const { socket } = active;
-    moving = true;
-    restarted().then(connect).then((next) => active.reconnect(next)).then(
+    moving = active;
+    const settled = () => {
+      if (moving === active) moving = undefined;
+    };
+    reach(active).then((next) => active.reconnect(next)).then(
       () => {
-        moving = false;
+        settled();
         if (pattern !== active || done || ending) return;
         watch(active, renewal);
       },
       (error) => {
-        moving = false;
+        settled();
         if (pattern !== active || done || ending) return;
         // The new connection can drop while the journal checks its actions.
         if (
@@ -691,7 +746,7 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme },
+            { ...options, theme, onWithdrawn: reopen },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,
@@ -744,7 +799,7 @@ export async function mountAddress(
   // a renewal moves the view to a session under the new statement.
   const stopRenewals = device.onRenewed(() => {
     renewals++;
-    if (pattern && !moving && !done && !ending) move(pattern);
+    if (pattern && moving !== pattern && !done && !ending) move(pattern);
   });
   try {
     await open();

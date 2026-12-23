@@ -231,6 +231,11 @@ export class RowSession {
     return this.#store.actions;
   }
 
+  /** Whether the session has stopped taking actions. */
+  get paused() {
+    return this.#paused;
+  }
+
   /** Registers the mounted view's settlement check while receipts are pending. */
   hasPendingReplay(wake: () => void) {
     if (!this.pending.length) return false;

@@ -913,6 +913,7 @@ export class RowClientHost {
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    this.#journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
     this.#cancelPreview?.();
@@ -923,6 +924,17 @@ export class RowClientHost {
     this.#queue = [];
     this.#queuedDeliveryBytes = 0;
     return this.#closing;
+  }
+
+  /**
+   * Gives a journal the events that wait here for a connection or a baseline.
+   * It outlives this host and sends them on the next connection.
+   */
+  #journalUnsent(): void {
+    if (!this.#options.recoverEvents) return;
+    for (const bytes of this.#pending.unsent) {
+      this.#options.transport.send(bytes);
+    }
   }
 
   async #releaseSession(): Promise<void> {
@@ -2094,6 +2106,7 @@ export class RowClientHost {
       this.#cancelRequest(sub);
       if (request.kind === "subscribe") {
         sub.confirmedWindow = undefined;
+        this.#journalUnsent();
         this.#pending.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);

@@ -242,6 +242,62 @@ describe("D52 session-bound interactions", () => {
     });
   });
 
+  it("gives a journal the events that never left when the view closes", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    subscribe();
+    host.submit(click);
+    listener.connected(false);
+    const { clientEventId } = event;
+    event.clientEventId = bytes(32, 7).toHex();
+    host.submit(click);
+    const events = () =>
+      sent.map((b) => decodeClientMessage(b)).flatMap((m) =>
+        m.kind === "event" ? [m.clientEventId] : []
+      );
+    expect(events()).toEqual([clientEventId]);
+    await host.close();
+    expect(events()).toEqual([clientEventId, event.clientEventId]);
+  });
+
+  it("gives a journal the events of a view that the server refuses", async () => {
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      { recoverEvents: () => Promise.resolve() },
+    );
+    try {
+      subscribe();
+      // A sequence gap holds events behind a replacement baseline.
+      listener.receive(encodeMessage({
+        kind: "frame",
+        seq: 2n,
+        deltas: [],
+        outcomes: [],
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+      }));
+      host.submit(click);
+      const request = decodeClientMessage(sent.at(-1)!);
+      if (request.kind !== "subscribe") throw new Error("Expected a read");
+      listener.receive(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+      }));
+      expect(decodeClientMessage(sent.at(-1)!)).toMatchObject({
+        kind: "event",
+        clientEventId: event.clientEventId,
+      });
+    } finally {
+      await host.close();
+    }
+  });
+
   const receipt = {
     kind: "undisclosed",
     generation: 1n,

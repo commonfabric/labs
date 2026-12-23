@@ -219,6 +219,7 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
+  let recovering = false;
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -335,6 +336,10 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
+    if (recovering && message.reason === "unavailable") {
+      restartDelay = message.retryAfterMs;
+      throw new DeviceHandshakeInterrupted("Server unavailable");
+    }
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
@@ -400,6 +405,7 @@ async function browserRuntime(
       retire();
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
+      recovering = true;
       try {
         if (!await moveViews()) await session.boot();
         return;
@@ -410,8 +416,11 @@ async function browserRuntime(
         ) {
           throw error;
         }
-        delay = backoff;
+        delay = Math.max(backoff, restartDelay ?? 0);
+        restartDelay = undefined;
         backoff = Math.min(10_000, backoff * 2);
+      } finally {
+        recovering = false;
       }
     }
   }
@@ -669,6 +678,11 @@ async function browserRuntime(
                   : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
+                onWithdrawn() {
+                  // Open the address again, which says why it is refused.
+                  release();
+                  primary.socket.close();
+                },
                 ...viewCallbacks(showTitle),
               },
             );
