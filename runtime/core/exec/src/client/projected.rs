@@ -3,7 +3,7 @@
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
 use super::*;
-use crate::render::{ChildKey, Command, Parent, SlotRef};
+use crate::render::{ChildKey, Command, Parent, SlotRef, replaced};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scalar(value: &Datum) -> bool {
@@ -478,19 +478,16 @@ impl Windows {
     }
 
     // Removing an ancestor disposes its entire subtree, including scalar slots.
+    // Changing a region's arm does too, although the new arm has its address.
     fn retained(
         &self,
         slot: &SlotRef,
         subscriptions: &BrowserMounts,
         id: u32,
-        replaced: &crate::Seen<InstanceRef>,
+        regions: &crate::Seen<InstanceRef>,
     ) -> bool {
-        let mut ancestor = &slot.instance;
-        while let InstanceRef::Region(parent, _) = ancestor {
-            if replaced.contains(ancestor) {
-                return false;
-            }
-            ancestor = parent;
+        if replaced(regions, &slot.instance) {
+            return false;
         }
         let mut owner = slot.instance.clone();
         let n = slots::explicit(&mut owner);
@@ -522,19 +519,10 @@ impl Windows {
     ) -> Result<(Vec<Command>, Vec<ProjectedHost>), Refusal> {
         let mut output = vec![];
         let mut hosts = vec![];
-        let mut replaced = crate::Seen::new();
-        for change in &roots.changes {
-            if let Change::SetRegion {
-                instance, region, ..
-            } = change
-            {
-                let mut region_ref = InstanceRef::Region(Box::new(instance.clone()), *region);
-                *slots::explicit(&mut region_ref) |= slots::CHILD;
-                replaced.insert(region_ref);
-            }
-        }
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
+        // Regions with a new arm, addressed as the owners in `Entry::parent`.
+        let mut regions = crate::Seen::new();
         let nodes = subscriptions.nodes(id);
         self.addresses
             .retain(|(p, a)| *p != 0 || nodes.contains_key(a));
@@ -544,6 +532,8 @@ impl Windows {
             // The renderer's own IDs live below the high bit. Reserve the
             // upper half of the local map for subscription-owned parents.
             ids.insert(*n | slots::CHILD, *n);
+            *n |= slots::CHILD;
+            regions.insert(local);
             if !self.addresses.contains(&(0, addr.clone())) {
                 self.addresses.push((0, addr));
             }
@@ -779,7 +769,8 @@ impl Windows {
             };
             let local = if let Some(pos) = old.iter().position(|e| {
                 e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
-            }) {
+            }) && !replaced(&regions, &parent_slot.instance)
+            {
                 old.swap_remove(pos).id
             } else {
                 self.next = self.next.checked_add(1).ok_or(Refusal::Limit)?;
@@ -792,16 +783,11 @@ impl Windows {
             });
             let host_changes = track_local.then(|| batch.changes.clone());
             for change in batch.changes {
-                if let Change::SetRegion {
-                    instance, region, ..
-                } = &change
-                {
-                    replaced.insert(InstanceRef::Region(Box::new(instance.clone()), *region));
-                }
-                if let Some(addr) = address(&change)
-                    && !self.addresses.contains(&(local, addr.clone()))
-                {
-                    self.addresses.push((local, addr));
+                if let Some(addr) = address(&change) {
+                    regions.insert(addr.clone());
+                    if !self.addresses.contains(&(local, addr.clone())) {
+                        self.addresses.push((local, addr));
+                    }
                 }
                 output.push(match change {
                     Change::Mount {
@@ -843,7 +829,7 @@ impl Windows {
         }
         let mut removals = vec![];
         for parent in old_texts {
-            if !self.texts.contains(&parent) && self.retained(&parent, subscriptions, id, &replaced)
+            if !self.texts.contains(&parent) && self.retained(&parent, subscriptions, id, &regions)
             {
                 removals.push(Command::Minimum { parent, text: None });
             }
@@ -851,7 +837,7 @@ impl Windows {
         for entry in old {
             let mut changes = vec![];
             self.renderer.unsubscribe(entry.id, &mut changes);
-            if self.retained(&entry.parent, subscriptions, id, &replaced) {
+            if self.retained(&entry.parent, subscriptions, id, &regions) {
                 removals.extend(changes.into_iter().map(Command::Render));
             }
         }

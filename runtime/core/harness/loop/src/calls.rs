@@ -51,8 +51,6 @@ const OVERTAKEN: &str =
 const RESULT_ACCEPTED: &str = "The result was accepted.";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
-const ATTACHMENT_DROPPED: &str =
-    "\n[An attachment is not shown: its type or its size is outside the bounds of this session.]";
 
 /// An outcome whose text the loop wrote. It holds nothing of a provider's,
 /// so it has no label and passes no check.
@@ -215,25 +213,26 @@ fn assign(
     )
 }
 
-/// Cuts a view to `bound` bytes and states the cut in it (AGENT-53).
+/// Cuts a view to `bound` bytes and states the cut in it (AGENT-53). What is
+/// left is text: the start of the view's text, a blank line, and its fields.
 fn cut(text: &mut String, fields: &mut Option<Value>, bound: u64) -> Option<Cut> {
-    let whole = text.len() + fields.as_ref().map_or(0, |fields| fields.to_string().len());
-    if whole as u64 <= bound {
+    let written = fields.as_ref().map_or(0, |fields| fields.to_string().len());
+    if (text.len() + written) as u64 <= bound {
         return None;
     }
-    *fields = None;
+    *text = Cut::whole(std::mem::take(text), fields.take().as_ref());
+    let whole = text.len();
     let mut end = text.len().min(bound as usize);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     text.truncate(end);
-    text.push_str(&format!(
-        "\n[The output was cut: {end} of its {whole} bytes are shown.]"
-    ));
-    Some(Cut {
+    let cut = Cut {
         shown_bytes: end as u64,
         whole_bytes: whole as u64,
-    })
+    };
+    text.push_str(&cut.note());
+    Some(cut)
 }
 
 /// A decision of the check of a label against the ceiling (AGENT-27).
@@ -1700,7 +1699,7 @@ impl Run {
             if allowed && held {
                 shown.push(attachment.clone());
             } else {
-                text.push_str(ATTACHMENT_DROPPED);
+                text.push_str(harness_records::ATTACHMENT_DROPPED);
             }
         }
         Ok(shown)

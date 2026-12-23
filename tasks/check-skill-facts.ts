@@ -197,7 +197,7 @@ export function isRooted(path: string, skillDir: string, tree: Tree): boolean {
  * Does `path`, cited by a doc in `skillDir`, resolve?
  *
  * Skills cite paths two ways and both are in use: relative to the repo root
- * (skills/cf names `scripts/check-local-dev.sh`) and relative to the skill's own
+ * (skills/cf names `docs/development/cf.md`) and relative to the skill's own
  * directory (skills/agent-browser names `scripts/form-automation.sh`, which
  * lives in skills/agent-browser/scripts/; skills/lit-component names
  * `references/theme-system.md`). A citation resolving under either base is a

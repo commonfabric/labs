@@ -184,6 +184,111 @@ describe("theme-context", () => {
       });
     });
 
+    it("returns the base for an entry that is not self-contained, and keeps the rest", () => {
+      const base = { ...defaultTheme, fontSize: "2rem" };
+      for (
+        const unsafe of [
+          "url(https://example.test/x)",
+          "URL (x)",
+          "image-set('x' 1x)",
+          "attr(data-x)",
+          "red; color: blue",
+          "u\\72l(x)",
+          "u/**/rl(x)",
+          "red !important",
+        ]
+      ) {
+        expect(mergeWithDefaultTheme({
+          accentColor: unsafe,
+          fontSize: [unsafe],
+          borderRadius: "2px",
+          scale: unsafe,
+          colors: {
+            text: unsafe,
+            surface: { light: "white", dark: unsafe },
+            border: { light: "gray", dark: "silver" },
+          },
+        }, base)).toEqual({
+          ...base,
+          borderRadius: "2px",
+          colors: {
+            ...base.colors,
+            border: { light: "gray", dark: "silver" },
+          },
+        });
+      }
+    });
+
+    it("returns the base for an entry that is not a string, a number or a plain token", () => {
+      const unsafe = "url(https://example.test/x)";
+      const inherited = Object.create({ light: unsafe, dark: unsafe });
+      const hidden = Object.defineProperty({ light: "white" }, "dark", {
+        value: unsafe,
+      });
+      for (const entry of [inherited, hidden, ["red"], new Date(0), true]) {
+        expect(mergeWithDefaultTheme({
+          accentColor: entry,
+          fontFamily: entry,
+          borderRadius: "2px",
+          colors: { text: entry, border: "gray" },
+        })).toEqual({
+          ...defaultTheme,
+          borderRadius: "2px",
+          colors: { ...defaultTheme.colors, border: "gray" },
+        });
+      }
+    });
+
+    it("returns the base for a color that is a number", () => {
+      expect(mergeWithDefaultTheme({
+        accentColor: 5,
+        colors: { text: 0, surface: { light: "white", dark: 5 } },
+      })).toEqual(defaultTheme);
+    });
+
+    it("returns the base for a token where a string is expected", () => {
+      const token = { light: "white", dark: "black" };
+      expect(mergeWithDefaultTheme({ fontFamily: token, borderRadius: token }))
+        .toEqual(defaultTheme);
+    });
+
+    it("returns the base for a word that its property does not accept", () => {
+      const base = { ...defaultTheme, density: "spacious" } as const;
+      for (const word of ["roomy", "constructor", 1]) {
+        const merged = mergeWithDefaultTheme({
+          density: word,
+          colorScheme: word,
+          animationSpeed: word,
+          borderRadius: "2px",
+        }, base);
+        expect(merged).toEqual({ ...base, borderRadius: "2px" });
+        expect(themeProperties(merged)["--cf-theme-spacing-normal"])
+          .toBe(themeProperties(base)["--cf-theme-spacing-normal"]);
+      }
+    });
+
+    it("returns the base for an entry that is `undefined`", () => {
+      expect(mergeWithDefaultTheme({
+        accentColor: undefined,
+        colors: { primary: undefined, text: "black" },
+      })).toEqual({
+        ...defaultTheme,
+        colors: { ...defaultTheme.colors, text: "black" },
+      });
+    });
+
+    it("keeps values that compute or refer to other variables", () => {
+      const colors = {
+        primary: "color-mix(in srgb, red 20%, transparent)",
+        text: "light-dark(black, white)",
+        border: "var(--accent, rgb(1 2 3 / 50%))",
+      };
+      const fontFamily = "'Iowan Old Style', Georgia, serif";
+      const merged = mergeWithDefaultTheme({ fontFamily, colors });
+      expect(merged.colors).toEqual({ ...defaultTheme.colors, ...colors });
+      expect(merged.fontFamily).toBe(fontFamily);
+    });
+
     it("merges over the theme it is given in place of the defaults", () => {
       const base = mergeWithDefaultTheme({ fontFamily: "Courier" });
       const merged = mergeWithDefaultTheme({ accentColor: "teal" }, base);

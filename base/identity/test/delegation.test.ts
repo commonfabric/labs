@@ -1,6 +1,3 @@
-// Flat `test()` cases: this package's tests also run in a browser through
-// `deno-web-test`, where `describe()` is not available.
-
 import { expect } from "@std/expect";
 
 import { type DagCborValue, encodeDagCbor } from "../src/dag-cbor.ts";
@@ -10,46 +7,19 @@ import {
   delegationCid,
   delegationCovers,
   DelegationError,
-  ED25519_DAG_CBOR_VARSIG,
   issueDelegation,
+  MLDSA65_DAG_CBOR_VARSIG,
   verifyDelegation,
 } from "../src/delegation.ts";
 import { Identity } from "../src/identity.ts";
+import { HYBRID_SIGNATURE_LENGTH } from "../src/principal.ts";
+import vectors from "./vectors/hybrid-identity.json" with { type: "json" };
 import { test } from "@commonfabric/test-support/test";
 
-const profile = await Identity.fromString(
-  "MCl6B1cu1ZOP0I3BBovjAqo57VImrMVyfLiSmNKoddXs=",
-);
-const core = await Identity.fromString(
-  "MU+bzp2GaFQHso587iSFWPSeCzbSfn/CbNHEz7ilKRZ0=",
-);
+const profile = Identity.fromSeed(new Uint8Array(32).fill(1));
+const core = Identity.fromSeed(new Uint8Array(32).fill(2));
 
-const fromHex = (hex: string): Uint8Array =>
-  new Uint8Array(hex.match(/../g)!.map((pair) => parseInt(pair, 16)));
-
-const nonce = fromHex("d67014047b63920401cc607e");
-
-/**
- * The delegation `profile` issues to `core` over its own space with `nonce`,
- * as this codec encodes it: the envelope bytes and their CID, pinned so that
- * a change to the encoding is a change to this test. Ed25519 signatures are
- * deterministic, so the same key and payload give the same bytes.
- */
-const VECTOR = {
-  cid: "zdpuAowsnPvQPmKgKF5h7aK4LGwGgUpbx2bfWqwJHiSPH1CT2",
-  bytes: fromHex(
-    "8258400ab842d2bee73f38cf88594ee301c4a0ed0a9696bfa5cf32916cf9fdf148abe9f7" +
-      "53d07aa15cdbab8cea6c9e42fc3e74117519e656ce98e26450046d9da7160ea2616848" +
-      "3401ed01ed0113716e7563616e2f646c6740312e302e30a76361756478386469643a6b" +
-      "65793a7a364d6b6b38396243334a7256714b6965373159456363354d31534d56787543" +
-      "674e78367a4c5a3853594a7378414c6963636d64672f6d656d6f727963657870f66369" +
-      "737378386469643a6b65793a7a364d6b725a3172355842465a6a42553334717944386675" +
-      "654d624d526b4b773137425a61713269764b466a6e7a327a63706f6c80637375627838" +
-      "6469643a6b65793a7a364d6b725a3172355842465a6a42553334717944386675654d62" +
-      "4d526b4b773137425a61713269764b466a6e7a327a656e6f6e63654cd67014047b6392" +
-      "0401cc607e",
-  ),
-};
+const nonce = Uint8Array.fromHex("d67014047b63920401cc607e");
 
 const issue = () =>
   issueDelegation(profile, {
@@ -60,13 +30,16 @@ const issue = () =>
     nonce,
   });
 
-/** An envelope around `fields`, with the vector's signature, for decoding. */
+/** The delegation `profile` issues to `core` over its own space with `nonce`. */
+const ISSUED = await issue();
+
+/** An envelope around `fields`, with `ISSUED`'s signature, for decoding. */
 const envelope = (
   fields: DagCborValue,
-  header: Uint8Array = ED25519_DAG_CBOR_VARSIG,
+  header: Uint8Array = MLDSA65_DAG_CBOR_VARSIG,
   tag: string = DELEGATION_TAG,
 ): Uint8Array =>
-  encodeDagCbor([VECTOR.bytes.slice(3, 67), { h: header, [tag]: fields }]);
+  encodeDagCbor([ISSUED.signature, { h: header, [tag]: fields }]);
 
 const fields = (
   extra: { [key: string]: DagCborValue } = {},
@@ -81,11 +54,10 @@ const fields = (
   ...extra,
 });
 
-test("issueDelegation() returns the pinned bytes and CID for the pinned key and nonce", async () => {
-  const delegation = await issue();
-  expect(delegation.bytes).toEqual(VECTOR.bytes);
-  expect(delegation.cid).toBe(VECTOR.cid);
-  expect(delegation.payload.iss).toBe(profile.did());
+test("issueDelegation() returns the envelope of its issuer's principal signature and the signed payload", () => {
+  expect(ISSUED.bytes).toEqual(envelope(fields()));
+  expect(ISSUED.signature.length).toBe(HYBRID_SIGNATURE_LENGTH);
+  expect(ISSUED.payload.iss).toBe(profile.did());
 });
 
 test("issueDelegation() returns a CID in the form UCAN requires, which begins `zdpu`", async () => {
@@ -130,13 +102,12 @@ test("issueDelegation() throws a `DelegationError` naming a field that is not a 
       pol: [],
       ...extra,
     });
-  const notEd25519 =
-    "did:key:z6DtMrg4Kv51UMAM8vJcCLcRywJfEB4dpHVxPCR6qm6hSV3N" as const;
+  const notPrincipal = "did:web:example.com";
 
-  await expect(issueWith({ aud: notEd25519 })).rejects.toThrow(
+  await expect(issueWith({ aud: notPrincipal })).rejects.toThrow(
     "aud is not a principal's DID",
   );
-  await expect(issueWith({ sub: notEd25519 })).rejects.toThrow(
+  await expect(issueWith({ sub: notPrincipal })).rejects.toThrow(
     "sub is not a principal's DID or null",
   );
 });
@@ -163,7 +134,6 @@ test("issueDelegation() throws the error its signer fails with", async () => {
   const failure = new Error("the signer is gone");
   const failing = {
     did: () => profile.did(),
-    signatureKind: profile.signatureKind,
     namedSecret: (label: string) => profile.namedSecret(label),
     verifier: profile.verifier,
     keyPair: profile.keyPair,
@@ -181,12 +151,12 @@ test("issueDelegation() throws the error its signer fails with", async () => {
 });
 
 test("decodeDelegation() throws for an envelope that is not a signature and a payload", async () => {
-  const signed = { h: ED25519_DAG_CBOR_VARSIG, [DELEGATION_TAG]: fields() };
+  const signed = { h: MLDSA65_DAG_CBOR_VARSIG, [DELEGATION_TAG]: fields() };
   for (
     const value of [
       {},
-      [VECTOR.bytes.slice(3, 67)],
-      [VECTOR.bytes.slice(3, 67), signed, null],
+      [ISSUED.signature],
+      [ISSUED.signature, signed, null],
     ]
   ) {
     await expect(decodeDelegation(encodeDagCbor(value))).rejects.toThrow(
@@ -213,8 +183,8 @@ test("decodeDelegation() throws for a field of the wrong kind", async () => {
   }
 });
 
-test("decodeDelegation() returns the signed fields of the pinned bytes", async () => {
-  const delegation = await decodeDelegation(VECTOR.bytes);
+test("decodeDelegation() returns the signed fields and CID of the issued bytes", async () => {
+  const delegation = await decodeDelegation(ISSUED.bytes);
   expect(delegation.payload).toEqual({
     iss: profile.did(),
     aud: core.did(),
@@ -224,8 +194,8 @@ test("decodeDelegation() returns the signed fields of the pinned bytes", async (
     nonce,
     exp: null,
   });
-  expect(delegation.cid).toBe(VECTOR.cid);
-  expect(delegation.signature).toEqual(VECTOR.bytes.slice(3, 67));
+  expect(delegation.cid).toBe(ISSUED.cid);
+  expect(delegation.signature).toEqual(ISSUED.signature);
 });
 
 test("decodeDelegation() returns the fields of a delegation with an expiry and a start", async () => {
@@ -273,7 +243,7 @@ test("decodeDelegation() throws for an envelope with another tag or another vars
 });
 
 test("verifyDelegation() resolves for a delegation its issuer signed", async () => {
-  await expect(verifyDelegation(await decodeDelegation(VECTOR.bytes)))
+  await expect(verifyDelegation(await decodeDelegation(ISSUED.bytes)))
     .resolves.toBeUndefined();
 });
 
@@ -293,10 +263,16 @@ test("verifyDelegation() throws for a delegation signed by a key other than its 
   const claimed = await decodeDelegation(
     envelope(fields({ iss: core.did(), aud: core.did() })),
   );
-  // Same fields as `issued` less the signer: the vector's signature is the
+  // Same fields as `issued` less the signer: the signature is the
   // profile's, and the issuer named is the core.
   expect(claimed.payload).toEqual(issued.payload);
   await expect(verifyDelegation(claimed)).rejects.toThrow(DelegationError);
+});
+
+test("MLDSA65_DAG_CBOR_VARSIG is the varsig header the identity vectors give", () => {
+  expect(MLDSA65_DAG_CBOR_VARSIG).toEqual(
+    Uint8Array.fromHex(vectors.ucanVarsigHeader),
+  );
 });
 
 test("delegationCovers() returns `true` for an equal command or one under the delegated path", () => {
@@ -306,7 +282,7 @@ test("delegationCovers() returns `true` for an equal command or one under the de
 });
 
 test("decodeDelegation() keeps a leading U+FEFF in a text field, so a changed command is refused rather than read as the original", async () => {
-  // The vector's signature covers `/memory`. The same envelope with the
+  // `ISSUED`'s signature covers `/memory`. The same envelope with the
   // command re-encoded as `\ufeff/memory` carries a different text, which
   // is not a command path, so decoding refuses it; a decoder that dropped
   // the character would read the altered bytes as the signed delegation.

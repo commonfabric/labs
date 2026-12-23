@@ -12,7 +12,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { chatLayout, messages, roomRows } from "./bench-chat.ts";
 import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
-import { core, entries, generateTopics } from "./bench-fixtures.ts";
+import { core, entries } from "./bench-fixtures.ts";
 import { checkEnvironment, installed } from "./bench-installed.ts";
 import {
   directorySizes,
@@ -134,16 +134,6 @@ describe("bench-demos", () => {
       expect(entries.topics).toBe(
         resolve(core, "../../patterns/apps/topics/ui.tsx"),
       );
-    });
-
-    it("pairs a long generated thread with a shorter populated discussion", () => {
-      const topics = generateTopics(100);
-      const buttons = topics.slice(0, 50).map((t) => t.numericId);
-      const [a, b] = switches(topics, buttons);
-      expect(discussion(a).count).toBe(87);
-      expect(discussion(b).count).toBeGreaterThan(0);
-      expect(discussion(b).count).toBeLessThan(discussion(a).count);
-      expect(discussion(b).body).not.toBe(discussion(a).body);
     });
 
     it("switches between populated discussions in the activity window", () => {
@@ -464,6 +454,7 @@ describe("bench-demos", () => {
         { ...full, quick: true },
         { ...full, layers: "server" },
         { ...full, rttMs: [0, 50] },
+        { ...full, mbps: 15 },
         { ...full, resources: undefined },
         prior,
       ]);
@@ -576,6 +567,10 @@ describe("bench-demos", () => {
         samples: 2,
         medianMs: 55,
         p95Ms: 80,
+        minMs: 30,
+        avgMs: 55,
+        p75Ms: 80,
+        maxMs: 80,
         sentBytes: 2,
         payloadBytes: 65,
       });
@@ -583,6 +578,10 @@ describe("bench-demos", () => {
         samples: 6,
         medianMs: 10.5,
         p95Ms: 59,
+        minMs: 1,
+        avgMs: 110 / 6,
+        p75Ms: 28,
+        maxMs: 59,
         sentBytes: 2,
         payloadBytes: 20.5,
       });
@@ -634,6 +633,10 @@ describe("bench-demos", () => {
         samples: 3,
         medianMs: 12,
         p95Ms: 15,
+        minMs: 8,
+        avgMs: 35 / 3,
+        p75Ms: 15,
+        maxMs: 15,
         sentBytes: 5,
         payloadBytes: 70,
         jsBytes: 600,
@@ -878,6 +881,31 @@ describe("bench-demos", () => {
         expect(previous([row], key.replace("10000", "100"), false, other))
           .toBeUndefined();
       }
+    });
+
+    it("keeps timings at a limited download rate apart from the others", () => {
+      const key = "browser.50ms-15mbps.topics.search";
+      const row = { ...full, browser: { "50ms-15mbps.topics.search": timing } };
+      expect(previous([row], key, false, snapshot)).toEqual(timing);
+      expect(previous([row], "browser.50ms.topics.search", false, snapshot))
+        .toBeUndefined();
+      expect(previous([row], key, false, { ...snapshot, digest: "other" }))
+        .toBeUndefined();
+    });
+
+    it("returns `undefined` for a generated Topics board of another shape", () => {
+      const key = "server.topics.scale.100.search";
+      const row = { ...full, server: { "topics.scale.100.search": timing } };
+      const shaped = { ...snapshot, generated: "a" };
+      expect(previous([row], key, false, shaped)).toBeUndefined();
+      expect(previous([{ ...row, snapshot: shaped }], key, false, shaped))
+        .toEqual(timing);
+      expect(
+        previous([{ ...row, snapshot: shaped }], key, false, {
+          ...shaped,
+          generated: "b",
+        }),
+      ).toBeUndefined();
     });
 
     it("requires both the snapshot digest and row count for Topics", () => {

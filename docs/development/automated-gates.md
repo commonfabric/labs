@@ -85,8 +85,8 @@ Each of these gates fails CI on its own, and none of them run as part of
   file stopped writing its citation fails the same way
 - `deno task check-host-boundary` — a workload name or fixed slot reference in
   compiled row production sources, or code in a host adapter that interprets
-  plan instructions. The Compiled row core workflow runs this SERVER-6 check
-  on every pull request. It scans comments and string literals as well as code
+  plan instructions. The lanes run this SERVER-6 check on every pull request
+  it reaches. It scans comments and string literals as well as code
 - `deno task check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` —
   dependency declarations across the workspace
 - `deno task check-deno-tls` — a Deno whose TLS clients do not list the hybrid
@@ -104,20 +104,21 @@ Each of these gates fails CI on its own, and none of them run as part of
 - `deno task check-test-topology` checks each test surface against the lane
   suites and their explicit exclusions. `FROZEN_CELL_PACKAGES` in
   `tasks/test-topology/unit.ts` keeps Cell tests and measured sets out of
-  the lanes. The compiled row workflow runs the Rust harness kit, signed
-  deployment tests, native patterns and browser tests.
+  the lanes. The runtime's Rust tests, its native and pattern tests and its
+  checks are suites in `tasks/test-topology/cargo.ts` and
+  `tasks/test-topology/native.ts`.
 - `deno task check-action-pins` checks the release named beside each external
   action against its pinned commit.
 - `deno task check-ruling-markers` validates compiled row ruling markers.
-- `deno task check-key-creation` — production code outside `base/identity`
-  that makes an Ed25519 or P-256 key: through WebCrypto's `generateKey()` or
+- `deno task check-key-creation` — production code that makes an Ed25519 or
+  P-256 key: through WebCrypto's `generateKey()` or
   `importKey()`, through Node's `generateKeyPair()`, `generateKeyPairSync()` or
   `createPrivateKey()`, or by importing `@noble/ed25519` or the Ed25519,
   NIST-curve, generic Edwards-curve, generic Weierstrass-curve or WebCrypto
-  modules of `@noble/curves`, or `tweetnacl`. Every principal's keys come from `base/identity`,
-  which signs with ML-DSA-65 keys and keeps Ed25519 only for identities made
-  before them (`docs/specs/hybrid-identity.md`); a key made elsewhere would
-  sign with a forgeable algorithm alone. Tests are exempt, by name or by the
+  modules of `@noble/curves`, or `tweetnacl`. Every principal's keys come from
+  `base/identity`, which signs with ML-DSA-65 keys
+  (`docs/specs/hybrid-identity.md`); a key made elsewhere would sign with a
+  forgeable algorithm alone. Tests are exempt, by name or by the
   `test` Git attribute
 - `deno task check-test-aliases` — a test-identity alias line that was edited or
   removed rather than appended, mapped an identity twice, or formed a cycle. The

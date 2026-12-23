@@ -4,10 +4,10 @@ import ts from "typescript";
 
 import { authoringMatrix } from "./authoring-matrix.ts";
 import { generatedPrograms } from "./generated.ts";
-import type { HarnessFixture } from "./mod.ts";
+import type { HarnessFixture } from "./fixtures.ts";
 import { createHarnessProgram } from "./program.ts";
 import { stdlibContexts, stdlibMatrix } from "./stdlib-matrix.ts";
-import { surveyWorkloads } from "./survey.ts";
+import { surveyFixtures } from "./survey.ts";
 import { syntaxMatrix } from "./syntax-matrix.ts";
 
 import typing from "../../../../runtime/core/compiler/tests/fixtures/typing.json" with {
@@ -151,7 +151,7 @@ function shape(
   return kind;
 }
 const cases = new Map<string, HarnessFixture>();
-for (const [name, { fixture }] of Object.entries(surveyWorkloads)) {
+for (const [name, fixture] of Object.entries(surveyFixtures)) {
   cases.set(name, fixture);
 }
 for (

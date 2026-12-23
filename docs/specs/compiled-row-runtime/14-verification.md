@@ -78,21 +78,19 @@ label, fault, and count is identical byte for byte.
   numbers at the edges of exact integers, negative zero, not-a-number, and
   resource exhaustion.
 
-**Plain evaluation.** Each derived value in a pattern's source is run as
-ordinary JavaScript over arrays of the rows a viewer may read, and compared
-with what the compiled plan returns to that viewer. The harness supplies
-the comparison of strings, by code point (LANG-75), because a JavaScript
-engine's own `<` orders a few pairs differently. The harness also supplies
-what a plain array cannot hold. Each row comes with a table of the labels
-of its fields, and the harness's `hasIntegrity` and the row modes of a
-read that requires integrity are answered from that table by the kernel's
-comparison. An input that is unavailable is a wrapper object with its
-reason: the harness's guards read it, and the harness skips a derived
-value whose unguarded input is a wrapper and gives it the reason VIEW-80
-ranks first. Nothing else of the engine is used.
+**Plain evaluation.** Generated programs are run as ordinary JavaScript and
+as compiled patterns, and their results are compared. One generator writes
+functions over scalars and arrays, and each function runs in a handler and in
+a live view. The other writes queries over a stored collection, and each is
+compared after every event of a generated sequence, over plain arrays that
+had the same changes. A fixed list of fixtures covers each construct and each
+library member with a stated value. String comparisons whose order differs by
+code point (LANG-75) are fixtures with a stated value, because a JavaScript
+engine's own `<` orders them differently.
 
-- **VERIFY-11.** Before the compiler exists, the test holds the hand-written
-  plans to the source. After, it holds the compiler.
+- **VERIFY-11.** The compiler refuses some of the fixtures. A committed list
+  names each one with its diagnostic, and the test fails when a refusal
+  appears or disappears without a change to the list.
 
 **A batch equals its events.** A batch of events gives the same rows,
 labels, refusals, and outcomes as the same events committed one at a time
@@ -183,7 +181,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 | Deep generation | The same properties with many more cases and larger sizes | On `main`, and before a gate |
 | Browser | The client's integration tests | Pull requests that touch the client or the protocol |
 | Two servers | The multi-server harness (two and four processes) | Pull requests that touch what crosses servers |
-| Parity | Each rewritten pattern against its original's tests | Pull requests that touch a pattern or the compiler |
+| Pattern tests | `cf test` over `patterns/` | Pull requests that touch a pattern or the compiler |
 | Results | The results script on the reference machine | Before each gate |
 
 ## Failure modes this design rules out
@@ -245,12 +243,12 @@ code it tests.
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
 | [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-31` | 31 | M2, M6 for upstream watermarks and read-only wakes (T-STORE-31), M7 for bundles, M8 for interned signers and speculative bursts (T-STORE-30, T-STORE-31), and the large-store lane (T-STORE-27, T-STORE-28, T-STORE-29) |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-29` | 29 | M3 for the recomputing evaluator, M4 for views, M6 and M8 for unified cross-space views and provisional deltas (T-VIEW-28), and the large-store lane (T-VIEW-26). No milestone holds T-VIEW-29 yet |
-| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-43` | 43 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M6 and C.8 for point space membership (T-LABEL-43), M7 for static verdicts and for reading source, M8 for trusted actions and speculative micro-frame bounds (T-LABEL-43), M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling, including prompt and ingest checks (T-LABEL-36 and T-LABEL-37) |
+| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-43` | 43 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M6 and C.8 for point space membership (T-LABEL-43), M7 for static verdicts and for reading source, M8 for trusted actions and speculative micro-frame bounds (T-LABEL-43), M11 for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling, including prompt and ingest checks (T-LABEL-36 and T-LABEL-37) |
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-35` | 35 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23). No milestone holds T-CLIENT-33 to T-CLIENT-35 yet, and T-CLIENT-33 needs no engine |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-21` | 21 | M9 and H.16 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-19` | 19 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-18` | 18 | M6 on one server, M10 across servers |
-| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-25` | 25 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-23 at M11 and T-LIFE-24 at C.20 |
+| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-25` | 25 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-24 at C.20 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-20` | 20 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings, and the large-store lane (T-SEARCH-18, T-SEARCH-19, T-SEARCH-20) |
 | [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-16` | 16 | The contracts lane: C.1 and C.2 from M3 (direct-principal sessions), C.8 for sender-only `outcome`-first restore recovery (T-CONN-6), C.9 for delegation chains and profile control statements (T-CONN-7, T-CONN-14), M8.6 and M9.2 for reviewed-action and effect-dispatch restore recovery (T-CONN-6), and C.3 at M8 for builds and assets |
@@ -258,16 +256,16 @@ code it tests.
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-9` | 9 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8), H.16 for person evidence (T-READ-9) |
 | [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-15` | 15 | The contracts lane: C.7 from M3 (with C.5 for address arguments, C.8 for authorized second principals and space member removal in T-CALL-2, T-CALL-3, and T-CALL-6, and C.12 for the command line), M7.12 and M11.2 for live plan upgrades (T-CALL-9, T-CALL-11), M8.6 for live reviewed-gesture and speculative-burst cases (T-CALL-8, T-CALL-11), M9 for effects (T-CALL-10), and M10.5 for the remote freshness fence (T-CALL-14) |
 | [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-13` | 13 | The contracts lane: C.8 at M6.4 (with C.9 to C.12 and M7.12 for delegations, `sender` and invitations, saves, and terminal prompts), M8.2 and M8.6 for shell evidence and views (T-SPACE-7, T-SPACE-13), C.14 at M10 across servers (T-SPACE-11), and M11.3 for point-in-time recovery (T-SPACE-5, T-SPACE-8, T-SPACE-12) |
-| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-16` | 16 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9 |
+| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-17` | 17 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9. T-IDENT-17 runs in the product that holds a person's root key, against this engine's server |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 | [The agent harness](26-agent-harness.md#tests) | `T-AGENT-1` to `T-AGENT-20` | 20 | The harness lane: H.3 for the readings of the source, H.5, H.6 and H.8 for the parts that need a sandbox or a space, H.10 for the research profile |
 | [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-17` | 17 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider |
-| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-15` | 15 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
+| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-16` | 16 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 544 tests in all. The six tests of this module run for every
+There are 546 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

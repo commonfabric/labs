@@ -142,7 +142,7 @@ that the operator's backup produced (LIFE-74).
 | Show effects in flight | LIFE-51, EFFECT-11, EFFECT-12 | It shows the outbox with each attempt's reservation and egress record. |
 | Accept and print addresses | ADDR-13, LIFE-52 | It calls the one reader and writer of addresses that every tool calls. |
 | Obtain the file | LIFE-74, SERVER-46 | The operator takes a backup at a durable position and hands the file to whoever may hold it (READ-18). |
-| Try an upgrade on a copy | LIFE-16, LIFE-38, LIFE-70 | A rehearsal runs on a branch or a writable copy and writes nothing to the original. |
+| Try an upgrade on a copy | LIFE-16, LIFE-70 | A rehearsal runs on a branch or a writable copy and writes nothing to the original. |
 | Fetch a space's file from a running server | Not served | LIFE-74 has the server serve no route that returns a space's file or its tables. |
 | Filter what is shown for a reader who is not the operator | Not served | READ-18 gives the whole file to whoever the operator lets hold it, and no requirement has the inspector apply a reader's access. |
 | Change a store offline | Not served | LIFE-50 makes the inspector read-only, and a change is an event (LIFE-49) or a host operation of the operator (SPACE-14). |
@@ -202,13 +202,19 @@ description is missing, invalid or names another deployment, the run
 fails without falling back to another client. The model loop gets its
 tools from the target's `described` interface.
 
-| Run setting | Environment default | Meaning on a row session |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
-| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
-| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
-| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
+A profile lists the session as a built-in `fabric` provider, whose trust is
+`mediator` and whose mediator is `server`. These are its settings, and the
+harness reads none of them from the environment:
+
+| Setting | Meaning on a row session |
+| --- | --- |
+| `target` | The address of the target instance, a bound name, `~root` or `~space`. Its authority is the server the harness connects to. |
+| `deployment` | The deployment identifier. A run without a person present must verify which deployment it reached. |
+| `identity` | The path of the agent's own signing key, in the form written by `cf keygen`. |
+| `delegation` | The paths of the `acts-for` chain from the person to the agent, in issuer order. |
+| `journal` | A private directory for the session's journal. |
+
+The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -295,8 +301,9 @@ Swift decoder of CONN-2.
 | Open a pane with no connection | CLIENT-119, REPLICA-13 | The render host's files are the application's, and the first screen is drawn from the replica. |
 | Keep every private key out of the web view | IDENT-10, CLIENT-124 | The device's key and its delegation stay in the application's process, which signs every event, and no key, delegation, or token is passed to a page. |
 | Show a widget | CLIENT-127 to CLIENT-131 | The application writes a snapshot of public values to storage it shares with the widget, and the widget opens no session. |
-| Pair a device | IDENT-10, IDENT-19 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. |
-| List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20 | The person reads `delegations` in the home space and revokes one, and the device's next use is refused. |
+| Pair a device | IDENT-10, IDENT-19, IDENT-27 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. Where CFS holds the person's root key, the device signs a request with the code and the identifier it expects, and CFS verifies the signature, checks the identifier before it spends the code, issues the delegation and records it. |
+| Keep a paired device linked | IDENT-28, IDENT-29 | The device signs a request, before or after its delegation expires, and CFS issues and records a new one to the same key until the device is removed or has not renewed within the link's period. Removing the device revokes its key, so every delegation to it ends. |
+| List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20, IDENT-29 | The person reads `delegations` in the home space and revokes the device's key, so every delegation to it ends and the device's next use is refused. |
 | Act as a chosen profile | IDENT-11, IDENT-12 | The client presents the profile's control statement, and a session open as a profile reads nothing of its person's. |
 | Apply a read ceiling to a pane | IDENT-17 | The session states a bound on reads, and the server applies it. |
 | Decode values in Swift | CONN-2, READ-8 | The Swift decoder reads every vector of the published file, and a client in another language adds a decoder that reads the same vectors. |
@@ -311,7 +318,7 @@ Swift decoder of CONN-2.
 | Confirm a reviewed space action in a native control | SPACE-18, SPACE-25 (proposed, pending Q22), IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
 | Confirm a pattern's reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell. |
 | Copy the root key to a new device by a code or a link | Not served | IDENT-10 gives each device a key of its own and keeps the root key out of storage. |
-| Open an address or identifier of the runtime this engine replaces | Not served | LIFE-31 mints a new identifier for every carried entity, and ADDR-20 refuses the earlier forms. |
+| Open an address or identifier of the runtime this engine replaces | Not served | LIFE-27 carries nothing of that runtime, LIFE-31 resolves none of its identifiers, and ADDR-20 refuses the earlier forms. |
 
 ## Web Weaver
 
@@ -382,7 +389,7 @@ is undecided.
 | Fetch a space's file from a running server | The inspector | LIFE-74. |
 | Filter the inspector's output for a reader who is not the operator | The inspector | READ-18 gives the file to whoever the operator lets hold it. No requirement covers a filter. |
 | Change a store offline | The inspector | LIFE-50, LIFE-49, SPACE-14. |
-| Open an address or identifier of the runtime this engine replaces | Weaver, and any surface that stores one | LIFE-31, ADDR-20. A product writes new addresses where it kept the earlier ones. |
+| Open an address or identifier of the runtime this engine replaces | Weaver, and any surface that stores one | LIFE-27, LIFE-31, ADDR-20. A product keeps no earlier address, because nothing of that runtime is carried. |
 | Give a space a kind | CFS and Loom | SPACE-3. The root lineage says which product draws a space. |
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |

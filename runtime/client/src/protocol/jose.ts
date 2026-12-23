@@ -16,7 +16,11 @@
  */
 
 import type { Bytes } from "./binary.ts";
-import { fixed, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH } from "./cose.ts";
+import {
+  fixed,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+} from "@commonfabric/identity/cose";
 
 const utf8 = new TextEncoder();
 

@@ -56,7 +56,8 @@ pub struct Install {
         required_unless_present_any = ["revision", "lock", "watch"]
     )]
     pub first: bool,
-    /// Require this lineage revision and the corresponding lock
+    /// Require this lineage revision and the corresponding lock. Defaults to
+    /// the revision recorded beside the lock
     #[arg(long, visible_alias = "expect-revision", requires = "lock")]
     pub revision: Option<u64>,
     /// Keep refusal summaries in the JSON result only
@@ -65,7 +66,8 @@ pub struct Install {
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Read the compiler lock and write it after a committed save
+    /// Read the compiler lock, and after a committed save write it and record
+    /// the revision in FILE.revisions
     #[arg(long)]
     pub lock: Option<PathBuf>,
     /// Allow the compiler to update the supplied lock
@@ -355,6 +357,8 @@ pub enum Command {
         #[arg(default_value_t = 256 << 20)]
         memory_bytes: usize,
         #[arg(long)]
+        cpu_seconds: Option<u32>,
+        #[arg(long)]
         check_types: bool,
     },
     /// Manage the signed-in person's home
@@ -512,6 +516,7 @@ pub enum Command {
         space: String,
         lineage: String,
         /// JSON object keyed by input name or ID. Use [] for an empty collection.
+        /// Use a full instance address for an instance reference.
         #[arg(long, default_value = "{}")]
         #[arg(value_parser=parse_json)]
         bindings: Value,
@@ -530,6 +535,7 @@ pub enum Command {
         space: String,
         instance: String,
         input: u32,
+        /// JSON value. An instance reference takes a quoted instance address.
         #[arg(value_parser=parse_json)]
         value: Value,
     },

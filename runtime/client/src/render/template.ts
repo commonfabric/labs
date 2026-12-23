@@ -1,3 +1,4 @@
+import { refusedDeclaration } from "./css.ts";
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
 import type {
   Attribute,
@@ -7,6 +8,7 @@ import type {
   SinkClass,
   TemplateDef,
   TemplateNode,
+  ValueShape,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
 import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
@@ -18,6 +20,9 @@ interface Target {
   readonly name?: string;
   readonly sink: SinkClass;
   readonly component: boolean;
+
+  /** Names to restore before the component receives the value. */
+  readonly shape?: ValueShape;
 }
 
 interface ConstantTarget extends Target {
@@ -64,7 +69,10 @@ interface Blueprint {
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
-  readonly rejectedConstants: boolean;
+
+  /** For each refused constant, the style declaration to name, if any. */
+  readonly rejectedConstants: readonly (string | undefined)[];
+
   readonly regions: readonly RegionTarget[];
   readonly lists: readonly { path: Path; windowId: number }[];
   readonly slots: readonly Path[];
@@ -118,15 +126,21 @@ export function compileTemplate(
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
-  let rejectedConstants = false;
+  const rejectedConstants: (string | undefined)[] = [];
 
-  function addHole(hole: HoleId, path: Path, name?: string, component = false) {
+  function addHole(
+    hole: HoleId,
+    path: Path,
+    name?: string,
+    component = false,
+    shape?: ValueShape,
+  ) {
     const declaration = definition.holes.get(hole);
     if (!declaration) {
       throw new TemplateCompileError("Template references an undeclared hole");
     }
     const targets = holes.get(hole) ?? [];
-    targets.push({ path, name, component, sink: declaration.sink });
+    targets.push({ path, name, component, sink: declaration.sink, shape });
     holes.set(hole, targets);
   }
 
@@ -314,7 +328,7 @@ export function compileTemplate(
             else throw new TemplateCompileError("Unknown UI declaration");
           }
           if (attribute.kind === "Hole") {
-            addHole(attribute.hole, path, name, component);
+            addHole(attribute.hole, path, name, component, attribute.shape);
           } else {
             if (!constants.has(attribute.value)) {
               throw new TemplateCompileError("Missing template constant");
@@ -329,7 +343,11 @@ export function compileTemplate(
                 value,
               });
             } else if (!writeAttribute(element, name, value)) {
-              rejectedConstants = true;
+              rejectedConstants.push(
+                name.toLowerCase() === "style"
+                  ? refusedDeclaration(element, name, value, true)
+                  : undefined,
+              );
             } else if (
               name.toLowerCase() === "style" &&
               element.style.getPropertyValue?.("transition")

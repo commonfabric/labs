@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { themePropertyNames } from "../../../ui/src/v2/components/theme-context.ts";
 import { testDom } from "../../test/dom.ts";
 import {
   element,
@@ -83,11 +84,11 @@ describe("template styles", () => {
     const paragraph = root.elements("div")[0].elements("p")[0];
     expect(paragraph.attributes.get("style")).toBe(editor);
     for (
-      const value of [
-        "background:url(/image)",
-        "background:image-set('image' 1x)",
-        "--paint:red;background:var(--paint)",
-        "font-variant-numeric:tabular-nums;position:fixed",
+      const [value, declaration] of [
+        ["background:url(/image)", "background"],
+        ["background:image-set('image' 1x)", "background"],
+        ["--paint:red;background:var(--paint)", "background"],
+        ["font-variant-numeric:tabular-nums;position:fixed", "position"],
       ]
     ) {
       expect(renderer.apply([setHole(1, 0, value)])).toEqual([
@@ -96,6 +97,7 @@ describe("template styles", () => {
           templateKey: key(1),
           changeIndex: 0,
           hole: 0,
+          declaration,
         },
       ]);
       expect(paragraph.attributes.has("style")).toBe(false);
@@ -181,6 +183,7 @@ describe("template styles", () => {
         templateKey: key(1),
         changeIndex: 0,
         hole: 0,
+        declaration: "position",
       },
     ]);
     expect(section.attributes.has("data-cf-sized")).toBe(false);
@@ -193,5 +196,200 @@ describe("template styles", () => {
     expect(article.attributes.has("data-cf-sized")).toBe(true);
     expect(renderer.apply([setHole(1, 2, undefined)])).toEqual([]);
     expect(article.attributes.has("data-cf-sized")).toBe(false);
+  });
+
+  describe("theme variables", () => {
+    /** Mounts a constant `style` and returns its issues and what it left. */
+    function constant(style: string) {
+      const { renderer, root } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("p", [], [["style", { kind: "Constant", value: 0 }]]),
+        ),
+        new Map([[0, style]]),
+      );
+      const issues = renderer.apply([mount(1, 1)]);
+      return { issues, style: root.elements("p")[0].getAttribute("style") };
+    }
+
+    /**
+     * Mounts a section and a paragraph inside it, each with a hole for its
+     * whole `style`, and a hole for the paragraph's `color` property.
+     */
+    function holes() {
+      const { renderer, root } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("section", [
+            element("p", [], [
+              ["style", { kind: "Hole", hole: 1 }],
+              ["color", { kind: "Hole", hole: 2 }],
+            ]),
+          ], [["style", { kind: "Hole", hole: 0 }]]),
+          [{ kind: "Style" }, { kind: "Style" }, { kind: "Style" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const section = root.elements("section")[0];
+      return { renderer, section, paragraph: section.elements("p")[0] };
+    }
+
+    /** The issue for a refused hole of `holes()`. */
+    const refused = (hole: number, declaration?: string) => ({
+      kind: "sink-violation",
+      templateKey: key(1),
+      changeIndex: 0,
+      hole,
+      ...(declaration && { declaration }),
+    });
+
+    it("accepts every variable `cf-theme` publishes, with nothing set around the element", () => {
+      const { renderer, paragraph } = holes();
+      const names = themePropertyNames().filter((name) =>
+        name.startsWith("--")
+      );
+      expect(names).toContain("--cf-theme-color-text");
+      expect(names).toContain("--cf-theme-border-radius-full");
+      for (const name of names) {
+        const style = `--copy: var(${name})`;
+        expect(constant(style)).toEqual({ issues: [], style });
+        expect(renderer.apply([setHole(1, 1, style)])).toEqual([]);
+        expect(paragraph.getAttribute("style")).toBe(style);
+      }
+    });
+
+    it("accepts them within a larger value, a font stack, and `calc()`", () => {
+      const style = "color: var(--cf-theme-color-text); " +
+        "border: 1px solid var(--cf-theme-color-border); " +
+        "border-radius: var(--cf-theme-border-radius-full); " +
+        "font-family: var(--cf-theme-font-family), serif; " +
+        "padding: calc(var(--cf-theme-spacing-normal) * 2)";
+      expect(constant(style)).toEqual({ issues: [], style });
+    });
+
+    it("accepts one written to a single property", () => {
+      const { renderer, paragraph } = holes();
+      const value = "var(--cf-theme-color-primary)";
+      expect(renderer.apply([setHole(1, 2, value)])).toEqual([]);
+      expect(paragraph.style.getPropertyValue("color")).toBe(value);
+    });
+
+    it("accepts a custom property an ancestor sets from one", () => {
+      const { renderer, root } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("section", [
+            element("p", [], [["style", { kind: "Hole", hole: 1 }]]),
+          ], [["--accent", { kind: "Hole", hole: 0 }]]),
+          [{ kind: "Style" }, { kind: "Style" }],
+        ),
+      );
+      const use = "color: var(--accent)";
+      expect(renderer.apply([
+        mount(1, 1),
+        setHole(1, 0, "var(--cf-theme-color-primary)"),
+        setHole(1, 1, use),
+      ])).toEqual([]);
+      const paragraph = root.elements("section")[0].elements("p")[0];
+      expect(paragraph.getAttribute("style")).toBe(use);
+      expect(renderer.apply([
+        setHole(1, 0, "var(--cf-theme-colour-primary)"),
+        setHole(1, 1, use),
+      ])).toHaveLength(2);
+      expect(paragraph.getAttribute("style")).toBeNull();
+    });
+
+    it("refuses an unpublished name with the theme prefix", () => {
+      const declaration = "color: var(--cf-theme-colour-text)";
+      expect(constant("padding: 8px; " + declaration)).toEqual({
+        issues: [{
+          kind: "sink-violation",
+          templateKey: key(1),
+          changeIndex: 0,
+          declaration,
+        }],
+        style: null,
+      });
+      const { renderer, paragraph } = holes();
+      expect(renderer.apply([setHole(1, 1, "padding: 8px; " + declaration)]))
+        .toEqual([refused(1, "color")]);
+      expect(paragraph.getAttribute("style")).toBeNull();
+      expect(renderer.apply([setHole(1, 2, "var(--cf-theme-colour-text)")]))
+        .toEqual([refused(2, "color")]);
+      expect(paragraph.style.getPropertyValue("color")).toBe("");
+    });
+
+    it("refuses an unsafe value set for one, with the declarations around it", () => {
+      const { renderer, section, paragraph } = holes();
+      for (
+        const value of ["url(https://example.test/x)", "var(--unknown)", "@x"]
+      ) {
+        const set = "--cf-theme-color-text: " + value;
+        const use = "color: var(--cf-theme-color-text)";
+        expect(constant(set + "; " + use).style).toBeNull();
+        expect(constant(use + "; " + set).style).toBeNull();
+        expect(renderer.apply([setHole(1, 0, set)])).toEqual([refused(0)]);
+        expect(section.getAttribute("style")).toBeNull();
+        // The paragraph then inherits the checked value of the theme.
+        expect(renderer.apply([setHole(1, 1, use)])).toEqual([]);
+        expect(paragraph.getAttribute("style")).toBe(use);
+      }
+    });
+
+    it("refuses a fallback, whether or not the variable is published", () => {
+      for (
+        const value of [
+          "var(--cf-theme-color-text, #333)",
+          "var(--cf-theme-color-text, url(https://example.test/x))",
+          "var(--cf-theme-colour-text, url(https://example.test/x))",
+          "var(--cf-theme-color-text,)",
+        ]
+      ) {
+        expect(constant("color: " + value).style).toBeNull();
+        const { renderer } = holes();
+        expect(renderer.apply([setHole(1, 1, "color: " + value)])).toEqual([
+          refused(1, "color"),
+        ]);
+        expect(renderer.apply([setHole(1, 2, value)])).toEqual([
+          refused(2, "color"),
+        ]);
+      }
+    });
+
+    it("refuses one where the property takes only literal values", () => {
+      for (
+        const declaration of [
+          "background: var(--cf-theme-color-surface)",
+          "position: var(--cf-theme-color-text)",
+          "z-index: var(--cf-theme-font-size)",
+          "cursor: var(--cf-theme-color-text)",
+          "transition: opacity var(--cf-theme-animation-duration)",
+        ]
+      ) {
+        const { issues, style } = constant("padding: 0; " + declaration);
+        expect(issues).toEqual([expect.objectContaining({ declaration })]);
+        expect(style).toBeNull();
+      }
+    });
+  });
+
+  it("omits from an issue a property name that only the row data supplies", () => {
+    const { renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("p", [], [["style", { kind: "Hole", hole: 0 }]]), [{
+        kind: "Style",
+      }]),
+    );
+    expect(renderer.apply([mount(1, 1), setHole(1, 0, "diagnosis: flu")]))
+      .toEqual([{
+        kind: "sink-violation",
+        templateKey: key(1),
+        changeIndex: 1,
+        hole: 0,
+      }]);
   });
 });

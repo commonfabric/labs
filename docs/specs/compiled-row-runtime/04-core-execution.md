@@ -738,8 +738,8 @@ because a host uses the decoded form.
 3. **Two builds.** One recorded sequence of calls to the entry points is
    replayed through the native build and through the WebAssembly build, and
    every result is compared byte for byte.
-4. **Plain evaluation.** A derived value's source is run as ordinary
-   JavaScript over arrays of the rows a viewer may read, and gives the value
+4. **Plain evaluation.** Generated functions and queries are run as ordinary
+   JavaScript over arrays of the rows a viewer may read, and give the value
    the engine gives that viewer. This tests the compiler, which the verifier
    does not check for meaning. Results of the functions under CORE-84 are
    compared within one unit in the last place.
@@ -969,14 +969,14 @@ verifier admits the derivation.
   keeps today's order, needs no second encoding for index keys, and lets
   SQLite's binary collation serve every string index. Its cost is that `<`
   on two strings differs from a JavaScript engine's for a character outside
-  the basic plane against one from U+E000 to U+FFFF, so the vectors and the
-  plain-evaluation test compare strings with a supplied comparator and not
-  with the engine's own `<`.
+  the basic plane against one from U+E000 to U+FFFF, so the vectors
+  compare strings with a supplied comparator, and the generated functions
+  leave such comparisons out.
 - **Approximated mathematical functions.** Under CORE-84 the engine's result
   can differ from a JavaScript engine's in the last place. Such a function
   may decide membership and order in a view: the one pinned implementation
   gives the same bits in both builds, which is what a view needs. The
-  plain-evaluation test compares such results with a stated tolerance.
+  operation library's vectors compare such results with a stated tolerance.
 - **The limits.** The fuel limit, the memory limit of a run, the size limit
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed

@@ -26,6 +26,48 @@ pub struct ReferenceSite {
     pub label: TimedLabel,
 }
 
+impl Declaration<'_> {
+    /// Supply the query parameters of a direct instance input from its checked projections.
+    pub fn input_arguments(
+        &self,
+        input: &str,
+        id: Id,
+        interface: InterfaceId,
+        world: &mut World,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let mut arguments = BTreeMap::new();
+        let mut missing = BTreeSet::new();
+        for (&export, required) in &self.plan.interface.requires[&interface].outputs {
+            let name = String::from_utf16(&required.name.current.to_utf16())?;
+            let Some(&argument) = self
+                .lock
+                .exports
+                .active
+                .get(&format!("member:{}.{}.{}", self.name, input, name))
+            else {
+                continue;
+            };
+            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
+                arguments.insert(InputId(argument), value.clone());
+            } else {
+                missing.insert(InputId(argument));
+            }
+        }
+        for (&q, query) in &self.plan.queries {
+            for param in &query.parameters {
+                if let ParameterSource::Input { input } = param.source {
+                    if let Some(value) = arguments.get(&input) {
+                        world.query_parameters.insert((q, param.id), value.clone());
+                    } else if missing.contains(&input) {
+                        world.query_parameters.remove(&(q, param.id));
+                    }
+                }
+            }
+        }
+        Ok(arguments)
+    }
+}
+
 impl Frame {
     /// Projects the verified provider under the current reader's clearance.
     /// An event has a handle but no stored occurrence to bind it to yet.

@@ -335,7 +335,13 @@ describe("sinks", () => {
       setHole(1, 1, "var(--external)"),
     ])).toEqual([
       { kind: "sink-violation", changeIndex: 0, templateKey: key(1), hole: 0 },
-      { kind: "sink-violation", changeIndex: 1, templateKey: key(1), hole: 1 },
+      {
+        kind: "sink-violation",
+        changeIndex: 1,
+        templateKey: key(1),
+        hole: 1,
+        declaration: "color",
+      },
     ]);
     expect(paragraph.attributes.has("style")).toBe(false);
     expect(paragraph.properties.has("color")).toBe(false);
@@ -426,31 +432,31 @@ describe("sinks", () => {
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
     for (
-      const bad of [
-        "background: url(https://example.test)",
-        "cursor: URL(/x),auto",
-        "width: expression(alert(1))",
-        "@import 'remote'",
-        "position: fixed",
-        "z-index: 999999",
-        "z-index: 2.2",
-        "transition: all 1s",
-        "transition: width 1s url(x)",
-        "font-family: 'open",
-        "font-family: javascript:alert(1)",
-        "font-family: Avenir, url(x)",
-        "font-family: 'A; color:red'",
-        "--bad: url(x); color: var(--bad)",
-        "--bad: eXpression(x)",
-        "--bad: @import",
-        "--x: fixed; position: var(--x)",
-        "width: calc(100% - url(x))",
-        "width: calc(1px + )",
-        "width: calc(1px * color)",
-        "width: var(--x, url(x))",
-        "color: red !important",
-        "color: u\\72l(x)",
-        "color: e/**/xpression(x)",
+      const [bad, declaration] of [
+        ["background: url(https://example.test)", "background"],
+        ["cursor: URL(/x),auto", "cursor"],
+        ["width: expression(alert(1))", "width"],
+        ["@import 'remote'", undefined],
+        ["position: fixed", "position"],
+        ["z-index: 999999", "z-index"],
+        ["z-index: 2.2", "z-index"],
+        ["transition: all 1s", "transition"],
+        ["transition: width 1s url(x)", "transition"],
+        ["font-family: 'open", "font-family"],
+        ["font-family: javascript:alert(1)", "font-family"],
+        ["font-family: Avenir, url(x)", "font-family"],
+        ["font-family: 'A; color:red'", "font-family"],
+        ["--bad: url(x); color: var(--bad)", undefined],
+        ["--bad: eXpression(x)", undefined],
+        ["--bad: @import", undefined],
+        ["--x: fixed; position: var(--x)", "position"],
+        ["width: calc(100% - url(x))", "width"],
+        ["width: calc(1px + )", "width"],
+        ["width: calc(1px * color)", "width"],
+        ["width: var(--x, url(x))", "width"],
+        ["color: red !important", "color"],
+        ["color: u\\72l(x)", "color"],
+        ["color: e/**/xpression(x)", "color"],
       ]
     ) {
       const errors = renderer.apply([
@@ -462,6 +468,7 @@ describe("sinks", () => {
         templateKey: key(1),
         changeIndex: 1,
         hole: 0,
+        declaration,
       }]);
       expect(root.elements("div")[0].getAttribute("style")).toBeNull();
     }
@@ -565,6 +572,74 @@ describe("sinks", () => {
     }
   });
 
+  it("gives a component its fields and cases by name", () => {
+    const { root, renderer } = fixture();
+    const scalar = (name: string, kind = "string") => ({
+      name,
+      kind,
+      fields: [],
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        {
+          kind: "Component",
+          component: "cf-theme",
+          properties: new Map([["theme", {
+            kind: "Hole",
+            hole: 0,
+            shape: {
+              name: "",
+              kind: "record",
+              fields: [
+                scalar("accentColor"),
+                {
+                  name: "colorScheme",
+                  kind: "literal",
+                  fields: [scalar("auto"), scalar("dark")],
+                },
+                {
+                  name: "colors",
+                  kind: "optional",
+                  fields: [{
+                    name: "",
+                    kind: "record",
+                    fields: [scalar("text")],
+                  }],
+                },
+              ],
+            },
+          }]]),
+          children: [],
+          events: new Map(),
+        },
+        [{ kind: "ComponentProperty", property: "theme" }],
+      ),
+    );
+    expect(
+      renderer.apply([
+        mount(1, 1),
+        setHole(1, 0, { 0: "#ff0000", 1: 1, 2: { 0: "#00ff00" } }),
+      ]),
+    ).toEqual([]);
+    const [element] = root.elements("cf-theme");
+    expect(Reflect.get(element, "theme")).toEqual({
+      accentColor: "#ff0000",
+      colorScheme: "dark",
+      colors: { text: "#00ff00" },
+    });
+    expect(renderer.apply([setHole(1, 0, { 0: "#0000ff", 1: 0 })])).toEqual([]);
+    expect(Reflect.get(element, "theme")).toEqual({
+      accentColor: "#0000ff",
+      colorScheme: "auto",
+    });
+    // A value that does not match its shape leaves the property alone.
+    expect(renderer.apply([setHole(1, 0, "red")])[0].kind).toBe(
+      "sink-violation",
+    );
+    expect(Reflect.get(element, "theme")).toHaveProperty("colorScheme", "auto");
+  });
+
   it("restores map positions and pin titles from structural columns", () => {
     const { root, renderer } = fixture();
     const properties = ["center", "markers", "selection", "zoom"];
@@ -605,6 +680,62 @@ describe("sinks", () => {
     expect(renderer.apply([setHole(1, 1, [{ 0: "bad" }])])[0].kind).toBe(
       "sink-violation",
     );
+  });
+
+  it("sets map positions and pin titles that arrive with their names", () => {
+    const { root, renderer } = fixture();
+    const scalar = (name: string, kind: string) => ({ name, kind, fields: [] });
+    const position = (name: string) => ({
+      name,
+      kind: "record",
+      fields: [scalar("lat", "number"), scalar("lng", "number")],
+    });
+    const markers = {
+      name: "",
+      kind: "array",
+      fields: [{
+        name: "",
+        kind: "record",
+        fields: [position("position"), {
+          name: "title",
+          kind: "optional",
+          fields: [scalar("", "string")],
+        }],
+      }],
+    };
+    renderer.registerTemplate(
+      key(1),
+      template(
+        {
+          kind: "Component",
+          component: "cf-map",
+          properties: new Map([
+            ["center", { kind: "Hole", hole: 0, shape: position("") }],
+            ["markers", { kind: "Hole", hole: 1, shape: markers }],
+          ]),
+          children: [],
+          events: new Map(),
+        },
+        ["center", "markers"].map((property) => ({
+          kind: "ComponentProperty",
+          property,
+        })),
+      ),
+    );
+    const point = { 0: 0, 1: -71 };
+    expect(
+      renderer.apply([
+        mount(1, 1),
+        setHole(1, 0, point),
+        setHole(1, 1, [{ 0: point, 1: "Park" }, { 0: point }]),
+      ]),
+    ).toEqual([]);
+    const [element] = root.elements("cf-map");
+    expect(Reflect.get(element, "center")).toEqual({ lat: 0, lng: -71 });
+    expect(Reflect.get(element, "markers")).toEqual([
+      { position: { lat: 0, lng: -71 }, title: "Park" },
+      { position: { lat: 0, lng: -71 }, title: undefined },
+    ]);
   });
 
   it("passes Markdown to the component without constructing light DOM", () => {

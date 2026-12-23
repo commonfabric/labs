@@ -14,11 +14,13 @@ import {
 import type { RenderEvent } from "./change.ts";
 import type { TemplateNode } from "./ir.ts";
 
-function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
+function recording() {
   const events: RenderEvent[] = [];
-  const { root, renderer } = fixture({
-    onEvent: (event) => events.push(event),
-  });
+  return { events, ...fixture({ onEvent: (event) => events.push(event) }) };
+}
+
+function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
+  const { events, root, renderer } = recording();
   const group = { kind: "Constant", value: 0 } as const;
   const button = element("button", [], [
     ["data-pending-group", group],
@@ -69,6 +71,57 @@ describe("pending", () => {
     pending.clear((id) => id === "one" || id === "two");
     pending.start(capture(), "three");
     expect(target.textContent).toBe("first");
+  });
+
+  it("reads a component's enum values by their names", () => {
+    const { root, renderer, events } = recording();
+    const literal = (...names: string[]) => ({
+      kind: "literal",
+      name: "",
+      fields: names.map((name) => ({ kind: "string", name, fields: [] })),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("div", [
+          {
+            kind: "Component",
+            component: "cf-textarea",
+            properties: new Map([
+              ["data-pending-group", {
+                kind: "Hole",
+                hole: 0,
+                shape: literal("vote", "entry"),
+              }],
+              ["data-pending-text", {
+                kind: "Hole",
+                hole: 1,
+                shape: literal("Saving", "Sending"),
+              }],
+            ]),
+            events: new Map([["click", binding()]]),
+            children: [],
+          },
+          element("span", [], [[
+            "data-pending-output",
+            { kind: "Constant", value: 0 },
+          ]]),
+        ]),
+        ["data-pending-group", "data-pending-text"].map((property) => ({
+          kind: "ComponentProperty",
+          property,
+        })),
+      ),
+      new Map([[0, "entry"]]),
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      { kind: "SetHole", instance: 1, hole: 0, value: 1 },
+      { kind: "SetHole", instance: 1, hole: 1, value: 1 },
+    ])).toEqual([]);
+    root.descendants("cf-textarea")[0].dispatch(new Event("click"));
+    renderer.pendingDisplays.start(events.pop()!, "one");
+    expect(root.descendants("span")[0].textContent).toBe("Sending");
   });
 
   it("keeps a submitted value while typing and releases it on refusal", () => {

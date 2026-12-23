@@ -86,9 +86,7 @@ impl TemplateNode {
                 children,
                 ..
             } => {
-                attributes
-                    .values()
-                    .any(|a| matches!(a,Attribute::Hole{hole} if *hole == id))
+                attributes.values().any(|a| a.hole() == Some(id))
                     || children.iter().any(|child| child.shows(id))
             }
             Self::Fragment { children } => children.iter().any(|child| child.shows(id)),
@@ -107,9 +105,22 @@ impl TemplateNode {
 }
 
 tagged! {
+    /// The source of an attribute or component property. `Named` is a hole whose
+    /// value holds records or cases, with the names a component reads them by.
     Attribute {
         0 => Constant { value: ConstantId },
         1 => Hole { hole: HoleId },
+        2 => Named { hole: HoleId, shape: Box<ValueShape> },
+    }
+}
+
+impl Attribute {
+    /// Returns the hole that supplies the value, or `None` for a constant.
+    pub fn hole(&self) -> Option<HoleId> {
+        match self {
+            Self::Constant { .. } => None,
+            Self::Hole { hole } | Self::Named { hole, .. } => Some(*hole),
+        }
     }
 }
 
@@ -297,17 +308,17 @@ record! {
         name: Text,
         hole: Option<HoleId>,
         ty: TypeId,
-        shape: GuestShape,
+        shape: ValueShape,
     }
 }
 
 // Each record slot carries its authored name. The verifier matches each
 // position and primitive against the plan type before registration.
 record! {
-    GuestShape {
+    ValueShape {
         name: Text,
         kind: Text,
-        fields: Vec<GuestShape>,
+        fields: Vec<ValueShape>,
     }
 }
 

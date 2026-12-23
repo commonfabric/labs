@@ -31,7 +31,19 @@ fn main() -> Result<(), commonfabric_core_compiler::isolated::Failure> {
     let limit = first.map_or(256 << 20, |s| {
         s.to_str().and_then(|s| s.parse().ok()).unwrap_or(0)
     });
-    worker::run(limit, args.next().is_some_and(|s| s == "--check-types"))
+    let (mut cpu_seconds, mut types_only) = (None, false);
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        if arg == "--check-types" {
+            types_only = true;
+        } else if let Some(Ok(n)) = arg.strip_prefix("--cpu-seconds=").map(str::parse) {
+            cpu_seconds = Some(n);
+        } else {
+            eprintln!("commonfabric-compiler: Unknown worker argument {arg}");
+            std::process::exit(1);
+        }
+    }
+    worker::run(limit, cpu_seconds, types_only)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -40,12 +40,10 @@ one of the four rules below requires it.
   expression gives when it is run as plain JavaScript over arrays of the
   rows the viewer may read. The engine may evaluate it another way, and
   every such way is an optimization that gives the same value. The
-  plain-evaluation harness models the following differences from
-  JavaScript. A strict row-set read (LANG-29)
-  from which a contributor is withheld is a refusal, and not the value over
-  the rows that remain, so the harness is given the withheld contributors
-  as well. A comparison of two strings with `<` follows LANG-75 and not the
-  order of UTF-16 code units, so the harness supplies that comparison.
+  language differs from JavaScript as follows. A strict row-set read
+  (LANG-29) from which a contributor is withheld is a refusal, and not the
+  value over the rows that remain. A comparison of two strings with `<`
+  follows LANG-75 and not the order of UTF-16 code units.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -63,11 +61,10 @@ is what an author's editor runs. The compiler has a type checker of its
 own, which [Types and inference](#types-and-inference) defines and which
 accepts a subset of what TypeScript accepts.
 
-- **LANG-5.** A pattern's source runs as plain JavaScript under the
-  plain-evaluation harness, which supplies arrays for collections and a
-  context for the viewer or the event. A pattern can be unit-tested this way
-  with no engine. The value the harness gives is the value the engine has to
-  give ([Verification](14-verification.md)).
+- **LANG-5.** The functions and expressions of a pattern's source run as plain
+  JavaScript over arrays of rows. The value a JavaScript engine gives is the
+  value this engine has to give, and the tests compare the two
+  ([Verification](14-verification.md)).
 - **LANG-6.** The language is specified by this module, with its standard
   library table and its list of exclusions, before any pattern is written
   against it. A construct is admitted on a general need that is stated here,
@@ -594,7 +591,14 @@ ends.
   ([Data model](05-data-model.md#removal)). A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
   matches nothing, and an identifier is never minted twice, so nothing that
-  referred to a removed row comes to refer to a later one.
+  referred to a removed row comes to refer to a later one. A handler that
+  removes a row and then reads or writes one of its fields is a compile
+  error at that use. So is a loop that uses a field of each row it visits
+  and removes a different row of the same collection, because a later step
+  can visit the removed row. The handler reads the field into a `const`
+  before the removal, or collects the rows and removes them after the
+  loop. Where the compiler cannot tell that two names hold one row, the
+  read of a removed row refuses the event.
 
 ### Derived values
 
@@ -614,7 +618,10 @@ ends.
   separately (LANG-48). Code that needs a loop or a local `Map` is a
   function at module scope that the pattern function calls. It returns
   an array or a record, because a `Map` does not leave the function that
-  made it ([The standard library](#the-standard-library)). A count, a sum, a minimum, or a maximum for each
+  made it ([The standard library](#the-standard-library)). The function
+  may change its own locals. Each export is computed on its own, so a
+  call that changes an array or a `Map` which another export reads is a
+  compile error. A count, a sum, a minimum, or a maximum for each
   row of another collection is written inside the `map` over that
   collection, as `comments.filter((c) => c.topic === topic).length`,
   which the engine keeps as an aggregate. The same figures filled into
@@ -1365,9 +1372,8 @@ excludes session rows from rules.
 - **LANG-82.** `searchText` orders the rows of a collection that match a
   query's words by relevance, and `nearest` orders them by the distance of
   each row's vector from a target, which `embed` requests from a sink. Each
-  has a reference implementation in the authoring package that the
-  plain-evaluation harness runs. [Search](15-search.md) defines both, and
-  the `Vector` type.
+  has a reference implementation in the authoring package.
+  [Search](15-search.md) defines both, and the `Vector` type.
 
 ### Types and inference
 
@@ -1560,7 +1566,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   interface, a type alias, type arguments, `satisfies`, a type assertion
   that LANG-104 accepts, and a type-only import. `enum`, `namespace`, a
   parameter property, a decorator, and `import =` are outside the
-  language. This is what lets the plain-evaluation harness run a module
+  language. This is what lets a JavaScript engine run a function
   with its types removed (LANG-5).
 
 ### Typing rules
@@ -1660,7 +1666,9 @@ not in this table is a compile error that names the method.
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 A `for ... of` loop over a local array reads its length before each step and
-visits elements appended during the loop. An `Array.from` mapper over a
+visits elements appended during the loop. A `for ... of` loop over a stored
+collection visits the rows the collection held when the loop started, so it
+does not visit a row that its body adds. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
@@ -1768,10 +1776,11 @@ implementation plan sets out.
   the checker with no report. A scan of their source finds no key built from
   strings, no list encoded in a string, no numeric identifier, and no fuel
   or handle operation.
-- **T-LANG-2. Plain evaluation.** Each workload pattern, and a bakery
-  pattern that is not a workload, runs under the plain-evaluation harness
-  with no engine. For generated rows and events, the values it gives equal
-  the values the engine gives the same viewer.
+- **T-LANG-2. Plain evaluation.** Generated functions over scalars and
+  arrays give in a handler and in a live view what a JavaScript engine gives
+  for the same arguments. After every event of a generated sequence,
+  generated queries over a stored collection give a viewer what a JavaScript
+  engine gives over arrays that had the same changes.
 - **T-LANG-3. The standard library.** For every row of the table, each
   supported method has a fixture whose result under the engine equals its
   result in a JavaScript engine, and each unsupported method has a fixture
@@ -1844,8 +1853,9 @@ implementation plan sets out.
 - **T-LANG-15. Time.** A derived value that calls `Date.now()` fails to
   compile. One that reads the context's date changes when the date changes
   and at no other time.
-- **T-LANG-16. Parity.** Each rewritten workload pattern passes the tests of
-  the pattern it replaces, run headlessly and through the rendered controls.
+- **T-LANG-16. Parity.** Each rewritten workload pattern has tests of the
+  behavior it keeps from the pattern it replaces, run headlessly and through
+  the rendered controls (LIFE-39).
   The first case is a poll in which a person who has not joined cannot vote.
 
 - **T-LANG-17. Principals and stable lists.** A row type with a `Principal`
@@ -1855,7 +1865,7 @@ implementation plan sets out.
   changes the ranking moves an entry of the ranked list and moves no card.
 - **T-LANG-19. Pattern references.** A host that names no card pattern
   stores a bound reference, passes it through a second pattern, and makes
-  two instances from it, and plain evaluation gives the same rows. Binding
+  two instances from it. Binding
   a bound input, calling a reference with an input missing, and passing a
   pattern whose exports lack a field of `Output` each fail to compile, with
   the input or the field named. A row's reference applied as an element
@@ -1886,9 +1896,7 @@ implementation plan sets out.
   message changes when a message is written again by another principal.
   `String(viewer)`, a template literal that holds a principal, and
   `JSON.stringify` of a row that holds one each fail to compile, and the
-  diagnostic names the control that shows an identifier. In plain
-  evaluation `principalOf` reads the labels the harness holds and gives
-  the engine's results.
+  diagnostic names the control that shows an identifier.
 - **T-LANG-26. The viewer's own role.** A room's view shows a control
   where `myRole() === "owner"`. An owner and a writer who read one
   instance are sent different values for it, and the writer's frame holds
@@ -1906,8 +1914,7 @@ implementation plan sets out.
   A writer can also update session state from a role-dependent button.
   A sender's role, a refusal, and a role read from a space with a narrower
   audience cannot flow into an ordinary shared field of the room.
-  A call in a handler and one in a rule fail to compile. In plain
-  evaluation the harness states the viewer's role.
+  A call in a handler and one in a rule fail to compile.
 - **T-LANG-28. Presence in the language.** A board declares a pointer typed
   `Presence`. With two tabs of one person and a second person, a view over
   `present` shows three entries, two with one principal, and each tab's own
@@ -1918,8 +1925,7 @@ implementation plan sets out.
   another session's value, a collection or a blob reference in the record, a
   write policy that names a handler, and a read of `present` in a rule, in
   an export,
-  and in a handler that writes a stored field. In plain evaluation the harness
-  holds one room for each field and owner, and gives the engine's results.
+  and in a handler that writes a stored field.
 - **T-LANG-29. A guest declared.** A board declares a guest with two inputs,
   two verbs, one presence member, `self`, `participants`, and the grant
   `"gamepad"`, and places it once. The plan holds one guest node with those
@@ -1936,7 +1942,7 @@ implementation plan sets out.
   contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
   `once` with a verb that stamps the task, and `agent` with the task's text.
-  In plain evaluation, adding three tasks sends three events and starts three
+  Adding three tasks sends three events and starts three
   runs, with no view read. Changing a task's text sends nothing and starts
   nothing. Changing a task's key sends one more. A task whose event is
   `undefined` sends nothing until a write makes it a value. The value of each
@@ -1956,18 +1962,18 @@ implementation plan sets out.
   room it adds, and gives `[TITLE]` from a field. Its plan holds one hole of
   the inside-link class over a reference, one hole of the outside-link class
   over a string, a verb whose result type is `Opened`, and an output of the
-  kind `title`. In plain evaluation the verb's result is the room, and the
+  kind `title`. The verb's result is the room, and the
   title reads as the field and changes with it. Each of these fails to
   compile: a `target` and a `rel` on an `a`, an `href` that is a number, an
   `href` that is a verb reference, an `action` on a form, `open` in a derived
   value, `open` of a string, `open` that is not the operand of a `return`, a
   `[TITLE]` that is a number, and `[TITLE]` in a written type.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
-  compiles, and plain evaluation gives the same values with the type and
-  without it. `Kept` on a value that is not a collection, on a stored
-  collection, on a collection that reads the viewer, a session-scope value,
-  or the context's date, and on one that holds a sum over `number` is each
-  a compile error that names the reason.
+  compiles, and gives the same values with the type and without it. `Kept`
+  on a value that is not a collection, on a stored collection, on a
+  collection that reads the viewer, a session-scope value, or the context's
+  date, and on one that holds a sum over `number` is each a compile error
+  that names the reason.
 - **T-LANG-20. Agreement with TypeScript.** The check runs over every
   fixture of this module's tests and of
   [Compiler and plan](03-compiler-and-plan.md#tests)'s, the four workload
@@ -2022,7 +2028,8 @@ implementation plan sets out.
   `const` given its written type, a pattern with a written
   `Output` whose result also has a view, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
-  result. Each accepted fixture passes plain evaluation.
+  result. Each accepted fixture gives the value a JavaScript
+  engine gives.
 - **T-LANG-22. Verb references.** A host applies a kind and binds, as one
   of its inputs, a handler applied to one message and one participant.
   The kind's button sends through that input, and the event acts on that
@@ -2040,8 +2047,7 @@ implementation plan sets out.
   two wishes with their sources and names. These fail to compile: a wish
   on a field of a row type, a wish whose name is not a string literal, a
   wish from `home` with a scope type, and a view that reads a wished
-  collection as rows with no account of a refusal (XSPACE-39). Under
-  plain evaluation the harness supplies the wished inputs as bindings.
+  collection as rows with no account of a refusal (XSPACE-39).
 
 - **T-LANG-27. Lookups and groups.** A handler that looks up each of
   1,000 records by a field, changes the row it finds, and creates a row

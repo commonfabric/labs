@@ -44,11 +44,24 @@ reader and writer counters in `CF_WORK_LOG`. SQLite result rows include
 metadata queries, so use `hydration_rows` for collection hydration. Check
 the first selection after startup for work moved off the opening path.
 
+The generated Topics boards follow the shape of the team's board, measured on
+2026-12-21: the spread of replies, links and mentions per topic, the lengths of
+titles, bodies and replies, and how often words repeat. Their text is invented.
+[The generator](../../runtime/client/bench/bench-generated-topics.ts) holds the
+tables. Averages alone hide the cost of long discussions and of filing. When
+you replace a table, rename `generatedShape` so that the new timings are not
+compared with timings of the earlier shape. A snapshot may give each reply a
+`sentAt` number. Replies are then submitted in that order, which decides what
+heads the Activity list. `--topics-sizes 4800` generates a board of about the
+team board's size.
+
 Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and
 record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
-Keep loopback, simulated latency and measurements on the deployed site separate.
+`--mbps 15` limits the download rate of the page's socket, so that the size of a
+message costs time. Keep loopback, simulated latency and measurements on the deployed
+site separate.
 
 ## Report the measured boundary
 
@@ -78,6 +91,13 @@ hours and on manual dispatch. The two jobs keep their results for 90 days.
   `base/collections`, `base/js-values` and `dashboard` on `ubuntu-32-core`. Its
   `bench-results` artifact contains JSON stdout and a copy of stderr.
   The key tile tracks cache hits and deep equality of dense object arrays.
+  The job then times the Topics page in Chrome, on a generated board of 4,800
+  topics at a 28 ms round trip and 15 Mbit/s, and
+  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  They are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=topics%20page`. These times are mostly
+  simulated network wait, so read them without the machine calibration. Opening
+  and reloading the board use the demo client, not the web shell.
 - The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
   in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
   contains `topics-figures.jsonl`. Each run starts with metadata followed by

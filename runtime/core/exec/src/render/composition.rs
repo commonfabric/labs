@@ -106,6 +106,18 @@ struct Child {
     minimum: Option<Datum>,
 }
 
+/// Whether an instance lies in a region that has changed its arm. Region
+/// addresses are implicit, so the new arm reuses them.
+pub(crate) fn replaced(regions: &crate::Seen<InstanceRef>, mut instance: &InstanceRef) -> bool {
+    while let InstanceRef::Region(parent, _) = instance {
+        if regions.contains(instance) {
+            return true;
+        }
+        instance = parent;
+    }
+    false
+}
+
 /// One composed subscription. A failed refresh publishes no partial hierarchy.
 #[derive(Clone, Default)]
 pub struct Composition {
@@ -319,16 +331,10 @@ impl Frame<'_> {
             evaluator, request, ..
         } = source;
         self.fuel = self.fuel.checked_sub(1).ok_or(Refusal::Limit)?;
-        // Region IDs are implicit and can be reused by a new arm.
-        let mut ancestor = &address.instance;
-        let mut old = self.previous.get(&address);
-        while let InstanceRef::Region(parent, _) = ancestor {
-            if self.replaced.contains(ancestor) {
-                old = None;
-                break;
-            }
-            ancestor = parent;
-        }
+        let old = self
+            .previous
+            .get(&address)
+            .filter(|_| !replaced(&self.replaced, &address.instance));
         if self.only_local && depth == 1 {
             let local = matches!(
                 slot,

@@ -54,7 +54,10 @@ independently of the executable. A decoder consumes the entire supplied frame.
 ## Wire schema
 
 The schema declarations provide the complete field order and tag assignments.
-They are shared by the Rust representation and the encoder and decoder.
+They are shared by the Rust representation and the encoder and decoder. The
+[plan vectors](vectors/plan/README.md) hold the bytes of two plans that use
+every section and every optional part of the interface. A test compares them
+with both directions of the codec.
 
 - [Plan sections and shared types](src/plan/mod.rs)
 - [Functions, instructions, and summaries](src/plan/function.rs)

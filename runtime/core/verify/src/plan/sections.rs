@@ -2,6 +2,7 @@
 
 mod guest;
 use super::{effects::*, query::QueryCheck, reasons::*, *};
+use commonfabric_core_oplib::numeric::{is_finite_decimal, is_unit_decimal};
 
 #[derive(Clone, Copy)]
 enum LabelParameters<'a> {
@@ -253,11 +254,11 @@ impl Schema<'_> {
                     } => {
                         nodes.extend(children);
                         for attr in attributes.values() {
-                            if let Attribute::Hole { hole } = attr {
+                            if let Some(hole) = attr.hole() {
                                 require(
                                     template
                                         .holes
-                                        .get(hole)
+                                        .get(&hole)
                                         .is_some_and(|h| h.sink != SinkClass::Title),
                                     InvalidTemplate,
                                 )?;
@@ -1167,7 +1168,7 @@ impl Schema<'_> {
         children: &[TemplateNode],
     ) -> Check {
         let attr = |name: &str| props.get(&Text::from(name));
-        let bound = |name: &str| matches!(attr(name), Some(Attribute::Hole { .. }));
+        let bound = |name: &str| attr(name).is_some_and(|a| a.hole().is_some());
         let constant = |attr: &Attribute| match attr {
             Attribute::Constant { value } => self.plan.constants.get(value.0 as usize),
             _ => None,
@@ -1294,7 +1295,6 @@ impl Schema<'_> {
                         return Err(InvalidTemplate);
                     };
                     let text = literal_text(value).ok_or(InvalidTemplate)?;
-                    let numeric = |s: &str| s.parse::<f64>().is_ok_and(f64::is_finite);
                     let valid = match name.index_key() {
                         b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
                         b"fill" | b"stroke" => {
@@ -1307,7 +1307,7 @@ impl Schema<'_> {
                         }
                         b"stroke-linecap" => matches!(text.as_str(), "butt" | "round" | "square"),
                         b"stroke-linejoin" => matches!(text.as_str(), "round" | "bevel" | "miter"),
-                        b"opacity" => text.parse::<f64>().is_ok_and(|v| (0.0..=1.0).contains(&v)),
+                        b"opacity" => is_unit_decimal(&text),
                         b"viewBox" | b"points" => {
                             let mut values = text
                                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -1317,7 +1317,7 @@ impl Schema<'_> {
                                 n == 4
                             } else {
                                 n > 0 && n.is_multiple_of(2)
-                            }) && values.all(numeric)
+                            }) && values.all(is_finite_decimal)
                         }
                         b"d" => {
                             text.starts_with(['M', 'm'])
@@ -1327,11 +1327,13 @@ impl Schema<'_> {
                                 })
                         }
                         b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x"
-                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => numeric(
-                            text.strip_suffix('%')
-                                .or_else(|| text.strip_suffix("px"))
-                                .unwrap_or(&text),
-                        ),
+                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => {
+                            is_finite_decimal(
+                                text.strip_suffix('%')
+                                    .or_else(|| text.strip_suffix("px"))
+                                    .unwrap_or(&text),
+                            )
+                        }
                         _ => false,
                     };
                     require(valid, InvalidTemplate)?;
@@ -1624,9 +1626,17 @@ impl Schema<'_> {
                             };
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
-                        Attribute::Hole { hole } => {
+                        Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            if let Attribute::Named { shape, .. } = attribute {
+                                require(
+                                    !native
+                                        && matches!(hole.sink, SinkClass::ComponentProperty { .. }),
+                                    InvalidTemplate,
+                                )?;
+                                self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
+                            }
                             // These components receive public properties. An attribute
                             // hole would check only the viewer's display clearance.
                             if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
