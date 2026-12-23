@@ -106,7 +106,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
     });
   });
 
-  it("shows a profile page after its owner saves a picture", async () => {
+  it("shows a profile picture to its owner and another member, and after a reload", async () => {
     await using resources = new AsyncDisposableStack();
     const dir = await Deno.makeTempDir();
     resources.defer(() => Deno.remove(dir, { recursive: true }));
@@ -126,23 +126,29 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
     const svg = join(dir, "picture.svg");
     await Deno.writeFile(svg, image);
     await chrome(async (owner) => {
-      const reader = await owner.context().newPage();
+      const member = await owner.context().newPage();
       const origin = child.native;
-      for (const [index, page] of [owner, reader].entries()) {
+      for (const [index, page] of [owner, member].entries()) {
         await signIn(page, origin, dir, index, signers.identity, ids[0]);
         await page.goto(origin + "/?viewer=" + index);
       }
       const name = '[aria-label="Profile name"] input';
       await owner.locator(name).fill("Ada");
       await owner.getByRole("button", { name: "Save name" }).click();
-      await reader.locator("cf-avatar").waitFor();
+      await member.locator("cf-avatar").waitFor();
       await owner.locator("cf-file input").setInputFiles([svg]);
       const shown = async (page: Page) => {
-        await page.locator("img[src^='blob:'][alt='Ada']").waitFor();
+        const picture = page.locator("img[src^='blob:'][alt='Ada']");
+        await picture.waitFor();
+        const width = await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return el.naturalWidth;
+        });
+        expect(width).toBe(12);
         await page.getByText("Ada", { exact: true }).waitFor();
       };
       await shown(owner);
-      await shown(reader);
+      await shown(member);
       // A page opened later receives the picture with its first rows.
       await owner.reload();
       await shown(owner);
