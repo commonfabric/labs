@@ -104,7 +104,8 @@ impl<'a> ReadPath<'a> {
     }
 
     /// Starts again at an instance whose own view is shown. Its view reads the
-    /// same values inside another page as on its own.
+    /// same values inside another page as on its own, within the limits of the
+    /// whole read.
     pub fn alone(&self) -> Self {
         Self {
             parent: None,

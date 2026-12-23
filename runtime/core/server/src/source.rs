@@ -331,7 +331,7 @@ impl PatternCommand {
                 match sequencer.save_source(install, core.pattern_image()) {
                     // The commit was above its bound (STORE-83).
                     Ok(report) if report.accepted == 0 => {
-                        let _ = reply.send(Err(SaveError::Refused));
+                        let _ = reply.send(Err(binding::Error::WalBudgetExceeded.into()));
                     }
                     Ok(report) => {
                         core.pattern_committed();
