@@ -2,9 +2,35 @@
 
 use super::*;
 use commonfabric_core_exec::{Datum, Reference, RowKey};
+use commonfabric_core_store::instances::{Binding, Source};
 use serde_json::Value as Json;
 
 pub(super) type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+/// The values bound to an instance's inputs with their label classes, by the
+/// column that holds each input.
+pub(super) type Bound = BTreeMap<FieldUse, (Stored, u32)>;
+
+/// Reads a binding that carries its own value. A query and a read-through
+/// reference are resolved for each read.
+pub(crate) fn bound_value(binding: &Binding) -> Option<(Stored, u32)> {
+    Some(match &binding.source {
+        Source::Value(value) => (value.value.clone(), value.label),
+        Source::Instance(edge) => (Stored::Ref(edge.instance), edge.label),
+        Source::Verb(edge) => (Stored::Ref(edge.handle), edge.target.label),
+        Source::Query { .. } | Source::Reference(_) => return None,
+    })
+}
+
+pub(super) fn bound_columns(
+    columns: &BTreeMap<InputId, FieldUse>,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Bound {
+    bindings
+        .iter()
+        .filter_map(|(input, binding)| Some((columns.get(input)?.clone(), bound_value(binding)?)))
+        .collect()
+}
 
 impl BrowserBindings {
     pub(super) fn seed_rows(
@@ -73,6 +99,9 @@ impl BrowserBindings {
                     &mut row,
                     actor.filter(|_| per_user && spec.is_none()),
                 )?;
+                if spec.is_none() {
+                    bind(relation, &state.bound, &mut row);
+                }
                 if let Some(spec) = spec {
                     let public = labels.dictionary().public();
                     let name = actor.map(subject);
@@ -174,42 +203,61 @@ fn defaults(
     Ok(())
 }
 
-/// A principal admitted after installation has no initial singleton on disk.
-/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
-/// wishes and user state. The first write persists the same row.
-pub(crate) fn user_singletons(
+/// Puts the values bound to the inputs of a relation into its first row.
+fn bind(relation: RelationId, bound: &Bound, row: &mut Row) {
+    for (column, (value, label)) in bound {
+        if column.relation == relation {
+            row.fields.insert(column.field.0, value.clone());
+            row.field_labels.insert(column.field.0, *label);
+        }
+    }
+}
+
+/// Supplies the root singletons that have no row yet, under the identity and
+/// with the values the installer would give them. LANG-12 and LANG-113 give a
+/// viewer admitted after installation a fresh user partition for Home wishes
+/// and user state. An upgrade can add the first scalars of the space or of its
+/// users. The first write persists the same row.
+pub(crate) fn missing_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
     actor: PrincipalId,
     labels: &LabelStore,
     rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<()> {
-    let users = policy
+    let bound = bound_columns(&policy.inputs, bindings);
+    let relations = policy
         .inputs
         .values()
         .map(|field| field.relation)
-        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
         .collect::<BTreeSet<_>>();
-    for relation in users {
+    for relation in relations {
         if rows.iter().any(|r| r.relation == relation) {
             continue;
         }
+        let def = &plan.relations[&relation];
+        let user = match def.scope {
+            Scope::PerSpace => None,
+            Scope::PerUser => Some(actor),
+            Scope::PerSession => continue,
+        };
         let id = state_id(
             identity,
             plan.header.lineage,
             policy.instance,
             relation,
-            Some(actor),
+            user,
         );
-        let mut row = empty(id, actor.0, partition(actor), &[]);
-        defaults(
-            plan,
-            &plan.relations[&relation],
-            labels,
-            &mut row,
-            Some(actor),
-        )?;
+        let mut row = empty(
+            id,
+            user.map_or(policy.instance, |p| p.0),
+            user.map_or(0, partition),
+            &[],
+        );
+        defaults(plan, def, labels, &mut row, user)?;
+        bind(relation, &bound, &mut row);
         rows.push(ConfirmedRow {
             relation,
             row: row.into(),

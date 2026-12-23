@@ -1026,11 +1026,6 @@ impl BrowserBindings {
             let Some(state) = self.configured_state(lineage) else {
                 continue;
             };
-            state.apply_bindings(
-                store,
-                lineage,
-                self.identity.as_ref().ok_or("Missing mint")?,
-            )?;
             let instance = Instance {
                 id: Id::from_bytes(state.owner),
                 plan: hash,

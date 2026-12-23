@@ -25,27 +25,33 @@ use std::{
 };
 
 pub(in crate::directory) struct Ui {
-    pub(super) inputs: Option<Vec<[u32; 3]>>,
+    /// The columns, member collections and seed rows of a configured root.
+    pub(super) seed: Option<crate::exec_core::Bootstrap>,
     pub(super) edits: std::cell::RefCell<Controls>,
 }
 
 impl Ui {
-    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn load(
+        store: &Store,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+    ) -> Option<Self> {
         let lineage = plan.header.lineage;
         let configured = install::configured(store, lineage)
             .ok()?
             .is_some_and(|root| root.id.as_bytes() == &instance);
-        let inputs = if configured {
+        let seed = if configured {
             Some(if plan.inputs.is_empty() {
-                Vec::new()
+                Default::default()
             } else {
-                install::local_bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, hash, plan).ok()?
             })
         } else {
             None
         };
         Some(Self {
-            inputs,
+            seed,
             edits: Default::default(),
         })
     }
@@ -56,7 +62,7 @@ impl Ui {
     }
 
     pub(super) fn configured(&self) -> bool {
-        self.inputs.is_some()
+        self.seed.is_some()
     }
 
     /// Column resolution does not need a materialized viewer or its labels.
@@ -65,8 +71,8 @@ impl Ui {
         plan: &ExecutablePlan,
         policy: &mut BrowserPolicy,
     ) -> Option<()> {
-        if let Some(inputs) = &self.inputs {
-            for &[input, relation, field] in inputs {
+        if let Some(seed) = &self.seed {
+            for &[input, relation, field] in &seed.inputs {
                 if plan.inputs.contains_key(&InputId(input)) {
                     let field = FieldUse {
                         relation: RelationId(relation),
@@ -388,7 +394,7 @@ pub(super) fn collection<'a>(
     mut historical: Option<&mut HistoricalRender>,
     dependencies: &mut BTreeSet<[u8; 32]>,
 ) -> Option<Option<Members<'a>>> {
-    if installed.ui.as_ref().is_some_and(Ui::configured)
+    if let Some(seed) = installed.ui.as_ref().and_then(|ui| ui.seed.as_ref())
         && inputs::member_input(&installed.plan).is_some()
     {
         let store = live.core.store();
@@ -406,7 +412,6 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
         let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
@@ -414,7 +419,7 @@ pub(super) fn collection<'a>(
             classes,
             views,
             labels,
-            &seed,
+            seed,
             |collection, order, dictionary| {
                 let read = |snapshot: &commonfabric_core_store::binding::Snapshot| {
                     let batch = installed
@@ -497,7 +502,7 @@ pub(super) fn collection<'a>(
                                 return Err(unavailable());
                             }
                             child.ui = Some(
-                                Ui::load(store, &child.plan, row.instance)
+                                Ui::load(store, child.hash, &child.plan, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
@@ -555,7 +560,12 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.installed_plan(member.plan)?;
-                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let ui = Ui::load(
+                    store,
+                    member.plan,
+                    asset.installed.verified().executable(),
+                    id,
+                )?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
                 } else {

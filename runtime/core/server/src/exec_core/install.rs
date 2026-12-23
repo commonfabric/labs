@@ -243,7 +243,7 @@ pub(super) struct State {
     pub descriptor: Vec<u8>,
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
-    bound: Vec<ConfirmedRow>,
+    pub bound: seed::Bound,
 }
 
 impl State {
@@ -268,56 +268,131 @@ pub(crate) fn configured(
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
-// A directory root keeps its owner and seed across releases. The column
-// bindings and relation IDs come from the lock of the installed generation.
+/// Reads the lock of an installed plan. A release keeps its lock beside the
+/// plan, and a save keeps it with the source.
+fn installed_lock(store: &Store, hash: PlanHash) -> HostResult<Option<Vec<u8>>> {
+    Ok(
+        match commonfabric_core_exec::space_instance::following::release_lock(store, hash)? {
+            Some(lock) => Some(lock),
+            None => store.source_lock(hash)?,
+        },
+    )
+}
+
+// A directory root keeps its owner and seed across upgrades. The column
+// bindings, member collections and relation IDs come from the lock of the
+// running plan.
 fn installation(
     store: &Store,
     bytes: &[u8],
+    hash: PlanHash,
     plan: &ExecutablePlan,
 ) -> HostResult<(Installation, Vec<u32>)> {
     let mut state: Installation = crate::persistence::decode(bytes)?;
     if let Some(root) = store.read(|s| s.instance(Id::from_bytes(state.owner)))?
+        && root.plan == hash
         && root.lineage == plan.header.lineage
-        && store.active_plan(root.lineage)? == Some(root.plan)
-        && let Some(lock) =
-            commonfabric_core_exec::space_instance::following::release_lock(store, root.plan)?
-        && executable_hash(plan)? == root.plan
-        && let bindings = store.read(|s| s.bindings(root.id))?
-        && !bindings.is_empty()
+        && store.active_plan(root.lineage)? == Some(hash)
+        && let Some(lock) = installed_lock(store, hash)?
     {
+        let bindings = store.read(|s| s.bindings(root.id))?;
         let lock =
-            PlanLock::parse(std::str::from_utf8(&lock)?).map_err(|_| "Invalid release lock")?;
-        let mut policy = BrowserPolicy {
-            instance: state.owner,
-            ..Default::default()
-        };
-        crate::directory::application::bind_locked_inputs(
-            plan,
-            &lock,
-            &mut policy,
-            &bindings,
-            &mut Vec::new(),
-            &commonfabric_core_kernel::LabelDictionary::new().public(),
-        )
-        .ok_or("Invalid released root bindings")?;
-        state.bindings = policy
-            .inputs
-            .into_iter()
-            .filter(|(id, _)| !state.members.contains_key(&id.0))
-            .map(|(id, field)| [id.0, field.relation.0, field.field.0])
-            .collect();
+            PlanLock::parse(std::str::from_utf8(&lock)?).map_err(|_| "Invalid installed lock")?;
+        let columns = crate::directory::application::input_columns(plan, &lock, &bindings)
+            .ok_or("Invalid installed root inputs")?;
+        let inputs = RootInputs::new(plan, &store.space_identity()?, root.id, &columns)?;
+        state.bindings = inputs.bindings;
+        state.members = inputs.members;
+        state.rows.retain_mut(|row| {
+            let Some(relation) = plan.relations.get(&RelationId(row.relation)) else {
+                return false;
+            };
+            let kept = |field: &u32| relation.fields.contains_key(&FieldId(*field));
+            row.fields.retain(|field, _| kept(field));
+            row.attest.retain(kept);
+            true
+        });
         state.relations = shape(plan);
         return Ok((state, lock.relations.retired));
     }
     Ok((state, vec![]))
 }
 
+/// The inputs of a root, split into scalar columns and member collections.
+struct RootInputs {
+    bindings: BTreeSet<[u32; 3]>,
+    members: BTreeMap<u32, MemberInput>,
+}
+
+impl RootInputs {
+    /// A member collection lives in the interface index. Its input and
+    /// writable slot share a state site, with no scalar row to seed. Only a
+    /// collection of the space has a state site, so an input with a narrower
+    /// scope stays unresolved.
+    fn new(
+        plan: &ExecutablePlan,
+        identity: &SpaceIdentity,
+        owner: Id,
+        columns: &BTreeMap<InputId, FieldUse>,
+    ) -> HostResult<Self> {
+        let mut members = BTreeMap::new();
+        let mut collections = BTreeSet::new();
+        for (&id, field) in columns {
+            let Some(interface) = member_interface(plan, id) else {
+                continue;
+            };
+            collections.insert(field);
+            if plan.relations[&field.relation].scope != Scope::PerSpace {
+                continue;
+            }
+            let (&order, _) = plan
+                .interface
+                .requires
+                .get(&interface)
+                .ok_or("Missing member interface")?
+                .outputs
+                .first_key_value()
+                .ok_or("Missing member order")?;
+            let collection = space_state(identity, owner, plan.header.lineage, field.relation);
+            members.insert(
+                id.0,
+                MemberInput {
+                    collection: *collection.as_bytes(),
+                    order: order.0,
+                },
+            );
+        }
+        Ok(Self {
+            bindings: columns
+                .iter()
+                .filter(|(_, field)| !collections.contains(field))
+                .map(|(id, field)| [id.0, field.relation.0, field.field.0])
+                .collect(),
+            members,
+        })
+    }
+}
+
+/// The interface of the instances in a member collection input.
+fn member_interface(plan: &ExecutablePlan, input: InputId) -> Option<InterfaceId> {
+    match plan.types[plan.inputs[&input].ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
 /// Reads the installation for one configured view under the live writer.
-pub(crate) fn local_bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
+pub(crate) fn local_bindings(
+    store: &Store,
+    hash: PlanHash,
+    plan: &ExecutablePlan,
+) -> HostResult<Bootstrap> {
     let Some(bytes) = store.installation(plan.header.lineage)? else {
         return Ok(Bootstrap::default());
     };
-    let state = installation(store, &bytes, plan)?.0;
+    let state = installation(store, &bytes, hash, plan)?.0;
     Ok(Bootstrap {
         inputs: state.bindings.into_iter().collect(),
         members: state.members,
@@ -327,7 +402,11 @@ pub(crate) fn local_bindings(store: &Store, plan: &ExecutablePlan) -> HostResult
 }
 
 /// Recovers the root bindings from the same durable installation as the plan.
-pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
+pub(crate) fn bindings(
+    store: &Store,
+    hash: PlanHash,
+    plan: &ExecutablePlan,
+) -> HostResult<Bootstrap> {
     let lineage = plan.header.lineage;
     let mut seed = Bootstrap::default();
     for (current, bytes) in store.installation_descriptors(lineage)? {
@@ -337,7 +416,7 @@ pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Boots
             members,
             ..
         } = if current {
-            installation(store, &bytes, plan)?.0
+            installation(store, &bytes, hash, plan)?.0
         } else {
             crate::persistence::decode(&bytes)?
         };
@@ -461,7 +540,7 @@ impl BrowserBindings {
                     members: Default::default(),
                     descriptor: vec![],
                     rows: vec![],
-                    bound: vec![],
+                    bound: Default::default(),
                 },
             );
         }
@@ -593,7 +672,7 @@ impl BrowserBindings {
             }
             let (previous, retired) = descriptor
                 .as_deref()
-                .map(|bytes| installation(store, bytes, plan))
+                .map(|bytes| installation(store, bytes, *hash, plan))
                 .transpose()?
                 .unzip();
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
@@ -642,7 +721,7 @@ impl BrowserBindings {
             };
             let local;
             let seed = if self.directory_instances.is_some() {
-                local = local_bindings(store, plan)?;
+                local = local_bindings(store, *hash, plan)?;
                 &local
             } else {
                 &self.seed
@@ -762,35 +841,20 @@ impl BrowserBindings {
             if previous.as_ref().is_some_and(|old| old != &current) {
                 return Err("Incompatible installed state bindings".into());
             }
-            // A directory root with explicit bindings stores the values on
-            // the instance. Its descriptor has no installer-supplied columns.
-            // Resolve both halves of each writable slot from this plan's lock.
-            let mut bound = Vec::new();
+            // The instance holds the values bound to its inputs. A root whose
+            // descriptor names no columns resolves them from its lock.
+            let mut bound = seed::Bound::new();
             if root
-                && inputs.is_empty()
                 && let Some(instance) = store.read(|s| s.instance(Id::from_bytes(owner)))?
                 && instance.plan == *hash
                 && let bindings = store.read(|s| s.bindings(instance.id))?
                 && !bindings.is_empty()
             {
-                let lock = match commonfabric_core_exec::space_instance::following::release_lock(
-                    store,
-                    instance.plan,
-                )? {
-                    Some(lock) => lock,
-                    None => store
-                        .source_lock(instance.plan)?
-                        .ok_or("Missing root source")?,
-                };
-                let policy = resolve_inputs(&lock, plan, instance, &bindings, &mut bound)?;
-                bound.retain(|row| !row.row.field_labels.is_empty());
-                if bound
-                    .iter()
-                    .any(|row| plan.relations[&row.relation].scope != Scope::PerSpace)
-                {
-                    return Err("Expected space-scoped root bindings".into());
+                if inputs.is_empty() {
+                    let lock = installed_lock(store, *hash)?.ok_or("Missing root source")?;
+                    inputs = resolve_inputs(&lock, plan, instance, &bindings)?.inputs;
                 }
-                inputs = policy.inputs;
+                bound = seed::bound_columns(&inputs, &bindings);
             }
             if pending
                 .insert(
@@ -964,7 +1028,6 @@ fn resolve_inputs(
     plan: &ExecutablePlan,
     instance: Instance,
     bindings: &BTreeMap<InputId, Binding>,
-    rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<BrowserPolicy> {
     let mut policy = BrowserPolicy {
         instance: *instance.id.as_bytes(),
@@ -975,7 +1038,7 @@ fn resolve_inputs(
         Some(lock),
         &mut policy,
         bindings,
-        rows,
+        &mut Vec::new(),
         &commonfabric_core_kernel::LabelDictionary::new().public(),
     )
     .ok_or("Invalid root bindings")?;
@@ -1001,62 +1064,6 @@ pub(crate) fn space_state(
     )
 }
 
-impl State {
-    /// Populate missing singleton columns. Explicit rebinds update the
-    /// existing row atomically in the directory writer.
-    pub(super) fn apply_bindings(
-        &self,
-        store: &mut Store,
-        lineage: LineageId,
-        identity: &SpaceIdentity,
-    ) -> HostResult<()> {
-        if self.bound.is_empty() {
-            return Ok(());
-        }
-        let mut updates = Vec::new();
-        let mut reader = store.reader()?;
-        for bound in &self.bound {
-            let relation = bound.relation;
-            let key = RelationKey { lineage, relation };
-            let id = space_state(identity, Id::from_bytes(self.owner), lineage, relation);
-            let prior = reader.read(|s| s.get(key, id.as_bytes()))?;
-            let mut row = if let Some(row) = prior.as_ref() {
-                if row.owner != self.owner || row.partition != 0 {
-                    return Err("Invalid root state owner".into());
-                }
-                row.clone()
-            } else {
-                let mut row = empty(*id.as_bytes(), self.owner, 0, &store.indexes(key)?);
-                row.fields.extend(bound.row.fields.clone());
-                row
-            };
-            // Only explicitly supplied fields have a binding label, including
-            // public values. Defaults must not reset neighboring fields.
-            for (&field, &label) in &bound.row.field_labels {
-                if prior.as_ref().is_some_and(|r| {
-                    r.fields.contains_key(&field) || r.field_labels.contains_key(&field)
-                }) {
-                    continue;
-                }
-                row.fields.insert(field, bound.row.fields[&field].clone());
-                row.field_labels.insert(field, label);
-            }
-            if prior.as_ref() != Some(&row) {
-                updates.push((key, row));
-            }
-        }
-        if !updates.is_empty() {
-            LabelStore::open(store)?.write(store, |tx| {
-                for (key, row) in updates {
-                    tx.upsert_row(key, &row)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-}
-
 /// Prepares a root from its saved lock and any authorized initial text rows.
 /// The writer derives the principal, column map, IDs and labels.
 pub(crate) fn initial_state(
@@ -1076,47 +1083,20 @@ pub(crate) fn initial_state(
         .installed
         .verified()
         .executable();
-    let policy = resolve_inputs(lock, plan, instance, bindings, &mut Vec::new())?;
+    let policy = resolve_inputs(lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
-    // A member collection lives in the interface index. Its input and
-    // writable slot share a state site, with no scalar row to seed.
-    let mut collections = BTreeSet::new();
     for (&id, field) in &policy.inputs {
-        let TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        } = plan.types[plan.inputs[&id].ty.0 as usize]
-        else {
-            continue;
-        };
         let def = &plan.relations[&field.relation];
-        if def.scope != Scope::PerSpace || def.fields.len() != 1 || bindings.contains_key(&id) {
+        if member_interface(plan, id).is_some()
+            && (def.scope != Scope::PerSpace || def.fields.len() != 1 || bindings.contains_key(&id))
+        {
             return Err("Expected a private member collection".into());
         }
-        let contract = plan
-            .interface
-            .requires
-            .get(&interface)
-            .ok_or("Missing member interface")?;
-        let (&order, _) = contract
-            .outputs
-            .first_key_value()
-            .ok_or("Missing member order")?;
-        let collection = space_state(&identity, instance.id, plan.header.lineage, field.relation);
-        seed.members.insert(
-            id.0,
-            MemberInput {
-                collection: *collection.as_bytes(),
-                order: order.0,
-            },
-        );
-        collections.insert(field.relation);
     }
-    for (input, field) in &policy.inputs {
-        if !collections.contains(&field.relation) {
-            seed.inputs.push([input.0, field.relation.0, field.field.0]);
-        }
-    }
+    let inputs = RootInputs::new(plan, &identity, instance.id, &policy.inputs)?;
+    seed.inputs.extend(inputs.bindings);
+    seed.members = inputs.members;
     let name = subject(actor);
     let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();
     for (id, binding) in bindings {

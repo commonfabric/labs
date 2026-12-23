@@ -1,0 +1,346 @@
+//! Upgrades of the lineage behind a space's root, saved by an owner.
+
+use super::instance_bindings::{bind_input, instance, pattern};
+use super::*;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::administration::LockEdit;
+use std::path::Path;
+
+const FIRST: &str = r#"
+import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {SCALAR items:Default<{title:string}[],[]>; dropped:Default<{title:string}[],[]>};
+const Card = pattern((s:PatternState<{title:string}>)=>({[UI]: <p>{s.title}</p>}));
+const add = handler<void,State>((_,s)=>{s.items.push({title:"first"}); s.dropped.push({title:"gone"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]: <main>{s.items.map(item=><Card title={item.title}/>)}</main>
+}));
+"#;
+
+/// Drops a list and adds state of every kind and scope. A child component
+/// gains an input too. The client supplies the default of the session's draft,
+/// so the server only has to resolve that input.
+const SECOND: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Members,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+interface Named { label:string }
+type State = {SCALAR MEMBERS items:Default<{title:string; done:Default<boolean,false>}[],[]>;
+    tracks:Default<{name:string}[],[]>; note:Default<string,"initial note">; heading?:string;
+    mine:PerUser<Default<string,"initial mine">>; draft:PerSession<Default<string,"initial draft">>};
+const Card = pattern((s:PatternState<{title:string; note:string}>)=>({[UI]: <p>{s.title}<b>{s.note}</b></p>}));
+const add = handler<void,Pick<State,"items">>((_,s)=>{s.items.push({title:"first"});});
+const change = handler<void,Pick<State,"tracks"|"note"|"mine">>((_,s)=>{
+    s.tracks.push({name:"new track"}); s.note = "changed note"; s.mine = "changed mine";
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), change:change(s), titles:s.items.map(i=>i.title), tracks:s.tracks.map(t=>t.name),
+    note:s.note, mine:s.mine, heading:s.heading ?? "no heading",
+    [UI]: <main>TITLE<h1>{s.heading ?? "no heading"}</h1><h2>{s.note}</h2><h3>{s.mine}</h3><h4>{s.draft}</h4>
+        {s.items.map(item=><Card title={item.title} note={s.note}/>)}CARDS</main>
+}));
+"#;
+
+/// What the first revision already stores as a scalar of the space.
+#[derive(Clone, Copy, PartialEq)]
+enum Title {
+    /// No scalar. The second revision adds a member collection beside its own.
+    Missing,
+    Defaulted,
+    Bound,
+}
+
+impl Title {
+    fn source(self, template: &str) -> String {
+        let (scalar, shown) = match self {
+            Self::Missing => ("", ""),
+            Self::Defaulted => (r#"title:Default<string,"board">;"#, "{s.title}"),
+            Self::Bound => ("title:string;", "{s.title}"),
+        };
+        let (members, cards) = match self {
+            Self::Missing => (
+                "cards:Members<Named>;",
+                "{s.cards.map(card=><b>{card.label}</b>)}",
+            ),
+            _ => ("", ""),
+        };
+        template
+            .replace("SCALAR", scalar)
+            .replace("MEMBERS", members)
+            .replace("TITLE", shown)
+            .replace("CARDS", cards)
+    }
+
+    fn text(self) -> &'static [&'static str] {
+        match self {
+            Self::Missing => &[],
+            Self::Defaulted => &["board"],
+            Self::Bound => &["bound"],
+        }
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::text(&value.into())
+}
+
+fn view(lock: &PlanLock, name: &str) -> u32 {
+    lock.views.active[&format!("entry#Page.{name}")]
+}
+
+fn input(lock: &PlanLock, name: &str) -> u32 {
+    lock.exports.active[&format!("input:entry#Page.{name}")]
+}
+
+/// The names that belong to the dropped list.
+const DROPPED: &[(&str, &str)] = &[
+    ("relations", "entry#Page.dropped"),
+    ("derivedSites", "entry#add/row-create:dropped"),
+    ("exports", "input:entry#Page.dropped"),
+];
+
+/// Saves the second revision.
+async fn upgrade(
+    owner: &mut Socket,
+    space: [u8; 32],
+    source: String,
+    lock: &PlanLock,
+    retired: &[(&str, &str)],
+) -> PlanLock {
+    let (saved, _) = save_message(
+        owner,
+        SourceMessage::SavePattern {
+            request_id: 5,
+            space: space.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source)].into(),
+                lock: Some(lock.to_json().unwrap().into_bytes()),
+            },
+        },
+        Options {
+            edits: retired
+                .iter()
+                .map(|&(section, name)| LockEdit {
+                    section: section.into(),
+                    name: name.into(),
+                    rename_to: None,
+                })
+                .collect(),
+            ..options(21, Condition::ExpectedRevision(1))
+        },
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
+}
+
+/// The stored installations, which a running server keeps locked for writing.
+fn installations(dir: &Path, space: [u8; 32]) -> Vec<Vec<u8>> {
+    let path = sharded_path(&dir.join("directory/data"), space).join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut rows = db
+        .prepare("SELECT v FROM meta WHERE k LIKE 'installation/%'")
+        .unwrap();
+    let rows = rows.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// Opens the page as a browser does and checks the text in its first message.
+async fn shows(server: &Server, viewer: u8, app: Space, page: u32, expected: &[&str]) {
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    let bytes = exchange(&mut tab, subscription(app.0, app.1, page)).await;
+    let reply = ServerMessage::decode(&bytes).unwrap();
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    for value in expected {
+        assert!(
+            contains_value(&first.rows, text(value)),
+            "The page lacks {value:?}"
+        );
+    }
+}
+
+struct Upgraded {
+    server: Server,
+    app: Space,
+    lock: PlanLock,
+}
+
+/// Installs the first revision, uses it, then saves the second.
+async fn upgraded(dir: &Path, title: Title, rooted: bool) -> Upgraded {
+    let server = Server::start(dir, 99).await;
+    let source = title.source(FIRST);
+    let (frame, lock, space) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", &source)],
+        |lock| match title {
+            Title::Bound => [(input(lock, "title"), text("bound"))].into(),
+            _ => Default::default(),
+        },
+        rooted,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 20).await;
+    shows(&server, 2, app, view(&lock, "[UI]"), &["first"]).await;
+    // A save does not rewrite the installation, so an upgraded root is always
+    // read with the one its first revision stored.
+    let before = installations(dir, app.0);
+    assert_eq!(before.len(), usize::from(rooted && title != Title::Bound));
+    let lock = upgrade(&mut owner, app.0, title.source(SECOND), &lock, DROPPED).await;
+    assert_eq!(installations(dir, app.0), before);
+    Upgraded { server, app, lock }
+}
+
+/// Checks the second revision before and after a verb writes its new state and
+/// across a restart. A root can be opened, or read and called, first.
+async fn check_upgrade(title: Title, rooted: bool, open_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let Upgraded {
+        mut server,
+        app,
+        lock,
+    } = upgraded(dir.path(), title, rooted).await;
+    let page = view(&lock, "[UI]");
+    let mut sessions = [server.connect(1).await, server.connect(2).await];
+    if open_first {
+        let shown = [title.text(), &["first", "initial note", "initial mine"]].concat();
+        shows(&server, 2, app, page, &shown).await;
+    }
+    // These sessions stay connected while the page opens.
+    reads(&mut sessions, app, &lock, "initial note", "initial mine").await;
+    invoke_unit(&mut sessions[0], app, "change", 30).await;
+    for restarted in [false, true] {
+        if restarted {
+            server.stop().await;
+            server = Server::start(dir.path(), 99).await;
+            sessions = [server.connect(1).await, server.connect(2).await];
+        }
+        reads(&mut sessions, app, &lock, "changed note", "changed mine").await;
+        let rows = rows(&mut sessions[0], app, view(&lock, "tracks"), None).await;
+        assert_value(&rows, text("new track"));
+        for (viewer, mine) in [(1, "changed mine"), (2, "initial mine")] {
+            let shown = [title.text(), &["first", "changed note", mine]].concat();
+            shows(&server, viewer, app, page, &shown).await;
+        }
+    }
+    server.stop().await;
+}
+
+/// Reads the views of the second revision as two people. Only the first has
+/// changed their own state.
+async fn reads(sessions: &mut [Socket; 2], app: Space, lock: &PlanLock, note: &str, mine: &str) {
+    for (session, mine) in sessions.iter_mut().zip([mine, "initial mine"]) {
+        for (name, value) in [
+            ("titles", "first"),
+            ("note", note),
+            ("mine", mine),
+            ("heading", "no heading"),
+        ] {
+            let rows = rows(session, app, view(lock, name), None).await;
+            assert_value(&rows, text(value));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_saved_revision_adds_the_first_scalars_and_members_of_a_root() {
+    check_upgrade(Title::Missing, true, true).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_root_takes_calls_before_its_page_opens() {
+    check_upgrade(Title::Missing, true, false).await;
+}
+
+#[tokio::test]
+async fn a_saved_revision_adds_scalars_beside_those_of_a_root() {
+    check_upgrade(Title::Defaulted, true, true).await;
+}
+
+// A bound root and an ordinary instance store no installation. They show that
+// the same upgrade works where every input comes from the lock.
+#[tokio::test]
+async fn a_saved_revision_adds_state_to_a_bound_root() {
+    check_upgrade(Title::Bound, true, true).await;
+}
+
+#[tokio::test]
+async fn a_saved_revision_adds_state_to_an_ordinary_instance() {
+    check_upgrade(Title::Missing, false, true).await;
+}
+
+const LIST: &str = r#"
+import {pattern,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {SCALAR items:Default<{title:string}[],[]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.items.length}</p>}));
+"#;
+
+const LINKED: &str = r#"
+import {pattern,type PatternState,type Default,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; note:Default<string,"initial note">; card?:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({
+    note:s.note, linked:s.card === undefined ? "absent" : "present", [UI]: <p>{s.note}</p>
+}));
+"#;
+
+const CARD: &str = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]: <p>{s.title}</p>}));
+"#;
+
+/// Binds the optional input that the second revision adds, before any page of
+/// that revision opens. A scalar of the first revision already has a row, which
+/// the bind writes. Otherwise opening the page stores the row, which has to
+/// keep the bound instance.
+async fn check_bound(scalar: &str) {
+    let source = LIST.replace("SCALAR", scalar);
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = upgrade(&mut owner, app.0, LINKED.into(), &lock, &[]).await;
+    let card = pattern(&mut owner, space, CARD, 40).await;
+    let card = instance(&mut owner, space, &card, 41, &[("title", text("present"))]).await;
+    let linked = view(&lock, "linked");
+    assert_value(&rows(&mut owner, app, linked, None).await, text("absent"));
+
+    let input = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, input, 42, Value::Ref(card.1)).await;
+    assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
+    shows(&server, 1, app, view(&lock, "[UI]"), &["initial note"]).await;
+    for _ in 0..2 {
+        let mut owner = server.connect(1).await;
+        assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
+        server.stop().await;
+        server = Server::start(dir.path(), 99).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_upgraded_root_keeps_an_instance_bound_before_its_first_scalar_row() {
+    check_bound("").await;
+}
+
+#[tokio::test]
+async fn an_upgraded_root_keeps_an_instance_bound_to_its_existing_scalar_row() {
+    check_bound(r#"note:Default<string,"initial note">;"#).await;
+}

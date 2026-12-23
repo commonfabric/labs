@@ -42,7 +42,7 @@ impl Members {
             if instance.plan != hash {
                 continue;
             }
-            let seed = install::local_bindings(store, &plan)?;
+            let seed = install::local_bindings(store, hash, &plan)?;
             for (input, binding) in seed.members {
                 collections.insert((hash, InputId(input)), binding);
             }
@@ -164,7 +164,10 @@ impl ProviderRead<'_> {
             return None;
         }
         let ui = Ui {
-            inputs: Some(inputs.clone()),
+            seed: Some(crate::exec_core::Bootstrap {
+                inputs: inputs.clone(),
+                ..Default::default()
+            }),
             edits: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();

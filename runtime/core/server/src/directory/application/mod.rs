@@ -733,7 +733,7 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+            Some(Ui::load(core.store(), installed.hash, plan, instance)?).filter(Ui::configured)
         } else {
             None
         };
@@ -1001,7 +1001,8 @@ impl Execution<'_> {
                     plan,
                     installed.lock.as_deref(),
                     named,
-                    ui.and_then(|u| u.inputs.as_deref()),
+                    ui.and_then(|u| u.seed.as_ref())
+                        .map(|seed| seed.inputs.as_slice()),
                 )?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
@@ -1296,7 +1297,7 @@ impl Execution<'_> {
             })
         {
             Ui {
-                inputs: None,
+                seed: None,
                 edits: Default::default(),
             }
             .bind(plan, &mut policy, &store, actor)?;
@@ -1313,10 +1314,11 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            crate::exec_core::user_singletons(
+            crate::exec_core::missing_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
+                &bindings,
                 actor,
                 &store,
                 &mut rows,
@@ -2013,6 +2015,47 @@ pub(crate) fn bind_resolved_inputs(
     bind_columns(plan, &lock, policy, bindings, references, rows, public)
 }
 
+/// Finds the column behind each singleton input and its writable slot.
+pub(crate) fn input_columns(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, FieldUse>> {
+    let mut columns = BTreeMap::new();
+    for (root, number, relation, def) in cursor::singletons(plan, lock) {
+        for (name, &field) in &lock.fields.get(&number)?.active {
+            let field = FieldId(field);
+            def.fields.get(&field)?;
+            let input = slot(lock, "input", root, name)?;
+            if let Some(writable) = slot(lock, "state", root, name) {
+                let state = plan.inputs.get(&writable)?;
+                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, field: f }
+                } if row_type == def.row_type && f == field)
+                {
+                    return None;
+                }
+                columns.insert(writable, FieldUse { relation, field });
+            }
+            // An unbound wish reads the designated root. A synthetic
+            // singleton containing undefined would shadow that lookup.
+            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
+                columns.insert(input, FieldUse { relation, field });
+            }
+        }
+    }
+    Some(columns)
+}
+
+fn slot(lock: &PlanLock, prefix: &str, root: &str, name: &str) -> Option<InputId> {
+    lock.exports
+        .active
+        .get(&format!("{prefix}:{root}.{name}"))
+        .copied()
+        .map(InputId)
+}
+
+#[cfg(test)]
 pub(crate) fn bind_locked_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2041,52 +2084,21 @@ fn bind_columns(
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
+    policy.inputs.extend(input_columns(plan, lock, bindings)?);
     let mut resolved = 0;
     for (root, number, relation, def) in cursor::singletons(plan, lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
-                policy.inputs.insert(writable, FieldUse { relation, field });
-            }
-            // An unbound wish reads the designated root. A synthetic
-            // singleton containing undefined would shadow that lookup.
-            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
-                policy.inputs.insert(input, FieldUse { relation, field });
-            }
+            let input = slot(lock, "input", root, name)?;
             if let Some(binding) = bindings.get(&input) {
-                let (value, label) = match &binding.source {
-                    Source::Reference(_) if references.contains_key(&input) => {
-                        resolved += 1;
-                        continue;
-                    }
-                    Source::Value(value) => (value.value.clone(), value.label),
-                    Source::Instance(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.instance),
-                        edge.label,
-                    ),
-                    Source::Verb(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.handle),
-                        edge.target.label,
-                    ),
-                    _ => return None,
-                };
+                if matches!(binding.source, Source::Reference(_)) && references.contains_key(&input)
+                {
+                    resolved += 1;
+                    continue;
+                }
+                let (value, label) = crate::exec_core::bound_value(binding)?;
                 seed.fields.insert(field.0, value);
                 seed.field_labels.insert(field.0, label);
                 resolved += 1;
