@@ -511,6 +511,27 @@ impl Operation {
 }
 
 impl Block {
+    /// Visits each instruction, also those of nested blocks.
+    pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
+        for instruction in &self.instructions {
+            visit(&instruction.operation);
+            match &instruction.operation {
+                Operation::Block { arm } => arm.body.operations(visit),
+                Operation::If { yes, no, .. } => {
+                    yes.body.operations(visit);
+                    no.body.operations(visit);
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        arm.body.operations(visit);
+                    }
+                }
+                Operation::Loop { body, .. } => body.operations(visit),
+                _ => {}
+            }
+        }
+    }
+
     /// A fixed copy needs both the destination and the source to follow
     /// unchanged projections from parameters (LABEL-108).
     pub fn copies_field(
