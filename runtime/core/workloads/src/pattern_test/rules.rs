@@ -411,7 +411,10 @@ impl Runner<'_> {
                 rule,
                 &mut self.labels,
             );
-            let Some(host) = host else { return Ok(sent) };
+            // A query that failed sends no request.
+            let (Some(host), Ok(_)) = (host, &sent) else {
+                return Ok(sent);
+            };
             let consumer = Consumer::Rule(rule.0.into());
             let asked = self.send_requests(actor, index, consumer, snap, &host)?;
             let (over, never): (effects::Refused, _) =

@@ -481,9 +481,11 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
-    /// Whether this query reads replies only for the rows that it lists. Such
-    /// a reply has the label of the row that asked for it, so the policy of
-    /// that row's relation decides whether it can be left out.
+    /// Whether `relation` holds replies and no step of this query reads it as
+    /// a source of its own. A reply that a listed row asked for has the label
+    /// of that row, so the policy of the row's relation decides whether it can
+    /// be left out. Only a scan leaves rows out. Every other read refuses the
+    /// query.
     fn only_asks(&self, relation: RelationId) -> Check<bool> {
         if self.schema.plan.reply(RuleId(relation.0)).is_none() {
             return Ok(false);

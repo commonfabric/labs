@@ -1461,6 +1461,10 @@ export default pattern((s: PatternState<State>) => {
 });"#;
 
 fn topics_test(steps: &str) -> Report {
+    reviews_test(REVIEW_TOPICS, steps)
+}
+
+fn reviews_test(source: &str, steps: &str) -> Report {
     let tests = format!(
         r#"import {{mock, test, wait}} from "@commonfabric/pattern-language/test";
 import Reviews from "./main.tsx";
@@ -1470,7 +1474,7 @@ export const topics = test("topics", t => {{
   return [{steps}];
 }});"#
     );
-    list_test(REVIEW_TOPICS, &tests)
+    list_test(source, &tests)
 }
 
 #[test]
@@ -1489,6 +1493,44 @@ fn a_rule_stores_the_reply_to_each_row_in_row_order() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// Two rows with one prompt share the reply that the first of them is given.
+#[test]
+fn rows_with_equal_prompts_share_the_reply_of_the_first() {
+    let asks = REVIEW_TOPICS.find("      const topic = ").unwrap();
+    let end = asks + REVIEW_TOPICS[asks..].find("    }),").unwrap();
+    let (head, tail) = (&REVIEW_TOPICS[..asks], &REVIEW_TOPICS[end..]);
+    let viewed = format!("{head}      return {{ topic: answer.result }};\n{tail}");
+    let topics = ["1", "2", "3", "2", "1"].map(|topic| format!("{{ topic: \"{topic}\" }}"));
+    for (source, list) in [(REVIEW_TOPICS, "reviews"), (&viewed, "waiting")] {
+        let report = reviews_test(
+            source,
+            &format!(
+                r#"mock("model", {{ ok: "1" }}), mock("model", {{ ok: "2" }}), mock("model", {{ ok: "3" }}),
+    ada.sends(app.add, {{ texts: ["a", "b", "c", "b", "a"] }}),
+    ada.sees(app.waiting, rows => rows.length === 5),
+    wait(1),
+    ada.sees(app.{list}, [{}])"#,
+                topics.join(", ")
+            ),
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+#[test]
+fn a_rule_stores_the_error_of_a_call_that_may_send_no_request() {
+    let source =
+        REVIEW_TOPICS.replace("prompt: review.text", "prompt: review.text, maxRequests: 0");
+    let report = reviews_test(
+        &source,
+        r#"ada.sends(app.add, { texts: ["cheap"] }),
+    wait(1),
+    ada.sees(app.reviews, [{ topic: "error Budget" }]),
+    ada.sees(app.waiting, [false])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// One interval admits 64 requests. The others are sent in the next one, also
 /// without another step.
 #[test]
@@ -1496,6 +1538,7 @@ fn a_rule_sends_the_requests_over_the_rate_in_the_next_interval() {
     let list = |entry: fn(usize) -> String| Vec::from_iter((0..70).map(entry)).join(", ");
     let texts = list(|n| format!(r#""review {n}""#));
     let mocks = list(|n| format!(r#"mock("model", {{ ok: "topic {n}" }})"#));
+    let topics = list(|n| format!(r#"{{ topic: "topic {n}" }}"#));
     let report = topics_test(&format!(
         r#"{mocks},
     ada.sends(app.add, {{ texts: [{texts}] }}),
@@ -1504,7 +1547,7 @@ fn a_rule_sends_the_requests_over_the_rate_in_the_next_interval() {
     ada.sees(app.waiting, rows => rows.filter(pending => pending).length === 6),
     wait(1000),
     ada.sees(app.waiting, rows => rows.every(pending => !pending)),
-    ada.sees(app.reviews, rows => rows.filter(row => row.topic !== undefined).length === 70)"#
+    ada.sees(app.reviews, [{topics}])"#
     ));
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

@@ -1857,7 +1857,8 @@ impl Execution<'_> {
                 })?);
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
-                // A branch sends no request, so its views only wait (LIFE-21).
+                // A branch sends no request (LIFE-21), so a view waits for a
+                // response that the branch does not have.
                 if installed.branch.is_some() {
                     host.wait_over_rate();
                 } else {
