@@ -657,8 +657,11 @@ ends.
 - **LANG-47.** A derived value has no clock and no randomness. It may read
   the viewer from the context, and it may read the current date or a time
   bucket of a stated period from the context. The period is at least one
-  minute. The bucket is an input of the view, so the view is recomputed when
-  the bucket changes
+  minute. An author writes `time({ minutes: 15 })` or `time({ hours: 1 })`,
+  which gives the start of the current period in seconds since 1970. The
+  number is a literal and divides a day evenly, so every day has the same
+  periods, counted from midnight UTC. The bucket is an input of the view, so
+  the view is recomputed when the bucket changes
   ([Queries, views, and rules](07-queries-views-and-rules.md)). An open view
   is recomputed and sent once per period, with no write, so the period sets
   its cost.
@@ -1932,8 +1935,8 @@ implementation plan sets out.
   board ordered by two fields keeps its order with 1,001 rows. A fixture
   whose derived value writes fails to compile.
 - **T-LANG-15. Time.** A derived value that calls `Date.now()` fails to
-  compile. One that reads the context's date changes when the date changes
-  and at no other time.
+  compile. One that reads the context's date or a period changes when the
+  date or the period changes and at no other time.
 - **T-LANG-16. Parity.** Each rewritten workload pattern has tests of the
   behavior it keeps from the pattern it replaces, run headlessly and through
   the rendered controls (LIFE-39).

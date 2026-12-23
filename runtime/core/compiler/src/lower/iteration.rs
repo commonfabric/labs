@@ -1353,6 +1353,9 @@ impl<'a> Lower<'a, '_> {
             if matches!(n.as_str(), "once" | "agent") {
                 return self.issue_value(f, c, &args, n == "agent");
             }
+            if n == "time" {
+                return self.period_start(f, c);
+            }
             if matches!(
                 n.as_str(),
                 "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"

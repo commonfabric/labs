@@ -901,9 +901,11 @@ impl<'a> Checker<'a, '_> {
                         T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
-                ("PatternContext", []) => {
-                    T::record([("viewer", T::Principal), ("utcDay", T::Number)])
-                }
+                ("PatternContext", []) => T::record([
+                    ("viewer", T::Principal),
+                    ("utcDay", T::Number),
+                    ("time", T::Author("time".into())),
+                ]),
                 (
                     "PerUser"
                     | "PerSpace"

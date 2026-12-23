@@ -2088,20 +2088,29 @@ impl<'a> Lower<'a, '_> {
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
         {
-            for (name, definition, source, input) in [
+            let mut context = vec![
                 (
-                    "viewer",
+                    "viewer".to_owned(),
                     TypeDef::Principal,
                     ParameterSource::Viewer,
                     ViewInput::Viewer,
                 ),
                 (
-                    "utcDay",
+                    "utcDay".to_owned(),
                     TypeDef::Date,
                     ParameterSource::CurrentDate,
                     ViewInput::CurrentDate,
                 ),
-            ] {
+            ];
+            context.extend(self.periods()?.into_iter().map(|seconds| {
+                (
+                    period::name(seconds),
+                    TypeDef::Time,
+                    ParameterSource::TimeBucket { seconds },
+                    ViewInput::TimeBucket { seconds },
+                )
+            }));
+            for (name, definition, source, input) in context {
                 let ty = self.ty(definition);
                 let v = f.param(ty);
                 parameters.push(Parameter {
@@ -2110,7 +2119,7 @@ impl<'a> Lower<'a, '_> {
                     ty,
                 });
                 inputs.insert(input);
-                f.context.insert(name.into(), v);
+                f.context.insert(name, v);
             }
         }
         // Allocate caller arguments before the body emits instructions. Each
@@ -3012,6 +3021,9 @@ fn compact_with_caller(
                 ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
                 ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
                 ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                ParameterSource::TimeBucket { seconds } => {
+                    inputs.remove(&ViewInput::TimeBucket { seconds })
+                }
                 _ => false,
             };
             false

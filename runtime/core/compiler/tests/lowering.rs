@@ -1410,6 +1410,81 @@ fn context_inputs_are_separate_for_each_output() {
 }
 
 #[test]
+fn each_output_reads_the_periods_that_it_names() {
+    use commonfabric_core_ir::plan::ViewInput;
+    let src = r#"
+    import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+    type State={count:number; slots:{start:number; label:string}[]};
+    const late=(now:number)=>now%86400>=64800;
+    export const App=pattern((s:PatternState<State>,context)=>{
+        const now=context.time({minutes:15});
+        return {
+            quarter:now, hour:context.time({hours:1}), same:context.time({minutes:60}),
+            both:now-context.time({hours:1}), evening:late(now), count:s.count,
+            next:s.slots.find((slot)=>slot.start>context.time({minutes:15}))?.label,
+            [UI]:<ul>{s.slots.filter((slot)=>slot.start>now).map((slot)=><li>{slot.label}</li>)}</ul>
+        };
+    });
+    "#;
+    let (_, p) = accepted(&request(src));
+    for (id, output) in &p.interface.outputs {
+        let name = output.name.current.to_string();
+        let expected: &[u64] = match name.as_str() {
+            "quarter" | "evening" | "next" | "[UI]" => &[900],
+            "hour" | "same" => &[3600],
+            "both" => &[900, 3600],
+            "count" => &[],
+            other => panic!("{other}"),
+        };
+        let query = &p.queries[&p.views[id].query];
+        let read: Vec<_> = query
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                ViewInput::TimeBucket { seconds } => Some(*seconds),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, expected, "{name}");
+        assert!(!query.inputs.contains(&ViewInput::CurrentDate), "{name}");
+    }
+}
+
+#[test]
+fn a_period_is_a_literal_that_divides_a_day_evenly() {
+    let source = |period: &str| {
+        format!(
+            "import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>({{
+    now:time({period})
+}}));"
+        )
+    };
+    for period in ["{minutes:1}", "{minutes:1440}", "{hours:8}", "({hours:24})"] {
+        accepted(&request(&source(period)));
+    }
+    for period in [
+        "{minutes:7}",
+        "{minutes:0}",
+        "{minutes:0.5}",
+        "{minutes:2880}",
+        "{hours:5}",
+        "{minutes:s.count}",
+        "{minutes:15,hours:1}",
+        "{days:1}",
+        "{}",
+        "s.count",
+    ] {
+        let CompileResponse::Rejected(errors) = compile_in_process(&request(&source(period)))
+        else {
+            panic!("admitted {period}")
+        };
+        assert_eq!(errors[0].rule, "LANG-47", "{period}: {errors:?}");
+        assert_eq!((errors[0].line, errors[0].column), (3, 9), "{period}");
+    }
+}
+
+#[test]
 fn a_reference_and_its_collection_share_one_row_type() {
     use commonfabric_core_ir::plan::{RefKind, TypeDef};
     let src = r#"

@@ -202,6 +202,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 ParameterSource::Viewer => ViewInput::Viewer,
                 ParameterSource::CurrentDate => ViewInput::CurrentDate,
+                ParameterSource::TimeBucket { seconds } => ViewInput::TimeBucket { seconds },
                 _ => return Err(f.fail("use scalar pattern inputs for this request")),
             });
             args.push(projection.param(p.ty).id);

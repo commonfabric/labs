@@ -335,6 +335,19 @@ pub fn language() -> Table {
             },
         )]),
     );
+    members.insert(
+        "PatternContext",
+        Names::from([(
+            "time",
+            Member {
+                signature: concat!(
+                    "readonly time: ( period: { readonly minutes: number } ",
+                    "| { readonly hours: number }, ) => number;"
+                ),
+                writes: false,
+            },
+        )]),
+    );
     let bind = concat!(
         "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound> ",
         "& StoredTypeCheck<NoInfer<Bound>>, ): PatternRef<Omit<Input, keyof Bound>, Output>;"
