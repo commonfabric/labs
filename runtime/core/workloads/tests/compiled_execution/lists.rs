@@ -1,7 +1,10 @@
 //! Rows, counts and labels of a list, alone and beside a value that it does not use.
 
 use super::{Survey, number, text};
-use commonfabric_core_exec::{Datum, Refusal, RowKey, Value, eval::EvalCounters};
+use commonfabric_core_exec::{
+    Datum, Refusal, RowKey, Value,
+    eval::{EvalCounters, QueryOutput},
+};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Atom, FactoredLabel, Label, TimedLabel};
 
@@ -172,6 +175,20 @@ fn a_value_that_throws_still_fails_the_list_beside_it() {
     assert!(matches!(refused, Err(Refusal::Refused)));
 }
 
+/// The value of an output with one row and one column.
+fn only_value(output: &QueryOutput) -> &Value {
+    let [row] = output.rows.as_slice() else {
+        panic!("{} rows", output.rows.len())
+    };
+    let Value::Record(columns) = &*row.record.value else {
+        panic!("{:?}", row.record)
+    };
+    let [column] = Vec::from_iter(columns.values())[..] else {
+        panic!("{} columns", columns.len())
+    };
+    &column.value
+}
+
 #[test]
 fn a_row_reads_the_length_and_the_elements_of_another_list() {
     let mut app = board(
@@ -182,11 +199,8 @@ fn a_row_reads_the_length_and_the_elements_of_another_list() {
     let title = app.value(text("violet"));
     app.supply("tags", 2, &[("title", title.clone())]);
     let output = app.query_output(app.list(), &mut EvalCounters::default());
-    let [row] = output.rows.as_slice() else {
-        panic!("{} rows", output.rows.len())
-    };
-    let Value::Record(fields) = &*row.record.value else {
-        panic!("{:?}", row.record)
+    let Value::Record(fields) = only_value(&output) else {
+        panic!("{:?}", output.rows)
     };
     let values = fields.values().map(|field| (*field.value).clone());
     let expected = [number(1.), Value::Array(vec![title])];
@@ -225,6 +239,6 @@ fn a_count_reads_more_wide_rows_than_one_array_holds() {
         let output = app.query_with_budget(app.list(), &mut counts, 100_000_000);
         let limit = counts.limit;
         let output = output.unwrap_or_else(|e| panic!("{statement} {e:?} {limit:?}"));
-        assert_eq!(*output.rows[0].record.value, number(ROWS.into()));
+        assert_eq!(*only_value(&output), number(ROWS.into()));
     }
 }
