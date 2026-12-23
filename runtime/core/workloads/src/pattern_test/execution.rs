@@ -2482,6 +2482,7 @@ export const add = test("create a card", t => {
         inputs,
         &reference::Environment {
             origin: Default::default(),
+            delegate: None,
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
