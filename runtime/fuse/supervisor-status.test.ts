@@ -1,8 +1,8 @@
 // The daemon's supervisor readiness handshake, exercised through a real process.
 //
 // A background mount's parent holds the read end of the daemon's stdout and
-// blocks on it for a readiness line; `cf fuse status` later reads the status
-// file the daemon keeps beside the mount state. Both are driven by main()'s
+// blocks on it for a readiness line, and can read the status file named by
+// `--supervisor-status` at any time. Both are driven by main()'s
 // writeSupervisorStatus / publishSupervisorState, which run only when
 // --supervisor-status names a path. Drive a deterministic startup failure with
 // that path set and assert the daemon both announces "failed" on its stdout
@@ -89,7 +89,7 @@ test(
       assertEquals(code, 1);
 
       // The handshake channel: the daemon announced its terminal state on stdout,
-      // which is the pipe `cf fuse mount --background` blocks on.
+      // which is the pipe a background mount's parent blocks on.
       const announced = lastReadinessLine(stdout);
       assert(announced, `no readiness line on stdout; got: ${stdout}`);
       assertEquals(announced.state, "failed");
@@ -100,8 +100,8 @@ test(
         "announced failure carries an error",
       );
 
-      // The record `cf fuse status` reads: the same terminal state, persisted to
-      // the status file the daemon writes beside the mount state.
+      // The same terminal state, in the status file that `--supervisor-status`
+      // names.
       const recorded = JSON.parse(
         Deno.readTextFileSync(statusPath),
       ) as SupervisorStatus;

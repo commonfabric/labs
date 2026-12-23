@@ -43,8 +43,8 @@ export type HostTheme = Partial<Omit<CFTheme, "colors">> & {
  * its partial changes, and the rest inherit from the enclosing one. An
  * outermost instance sets them all, unless a host already has `--cf-theme-*`
  * tokens in effect by CSS: then it sets only what its partial changes from
- * the defaults. An entry that is not self-contained, as
- * `mergeWithDefaultTheme()` defines it, is ignored.
+ * the defaults. `mergeWithDefaultTheme()` ignores an entry that is not
+ * self-contained and a word that its property does not accept.
  *
  * It also provides `iframePresentationContext`, so every `cf-iframe` beneath
  * it that has no `presentation` of its own themes its guest: the

@@ -9,7 +9,10 @@ mod references;
 mod replay;
 mod usage;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use commonfabric_core_identity::jose::Jws;
 use harness_records::*;
@@ -34,6 +37,10 @@ pub struct Verified {
     pub reduced_assurance: bool,
     /// A standalone child export lacks the parent that authorized it.
     pub missing_parent: bool,
+    /// Files under `outputs/` whose digest is in no event and no handle. A
+    /// process that ended between storing a file and recording its event
+    /// leaves one, so a count above zero is no failure (AUD-3).
+    pub unreferenced_outputs: usize,
 }
 
 /// Verify an export without opening a home, store or gateway. Failures
@@ -57,6 +64,7 @@ fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)>
         events: 0,
         reduced_assurance: false,
         missing_parent: false,
+        unreferenced_outputs: 0,
     };
     let root = session(&mut files, "", None, &mut verified)?;
     verified.missing_parent = root.snapshot.parent.is_some();
@@ -111,6 +119,47 @@ impl Records {
     }
 }
 
+/// The files that events and handles name. A digest in a text names none.
+fn named<'a>(events: &'a [Event], handles: &'a HandleTable) -> BTreeSet<&'a Digest> {
+    let mut contents: Vec<&Content> = handles
+        .entries
+        .iter()
+        .filter_map(|entry| Some(&entry.held.as_ref()?.content))
+        .collect();
+    let mut attachments: Vec<&Attachment> = Vec::new();
+    for event in events {
+        match &event.body {
+            EventBody::TurnStarted(TurnStarted { parts, .. })
+            | EventBody::TurnMessage(TurnMessage { parts, .. }) => {
+                attachments.extend(parts.iter().filter_map(|part| part.content.as_image()));
+            }
+            EventBody::ModelMessage(message) => {
+                if let Some(raw) = &message.raw {
+                    contents.extend(raw.inputs.iter().chain(&raw.native_evidence));
+                }
+            }
+            EventBody::ToolCallOutcome(out) => {
+                if let Some(raw) = &out.raw {
+                    contents.push(&raw.input);
+                    if let Some(returned) = &raw.outcome {
+                        contents.extend(&returned.raw);
+                        attachments.extend(returned.view.iter().flat_map(|v| &v.attachments));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    contents
+        .into_iter()
+        .filter_map(|content| match content {
+            Content::File(file) => Some(&file.digest),
+            Content::Inline(_) => None,
+        })
+        .chain(attachments.into_iter().map(|attachment| &attachment.digest))
+        .collect()
+}
+
 /// Consume each file exactly once. Child names come from directory entries,
 /// so even a malformed identifier in a record never becomes a path.
 fn session(
@@ -144,7 +193,7 @@ fn session(
     verified.events += events.len();
     verified.reduced_assurance |= !snapshot.reduced_assurance.is_empty();
     let mut outputs = BTreeMap::new();
-    let mut children = std::collections::BTreeSet::new();
+    let mut children = BTreeSet::new();
     let mut paths = Vec::new();
     for path in files.keys().filter_map(|name| name.strip_prefix(prefix)) {
         if let Some(name) = path.strip_prefix("outputs/") {
@@ -166,6 +215,11 @@ fn session(
         require(digest.as_str() == name, "AGENT-48: output digest")?;
         outputs.insert(digest, content);
     }
+    let named = named(&events, &handles);
+    verified.unreferenced_outputs += outputs
+        .keys()
+        .filter(|digest| !named.contains(digest))
+        .count();
     let grant = match (&snapshot.parent, parent) {
         (Some(link), Some(parent)) => Some(parent.bindings(&link.call)?),
         _ => None,

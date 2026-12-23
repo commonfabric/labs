@@ -13,7 +13,11 @@ use commonfabric_core_compiler::{
 
 fn main() {
     let executable = std::env::current_exe().unwrap();
-    confinement::enter(std::env::args().nth(1).unwrap().parse().unwrap());
+    let mut args = std::env::args().skip(1);
+    let memory = args.next().unwrap().parse().unwrap();
+    let seconds = args.next().unwrap();
+    let seconds = seconds.strip_prefix("--cpu-seconds=").unwrap();
+    confinement::enter(memory, Some(seconds.parse().unwrap()));
     let frame = read_frame(io::stdin()).unwrap();
     let request = CompileRequest::decode(&frame).unwrap();
     let denied = match request.modules["main.ts"].as_str() {

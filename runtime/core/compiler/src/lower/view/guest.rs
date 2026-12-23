@@ -1,11 +1,40 @@
 //! Guest bindings use the view's ordinary columns and event table. A public
 //! property sink checks the entire projected value before it reaches the port.
+//! A guest binding and a component property both carry a [`ValueShape`], from
+//! which the client restores the names that the plan replaces with numbers.
 
 use super::*;
 use crate::types::jsx::verb_attribute;
 
 impl<'a> Lower<'a, '_> {
-    fn guest_shape(&self, f: &Frame, ty: TypeId, name: Text) -> Result<GuestShape> {
+    /// Returns the names in the type of `component`'s `property`, or `None` if
+    /// it has none.
+    pub(super) fn property_shape(
+        &self,
+        f: &Frame,
+        component: &str,
+        property: &str,
+        ty: TypeId,
+    ) -> Result<Option<ValueShape>> {
+        fn named(shape: &ValueShape) -> bool {
+            matches!(shape.kind.index_key(), b"record" | b"literal" | b"union")
+                || shape.fields.iter().any(named)
+        }
+        let shape = self.value_shape(f, ty, "".into(), false)?;
+        // The engine's release check reads the text of Markdown, so the engine
+        // itself delivers an enum there as the name of its case.
+        let mut value = &shape;
+        while value.kind.index_key() == b"optional" {
+            value = &value.fields[0];
+        }
+        let text = (component, property) == ("cf-markdown", "content")
+            && value.kind.index_key() == b"literal";
+        Ok((!text && named(&shape)).then_some(shape))
+    }
+
+    // A guest accepts a closed set of types. A component property may hold any
+    // type, and `value` marks the parts that its component receives unchanged.
+    fn value_shape(&self, f: &Frame, ty: TypeId, name: Text, guest: bool) -> Result<ValueShape> {
         let mut children = vec![];
         let kind = match &self.plan.types[ty.0 as usize] {
             TypeDef::String => "string",
@@ -17,13 +46,15 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Bytes => "bytes",
             TypeDef::Blob => "blob",
             TypeDef::Array { element } | TypeDef::Optional { value: element } => {
-                children.push(self.guest_shape(f, *element, "".into())?);
+                children.push(self.value_shape(f, *element, "".into(), guest)?);
                 if matches!(self.plan.types[ty.0 as usize], TypeDef::Array { .. }) {
                     "array"
                 } else {
                     "optional"
                 }
             }
+            // A tuple's columns have no names.
+            TypeDef::Record { .. } if !guest && !self.names.contains_key(&ty) => "value",
             TypeDef::Record { fields } => {
                 let names = self
                     .names
@@ -32,20 +63,20 @@ impl<'a> Lower<'a, '_> {
                 for (key, field) in names.iter().zip(fields.values()) {
                     let name = key.as_str().into();
                     children.push(if field.optional {
-                        GuestShape {
+                        ValueShape {
                             name,
                             kind: "optional".into(),
-                            fields: vec![self.guest_shape(f, field.ty, "".into())?],
+                            fields: vec![self.value_shape(f, field.ty, "".into(), guest)?],
                         }
                     } else {
-                        self.guest_shape(f, field.ty, name)?
+                        self.value_shape(f, field.ty, name, guest)?
                     });
                 }
                 "record"
             }
             TypeDef::Enum { cases } => {
                 for key in cases.values() {
-                    children.push(GuestShape {
+                    children.push(ValueShape {
                         name: key.clone(),
                         kind: "string".into(),
                         fields: vec![],
@@ -53,9 +84,23 @@ impl<'a> Lower<'a, '_> {
                 }
                 "literal"
             }
+            // A principal can hold the text of another case. Its component
+            // needs the tag to tell them apart.
+            TypeDef::Union { cases }
+                if !guest
+                    && !cases
+                        .values()
+                        .any(|ty| self.plan.types[ty.0 as usize] == TypeDef::Principal) =>
+            {
+                for ty in cases.values() {
+                    children.push(self.value_shape(f, *ty, "".into(), guest)?);
+                }
+                "union"
+            }
+            _ if !guest => "value",
             _ => return Err(f.fail("unsupported guest binding type")),
         };
-        Ok(GuestShape {
+        Ok(ValueShape {
             name,
             kind: kind.into(),
             fields: children,
@@ -76,9 +121,9 @@ impl<'a> Lower<'a, '_> {
             && let TypeDef::Array { element } = self.plan.types[ty.0 as usize]
             && let TypeDef::Record { fields } = &self.plan.types[element.0 as usize]
         {
-            self.guest_shape(f, fields[&1].ty, "".into())?
+            self.value_shape(f, fields[&1].ty, "".into(), true)?
         } else {
-            self.guest_shape(f, ty, "".into())?
+            self.value_shape(f, ty, "".into(), true)?
         };
         let hole = Some(p.hole(
             v,
@@ -233,7 +278,7 @@ impl<'a> Lower<'a, '_> {
                         kind: "empty".into(),
                         name: name.as_str().into(),
                         ty,
-                        shape: self.guest_shape(f, ty, "".into())?,
+                        shape: self.value_shape(f, ty, "".into(), true)?,
                         hole: None,
                     });
                     events.insert(name.as_str().into(), binding);
@@ -243,7 +288,7 @@ impl<'a> Lower<'a, '_> {
                 let TypeDef::Row { fields } = &self.plan.types[ty.0 as usize] else {
                     return Err(f.fail("invalid guest event row"));
                 };
-                let mut shape = GuestShape {
+                let mut shape = ValueShape {
                     kind: "record".into(),
                     name: "".into(),
                     fields: vec![],
@@ -261,13 +306,13 @@ impl<'a> Lower<'a, '_> {
                         if def.optional {
                             return Err(f.fail("a guest row argument must be a required field"));
                         }
-                        GuestShape {
+                        ValueShape {
                             name: name.clone(),
                             kind: "ref".into(),
                             fields: vec![],
                         }
                     } else {
-                        self.guest_shape(f, def.ty, name.clone())?
+                        self.value_shape(f, def.ty, name.clone(), true)?
                     };
                     shape.fields.push(shape_field);
                 }
@@ -351,7 +396,7 @@ impl<'a> Lower<'a, '_> {
                         kind: key.into(),
                         name: key.into(),
                         ty,
-                        shape: self.guest_shape(f, ty, "".into())?,
+                        shape: self.value_shape(f, ty, "".into(), true)?,
                         hole: None,
                     });
                 }

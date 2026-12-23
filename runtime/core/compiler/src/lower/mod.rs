@@ -22,6 +22,7 @@ mod function;
 mod interface;
 mod issue;
 mod iteration;
+mod json;
 mod query;
 mod removal;
 mod schema;
@@ -45,6 +46,7 @@ struct PendingUse {
 type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 
 struct Lower<'a, 'b> {
+    entry: bool,
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
     pending: Map<SubPlanUseId, PendingUse>,
@@ -335,6 +337,7 @@ pub(crate) fn build(
             ..
         } = patterns.remove(&root).unwrap();
         let mut l = Lower {
+            entry: root == selected,
             graph,
             applications,
             pending: Map::new(),
@@ -375,7 +378,7 @@ pub(crate) fn build(
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows, root == selected)?;
+        l.schema(&root, rows)?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
                 return Err(error(
@@ -656,7 +659,10 @@ impl Lower<'_, '_> {
     }
 
     fn constant(&mut self, ty: TypeId, value: Literal) -> ConstantId {
-        let c = Constant::Value { ty, value };
+        self.intern_constant(Constant::Value { ty, value })
+    }
+
+    fn intern_constant(&mut self, c: Constant) -> ConstantId {
         if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
             return ConstantId(i as u32);
         }

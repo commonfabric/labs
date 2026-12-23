@@ -1,9 +1,10 @@
 //! One request per fresh child. A process failure is distinct from a
 //! deterministic rejection of the source.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +17,19 @@ pub enum Failure {
     Protocol(WireError),
     Timeout,
     MemoryLimit,
-    Crashed,
+    Crashed(ExitStatus),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "the child could not be run: {error}"),
+            Self::Protocol(error) => write!(f, "the child sent a malformed reply: {error:?}"),
+            Self::Timeout => f.write_str("the child passed its deadline"),
+            Self::MemoryLimit => f.write_str("the child passed its memory limit"),
+            Self::Crashed(status) => write!(f, "the child ended with {status}"),
+        }
+    }
 }
 
 impl From<io::Error> for Failure {
@@ -57,12 +70,33 @@ pub fn write_frame(mut output: impl Write, bytes: &[u8]) -> Result<(), Failure> 
 /// Selects a trusted compiler executable independently of request contents.
 pub struct SubprocessCompiler {
     executable: PathBuf,
+    subcommand: Option<&'static str>,
+    cpu_seconds: Option<u32>,
 }
 
 impl SubprocessCompiler {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            subcommand: None,
+            cpu_seconds: None,
+        }
+    }
+
+    /// Names the worker's subcommand in an executable that does more than compile.
+    pub fn subcommand(self, name: &'static str) -> Self {
+        Self {
+            subcommand: Some(name),
+            ..self
+        }
+    }
+
+    /// Has each child limit its own processor time. A signal ends a child that
+    /// passes the limit.
+    pub fn cpu_seconds(self, seconds: u32) -> Self {
+        Self {
+            cpu_seconds: Some(seconds),
+            ..self
         }
     }
 
@@ -98,8 +132,10 @@ impl SubprocessCompiler {
         let input = request.encode()?;
         let mut child = Command::new(&self.executable)
             .env_clear()
+            .args(self.subcommand)
             .arg(memory_limit.to_string())
             .args(types_only.then_some("--check-types"))
+            .args(self.cpu_seconds.map(|n| format!("--cpu-seconds={n}")))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -141,7 +177,7 @@ impl SubprocessCompiler {
                 return Err(Failure::MemoryLimit);
             }
             if !status.success() {
-                return Err(Failure::Crashed);
+                return Err(Failure::Crashed(status));
             }
             Ok(CompileResponse::decode(&frame?)?)
         })();

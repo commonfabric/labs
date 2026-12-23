@@ -72,7 +72,7 @@ export async function bootRowShell(
       ...host,
       device,
       navigate(address) {
-        const state = { ...current, address };
+        const state = { ...current, address, parameters: undefined };
         history.pushState(
           { cfTab: tab },
           "",

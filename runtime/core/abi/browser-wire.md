@@ -311,10 +311,13 @@ channel and a pinned fetch. All tags are bytes.
 
 A render batch is a list of template registrations then a list of commands. Each
 registration carries plan hash, u32 template number, u32 view number, the root
-node, a list of holes, and a list of constants. Each hole is u32 hole number,
-u32 field number, u32 type number, and sink tag. Sink tags are 0 text, 1
-attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5 component property
-with property text. A constant is a u32 constant number and a value.
+node, a list of holes, a list of constants, and a list of case names. Each hole
+is u32 hole number, u32 field number, u32 type number, and sink tag. Sink tags
+are 0 text, 1 attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5
+component property with property text. A constant is a u32 constant number and a
+value. A case name is u32 hole number, u32 tag, and name text, for each case of
+a hole whose type is a string literal union. The host uses it to compare a
+confirmed tag with the name a person read.
 
 The browser ABI uses these template node tags.
 
@@ -339,16 +342,26 @@ its own rendering before it adopts the mounts.
 
 Children are lists of nodes. Attributes and properties are lists of name text
 and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a
-u32 hole. Events are lists of event name text and bindings. A binding starts
-with target tag 0 and u32 handler, tag 1 for verb reference, or tag 2 for field
-reference. The target is followed by u32 argument row type, a list of argument
-fields, a list of lookups, a list of session reads, and a prediction tag. Each
-lookup is a u32 query and a list of u32 parameter numbers with tagged sources.
-Each session read is a u32 relation and u32 field. An argument field is a u32
-field number and a tagged source. Source tags 0 through 4 are column (u32),
-compute (u32), handle (text), constant (u32), and payload (text). Prediction
-tags are 0 confirmed only, 1 with a list of u32 hole numbers, and 2 session
-local.
+u32 hole. Tag 2 carries a u32 hole and the shape of its value. A shape is a name
+text, a kind text and a list of shapes, as in a guest binding. Record fields and
+union cases are in plan order, and each child of a `literal` shape names an enum
+case. The client uses the shape to restore field and case names before it sets
+the property. Kind `value` marks a part that it passes on unchanged. Only a
+component's property can carry tag 2, and its hole must have the component
+property sink. The verifier refuses a plan that uses the tag on a native element
+or for another sink, whose shape does not match the type of the hole, or whose
+shape has more than 32 levels. An optional record field counts as two levels.
+The client does not set a property when the value does not match the shape. It
+reports a `sink-violation` instead. Events are lists of event name text and
+bindings. A binding starts with target tag 0 and u32 handler, tag 1 for verb
+reference, or tag 2 for field reference. The target is followed by u32 argument
+row type, a list of argument fields, a list of lookups, a list of session reads,
+and a prediction tag. Each lookup is a u32 query and a list of u32 parameter
+numbers with tagged sources. Each session read is a u32 relation and u32 field.
+An argument field is a u32 field number and a tagged source. Source tags 0
+through 4 are column (u32), compute (u32), handle (text), constant (u32), and
+payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
+numbers, and 2 session local.
 
 | Command    | Tag | Payload                                                              |
 | ---------- | --- | -------------------------------------------------------------------- |

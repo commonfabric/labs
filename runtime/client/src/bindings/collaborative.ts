@@ -14,7 +14,12 @@ import type { DomElement } from "../render/mod.ts";
 import type { CoreBridge } from "../worker/mod.ts";
 
 import { apply, batch, mapEdit, splice } from "./edit.ts";
-import { type Highlight, highlights, surface } from "./surface.ts";
+import {
+  type Highlight,
+  highlights,
+  profileNames,
+  surface,
+} from "./surface.ts";
 
 /** One confirmed document in a field's version stream. */
 interface DocumentVersion {
@@ -126,14 +131,7 @@ export class CollaborativeEditor {
     const { input } = this.#surface;
     switch (key) {
       case "profiles":
-        this.#profiles = new Map();
-        if (Array.isArray(value)) {
-          for (const row of value) {
-            if (typeof row?.[0] === "string" && typeof row?.[1] === "string") {
-              this.#profiles.set(row[1], row[0]);
-            }
-          }
-        }
+        this.#profiles = profileNames(value);
         this.#draw();
         break;
       case "highlights":

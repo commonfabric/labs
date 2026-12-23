@@ -28,6 +28,8 @@ struct Server {
     dir: TempDir,
     origin: String,
     deployment: String,
+    /// The lines that the server logs, ending when it does.
+    log: std::sync::mpsc::Receiver<String>,
 }
 
 fn did(n: u8) -> String {
@@ -193,10 +195,15 @@ impl Server {
         else {
             return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
         };
+        let (lines, log) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
+            for line in stderr.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = lines.send(line);
+            }
         });
         Ok(Self {
+            log,
             _process: process,
             deployment,
             dir,
@@ -3531,6 +3538,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
 }
 
 fn unified_server() -> Server {
+    let (dir, deployment) = unified_deployment();
+    serve_unified(dir, deployment, &[])
+}
+
+fn unified_deployment() -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_cf");
     let root = dir.path();
@@ -3562,12 +3574,17 @@ fn unified_server() -> Server {
     }
     assert_eq!(init()["status"], "found");
     assert_eq!(fs::read(seed).unwrap(), saved);
+    (dir, deployment)
+}
+
+fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
     let process = Process(
-        Command::new(binary)
+        Command::new(env!("CARGO_BIN_EXE_cf"))
             .arg("serve")
-            .arg(root)
+            .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
             .env("CF_COMPILE_MODE", "isolated")
+            .envs(settings.iter().copied())
             .env_remove("CF_AUTHORITY")
             .env_remove("CF_SIGNING_SEED_FILE")
             .stderr(Stdio::piped())
@@ -3575,6 +3592,49 @@ fn unified_server() -> Server {
             .unwrap(),
     );
     Server::listening(process, dir, deployment)
+}
+
+#[test]
+fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
+    let (dir, deployment) = unified_deployment();
+    // A server that writes a program for its child has nowhere to put it.
+    let missing = dir.path().join("missing");
+    let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+#[test]
+fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    let Server {
+        _process: process,
+        dir,
+        deployment,
+        log,
+        ..
+    } = s;
+    drop(process);
+    let failures: Vec<_> = log
+        .iter()
+        .filter(|line| line.starts_with("Isolated compile failed: "))
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("the child passed its deadline after "),
+        "{failures:?}"
+    );
+    let s = serve_unified(dir, deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "committed");
+    let again = s.ok(&setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
+    drop(s._process);
+    assert!(!s.log.iter().any(|l| l.contains("compile failed")));
 }
 
 #[test]
