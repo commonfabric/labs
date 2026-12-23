@@ -453,7 +453,7 @@ struct Welcome {
   | `expired` | The session was not renewed | Connects again |
   | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
-| `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
+  | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome: on its next
@@ -471,6 +471,25 @@ struct Welcome {
   for resynchronization
   ([SERVER-12](11-server-host.md#transport)), and the next message the
   session reads for each such subscription is a `first`.
+
+### A reason the client does not know
+
+- **CONN-29.** A client that receives `refused` or `closing` with a reason
+  it does not know reads the rest of the message. If the message states a
+  time to wait, the client connects again after the longer of two times:
+  the stated one, and its own wait between attempts. Its own wait grows with
+  each attempt, and starts again from its shortest only after a session has
+  opened. If the message states no time, the client does not connect again
+  by itself. It connects again only when the person asks it to, and each
+  request makes one attempt. It says that the service ended the connection
+  for a reason that this version does not know, and that a newer version may
+  know it. It lists its unsettled events, and keeps them (CONN-22). A client
+  with no person present ends its work with an error that says the same. A
+  `closing` with an unknown reason ends only the session it names. This rule
+  is not built.
+
+  The server therefore chooses what a client that is already in use does
+  with a reason that is added later.
 
 ### Builds and assets
 
@@ -536,6 +555,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| A server gives a reason that an older client does not know, and the client connects again for ever | CONN-6, CONN-29 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
@@ -679,6 +699,15 @@ struct Welcome {
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
+- **T-CONN-17. A reason the client does not know.** `refused` and `closing`
+  are each sent with a reason that no version defines. With a time to wait,
+  the client connects once after it. With a time of zero, sent at every
+  attempt, the waits between attempts grow to the client's longest wait, and
+  do not start again before a session opens. With no time, the client makes
+  no connection by itself, counted over a time longer than its longest wait,
+  makes one attempt when the person asks, and reports its unsettled events.
+  Another session on the same connection continues. The browser shell, an
+  embedded shell and the native client each pass.
 
 ## Interfaces to other modules
 
