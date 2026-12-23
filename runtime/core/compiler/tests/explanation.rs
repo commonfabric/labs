@@ -711,11 +711,20 @@ fn a_function_returns_from_a_loop() {
 /// that a write is allowed.
 #[test]
 fn a_later_pass_can_have_the_reads_of_every_pass_before_it() {
-    for body in [
-        "let n=0; while(s.gate){s.visible=n; n=s.secret;}",
-        "let n=0; let i=0; while(s.gate){i++; if(i===12){n=s.secret;} s.visible=n;}",
-        "let n=0; for(let i=0;i<99;i++){if(i===50){n=s.secret;} s.visible=n;}",
-        "let first=true; while(s.gate){if(first){first=false;}else{s.visible=1;} const x=s.secret;}",
+    for (body, compiles) in [
+        ("let n=0; while(s.gate){s.visible=n; n=s.secret;}", true),
+        (
+            "let n=0; let i=0; while(s.gate){i++; if(i===12){n=s.secret;} s.visible=n;}",
+            true,
+        ),
+        (
+            "let n=0; for(let i=0;i<99;i++){if(i===50){n=s.secret;} s.visible=n;}",
+            true,
+        ),
+        (
+            "let first=true; while(s.gate){if(first){first=false;}else{s.visible=1;} const x=s.secret;}",
+            true,
+        ),
     ] {
         let r = report(body);
         let writes = &r.writes;
@@ -726,15 +735,16 @@ fn a_later_pass_can_have_the_reads_of_every_pass_before_it() {
                 .any(|path| path.decision != Decision::Allowed),
             "{body} {writes:?}"
         );
-        if let CompileResponse::Analyzed { executable, .. } = compile_in_process(&request(body)) {
-            let flows = executable.unwrap().flows;
-            let write = flows.iter().find(|f| f.sink == "write to visible");
-            assert_eq!(
-                write.unwrap().decision,
-                Decision::DecidedAtRunTime,
-                "{body}"
-            );
-        }
+        let CompileResponse::Analyzed { executable, .. } = compile_in_process(&request(body))
+        else {
+            assert!(!compiles, "{body}");
+            continue;
+        };
+        assert!(compiles, "{body}");
+        let flows = executable.unwrap().flows;
+        let write = flows.iter().find(|f| f.sink == "write to visible");
+        let decision = &write.unwrap().decision;
+        assert_eq!(*decision, Decision::DecidedAtRunTime, "{body}");
     }
 }
 

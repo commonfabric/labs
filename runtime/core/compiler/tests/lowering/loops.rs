@@ -580,3 +580,166 @@ fn a_later_pass_does_not_keep_what_a_test_before_the_loop_showed() {
         }
     }
 }
+
+/// A loop ends with a value that is `null` only if each way out shows it.
+#[test]
+fn a_value_that_can_be_null_is_narrowed_in_a_loop_and_after_it() {
+    let source = |body: &str| {
+        let types = "function next(n: number): string | null { return n > 0 ? 'a' : null; }";
+        handler_with(
+            types,
+            &format!("let x = next(s.visible); let n = 0; {body} s.visible = n;"),
+        )
+    };
+    for body in [
+        "while (x !== null) { n += x.length; x = next(n - 3); }",
+        "for (;;) { if (x === null) break; n += x.length; x = next(n - 3); }",
+        "for (; x !== null; x = next(n - 3)) { n += x.length; }",
+        "while (x === null) { x = next(1); } n = x.length;",
+        "do { x = next(1); } while (x === null); n = x.length;",
+        "for (;;) { if (x !== null) break; x = next(1); } n = x.length;",
+        "for (;;) { if (x === null) { x = next(1); continue; } n = x.length; break; }",
+    ] {
+        accepted(&source(body));
+    }
+    for body in [
+        "while (x === null) { n += x.length; x = next(n); }",
+        "while (x !== null) { x = next(n); n += x.length; }",
+        "while (x === null) { if (n > 2) break; n++; x = next(n); } n = x.length;",
+        "for (;;) { if (n > 2) break; if (x !== null) break; n++; x = next(n); } n = x.length;",
+        "for (const y of [1, 2]) { if (x === null) continue; n += y; } n = x.length;",
+        "if (x !== null) { while (n < 3) { n += x.length; x = next(n); } }",
+    ] {
+        let CompileResponse::Rejected(errors) = parity(&source(body)) else {
+            panic!("{body}");
+        };
+        let error = &errors[0];
+        assert_eq!(error.line, 5, "{body} {error:?}");
+        let messages = ["narrow the receiver", "unsupported member length for Null"];
+        let known = messages.iter().any(|m| error.message.contains(m));
+        assert!(known, "{body} {error:?}");
+    }
+}
+
+/// The number of lookups that `block` makes in a loop.
+fn lookups_in_loops(block: &commonfabric_core_ir::plan::Block, looped: bool) -> usize {
+    let lookups = block.instructions.iter().map(|i| match &i.operation {
+        Operation::RowSeek { .. } => usize::from(looped),
+        Operation::Loop { body, .. } => lookups_in_loops(body, true),
+        Operation::Block { arm } => lookups_in_loops(&arm.body, looped),
+        Operation::If { yes, no, .. } => {
+            lookups_in_loops(&yes.body, looped) + lookups_in_loops(&no.body, looped)
+        }
+        _ => 0,
+    });
+    lookups.sum()
+}
+
+#[test]
+fn a_lookup_in_a_loop_uses_an_index() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Item {{ name: string; next: string }}
+type State = {{ items: Default<Item[], []>; out: Default<string, ''> }};
+const run = handler<{{ name: string; names: string[] }}, State>((e, s) => {{ let name = e.name; {body} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
+        ))
+    };
+    for (body, lookups) in [
+        (
+            "for (const n of e.names) { if (s.items.some((i) => i.name === n)) break; }",
+            1,
+        ),
+        (
+            "for (;;) { const found = s.items.find((i) => i.name === name); if (found === undefined) break; name = found.next; }",
+            1,
+        ),
+        (
+            "while (s.items.some((i) => i.name === name)) { name += '1'; }",
+            1,
+        ),
+        (
+            "do { for (const i of s.items.filter((i) => i.name === name)) s.out += i.next; name += '1'; } while (s.items.some((i) => i.name === name));",
+            2,
+        ),
+        (
+            "for (let n = 0; s.items.some((i) => i.name === name); n += s.items.filter((i) => i.name === name).length) { name += '1'; }",
+            2,
+        ),
+    ] {
+        let (compiled, plan) = accepted(&source(body));
+        assert!(
+            compiled.diagnostics.is_empty(),
+            "{body}: {:?}",
+            compiled.diagnostics
+        );
+        let handler = plan.handlers.values().next().unwrap().function;
+        let body_of = &plan.functions[handler.0 as usize].body;
+        assert_eq!(lookups_in_loops(body_of, false), lookups, "{body}");
+        // The compiler visits a loop several times but reports a scan once.
+        let (compiled, plan) = accepted(&source(
+            &body.replace("=> i.name ===", "=> i.name.trim() ==="),
+        ));
+        let notices: Vec<_> = compiled.diagnostics.iter().map(|d| &*d.rule).collect();
+        assert_eq!(notices, vec!["LANG-126"; lookups], "{body}");
+        let body_of = &plan.functions[handler.0 as usize].body;
+        assert_eq!(lookups_in_loops(body_of, false), 0, "{body}");
+    }
+}
+
+/// A view skips the statements that no output needs.
+#[test]
+fn a_view_runs_an_endless_loop_of_a_function_whose_result_it_uses() {
+    for (arguments, call) in [("s: State", "f(s)"), ("visible: number", "f(s.visible)")] {
+        let helpers = format!(
+            "function f({arguments}): number {{ while (true) {{}} return {}; }}",
+            if call == "f(s)" {
+                "s.visible"
+            } else {
+                "visible"
+            }
+        );
+        for (open, loops) in [(call, 1), ("s.visible", 0)] {
+            let (_, plan) = accepted(&view(&helpers, "0", open));
+            let functions = plan.functions.iter();
+            let instructions = functions.flat_map(|f| &f.body.instructions);
+            let found = instructions.filter(|i| matches!(i.operation, Operation::Loop { .. }));
+            assert_eq!(found.count(), loops, "{call} {open}");
+        }
+    }
+}
+
+#[test]
+fn the_body_of_a_pattern_loops_only_over_an_array() {
+    let source = |body: &str, find: &str| {
+        request(&format!(
+            "import {{pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type Item = {{ name: string; n: number }};
+type State = {{ count: number; items: Default<Item[], []> }};
+export default pattern((s: PatternState<State>) => {{
+const totals = new Map<string, number>();
+{body}
+return {{ total: totals.get('a') ?? 0,
+find: (name: string) => {{ {find} return s.items.filter((i) => i.name === name); }} }};
+}});"
+        ))
+    };
+    accepted(&source(
+        "for (const i of s.items) { if (i.n < 0) continue; totals.set(i.name, i.n); }",
+        "",
+    ));
+    for looped in [
+        "while (true) {}",
+        "while (s.count > 1) { break; }",
+        "do {} while (s.count > 1);",
+        "for (;;) {}",
+        "for (const i of s.items) { while (i.n > 1) {} }",
+    ] {
+        for (request, line) in [(source(looped, ""), 6), (source("", looped), 8)] {
+            let d = refused(&request, "LANG-35");
+            assert_eq!(d.line, line, "{looped} {d:?}");
+            assert!(d.message.contains("a function at module scope"), "{d:?}");
+        }
+    }
+}

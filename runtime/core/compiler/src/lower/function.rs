@@ -2924,6 +2924,19 @@ impl<'a> Lower<'a, '_> {
             Statement::FunctionDeclaration(_) => Ok(()),
             Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
             Statement::ForOfStatement(st) => self.for_of(f, st),
+            Statement::ForStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+                if !f.in_turn =>
+            {
+                Err(self.graph.error(
+                    &f.file,
+                    st.span(),
+                    "LANG-35",
+                    "The body of a pattern can only loop with `for ... of`. Move this loop to a \
+                     function at module scope that returns the result.",
+                ))
+            }
             Statement::ForStatement(st) => self.for_loop(f, st),
             Statement::WhileStatement(st) => self.repeat(
                 f,

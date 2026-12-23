@@ -382,6 +382,45 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "({ key }, s) => s.tasks.filter((t) => t.parent === key).length",
             "task",
         ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (const id of [key]) {
+                    if (!s.tasks.some((t) => t.name === id)) continue;
+                    n++;
+                }
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (let id = key; s.tasks.find((t) => t.name === id) !== undefined; id = \"\") n++;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                while (n < 1) n += s.tasks.filter((t) => t.name === key).length;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                do { if (s.tasks.some((t) => t.name === key)) n++; } while (n < 1);
+                return n;
+            }",
+            "name",
+        ),
     ]
 }
 

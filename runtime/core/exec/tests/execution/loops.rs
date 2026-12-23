@@ -242,6 +242,46 @@ fn a_return_in_a_loop_ends_the_function() {
 }
 
 #[test]
+fn a_loop_tests_a_value_that_can_be_null() {
+    for (body, expected) in [
+        (
+            "let left: string | null = text; while (left !== null) { log += left.slice(0, 1); left = left.length > 1 ? left.slice(1) : null; } const end: null = left; log += end === null ? '.' : '!';",
+            "abc.",
+        ),
+        (
+            "let x: number | null = 3; for (;;) { if (x === null) break; log += digit(x); x = x > 1 ? x - 1 : null; } const end: null = x; log += end === null ? '.' : '!';",
+            "321.",
+        ),
+        (
+            "let x: string | null = null; while (x === null) { x = log.length > 1 ? 'done' : null; log += '-'; } log += x.slice(0, 1);",
+            "---d",
+        ),
+        (
+            "let x: string | null = text; do { if (x === null) continue; log += x.slice(0, 1); x = x.length > 1 ? x.slice(1) : null; } while (x !== null); log += x === null ? '.' : '!';",
+            "abc.",
+        ),
+        (
+            "for (let x: string | null = text; x !== null; x = x.length > 2 ? x.slice(1) : null) { log += x.slice(0, 1); }",
+            "ab",
+        ),
+        (
+            "let last: string | null = null; for (const c of ['a', 'b']) { if (last !== null) { log += last; break; } last = c; } if (last !== null) log += last;",
+            "aa",
+        ),
+        (
+            "const values: (string | null)[] = ['a', null, 'b']; for (const v of values) { if (v === null) continue; log += v.slice(0, 1); }",
+            "ab",
+        ),
+        (
+            "let x: string | null | undefined = null; let i = 0; while (x === null || x === undefined) { i++; x = i > 2 ? 'e' : i > 1 ? undefined : null; } log += x.slice(0, 1) + digit(i);",
+            "e3",
+        ),
+    ] {
+        check(body, expected);
+    }
+}
+
+#[test]
 fn an_endless_loop_stops_when_the_fuel_is_used() {
     for body in [
         "while (true) {}",
