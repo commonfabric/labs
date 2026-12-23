@@ -206,6 +206,15 @@ struct InFlight {
     complete_end_frame: bool,
 }
 
+impl InFlight {
+    fn keep(&mut self, chunk: &[u8]) {
+        self.received += chunk.len();
+        if !self.complete_end_frame {
+            self.bytes.extend_from_slice(chunk);
+        }
+    }
+}
+
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -320,26 +329,24 @@ impl OutboxDispatcher {
         until: Option<Instant>,
     ) -> HostResult<()> {
         let mut advanced = false;
-        for id in self.outbox.ready()? {
+        for (id, sink) in self.outbox.ready_sinks()? {
+            if sink != connector.sink_id() {
+                continue;
+            }
             if advanced && until.is_some_and(|until| Instant::now() >= until) {
                 break;
             }
             if let Some(active) = self.active.get(&id) {
-                if active.request.sink_id == connector.sink_id()
-                    && now >= active.request.expires_at_ms
-                {
+                if now >= active.request.expires_at_ms {
                     self.poll_frame(id, connector, now, None)?;
                     advanced = true;
                 }
                 continue;
             }
+            advanced = true;
             let Some(mut request) = recover(&mut self.outbox, id, &self.sinks)? else {
                 continue;
             };
-            if request.sink_id != connector.sink_id() {
-                continue;
-            }
-            advanced = true;
             let check = OutboxCheck {
                 sinks: &self.sinks,
                 subject: did,
@@ -425,17 +432,28 @@ impl OutboxDispatcher {
         if active.request.sink_id != connector.sink_id() {
             return Err("Wrong connector".into());
         }
-        let frame = if let Some(waker) = waker {
-            match active.frames.poll_recv(&mut Context::from_waker(waker)) {
-                Poll::Ready(Some(frame)) => Ok(frame),
-                Poll::Ready(None) => Err(TryRecvError::Disconnected),
-                Poll::Pending => Err(TryRecvError::Empty),
-            }
-        } else {
-            active.frames.try_recv()
-        };
-        // A response that arrived while the space was busy still counts.
         let expired = now >= active.request.expires_at_ms;
+        // A response that arrived while the space was busy still counts. Its
+        // chunks are no longer published.
+        let frame = loop {
+            let frame = if let Some(waker) = waker {
+                match active.frames.poll_recv(&mut Context::from_waker(waker)) {
+                    Poll::Ready(Some(frame)) => Ok(frame),
+                    Poll::Ready(None) => Err(TryRecvError::Disconnected),
+                    Poll::Pending => Err(TryRecvError::Empty),
+                }
+            } else {
+                active.frames.try_recv()
+            };
+            match frame {
+                Ok(Frame::Chunk(chunk))
+                    if expired && chunk.len() <= active.limit.saturating_sub(active.received) =>
+                {
+                    active.keep(&chunk);
+                }
+                frame => break frame,
+            }
+        };
         let result = if expired && !matches!(frame, Ok(Frame::End(_))) {
             active.cancellation.cancel();
             Err(Failure::Timeout)
@@ -453,10 +471,7 @@ impl OutboxDispatcher {
                     Err(Failure::Decode)
                 }
                 Ok(Frame::Chunk(chunk)) => {
-                    active.received += chunk.len();
-                    if !active.complete_end_frame {
-                        active.bytes.extend_from_slice(&chunk);
-                    }
+                    active.keep(&chunk);
                     return Ok(Progress::Chunk(
                         chunk,
                         active.request.binding.response_label.clone(),
@@ -493,9 +508,9 @@ impl OutboxDispatcher {
 
     /// Advances connector work on the writer. Channels wake the lane when
     /// data arrives. The caller also arms the earliest outstanding deadline.
-    /// Each request that is sent and each response that ends is several durable
-    /// writes. Both stop once `limit` is over, after at least one, and wake the
-    /// lane for the rest (EFFECT-83).
+    /// Each request that is sent or refused and each response that ends is
+    /// several durable writes. They stop once `limit` is over, after at least
+    /// one of each kind, and wake the lane for the rest (EFFECT-83).
     pub fn drive(
         &mut self,
         registry: &Registry,
@@ -525,19 +540,30 @@ impl OutboxDispatcher {
                 Progress::End => {}
             }
         }
-        for id in self.outbox.ready()? {
-            if !self.active.contains_key(&id)
-                && let Some(request) = recover(&mut self.outbox, id, &self.sinks)?
-            {
-                if let Some(target) = registry.harnesses.get(&request.sink_id) {
-                    self.harness(target, request, now)?;
-                } else if registry.connectors.contains_key(&request.sink_id) {
-                    wake.wake_by_ref();
-                } else {
-                    self.outbox
-                        .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                }
+        let mut advanced = false;
+        for (id, sink) in self.outbox.ready_sinks()? {
+            if self.active.contains_key(&id) {
+                continue;
             }
+            if registry.connectors.contains_key(&sink) {
+                wake.wake_by_ref();
+                continue;
+            }
+            if advanced && Instant::now() >= until {
+                wake.wake_by_ref();
+                break;
+            }
+            advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
+                Some(request) => match registry.harnesses.get(&sink) {
+                    Some(target) => self.harness(target, request, now)?,
+                    None => {
+                        self.outbox
+                            .settle(&request, OutboxResponse::Error(Failure::Destination))?;
+                        true
+                    }
+                },
+                None => true,
+            };
         }
         Ok(self.active.values().map(|v| v.request.expires_at_ms).min())
     }

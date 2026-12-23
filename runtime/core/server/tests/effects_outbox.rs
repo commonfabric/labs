@@ -790,13 +790,19 @@ fn a_sink_that_never_replies_times_out_once() {
     );
 }
 
+/// The chunks in front of the end frame are read as well.
 #[test]
 fn a_response_that_arrived_counts_after_its_deadline() {
-    let (_dir, mut d, id, mut sink) = fixture();
-    sink.mode = Mode::Arrived;
-    d.dispatch(&mut sink, 1010).unwrap();
-    d.dispatch(&mut sink, DEADLINE).unwrap();
-    assert_settled(&d, id, State::Completed, OutboxResponse::Ok(b"ok".to_vec()));
+    for (complete_end_frame, end) in [(false, "llo"), (true, "hello")] {
+        let (_dir, mut d, id, mut sink) = fixture();
+        sink.mode = Mode::Deferred;
+        sink.complete_end_frame = complete_end_frame;
+        d.dispatch(&mut sink, 1010).unwrap();
+        sink.reply(Frame::Chunk(b"he".to_vec()));
+        sink.reply(Frame::End(Ok(end.into())));
+        d.dispatch(&mut sink, DEADLINE).unwrap();
+        assert_settled(&d, id, State::Completed, OutboxResponse::Ok("hello".into()));
+    }
 }
 
 /// EFFECT-83. Each is several durable writes, and other events of the space
@@ -810,26 +816,32 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
             self.0.store(true, Ordering::Relaxed);
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    setup(dir.path());
-    let mut d = open(dir.path(), spec(true));
-    let request = |ordinal| OutboxRequest {
-        ordinal,
-        ..request()
-    };
-    submit(&mut d, spec(true), 1, (0..3).map(request).collect());
-    let mut sink = TestSink::new(dir.path(), true);
-    sink.mode = Mode::Arrived;
-    let mut registry = Registry::default();
-    registry.register(spec(true), sink, vec![]).unwrap();
-    let woken = Arc::new(Woken::default());
-    let waker = Waker::from(woken.clone());
-    for done in 1..=3 {
-        woken.0.store(false, Ordering::Relaxed);
-        d.drive(&registry, 1010, &waker, Duration::ZERO).unwrap();
-        let sent = TestSink::new(dir.path(), true).record().received.len();
-        assert_eq!((sent, d.outbox().ready().unwrap().len()), (done, 3 - done));
-        assert!(done == 3 || woken.0.load(Ordering::Relaxed));
+    for registered in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        setup(dir.path());
+        let mut d = open(dir.path(), spec(true));
+        let request = |ordinal| OutboxRequest {
+            ordinal,
+            ..request()
+        };
+        submit(&mut d, spec(true), 1, (0..3).map(request).collect());
+        // A request without a connector is refused instead.
+        let mut registry = Registry::default();
+        if registered {
+            let mut sink = TestSink::new(dir.path(), true);
+            sink.mode = Mode::Arrived;
+            registry.register(spec(true), sink, vec![]).unwrap();
+        }
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        for done in 1..=3 {
+            woken.0.store(false, Ordering::Relaxed);
+            d.drive(&registry, 1010, &waker, Duration::ZERO).unwrap();
+            let sent = TestSink::new(dir.path(), true).record().received.len();
+            assert_eq!(sent, if registered { done } else { 0 });
+            assert_eq!(d.outbox().ready().unwrap().len(), 3 - done);
+            assert!(done == 3 || woken.0.load(Ordering::Relaxed));
+        }
     }
 }
 

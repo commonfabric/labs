@@ -740,7 +740,7 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current = mode.as_slice() == ["wal"] && writable_metadata(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -849,7 +849,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         // A current store with a complete head needs no migration budget.
         // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(db)? {
+        if managed && writable_metadata(db)? {
             return validate(db);
         }
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
@@ -1924,6 +1924,17 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
     WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
 }
 
+/// Whether a writer can use the store without a migration. A read lease can be
+/// promoted to a writer, so it has the same condition.
+fn writable_metadata(db: &Database) -> Result<bool> {
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='events_pending' AND type='index'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!indexed.is_empty() && current_metadata(db)?)
+}
+
 /// Legacy sparse heads can write a verified position during validation.
 fn current_metadata(db: &Database) -> Result<bool> {
     if db
@@ -1944,7 +1955,6 @@ fn current_metadata(db: &Database) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='events_pending' AND type='index')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
         [],

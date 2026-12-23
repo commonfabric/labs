@@ -745,10 +745,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   answer is stored. A row by another author issues only its own request.
 - **T-EFFECT-24. Events between responses.** Three responses have arrived, and a
   turn has time for one. An event that waits for the space runs after the first
-  and after the second. With 17 responses and no other event, all are stored. A
-  turn with no time left sends one request and records one response, and the next
-  turns do the rest. A response that arrived is stored also when its deadline
-  passed before its turn.
+  and after the second. A delivery of 17 responses, more than one turn reads,
+  goes on until all are stored. A turn with no time left sends or refuses one
+  request and records one response, and the next turns do the rest. A response
+  that arrived, with or without chunks in front of its end, is stored also when
+  its deadline passed before its turn.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery

@@ -2860,9 +2860,10 @@ mod recovery {
         Ok(())
     }
 
-    /// One turn reads at most 16 responses.
+    /// One turn reads at most 16 responses. Nothing wakes the space for the
+    /// next turn except the delivery itself.
     #[tokio::test]
-    async fn many_responses_are_stored_without_another_event() -> HostResult<()> {
+    async fn a_delivery_goes_on_until_all_responses_are_stored() -> HostResult<()> {
         let left = responses_left(17, false).await?;
         assert!(left.len() > 1);
         assert_eq!(left.last(), Some(&0));
@@ -2912,19 +2913,23 @@ mod recovery {
         // Another event always waits while the space has a turn. Some of them
         // run before the delivery asks for its next one.
         let mut left = vec![];
-        let mut waiting = Box::pin(shared.turn(id));
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        let mut delivering = true;
-        while delivering {
-            let turn = waiting.await.unwrap();
-            delivering = turn.slot.delivering.is_some();
-            let live = turn.slot.live.as_ref().unwrap();
-            left.push(live.core.store().read(pending_internal)?.len());
-            waiting = Box::pin(shared.turn(id));
+        let delivery = async {
+            let mut waiting = Box::pin(shared.turn(id));
             assert!(futures_util::poll!(&mut waiting).is_pending());
-            drop(turn);
-            tokio::task::yield_now().await;
-        }
+            let mut delivering = true;
+            while delivering {
+                let turn = waiting.await.unwrap();
+                delivering = turn.slot.delivering.is_some();
+                let live = turn.slot.live.as_ref().unwrap();
+                left.push(live.core.store().read(pending_internal)?.len());
+                waiting = Box::pin(shared.turn(id));
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), delivery).await??;
         left.dedup();
         Ok(left)
     }

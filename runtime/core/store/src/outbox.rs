@@ -426,14 +426,21 @@ impl Outbox {
     }
 
     pub fn ready(&self) -> Result<Vec<RequestId>> {
+        let ready = self.ready_sinks()?;
+        Ok(ready.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The ready requests with their sinks. A caller can pass over the requests
+    /// of another sink without loading their payloads.
+    pub fn ready_sinks(&self) -> Result<Vec<(RequestId, SinkId)>> {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
         self.store().db().query(
-            "SELECT idempotency_key FROM outbox
+            "SELECT idempotency_key,sink_id FROM outbox
             WHERE binding IS NOT NULL AND state IN (0,1,2) ORDER BY batch,idempotency_key",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
 
