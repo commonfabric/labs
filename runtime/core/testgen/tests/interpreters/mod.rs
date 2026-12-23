@@ -382,6 +382,8 @@ fn interpret(
         })
         .collect();
     let environment = oracle::Environment {
+        // No generated event has a delegate.
+        delegate: None,
         origin: catalog.origin,
         world: &world,
         clearance: &catalog.actor,
