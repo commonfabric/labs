@@ -35,12 +35,15 @@ fn reads_held_values(instructions: &[Instruction]) -> bool {
     })
 }
 
+const SCAN_FORM: &str = "Write the test as one expression over the row, such as `(row) => row.name === name`, so that an index can serve it.";
 const SCAN_TESTS: &str =
     "An index serves only fields compared by `===` with a value from outside the row.";
 const SCAN_OTHERS: &str = "An index serves only fields compared by `===` with a value from outside the row. Give those tests a `filter` of their own, and apply the others to its result.";
 const SCAN_KEY: &str = "Assign the value that a field is compared with to a `const` before the call, so that an index can serve it.";
 const SCAN_TYPES: &str = "An index serves only values of the field's own type.";
-const SCAN_OPTIONAL: &str = "Handle the case that the compared value is `undefined` before the call, so that an index can serve it.";
+const SCAN_OPTIONAL: &str = "Assign the compared value to a `const` and handle the case that it is `undefined` before the call, so that an index can serve it.";
+const SCAN_ABSENT: &str = "An index does not find the rows that have no value in a field.";
+const SCAN_COPY: &str = "A variable or a parameter holds a copy of the rows. Call the method on the field of the state, as in `state.rows.find(test)`, so that an index can serve it.";
 
 pub(super) struct ComparatorArray<'f> {
     caller: &'f mut Frame,
@@ -597,8 +600,29 @@ impl<'a> Lower<'a, '_> {
         Ok((self.finish(f, number, false)?, trace))
     }
 
+    /// Remembers a name that takes a copy of a stored collection's rows.
+    pub(super) fn copies_rows(
+        &mut self,
+        f: &Frame,
+        source: &Expression,
+        file: &str,
+        name: &BindingPattern,
+    ) {
+        if !f.pure
+            && let Some(Binding::Field(field)) = self.binding(f, source)
+            && let Some(slot) = self.state.get(&field)
+            && slot.field.is_none()
+            && let Some(relation) = self.plan.relations.get(&slot.relation)
+            && matches!(relation.source, RelationSource::Stored)
+            && let Some(id) = name.get_binding_identifier()
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.copies.insert((file.into(), symbol));
+        }
+    }
+
     // A helper can take a snapshot of a collection. Keep its relation binding
-    // only when the sole use is a membership test at entry, before any writes.
+    // only when the sole use is a lookup at entry, before any writes.
     pub(super) fn probes_parameter(
         &self,
         file: &str,
@@ -651,9 +675,11 @@ impl<'a> Lower<'a, '_> {
         let Ok(Ty::Method(_, method)) = self.graph.operation(file, call) else {
             return false;
         };
-        if !matches!(method.as_str(), "find" | "findLast" | "includes")
-            || self.probe_target(file, call, method).is_none()
-        {
+        if !match method.as_str() {
+            "find" | "filter" | "some" => true,
+            "findLast" | "includes" => self.probe_target(file, call, method).is_some(),
+            _ => false,
+        } {
             return false;
         }
         let span = body.body.span;
@@ -685,10 +711,10 @@ impl<'a> Lower<'a, '_> {
             return Ok(Lookup::Other);
         }
         let Ok(body) = self.graph.callback(&f.file, call) else {
-            return Ok(Lookup::Scan(SCAN_TESTS));
+            return Ok(Lookup::Scan(SCAN_FORM));
         };
         let [param] = body.params.items.as_slice() else {
-            return Ok(Lookup::Scan(SCAN_TESTS));
+            return Ok(Lookup::Scan(SCAN_FORM));
         };
         // The parameter is the row, or it names the row's fields.
         let mut row = None;
@@ -697,25 +723,25 @@ impl<'a> Lower<'a, '_> {
             BindingPattern::BindingIdentifier(id) => row = id.symbol_id.get(),
             BindingPattern::ObjectPattern(object) if object.rest.is_none() => {
                 for property in &object.properties {
-                    let (Some(name), Some(symbol)) = (
-                        property.key.static_name().filter(|_| !property.computed),
-                        property
-                            .value
-                            .get_binding_identifier()
-                            .and_then(|id| id.symbol_id.get()),
-                    ) else {
-                        return Ok(Lookup::Scan(SCAN_TESTS));
+                    // A default gives an absent field a value, which no index holds.
+                    let symbol = match &property.value {
+                        BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                        _ => None,
+                    };
+                    let name = property.key.static_name().filter(|_| !property.computed);
+                    let (Some(name), Some(symbol)) = (name, symbol) else {
+                        return Ok(Lookup::Scan(SCAN_FORM));
                     };
                     names.insert(symbol, name.to_string());
                 }
             }
-            _ => return Ok(Lookup::Scan(SCAN_TESTS)),
+            _ => return Ok(Lookup::Scan(SCAN_FORM)),
         }
         let Some(test) = body.returned() else {
-            return Ok(Lookup::Scan(SCAN_TESTS));
+            return Ok(Lookup::Scan(SCAN_FORM));
         };
         if body.body.statements.len() != 1 {
-            return Ok(Lookup::Scan(SCAN_TESTS));
+            return Ok(Lookup::Scan(SCAN_FORM));
         }
         let row_type = rel.row_type;
         let refs = &self.graph.sources[f.file.as_str()].refs;
@@ -751,6 +777,11 @@ impl<'a> Lower<'a, '_> {
                 ))
             .then_some((name, field, def))
         };
+        let reads_row = |expr: &Expression| {
+            let span = expr.span();
+            refs.range(span.start..span.end)
+                .any(|(_, symbol)| row == Some(*symbol) || names.contains_key(symbol))
+        };
         let mut tests = vec![test];
         let mut pairs = vec![];
         let mut fields = Set::new();
@@ -779,12 +810,13 @@ impl<'a> Lower<'a, '_> {
                 _ => None,
             };
             let Some(((name, field, def), value)) =
-                equal.filter(|((_, id, _), _)| fields.insert(*id))
+                equal.filter(|((_, id, _), value)| !reads_row(value) && fields.insert(*id))
             else {
                 others = true;
                 continue;
             };
-            let mut root = value.get_inner_expression();
+            let value = value.get_inner_expression();
+            let mut root = value;
             while let Expression::StaticMemberExpression(m) = root {
                 root = m.object.get_inner_expression();
             }
@@ -794,8 +826,7 @@ impl<'a> Lower<'a, '_> {
                     | Expression::NumericLiteral(_)
                     | Expression::BooleanLiteral(_)
             );
-            // The callback's own parameter has no binding here.
-            if !literal && self.binding(f, root).is_none() {
+            if !literal && !matches!(root, Expression::Identifier(_)) {
                 return Ok(Lookup::Scan(SCAN_KEY));
             }
             trace.insert(self.influence(
@@ -805,7 +836,7 @@ impl<'a> Lower<'a, '_> {
                 def.floor,
                 def.write_ceiling.is_some(),
             ));
-            pairs.push((field, value, def.ty.ty, literal));
+            pairs.push((field, value, def.ty.ty));
         }
         if others {
             return Ok(Lookup::Scan(if pairs.is_empty() {
@@ -823,20 +854,25 @@ impl<'a> Lower<'a, '_> {
         // A comparison can accept a wider operand type than the index
         // column. Leave those comparisons with the ordinary predicate.
         let mut candidate = f.clone_with_budget(self.graph.budget)?;
-        for (field, value, ty, literal) in pairs {
+        for (field, value, ty) in pairs {
             let start = candidate.block.instructions.len();
-            let bound = if literal && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
-            {
-                self.expected(&mut candidate, value, ty)?
-            } else {
-                let read = self.expr(&mut candidate, value)?;
+            let bound = match self.graph.checked(&f.file, value.span())? {
+                Ty::Undefined => return Ok(Lookup::Scan(SCAN_ABSENT)),
+                Ty::Optional(_) => return Ok(Lookup::Scan(SCAN_OPTIONAL)),
+                // One case of the field's own union.
+                Ty::Literal(name)
+                    if matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. }) =>
+                {
+                    let tag = self.enum_tag(f, ty, name)?;
+                    let constant = self.constant(ty, Literal::Enum { tag });
+                    candidate.push(ty, Operation::Constant { constant }, Trace::new())
+                }
                 // The checker can know that a value is present although its
                 // declaration allows `undefined`.
-                let read_as = self.graph.checked(&f.file, value.span())?;
-                if matches!(read_as, Ty::Optional(_) | Ty::Undefined) {
-                    return Ok(Lookup::Scan(SCAN_OPTIONAL));
+                _ => {
+                    let read = self.expr(&mut candidate, value)?;
+                    self.present(&mut candidate, read)?
                 }
-                self.present(&mut candidate, read)?
             };
             if bound.ty != ty {
                 return Ok(Lookup::Scan(SCAN_TYPES));
@@ -1234,6 +1270,13 @@ impl<'a> Lower<'a, '_> {
                 Lookup::Scan(reason) => scan = Some(reason),
                 Lookup::Other => {}
             }
+        } else if !f.pure
+            && matches!(name.as_str(), "find" | "filter" | "some")
+            && let Expression::Identifier(id) = m.object().get_inner_expression()
+            && let Some(key) = self.graph.symbol(&f.file, id)
+            && self.copies.contains(&key)
+        {
+            scan = Some(SCAN_COPY);
         }
         if !f.pure
             && matches!(name.as_str(), "find" | "findLast" | "includes" | "some")
@@ -1245,9 +1288,11 @@ impl<'a> Lower<'a, '_> {
         }
         if let Some(mut reason) = scan {
             let method = &name;
-            if method != "filter"
+            if reason != SCAN_COPY
+                && method != "filter"
                 && let Some(row) = self.probe_target(&f.file, c, method)
             {
+                let row = row.get_inner_expression();
                 let ty = self.graph.checked(&f.file, row.span())?;
                 reason = match ty {
                     Ty::Optional(_) => SCAN_OPTIONAL,

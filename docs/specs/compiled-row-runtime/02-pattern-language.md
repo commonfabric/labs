@@ -552,9 +552,13 @@ ends.
   of its fields, a variable, a destructured parameter, a field of a row,
   the caller's principal, or a reference to a row. The field can be
   optional: a row without it does not match. The handler reads each value
-  once, before the lookup and also when the collection is empty. The
-  compiler reports a notice at a call that has to read every row. The
-  notice says why no index serves the predicate and what to write instead.
+  once, before the lookup and also when the collection is empty. So a
+  value that is read from a removed row fails the event, whatever the
+  collection holds. The call is made on the collection itself: a field of
+  the state, or the parameter of a helper that begins with the call. A
+  variable that is assigned the collection holds a copy of its rows. The
+  compiler reports a notice at each of these calls that no index serves,
+  also on a copy. The notice says why, and what to write instead.
   A lookup's work is the rows it returns, at any size of the collection,
   so it is not work over a large collection under LANG-39. A handler that
   is sent a thousand records, looks each up by its key, and changes the

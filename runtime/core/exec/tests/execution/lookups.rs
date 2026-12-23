@@ -12,6 +12,8 @@ interface Task {
   owner: Person; by: Principal; parent?: Task; due?: number;
 }
 interface State { tasks: Task[]; people: Person[]; wanted: string }
+const OPEN = "open";
+const named = (tasks: Task[], name: string) => tasks.find((t) => t.name === name);
 const look = handler<{ key: EVENT }, State>(HANDLER);
 export const Work = pattern((s: PatternState<State>) => ({ look: look(s) }));
 "#;
@@ -356,6 +358,12 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "name",
         ),
         (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.status === (OPEN)).length",
+            "name",
+        ),
+        (name, "({ key }, s) => named(s.tasks, key) === undefined ? 0 : 1", "name"),
+        (
             "Task",
             "({ key }, s) => s.tasks.filter((t) => t.due === key.number).length",
             "task",
@@ -396,7 +404,8 @@ fn a_lookup_reads_only_the_rows_it_returns() {
             Err(_) => -1.,
         });
         // The people and the tasks refer to rows by half of their number.
-        let lookups = handler.matches("tasks.").count();
+        // `named` has one lookup.
+        let lookups = handler.matches("tasks.").count().max(1);
         let two = ["t.owner", "t.parent"].iter().any(|n| handler.contains(n));
         let expected = if two { 2. } else { 1. };
         if found != [expected; 2]
@@ -425,32 +434,62 @@ fn a_lookup_has_the_labels_of_every_row_it_compares() {
     let cases = [0, 3, FOUND].map(|id| [Private::Row(id), Private::Fields(id)]);
     for (event, handler, kind) in spellings() {
         for private in cases.as_flattened() {
-            let mut lookup = Lookup::new(event, handler, 8);
-            let label = Label {
-                confidentiality: vec![vec![Atom::User("alice".into())]],
-                ..Default::default()
-            };
-            let secret = lookup.labels.intern(label).unwrap();
-            let relation = lookup.relation("tasks");
-            let (Private::Row(id) | Private::Fields(id)) = *private;
-            let id = row_id(id);
-            let row = lookup.world.rows.get_mut(&RowKey { relation, id }).unwrap();
-            match private {
-                Private::Row(_) => row.existence = secret.clone(),
-                Private::Fields(_) => {
-                    for &field in lookup.plan.relations[&relation].fields.keys() {
-                        let absent = Datum::new(Value::Undefined, secret.clone());
-                        let value = row.fields.entry(field).or_insert(absent);
-                        value.label = secret.clone();
+            let world = |handler: &str| {
+                let mut lookup = Lookup::new(event, handler, 8);
+                let label = Label {
+                    confidentiality: vec![vec![Atom::User("alice".into())]],
+                    ..Default::default()
+                };
+                let secret = lookup.labels.intern(label).unwrap();
+                let relation = lookup.relation("tasks");
+                let (Private::Row(id) | Private::Fields(id)) = *private;
+                let id = row_id(id);
+                let row = lookup.world.rows.get_mut(&RowKey { relation, id }).unwrap();
+                match private {
+                    Private::Row(_) => row.existence = secret.clone(),
+                    Private::Fields(_) => {
+                        for &field in lookup.plan.relations[&relation].fields.keys() {
+                            let absent = Datum::new(Value::Undefined, secret.clone());
+                            let value = row.fields.entry(field).or_insert(absent);
+                            value.label = secret.clone();
+                        }
                     }
                 }
-            }
-            let key = key(&lookup, kind);
-            let found = lookup.run(key.clone()).result.unwrap();
-            let expected = lookup.expected(key).result;
-            let expected = expected.unwrap_or_else(|e| panic!("{handler}: {e:?}"));
-            assert_eq!(oracle_value(&found), expected, "{handler} {private:?}");
+                (lookup, secret)
+            };
+            let (mut lookup, secret) = world(handler);
+            let sent = key(&lookup, kind);
+            let run = lookup.run(sent.clone());
+            let found = run.result.unwrap();
+            assert!(!run.observations.ranges.is_empty(), "{handler}");
             assert_eq!(found.label, secret, "{handler} {private:?}");
+            let found = oracle_value(&found);
+            let expected = lookup.expected(sent).result;
+            let expected = expected.unwrap_or_else(|e| panic!("{handler}: {e:?}"));
+            assert_eq!(found, expected, "{handler} {private:?}");
+            // The same tests over a copy of the rows are no lookups.
+            let copied = handler
+                .replace("tasks.", "tasks.slice().")
+                .replace("named(s.tasks", "named(s.tasks.slice()");
+            let (mut copy, secret) = world(&copied);
+            let sent = key(&copy, kind);
+            let run = copy.run(sent);
+            assert!(run.observations.ranges.is_empty(), "{copied}");
+            let scanned = run.result.unwrap();
+            assert_eq!(found.value, oracle_value(&scanned).value, "{handler}");
+            assert_eq!(scanned.label, secret, "{handler} {private:?}");
         }
     }
+}
+
+#[test]
+fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
+    let handler = "({ key }, s) => {
+        for (const t of s.tasks) s.tasks.remove(t);
+        return s.tasks.filter((t) => t.name === key.name).length;
+    }";
+    let mut lookup = Lookup::new("Task", handler, 8);
+    let key = key(&lookup, "task");
+    assert!(lookup.run(key.clone()).result.is_err());
+    assert!(lookup.expected(key).result.is_err());
 }

@@ -57,6 +57,15 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+To look up a row in a handler, compare its fields with `===`, as in
+`state.rows.find((row) => row.flavor === flavor)`. An index then answers the
+call, so the call reads only the rows it returns. `filter` and `some` work the
+same way, and `&&` can combine several fields. Put any other test into a second
+call: `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`.
+When a call has to read every row, `cf check` and `cf save` list a notice with
+the rule `LANG-126` that says why. The server loads a list whole before the
+lookup when its rows hold a reference, a record or an array.
+
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
 can start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
@@ -67,14 +76,6 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
-
-To look up a row in a handler, compare its fields with `===`, as in
-`state.rows.find((row) => row.flavor === flavor)`. An index then answers the
-call, so the call reads only the rows it returns. `filter` and `some` work the
-same way, and `&&` can combine several fields. Put any other test into a second
-call: `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`.
-When a call has to read every row, `cf check` and `cf save` list a notice with
-the rule `LANG-126` that says why.
 
 ## Read another instance's query
 

@@ -1894,6 +1894,67 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
 }
 
 #[test]
+fn an_index_takes_keys_that_have_no_order_and_a_window_does_not() {
+    let mut plan = query_fixture();
+    let types = [TypeDef::Principal, TypeDef::Array { element: INT }];
+    let first = plan.types.len() as u32;
+    plan.types.extend(types);
+    let (principal, array) = (TypeId(first), TypeId(first + 1));
+    let columns = [(1, ROW_REF), (2, principal), (3, array)];
+    for (id, ty) in columns {
+        let id = FieldId(id);
+        let ty = field(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(id, ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        (column.ty, column.default) = (ty, None);
+        relation.fields.insert(id, column);
+        let argument = EventArgument::Column { field: id };
+        event_mut(&mut plan).arguments.insert(id, argument);
+    }
+    let keys = |id| {
+        let field = OrderColumn::Field { field: FieldId(id) };
+        [field, OrderColumn::InputOrder, OrderColumn::RowIdentity]
+            .map(|column| OrderKey {
+                column,
+                direction: Direction::Ascending,
+            })
+            .to_vec()
+    };
+    let index = |plan: &mut ExecutablePlan, id| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let index = IndexDef::Ordered { keys: keys(id) };
+        relation.indexes.insert(SearchIndexId(0), index);
+    };
+    for id in [0, 1, 2] {
+        index(&mut plan, id);
+        assert!(verify_plan(&plan).is_ok(), "{id}");
+    }
+    mutation(&plan, QueryOrder, |plan| index(plan, 3));
+    for id in [1, 2, 3] {
+        mutation(&plan, QueryOrder, |plan| {
+            index(plan, 0);
+            let from = QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            };
+            let spec = Window {
+                order: keys(id),
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            };
+            plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator =
+                Operator::Window { from, spec };
+        });
+    }
+}
+
+#[test]
 fn applies_recompute_only_when_declared() {
     let mut plan = query_fixture();
     let array = TypeId(plan.types.len() as u32);
