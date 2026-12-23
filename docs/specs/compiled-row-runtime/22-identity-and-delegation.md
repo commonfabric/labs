@@ -335,8 +335,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   issuing a `represents` delegation to a key the device made, with the
   scope the browser shell gives a device (IDENT-10): every space and verb,
   the `owner` role, and no further delegation. The delegation names the
-  server that holds the person's home space (IDENT-30). It signs the
-  delegation with the root key and records it in the person's home space
+  server that holds the person's home space (IDENT-30). The service signs
+  the delegation with the root key and records it in the person's home space
   in a session the root key opens, as IDENT-19 has a client record what it
   issues. It records every delegation it issues, renewals included, so the
   person's list of delegations shows each linked device. The service uses
