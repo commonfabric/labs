@@ -45,7 +45,7 @@ pub(super) struct Rules {
     periods: Map<(usize, RuleId), Period>,
     /// When a cause whose rules have a request over the rate runs them again,
     /// by whether a time began its chain.
-    asking: Map<(Causing, bool), i64>,
+    asking: Map<(Causing, bool), Asking>,
     /// Who or what began the chains that wait for an answer, by the identifier
     /// of the stored response or of the request.
     causes: Map<Id, Vec<Began>>,
@@ -67,6 +67,13 @@ type Causing = (usize, usize, Option<ViewId>);
 pub(super) struct Began {
     pub(super) session: usize,
     pub(super) by_time: bool,
+}
+
+#[derive(Default)]
+struct Asking {
+    due: i64,
+    /// The stored responses that the requests over the rate are for.
+    requests: BTreeSet<Id>,
 }
 
 struct Held {
@@ -493,7 +500,7 @@ impl Runner<'_> {
         &mut self,
         cause: Causing,
         before: Option<BTreeSet<Id>>,
-        held: Option<&BTreeSet<Id>>,
+        held: Option<(&BTreeSet<Id>, Passes)>,
     ) -> Result<()> {
         let rules = caused(&self.instances[cause.1].plan.verified(), cause.2);
         self.rules.before = before;
@@ -506,29 +513,32 @@ impl Runner<'_> {
     /// came, by the current time.
     pub(super) fn send_held(&mut self) -> Result<()> {
         let now = self.time;
-        let asking = self.rules.asking.extract_if(.., |_, due| *due <= now);
-        for ((cause, by_time), _) in Vec::from_iter(asking) {
+        let asking = self
+            .rules
+            .asking
+            .extract_if(.., |_, asked| asked.due <= now);
+        for ((cause, by_time), asked) in Vec::from_iter(asking) {
             let before = match by_time {
-                true => Some(self.due_runs(cause.0, cause.1)?),
+                true => Some(&self.due_runs(cause.0, cause.1)? - &asked.requests),
                 false => None,
             };
             self.run_chain(cause, before, None)?;
         }
-        let mut due: Map<_, BTreeSet<Id>> = Map::new();
         let mut came = vec![];
         for (&(index, marker), timed) in &mut self.rules.timed {
-            if timed.next <= self.time {
+            if timed.next <= now {
                 timed.next = i64::MAX;
                 let cause = (timed.actor, index, timed.view);
                 came.push((cause, marker, timed.rule));
             }
         }
         for (&(index, rule), period) in &mut self.rules.periods {
-            if period.next <= self.time {
+            if period.next <= now {
                 period.next = i64::MAX;
                 came.push(((0, index, None), period.marker, rule));
             }
         }
+        let mut timed: Map<_, BTreeSet<Id>> = Map::new();
         for (cause, marker, rule) in came {
             // Nobody acts at that time, so where the creator or the member of
             // the event may not write, a later commit finds and refuses it.
@@ -539,48 +549,66 @@ impl Runner<'_> {
                 && self.role(runner).is_some_and(space::Role::can_write)
             {
                 let cause = (runner, cause.1, cause.2);
-                due.entry((cause, true)).or_default().insert(marker);
+                timed.entry(cause).or_default().insert(marker);
             }
         }
-        for (&(index, marker), held) in &self.rules.held {
-            if held.due <= self.time {
-                let cause = (held.actor, index, held.view);
-                due.entry((cause, held.by_time)).or_default().insert(marker);
+        let mut held: Map<_, BTreeSet<Id>> = Map::new();
+        for (&(index, marker), event) in &self.rules.held {
+            if event.due <= now {
+                let cause = (event.actor, index, event.view);
+                let events = held.entry((cause, event.by_time)).or_default();
+                events.insert(marker);
             }
         }
-        for ((cause, by_time), mut markers) in due {
-            let index = cause.1;
-            // Another evaluation can have sent some by now. An event whose rule
-            // cannot run now stays held.
-            markers.retain(|&marker| {
-                let key = (index, marker);
-                let held = self.rules.held.get_mut(&key);
-                let held = held.map(|held| held.due = i64::MAX).is_some();
-                let mut periods = self.rules.periods.iter();
-                held || self.rules.timed.contains_key(&key)
-                    || periods.any(|(&(at, _), p)| at == index && p.marker == marker)
-            });
+        for (cause, mut markers) in timed {
+            self.keep_waiting(cause.1, &mut markers);
+            if markers.is_empty() {
+                continue;
+            }
+            let before = Some(self.due_runs(cause.0, cause.1)?);
+            let passes = Passes::at_time(&self.instances[cause.1].plan.verified());
+            self.run_chain(cause, before.clone(), Some((&markers, passes)))?;
+            // The chain goes on as after a commit.
+            self.run_chain((cause.0, cause.1, None), before, None)?;
+        }
+        for ((cause, by_time), mut markers) in held {
+            self.keep_waiting(cause.1, &mut markers);
             if markers.is_empty() {
                 continue;
             }
             let before = match by_time {
-                true => Some(&self.due_runs(cause.0, index)? - &markers),
+                true => Some(&self.due_runs(cause.0, cause.1)? - &markers),
                 false => None,
             };
-            let known = BTreeSet::from_iter(self.rules.held.keys().copied());
-            let timed = by_time
-                && !markers
-                    .iter()
-                    .any(|&marker| known.contains(&(index, marker)));
-            self.run_chain(cause, before, Some(&markers))?;
-            if timed {
-                // No commit holds what is over its allowance in this chain. It
-                // waits for a later change.
-                let own = |key: &(usize, Id)| known.contains(key) || markers.contains(&key.1);
-                self.rules.held.retain(|key, _| own(key));
-            }
+            let plan = self.instances[cause.1].plan.verified();
+            // A read looks at every event of its view again, also when it is
+            // repeated for the ones it left held.
+            let passes = match cause.2 {
+                Some(_) => Passes::new(&plan),
+                None => Passes::retry(&plan),
+            };
+            self.run_chain(cause, before, Some((&markers, passes)))?;
         }
         Ok(())
+    }
+
+    /// Leaves out the events that another evaluation has sent by now. An event
+    /// whose rule cannot run now stays held.
+    fn keep_waiting(&mut self, index: usize, markers: &mut BTreeSet<Id>) {
+        let Rules {
+            held,
+            timed,
+            periods,
+            ..
+        } = &mut self.rules;
+        markers.retain(|&marker| {
+            let key = (index, marker);
+            let held = held.get_mut(&key);
+            let held = held.map(|held| held.due = i64::MAX).is_some();
+            let mut periods = periods.iter();
+            held || timed.contains_key(&key)
+                || periods.any(|(&(at, _), p)| at == index && p.marker == marker)
+        });
     }
 
     /// Repeats until no rule sends an event. `held` names the events that were
@@ -589,15 +617,12 @@ impl Runner<'_> {
         &mut self,
         cause: Causing,
         rules: &[RuleId],
-        held: Option<&BTreeSet<Id>>,
+        held: Option<(&BTreeSet<Id>, Passes)>,
     ) -> Result<()> {
         let plan = self.instances[cause.1].plan.verified();
-        // A read looks at every event of its view again, also when it is
-        // repeated for the ones it left held.
-        let mut passes = if held.is_some() && cause.2.is_none() {
-            Passes::retry(&plan)
-        } else {
-            Passes::new(&plan)
+        let (held, mut passes) = match held {
+            Some((held, passes)) => (Some(held), passes),
+            None => (None, Passes::new(&plan)),
         };
         loop {
             for &rule in rules {
@@ -661,7 +686,10 @@ impl Runner<'_> {
                 asked.into_iter().partition(|(_, error)| *error == "Budget");
             if !over.is_empty() {
                 let by_time = self.rules.before.is_some();
-                self.rules.asking.insert((cause, by_time), due as i64);
+                let asking = self.rules.asking.entry((cause, by_time)).or_default();
+                asking.due = due as i64;
+                let requests = over.keys().map(|key| key.row_id(&snap.identity));
+                asking.requests.extend(requests);
             }
             // The rule reads the error of a request that is never sent, and
             // waits for one over the rate.

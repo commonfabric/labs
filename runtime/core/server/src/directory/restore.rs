@@ -1135,6 +1135,27 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// The markers of the runs, and the requests, that were due before the chain
+    /// of a time went on. The chain leaves them to a person's change (VIEW-90).
+    #[serde(default)]
+    pub before: BTreeSet<[u8; 32]>,
+    /// The requests that such a chain waits for, where one was over the rate.
+    #[serde(default)]
+    pub requests: BTreeSet<[u8; 32]>,
+}
+
+impl DeferredScan {
+    /// A record without a deadline, whose scan has not run yet.
+    pub fn new(writer: super::routing::RuleWriter) -> Self {
+        Self {
+            writer,
+            deadline: 0,
+            targets: Default::default(),
+            failed: Default::default(),
+            before: Default::default(),
+            requests: Default::default(),
+        }
+    }
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -1321,24 +1342,6 @@ pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResu
                 [target.encode()],
             )?;
         }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Gives up events that no commit holds. The next evaluation may send them.
-pub(super) fn release_issues(
-    database: &Path,
-    targets: impl Iterator<Item = Vec<u8>>,
-) -> HostResult<()> {
-    let mut targets = targets.peekable();
-    if targets.peek().is_none() {
-        return Ok(());
-    }
-    let mut connection = space_writer(database)?;
-    let tx = connection.transaction()?;
-    for target in targets {
-        tx.execute("DELETE FROM issue_writers WHERE target=?", [target])?;
     }
     tx.commit()?;
     Ok(())

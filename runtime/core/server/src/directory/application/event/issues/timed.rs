@@ -302,31 +302,30 @@ impl Live {
                 None => self.creator(instance)?.map(|(_, peer)| peer),
             };
             let person = person.as_deref().map(|p| (p.session.principal, Some(p)));
-            let targets = BTreeSet::from_iter(due.iter().map(|due| due.target.encode()));
+            let began = self.began_by_time(instance, user);
+            let place = (instance, &installed);
+            let before;
+            (self, before) = self.note_due(began, place, settings)?;
             let mut scan = LocalScan {
-                batch: None,
-                time: Some(time),
+                time: Some((time, rules)),
                 retained: Some(DeferredScan {
-                    writer: RuleWriter::new(user.unwrap_or(PrincipalId(instance)), None),
-                    deadline: 0,
-                    targets: targets.clone(),
-                    failed: Default::default(),
+                    targets: due.iter().map(|due| due.target.encode()).collect(),
+                    ..DeferredScan::new(RuleWriter::of_chain(began))
                 }),
+                before,
                 ..Default::default()
             };
-            let began = self.began_by_time(instance, user);
             let chain = Chain { began, person };
             let (changed, retry);
-            let place = (instance, &installed);
             (self, changed, retry) =
                 self.evaluate_issues(chain, place, None, (Some(&mut scan), None), settings)?;
             renewed = renewed.into_iter().chain(retry.map(|at| at as i64)).min();
             if changed {
                 self.publish_unasked(instance, began)?;
+                // The chain goes on as after a commit, so what is over its
+                // budget is kept and sent later.
+                self = self.drain_issues(None, settings)?.0;
             }
-            // A run over its allowance waits for a person's change.
-            let over = scan.deferred.into_iter();
-            restore::release_issues(self.core.store().path(), over.filter(|key| !targets.contains(key)))?;
         }
         let later = self.core.store().next_due_event(time)?;
         Ok((self, renewed.into_iter().chain(later).min()))

@@ -80,13 +80,19 @@ struct Chain<'a> {
 struct LocalScan {
     /// The commit that caused the scan. A wake has none.
     batch: Option<u64>,
-    /// The time by which a wake sends events. The clock can have moved back
-    /// since.
-    time: Option<i64>,
+    /// The time by which a wake sends events, and their rules. The clock can
+    /// have moved back since.
+    time: Option<(i64, BTreeSet<u32>)>,
     retained: Option<DeferredScan>,
     /// Collects the runs that are due and the requests that they wait for. The
     /// evaluation then sends nothing.
-    before: Option<BTreeSet<[u8; 32]>>,
+    noting: Option<BTreeSet<[u8; 32]>>,
+    /// What an earlier evaluation collected so. A time's chain leaves it to a
+    /// person's change.
+    before: BTreeSet<[u8; 32]>,
+    /// The requests that a time's chain asks for again, because one was over
+    /// the rate.
+    requests: BTreeSet<[u8; 32]>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
@@ -180,7 +186,7 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 // requires its live chain and can never recover as an unrestricted writer.
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
-/// The scan of a chain that a time began and that waited for an answer.
+/// The scan of a chain that a time began, after its event or an answer.
 const TIMED_SCAN: u32 = u32::MAX - 5;
 
 fn scan_of((person, peer): Person<'_>) -> (PrincipalId, u32) {
@@ -213,44 +219,89 @@ impl Live {
         overlay: &mut EventOverlay,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
-        let mut scan = scan_of((began.person, None));
-        if began.by_time {
-            scan.1 = TIMED_SCAN;
-            self = self.note_due(began, (instance, installed), settings)?;
-        }
         let plan = (&*installed.plan, installed.hash);
-        let staged = self.stage_issue_scan(source, scan, instance, plan, overlay)?;
+        let staged = if began.by_time {
+            let before;
+            (self, before) = self.note_due(began, (instance, installed), settings)?;
+            self.stage_timed((source, began), instance, plan, before, overlay)?
+        } else {
+            self.stage_issue_scan(
+                source,
+                scan_of((began.person, None)),
+                instance,
+                plan,
+                overlay,
+            )?
+        };
         Ok((self, staged))
     }
 
-    /// Notes the `agent` calls that are due before a chain goes on that a time
+    /// Has the chain of `began` go on after the commit of `source`. The scan's
+    /// record names what the chain leaves to a person's change. It is written
+    /// before the commit, so it is there after a stop of the server.
+    fn stage_timed(
+        &mut self,
+        (source, began): (&QueuedEvent, Began),
+        instance: [u8; 32],
+        plan: (&ExecutablePlan, PlanHash),
+        before: BTreeSet<[u8; 32]>,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        let scan = (began.person, TIMED_SCAN);
+        if !self.stage_issue_scan(source, scan, instance, plan, overlay)? {
+            return Ok(false);
+        }
+        if let Some(next) = overlay.rule_firings.last() {
+            let record = DeferredScan {
+                before,
+                ..DeferredScan::new(RuleWriter::of_chain(began))
+            };
+            restore::defer_scan(self.core.store().path(), next.ingress, &record)?;
+        }
+        Ok(true)
+    }
+
+    /// The server's own session for the person of a time's chain.
+    fn own_session(&mut self, instance: [u8; 32], person: PrincipalId) -> HostResult<Arc<Peer>> {
+        match self.creator(instance)? {
+            Some((creator, peer)) if creator == person => Ok(peer),
+            _ => Peer::detached(person),
+        }
+    }
+
+    /// Finds the `agent` calls that are due before a chain goes on that a time
     /// began. They wait for a person's change.
     fn note_due(
         mut self,
         began: Began,
         (instance, installed): ([u8; 32], &InstancePlan),
         settings: &CreationPolicy,
-    ) -> HostResult<Self> {
+    ) -> HostResult<(Self, BTreeSet<[u8; 32]>)> {
         let actor = began.person;
-        let id = Id::from_bytes(instance);
-        let mut before = BTreeSet::new();
-        if self.core.role(actor).is_some_and(Role::can_write)
-            && reads_instance(&mut self.reader.borrow_mut(), id, actor)?
+        let agent =
+            |rule: &Rule| matches!(rule.principal, RulePrincipal::Writer { agent, .. } if agent);
+        if !installed.plan.rules.values().any(agent)
+            || !self.core.role(actor).is_some_and(Role::can_write)
+            || !reads_instance(
+                &mut self.reader.borrow_mut(),
+                Id::from_bytes(instance),
+                actor,
+            )?
         {
-            let mut scan = LocalScan {
-                before: Some(before),
-                ..Default::default()
-            };
-            let chain = Chain {
-                began,
-                person: Some((actor, None)),
-            };
-            let local = (Some(&mut scan), None);
-            self = (self.evaluate_issues(chain, (instance, installed), None, local, settings)?).0;
-            before = scan.before.unwrap_or_default();
+            return Ok((self, BTreeSet::new()));
         }
-        self.application.due_before.insert(instance, before);
-        Ok(self)
+        let mut scan = LocalScan {
+            noting: Some(BTreeSet::new()),
+            ..Default::default()
+        };
+        let peer = self.own_session(instance, actor)?;
+        let chain = Chain {
+            began,
+            person: Some((actor, Some(&peer))),
+        };
+        let local = (Some(&mut scan), None);
+        self = (self.evaluate_issues(chain, (instance, installed), None, local, settings)?).0;
+        Ok((self, scan.noting.unwrap_or_default()))
     }
 
     /// Scans the state that a creation writes. The event of a `once` in the
@@ -325,6 +376,14 @@ impl Live {
                 .deferred_scan(ingress)?
                 .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
                 .transpose()?;
+            // The record of a time's chain is there before its first run.
+            let mut before = BTreeSet::new();
+            let mut requests = BTreeSet::new();
+            if let Some(scan) = &mut retained {
+                before = std::mem::take(&mut scan.before);
+                requests = std::mem::take(&mut scan.requests);
+            }
+            retained = retained.filter(|scan| scan.deadline != 0);
             if let Some(scan) = &retained
                 && retry.is_none()
             {
@@ -354,16 +413,25 @@ impl Live {
                     .map(|s| s.failed.clone())
                     .unwrap_or_default(),
                 retained,
-                before: None,
+                noting: None,
+                before,
+                requests,
                 deferred: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let by_time = target.handler == TIMED_SCAN;
-            let writer = RuleWriter {
-                by_time,
-                ..RuleWriter::new(actor, peer)
+            let own;
+            let (peer, writer) = if by_time {
+                let began = Began {
+                    person: actor,
+                    by_time,
+                };
+                own = self.own_session(target.instance, actor)?;
+                (Some(&*own), RuleWriter::of_chain(began))
+            } else {
+                let peer = peer.filter(|p| p.session.principal == actor && p.active());
+                (peer, RuleWriter::new(actor, peer))
             };
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
@@ -391,17 +459,12 @@ impl Live {
             {
                 let fired;
                 let deferred;
-                // After a restart nobody knows which runs were due before the
-                // answer to a time's chain, so all of them wait for a person.
-                let known = !by_time
-                    || scan.retained.is_some()
-                    || self.application.due_before.contains_key(&target.instance);
                 let chain = Chain {
                     began: Began {
                         person: actor,
                         by_time,
                     },
-                    person: (admitted && known).then_some((actor, peer)),
+                    person: admitted.then_some((actor, peer)),
                 };
                 (self, fired, deferred) = self.evaluate_issues(
                     chain,
@@ -430,6 +493,8 @@ impl Live {
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
+                            before: scan.before,
+                            requests: scan.requests,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -876,7 +941,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().and_then(|scan| scan.batch);
-        let due_by = local.as_ref().and_then(|scan| scan.time);
+        let time = local.as_ref().and_then(|scan| scan.time.as_ref());
+        let due_by = time.map(|time| time.0);
         let clock = |live: &Self| due_by.map_or(live.issue_time(), |by| by.max(live.issue_time()));
         let mut retry = None;
         let plan = &installed.plan;
@@ -912,23 +978,31 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
-        let mut passes = if checking_withdrawal {
-            Passes::retry(plan)
-        } else {
-            Passes::new(plan)
+        let mut passes = match (checking_withdrawal, due_by) {
+            (true, Some(_)) => Passes::at_time(plan),
+            (true, None) => Passes::retry(plan),
+            _ => Passes::new(plan),
         };
-        let noting = local.as_ref().is_some_and(|scan| scan.before.is_some());
-        // The runs and requests that a time's chain leaves to a person's change.
-        let mut before = match began.by_time && !noting {
-            true => (self.application.due_before.remove(&instance)).unwrap_or_default(),
-            false => BTreeSet::new(),
-        };
+        let noting = local.as_ref().is_some_and(|scan| scan.noting.is_some());
+        let mut before = local
+            .as_ref()
+            .map(|scan| scan.before.clone())
+            .unwrap_or_default();
+        // The first event that is sent at its time stages the scan in which its
+        // chain goes on.
+        let mut staged = false;
         loop {
             for (&id, rule) in &plan.rules {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
                 };
                 if noting && !agent {
+                    continue;
+                }
+                if let Some(scan) = &local
+                    && let Some((_, rules)) = &scan.time
+                    && !rules.contains(&id.0)
+                {
                     continue;
                 }
                 if view.is_none() && local.is_none() && scope != Scope::PerSpace {
@@ -1017,15 +1091,18 @@ impl Live {
                     continue;
                 };
                 let requests = projected.requests.take();
+                let mut waiting = BTreeSet::new();
                 if let Some(requests) = &requests {
                     if agent && began.by_time {
                         // A retry starts with a pass that only finds what is due.
                         if noting || passes.depth() == 0 {
-                            before.extend(requests.waiting());
+                            let own = local.as_ref().map(|scan| &scan.requests);
+                            let other = |id: &[u8; 32]| own.is_none_or(|own| !own.contains(id));
+                            before.extend(requests.waiting().into_iter().filter(other));
                         }
                         requests.leave(&before);
                     }
-                    let waiting = requests.take_waiting();
+                    waiting = requests.take_waiting();
                     restore::record_causes(self.core.store(), &waiting, began)?;
                 }
                 let Sent {
@@ -1098,6 +1175,13 @@ impl Live {
                     (self, sent, held) =
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
                     changed |= sent;
+                    if held.is_some()
+                        && agent
+                        && began.by_time
+                        && let Some(scan) = local.as_mut()
+                    {
+                        scan.requests.extend(waiting);
+                    }
                     retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
@@ -1333,6 +1417,12 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
+                        let mut next = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                        if let Some(scan) = local.as_ref().filter(|s| s.time.is_some() && !staged) {
+                            let plan = (&**plan, installed.hash);
+                            let before = scan.before.clone();
+                            self.stage_timed((&queued, began), instance, plan, before, &mut next)?;
+                        }
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
@@ -1358,6 +1448,7 @@ impl Live {
                                 Effects::default(),
                             );
                         }
+                        prepared.0.rule_firings.append(&mut next.rule_firings);
                         let request = prepared.1.first().map(|r| {
                             idempotency_key(
                                 &self.application.identity,
@@ -1443,6 +1534,7 @@ impl Live {
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
                         }
+                        staged |= applied;
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call
                         // can depend on the error.
@@ -1475,7 +1567,7 @@ impl Live {
             }
         }
         if noting && let Some(scan) = local.as_mut() {
-            scan.before = Some(before);
+            scan.noting = Some(before);
         }
         if let Some(scan) = local
             && !scan.unseen.is_empty()

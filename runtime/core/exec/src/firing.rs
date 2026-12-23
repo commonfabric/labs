@@ -38,6 +38,8 @@ pub struct Passes {
     left: Option<u32>,
     /// The markers of the events that no pass of this retry sends.
     excluded: BTreeSet<[u8; 32]>,
+    /// Whether a retry sends nothing but the held events.
+    only_held: bool,
 }
 
 impl Passes {
@@ -52,6 +54,7 @@ impl Passes {
             fired: false,
             left: None,
             excluded: Default::default(),
+            only_held: false,
         }
     }
 
@@ -62,6 +65,15 @@ impl Passes {
         Self {
             depth: 0,
             ..Self::new(plan)
+        }
+    }
+
+    /// As `retry`, for the events of a time. What they cause follows in passes
+    /// of its own, as after a commit.
+    pub fn at_time(plan: &ExecutablePlan) -> Self {
+        Self {
+            only_held: true,
+            ..Self::retry(plan)
         }
     }
 
@@ -78,7 +90,7 @@ impl Passes {
         if self.depth == 0 && !held {
             self.excluded.insert(marker);
         }
-        !held && self.excluded.contains(&marker)
+        !held && (self.only_held || self.excluded.contains(&marker))
     }
 
     /// Whether a later pass sends an event that was first found at `depth`.
