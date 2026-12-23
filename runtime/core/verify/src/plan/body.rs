@@ -286,8 +286,9 @@ impl<'p> Body<'_, 'p> {
         self.schema.limit(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
         )?;
-        // Callers copy the locals for the block and merge them at its exits.
-        self.schema.charge(scan_work(locals.len()))?;
+        // Callers copy the locals for the block, and at most three exits merge
+        // them.
+        self.schema.charge(scan_work(locals.len() * 4))?;
         require(
             arguments
                 .iter()

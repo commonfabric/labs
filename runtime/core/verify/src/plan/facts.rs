@@ -108,7 +108,7 @@ impl<'a> Facts<'a> {
         for (&id, handler) in &plan.handlers {
             // Each writable parameter compares its row type with every relation.
             let parameters = handler.effects.writes_through_parameters.len();
-            budget.charge(scan_work(parameters.saturating_mul(plan.relations.len())))?;
+            budget.charge(1 + scan_work(parameters.saturating_mul(plan.relations.len())))?;
             let ceilings: PlanKeys<_> = plan.write_ceilings(id).collect();
             let mut facts = HandlerFacts::default();
             for &policy in &ceilings {

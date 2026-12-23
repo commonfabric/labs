@@ -267,12 +267,18 @@ fn compatible_interface(
     else {
         return Ok(local == remote);
     };
-    // Each expected export can be compared with every supplied one.
-    let candidates = supplied.inputs.len()
-        + supplied.outputs.len()
-        + supplied.queries.len()
-        + supplied.verbs.len();
-    budget.charge(1 + scan_work(interface_work(expected).saturating_mul(1 + candidates)))?;
+    // An expected export can be compared with every supplied one of its kind.
+    let mut work = 0;
+    for (names, candidates) in [
+        (field_work(&expected.inputs), supplied.inputs.len()),
+        // The text contracts compare the outputs again.
+        (field_work(&expected.outputs), 2 * supplied.outputs.len()),
+        (query_work(expected), supplied.queries.len()),
+        (verb_work(expected), supplied.verbs.len()),
+    ] {
+        work += names.saturating_mul(1 + candidates);
+    }
+    budget.charge(1 + scan_work(work))?;
     if expected.allow_skip && !supplied.allow_skip {
         return Ok(false);
     }
@@ -356,17 +362,27 @@ fn compatible_interface(
 /// Counts the units for comparing an interface with another one. That reads
 /// each entry and the text of its names.
 pub(super) fn interface_work(contract: &MinimumInterface) -> usize {
-    let mut work = 0;
-    for field in contract.inputs.values().chain(contract.outputs.values()) {
-        work += name_work(&field.name);
-    }
-    for query in contract.queries.values() {
-        work += query.parameters.len() + name_work(&query.name);
-    }
-    for verb in contract.verbs.values() {
-        work += name_work(&verb.name);
-    }
-    work
+    field_work(&contract.inputs)
+        + field_work(&contract.outputs)
+        + query_work(contract)
+        + verb_work(contract)
+}
+
+fn field_work(fields: &PlanTable<ExportFieldId, ContractField>) -> usize {
+    fields.values().map(|field| name_work(&field.name)).sum()
+}
+
+fn query_work(contract: &MinimumInterface) -> usize {
+    let work = |query: &ContractQuery| query.parameters.len() + name_work(&query.name);
+    contract.queries.values().map(work).sum()
+}
+
+fn verb_work(contract: &MinimumInterface) -> usize {
+    contract
+        .verbs
+        .values()
+        .map(|verb| name_work(&verb.name))
+        .sum()
 }
 
 /// Counts the units for comparing an export name and its former names.

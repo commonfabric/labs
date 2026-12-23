@@ -1412,7 +1412,8 @@ impl Schema<'_> {
                 _ => return Ok(false),
             };
         let block = &self.function(id)?.body;
-        self.charge_scan(block.instructions.len())?;
+        // At most four values are looked up, each with one scan.
+        self.charge_scan(block.instructions.len() * 4)?;
         let op = |value: ValueId| {
             block
                 .instructions
@@ -2347,20 +2348,16 @@ impl Schema<'_> {
                 )?;
             }
         }
-        let mut witnesses = 0;
-        for rule in interface.module_policies.values().flat_map(|p| &p.rules) {
-            if let ExchangeGuard::Transformation { chain, .. } = &rule.guard {
-                witnesses += chain.len();
-            }
-        }
+        let named = interface.module_policies.values().flat_map(|policy| {
+            policy
+                .transformations()
+                .map(|symbol| (&policy.module, symbol))
+        });
+        let named: PlanKeys<_> = named.collect();
         for (&id, op) in &interface.transformations {
-            let symbol = 1 + scan_work(op.symbol.index_key().len());
-            self.charge_scan(witnesses.saturating_mul(symbol))?;
+            self.charge_scan(op.symbol.index_key().len())?;
             require(
-                interface
-                    .module_policies
-                    .values()
-                    .any(|policy| policy.module == op.module && policy.mentions(&op.symbol))
+                named.contains(&(&op.module, &op.symbol))
                     && transformation_binding(self.plan, id, &op.module, &op.symbol)
                         == Ok(op.binding),
                 InvalidPolicy,

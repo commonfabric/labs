@@ -131,12 +131,15 @@ impl Schema<'_> {
         if !self.plan.rules.is_empty() {
             for function in &self.plan.functions {
                 let mut rules = Vec::new();
+                let mut visited = 0;
                 function.body.contains_op(|op| {
+                    visited += 1;
                     if let Operation::Issue { rule, .. } = op {
                         rules.push(*rule);
                     }
                     false
                 });
+                self.charge_scan(visited)?;
                 issues.push(rules);
             }
         }

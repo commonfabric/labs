@@ -47,6 +47,46 @@ fn uses_and_entries_multiply_only_for_a_scan_by_each_use() {
             set_buttons(&mut plan, &button, events, vec![]);
             plan
         }),
+        (
+            "transformation, policy rule",
+            0,
+            |transformations, rules| {
+                let mut plan = fixture();
+                let module = [6; 32];
+                for id in 0..transformations {
+                    let symbol = Text::from(format!("count{id}").as_str());
+                    let function = FunctionId(plan.functions.len() as u32);
+                    plan.functions.push(plan.functions[2].clone());
+                    let binding =
+                        transformation_binding(&plan, function, &module, &symbol).unwrap();
+                    let transformation = Transformation {
+                        module,
+                        symbol,
+                        binding,
+                    };
+                    plan.interface
+                        .transformations
+                        .insert(function, transformation);
+                }
+                let rules = (0..transformations.max(rules)).map(|id| ExchangeRule {
+                    name: format!("release{id}").as_str().into(),
+                    guard: ExchangeGuard::Transformation {
+                        chain: vec![WitnessStep::Export {
+                            symbol: format!("count{id}").as_str().into(),
+                        }],
+                        to_seal: false,
+                    },
+                });
+                let table = ModulePolicy {
+                    module,
+                    symbol: "rules".into(),
+                    rules: rules.collect(),
+                };
+                let digest = table.digest().unwrap();
+                plan.interface.module_policies.insert(digest, table);
+                plan
+            },
+        ),
         ("reviewed event, written field", 0, |events, fields| {
             let (mut plan, button) = reviewed_fixture();
             let writes = wide_relation(&mut plan, fields);
@@ -219,7 +259,7 @@ fn uses_and_entries_multiply_only_for_a_scan_by_each_use() {
             }
             plan
         }),
-        ("block, local", 1, |blocks, locals| {
+        ("block, local", 4, |blocks, locals| {
             let mut plan = fixture();
             let function = &mut plan.functions[2];
             function.locals = vec![INT; locals as usize];
