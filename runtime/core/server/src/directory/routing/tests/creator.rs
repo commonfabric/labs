@@ -2,6 +2,7 @@
 //! (VIEW-90).
 
 use super::*;
+use commonfabric_core_protocol::argument::Argument;
 use commonfabric_core_store::{members::Subject, schema::Value};
 use std::time::Duration;
 
@@ -21,13 +22,16 @@ export const Shelf=pattern((s:PatternState<State>)=>({add:add(s),items:s.items.m
 
 const READER: &str = r#"
 import {pattern,handler,once,type InstanceRef,type PatternState,type Default} from "@commonfabric/pattern-language";
-interface State {shelf:InstanceRef<{items:{name:string}[]}>; count:Default<number,0>; told:Default<{note:string}[],[]>}
+interface Entry {shelf:InstanceRef<{items:{name:string}[]}>}
+interface State {shelves:Default<Entry[],[]>; count:Default<number,0>; told:Default<{note:string}[],[]>}
+const link=handler<Entry,State>(({shelf},s)=>{s.shelves.push({shelf});});
 const next=handler<void,State>((_,s)=>{s.count+=1;});
 const tell=handler<{note:string},State>(({note},s)=>{s.told.push({note});});
 export const Reader=pattern((s:PatternState<State>)=>{
  const send=tell(s);
- return {next:next(s),send,
- sent:once(send,s.count>0?{note:`${s.shelf.items.length} items`}:undefined).pending};
+ return {link:link(s),next:next(s),send,
+ shelves:s.shelves.map(row=>({
+  sent:once(send,s.count>0?{note:`${row.shelf.items.length} items`}:undefined).pending}))};
 });"#;
 
 const TASKS: &str = r#"
@@ -53,15 +57,22 @@ impl Shelves {
         let dir = tempfile::tempdir()?;
         let directory = open(dir.path())?;
         let shelf = RuleSpace::install(&directory, creator, SHELF, |_| {}).await?;
-        let reader = RuleSpace::install_bound(&directory, creator, READER, Some(&shelf), |_| {});
+        let reader = RuleSpace::install_seeded(&directory, creator, READER, 4, |_| {}).await?;
         let this = Self {
-            reader: reader.await?,
             _dir: dir,
             directory,
             shelf,
+            reader,
         };
         this.add(creator, 1).await?;
         let shared = &this.directory.shared;
+        let mut turn = shared.turn(this.reader.id).await.unwrap();
+        turn.slot.wake(shared, this.reader.id)?;
+        let (space, instance) = (this.shelf.id, this.shelf.instance);
+        let shelf = Argument::ExternalInstance { space, instance };
+        let link = (9, "link", [(0, shelf)].into());
+        this.reader.call(shared, &mut turn, link, creator)?;
+        drop(turn);
         let mut turn = shared.turn(this.shelf.id).await.unwrap();
         let names = this.shelf.relation("name");
         this.shelf.copies(shared, &mut turn, names, 1..size, true)?;

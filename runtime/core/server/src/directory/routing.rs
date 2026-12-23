@@ -13846,29 +13846,22 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
-            Self::install_bound(directory, peer, code, None, edit).await
+            Self::install_seeded(directory, peer, code, 3, edit).await
         }
 
-        /// Binds the only instance input of the pattern to the instance of
-        /// `provider`, which is in another space.
-        async fn install_bound(
+        /// Spaces of one creator need different seeds.
+        async fn install_seeded(
             directory: &super::super::Directory,
             peer: &Arc<Peer>,
             code: &str,
-            provider: Option<&RuleSpace>,
+            seed: u8,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
             use commonfabric_core_compiler::{
                 CompileRequest, CompileResponse, LockMode, compile_in_process,
             };
-            use commonfabric_core_exec::space_instance::admin::{
-                Creation, InitialState, instance_interface,
-            };
             use commonfabric_core_ir::plan;
-            use commonfabric_core_store::instances::{
-                Binding, ExternalInstance, InstanceSource, Source,
-            };
-            let (id, _) = create_seeded(directory, peer, 3 + u8::from(provider.is_some()))?;
+            let (id, _) = create_seeded(directory, peer, seed)?;
             let request = CompileRequest {
                 entry: "main.tsx".into(),
                 modules: [("main.tsx".into(), code.into())].into(),
@@ -13899,50 +13892,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(peer.session, lineage, request, compiled)?;
             let created = crate::lifecycle::now();
-            let mut bindings = BTreeMap::new();
-            let mut external = vec![];
-            if let Some(provider) = provider {
-                let address = ExternalInstance {
-                    space: provider.id,
-                    instance: commonfabric_core_ir::identity::Id::from_bytes(provider.instance),
-                };
-                let mut inputs = plan.inputs.iter();
-                let (&input, interface) = inputs
-                    .find_map(|(id, slot)| Some((id, instance_interface(&plan, slot)?)))
-                    .unwrap();
-                let source = Source::Instance(InstanceSource {
-                    instance: *address.handle().as_bytes(),
-                    provider: provider.hash,
-                    consumer: hash,
-                    input: input.0,
-                    interface: interface.0,
-                    label: 0,
-                });
-                let binding = Binding {
-                    source,
-                    fields: Default::default(),
-                    allow_skip: false,
-                };
-                bindings.insert(input, binding);
-                external.push(address);
-            }
-            let creation = Creation {
-                session: peer.session,
-                lineage,
-                bindings: &bindings,
-                is_root: false,
-                now_ms: created as i64,
-                operation: Some((&[33; 32], live.position + 1)),
-            };
-            let state = InitialState {
-                external,
-                descriptor: None,
-                members: vec![],
-                rows: vec![],
-            };
             let instance = *live
                 .core
-                .instantiate_with(creation, |_, _| Ok(Some(state)))
+                .instantiate_event(
+                    peer.session,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    created as i64,
+                    Some((&[33; 32], live.position + 1)),
+                )
                 .unwrap()
                 .instance_id
                 .as_bytes();
@@ -13981,6 +13940,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             peer: &Arc<Peer>,
             name: &str,
         ) -> HostResult<()> {
+            self.call(shared, turn, (n, name, Default::default()), peer)
+        }
+
+        /// Calls a verb with its arguments as event `n`.
+        fn call(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, name, arguments): (
+                u8,
+                &str,
+                BTreeMap<u32, commonfabric_core_protocol::argument::Argument>,
+            ),
+            peer: &Arc<Peer>,
+        ) -> HostResult<()> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -13992,10 +13966,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 client_event_id: vec![n; 32],
                 plan: Some(self.hash),
                 created_at_ms: self.created as f64,
-                arguments: commonfabric_core_protocol::argument::encode_arguments(
-                    &Default::default(),
-                )
-                .unwrap(),
+                arguments: commonfabric_core_protocol::argument::encode_arguments(&arguments)
+                    .unwrap(),
                 evidence: None,
                 session_values: vec![0; 4],
                 owning_row: None,
