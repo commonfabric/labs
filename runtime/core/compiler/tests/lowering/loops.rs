@@ -34,6 +34,10 @@ fn code_that_a_jump_skips_is_refused() {
         assert_eq!(d.line, 7, "{body} {d:?}");
         assert!(d.message.contains("unreachable statement"), "{d:?}");
     }
+    let helper = "function f(n: number): number { return n;\nconst m = 1; }";
+    let d = refused(&handler_with(helper, "s.visible = f(1);"), "PLAN-61");
+    assert_eq!((d.line, d.column), (4, 1), "{d:?}");
+    assert!(d.message.contains("unreachable statement"), "{d:?}");
 }
 
 #[test]
@@ -197,6 +201,7 @@ fn a_public_write_after_a_jump_on_a_secret_is_refused() {
         "do {} while (s.secret > 0);\ns.visible = 1;",
         "for (let i = 0; i < s.secret; i++) {}\ns.visible = 1;",
         "for (let i = 0; i < 2; i += s.secret) {}\ns.visible = 1;",
+        "let i = 0; for (i = s.secret; i < 2; i++);\ns.visible = 1;",
         "while (s.secret > 0) {\ns.visible = 1; }",
         "for (let i = 0; i < s.secret; i++) {\ns.visible = 1; }",
     ] {

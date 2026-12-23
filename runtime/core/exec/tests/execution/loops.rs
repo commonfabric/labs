@@ -64,6 +64,7 @@ fn each_loop_statement_repeats_its_body_while_its_test_holds() {
             "123",
         ),
         ("let i = 0; for (; i < 3;) { log += digit(i); i++; }", "012"),
+        ("let i = 1; for (; i * i < 9; i++); log += digit(i);", "3"),
         (
             "let i = 0; for (;;) { if (i > 2) break; log += digit(i); i++; }",
             "012",

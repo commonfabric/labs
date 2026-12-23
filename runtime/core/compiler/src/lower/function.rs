@@ -2802,8 +2802,8 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn body(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<Value>> {
         for (index, st) in body.body.statements.iter().enumerate() {
             if let Statement::ReturnStatement(r) = st {
-                if index + 1 != body.body.statements.len() {
-                    return Err(f.fail(UNREACHABLE));
+                if let Some(next) = body.body.statements.get(index + 1) {
+                    return Err(self.plan_error(&f.file, next.span(), UNREACHABLE));
                 }
                 if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
@@ -2906,6 +2906,7 @@ impl<'a> Lower<'a, '_> {
             }
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
+            Statement::EmptyStatement(_) => Ok(()),
             Statement::BlockStatement(b) => {
                 for st in &b.body {
                     if f.ended() {
