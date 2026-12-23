@@ -1338,7 +1338,8 @@ impl Store {
         self.write_bounded(WAL_BATCH_FRAMES, write)
     }
 
-    /// Applies the sequencer's frame ceiling to a batch or its history trim.
+    /// Applies the sequencer's frame ceiling to a batch, its history trim, or a
+    /// request or response of the outbox, which can be as large as a batch.
     pub(crate) fn write_batch<T>(
         &mut self,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,

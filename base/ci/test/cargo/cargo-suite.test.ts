@@ -149,7 +149,11 @@ describe("cargo-suite", () => {
       const root = path.dirname(FIXTURE);
       const targets = await cargoTargets(root, "fixture");
       const at = (file: string) => `fixture/sums/${file}`;
-      expect(targets.map(({ sources: _, ...target }) => target)).toEqual([
+      expect(
+        targets.map(({ sources: _, modules: _m, tested: _t, ...target }) =>
+          target
+        ),
+      ).toEqual([
         {
           unit: at("src/lib.rs"),
           package: "sums",
@@ -199,6 +203,15 @@ describe("cargo-suite", () => {
         at("src/lib.rs"),
       ]);
       expect(targets[2]!.sources).toEqual([at("tests/adding.rs")]);
+      expect(targets[0]!.modules).toEqual(
+        new Map([["", [at("src/lib.rs")]], ["extra", [at("src/extra.rs")]]]),
+      );
+      expect(targets.map(({ tested }) => tested)).toEqual([
+        [at("src/lib.rs")],
+        [at("src/main.rs")],
+        [at("tests/adding.rs")],
+        [],
+      ]);
     });
 
     it("throws where the workspace has no manifest", async () => {

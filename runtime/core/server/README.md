@@ -213,14 +213,15 @@ projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
 
-Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
-with a full load of the instance. The server panics if the two evaluations
-disagree on rows, labels, positions, dependencies, or bounds. It also evaluates
-each rule that a commit skips because nothing that its query reads has changed,
-and panics if that rule has an event to send. The comparison deliberately scans
-relations and disables page reuse. Leave it unset when measuring indexed read
-costs. It does not apply to projections over already resident inputs. The server
-reads the setting once at startup. It has no field in the configuration file.
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
+the rows loaded for a rule with a full load of the instance. The server panics
+if the two evaluations disagree on rows, labels, positions, dependencies,
+bounds, or the events of the rule. It also evaluates each rule that a commit
+skips because nothing that its query reads has changed, and panics if that rule
+has an event to send. The comparison deliberately scans relations and disables
+page reuse. Leave it unset when measuring indexed read costs. It does not apply
+to projections over already resident inputs. The server reads the setting once
+at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
