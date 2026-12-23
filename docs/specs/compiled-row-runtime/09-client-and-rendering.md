@@ -533,10 +533,11 @@ the only source of confirmed state.
 - **CLIENT-48.** On a refusal the core removes the pending event and its
   dependents, computes the visible state again, and returns a `Refused`
   change with the reason, so the view or the shell can show it. A handler
-  that ends with a `throw` when the client runs it refuses the gesture
-  there, and nothing is sent. If the person may read the label of the
-  `throw` and that of the branch it is in, the change has the class
-  `handler` and carries the handler's message. Otherwise it has the class
+  that ends with a `throw`, or with a library call that refuses its
+  argument, when the client runs it refuses the gesture there, and nothing
+  is sent. The change has the class `handler` and carries the message if
+  the clearances of the session and of the display both admit the label of
+  the failure and that of the branch it is in. Otherwise it has the class
   `policy`.
 - **CLIENT-49.** A prediction covers what the client holds:
   - The plan lists, for each event binding in a template, the lookups its

@@ -628,8 +628,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Runs a handler for a caller that acts on some failures. A run that lacks
-    /// support, or that ended with the handler's own `throw`, is returned
-    /// without its writes, if the session may know why it ended.
+    /// support, or that ended with a `throw` or a refused library call, is
+    /// returned without its writes, if the session may know why it ended.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,

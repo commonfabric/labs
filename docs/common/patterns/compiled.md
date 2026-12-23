@@ -76,7 +76,8 @@ be reachable only through the UI.
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
 that it wrote is kept. The page shows the message to the person who acted, if
-that person may read the values that led to the `throw`.
+that person may read the values that led to the `throw` and the page may show
+them.
 
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.

@@ -245,8 +245,9 @@ pub(super) fn lacks_row(run: &crate::runtime::Run) -> bool {
     matches!(&run.result, Err(fault) if fault.fault == RunFault::MissingRow)
 }
 
-/// The message of a handler that refused its gesture with a `throw`. The person
-/// may read it only if they may read what made the handler throw.
+/// The message of a handler that refused its gesture with a `throw` or a
+/// refused library call, which the server reports in the same way. The person
+/// may read it only if they may read what made the handler fail.
 pub(super) fn thrown(
     run: &crate::runtime::Run,
     session: &Session,
