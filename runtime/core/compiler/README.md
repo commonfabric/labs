@@ -151,9 +151,9 @@ a list of people given as an input. Passing a reference unchanged into a
 conditional arm or back to the start of a loop does not count as a use. Reading
 the field counts even when the handler discards the result.
 
-An input that requires integrity keeps its binding, because it states a
-condition for the handler to run. The compiler derives the handler's effects and
-binds its verbs after assigning the remaining slots.
+An input that requires integrity (LABEL-93) keeps its binding, and so does a row
+that the handler captures. The compiler derives the handler's effects and binds
+its verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 

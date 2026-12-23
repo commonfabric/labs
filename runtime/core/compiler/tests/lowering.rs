@@ -6095,7 +6095,12 @@ fn session_handlers_omit_every_kind_of_unused_input() {
         "Writable<Default<number,1>>",
         "Wish<number,'home','x'>",
     ] {
-        for body in ["s.draft+=1;", "if(s.draft!==1) s.draft=1;"] {
+        for body in [
+            "s.draft+=1;",
+            "if(s.draft!==1) s.draft=1;",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,0);",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,s.draft);",
+        ] {
             let source = src.replace("FIELD", field).replace("BODY", body);
             let (compiled, plan) = accepted(&request(&source));
             let handler = plan.handlers.values().next().unwrap();
@@ -6154,6 +6159,24 @@ fn session_handlers_keep_evaluated_reads_and_required_integrity() {
                 Prediction::SessionLocal
             );
         }
+    }
+}
+
+#[test]
+fn handlers_keep_a_member_that_requires_integrity() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type Default,type InstanceRef,type PerSpace,
+        type RequiresIntegrity} from '@commonfabric/pattern-language';
+    type Certified=readonly [{type:'https://commonfabric.org/cfc/atom/PolicyCertified';policy:'first'}];
+    interface Board {title:TITLE; plain:string}
+    type S={board:InstanceRef<Board>; count:PerSpace<Default<number,0>>};
+    const add=handler<void,S>((_,s)=>{s.count+=1;});
+    export const App=pattern((s:PatternState<S>)=>({add:add(s)}));
+    "#;
+    for (title, inputs) in [("RequiresIntegrity<string,Certified>", 2), ("string", 1)] {
+        let (_, plan) = accepted(&request(&src.replace("TITLE", title)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), inputs, "{title} {:?}", handler.state);
     }
 }
 

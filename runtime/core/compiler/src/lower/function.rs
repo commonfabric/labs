@@ -623,17 +623,28 @@ impl<'a> Lower<'a, '_> {
     /// Omits each state argument that no instruction uses, as if the author
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
-    /// another. An input that requires integrity also states a condition of
-    /// the handler, so its argument stays.
+    /// another. An input or a member of an instance that requires integrity
+    /// (LABEL-93) keeps its argument, and so does a captured row.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
+        let requires_integrity =
+            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
+        let required = |name: &str| {
+            self.state
+                .get(name)
+                .is_some_and(|slot| requires_integrity(&slot.input))
+                || self.projections.iter().any(|((source, label), input)| {
+                    requires_integrity(input)
+                        && name
+                            .strip_prefix(source.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            == Some(label.as_str())
+                })
+        };
         let candidates = f
             .slots
             .iter()
             .filter(|(name, value)| {
-                (value.id.0 as usize) < f.block.parameters.len()
-                    && self.state.get(*name).is_none_or(|slot| {
-                        self.plan.inputs[&slot.input].requires_integrity.is_none()
-                    })
+                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
             })
             .map(|(_, value)| value.id)
             .collect();
