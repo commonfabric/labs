@@ -138,18 +138,31 @@ its `-synced` file come from one moment. A space whose log is older than its
 `-synced` file does not open.
 
 A start fails and removes nothing if `records` is absent, or if there is no
-catalog and a space in `data` has no registration. The message says how many
-registrations are missing and names the directories under `records` where up to
-five of them belong. Restore `records` from the backup that holds `data` and
-start again. If you do not want one of the spaces, move its directory out of
-`data` instead. A creation that stopped before its registration has no content.
-The next start removes its files and logs this. With a catalog, the server
-starts, does not serve a space whose registration is missing, and keeps its
-files.
+catalog and a space with content in `data` has no registration. The message says
+how many registrations are missing and names the directories under `records`
+where up to five of them belong. Restore `records` from the backup that holds
+`data` and start again. If you do not want one of the spaces, move its directory
+out of `data` instead. Do not start an earlier version of the server on these
+files, because it deletes spaces that have no registration.
 
-A start also fails and removes nothing if `catalog.sqlite` cannot be read.
-Restore it from the backup. If you have none, move the file and its sidecars
-away.
+A creation that stopped before its registration has no content. The next start
+removes its files and logs this.
+
+With a catalog, the server starts, does not serve a space whose registration is
+missing, and keeps its files. Only the deployment's own space is needed for the
+start, which fails with the same message if that registration is missing. A
+catalog can mark a space with content as a creation that did not finish, for
+example if it is older than `data`. The server keeps this space too. Restore its
+registration. Moving its directory out of `data` does not help while `restore`
+has a `.pub` or `.entries` file for it.
+
+A start also fails and removes nothing if `catalog.sqlite` cannot be read. If
+another process has locked it, or if the server has no permission to read it,
+correct that and start again. If the file is damaged, move it and its sidecars
+away. The next start builds the catalog from `records` and from the journals in
+`restore`, which hold the revocations. The schedules and subscriptions are lost.
+Restore the file from a backup only together with the rest of that backup,
+because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
