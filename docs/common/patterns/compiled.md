@@ -448,6 +448,11 @@ an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
 
+The browser shows the result of some events before the server answers. For each
+event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
+notice, and the page shows the result only when the answer arrives. The notice
+is for information. It remains when the control shows a pending action.
+
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
