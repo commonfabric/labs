@@ -52,6 +52,7 @@ jobs:
 
       - &deno
         name: 🔧 Set up Deno
+        timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-setup
         with:
           cache: "false"
