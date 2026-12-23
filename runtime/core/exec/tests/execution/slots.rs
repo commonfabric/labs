@@ -1332,6 +1332,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(value),
                     labels: vec![label],
                     references: Default::default(),
@@ -1497,6 +1498,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
             KEY.0,
             views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(commonfabric_core_store::schema::Value::Ref([id; 32])),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -1746,6 +1748,7 @@ fn nested_list_ignores_the_root_room_with_the_same_query_id() {
             KEY.0,
             views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(commonfabric_core_store::schema::Value::Int(7)),
                 labels: vec![Label::default()],
                 references: Default::default(),

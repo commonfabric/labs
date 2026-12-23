@@ -291,9 +291,14 @@ impl<'a> Lower<'a, '_> {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
                 return Ok(f.union(ty, tag, v));
             }
-            // A guard can narrow an optional field to one scalar case.
+            // A guard can show that an optional field has one of the cases.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
-                && cases.values().any(|&payload| payload == value)
+                && (cases.values().any(|&payload| payload == value)
+                    || match self.plan.types[value.0 as usize] {
+                        TypeDef::Enum { .. } => true,
+                        TypeDef::Union { .. } => !self.variants.contains_key(&value),
+                        _ => false,
+                    })
             {
                 let present = self.present(f, v)?;
                 return self.convert_value(f, present, ty);
@@ -467,14 +472,6 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         let v = self.present_or(f, v, None)?;
         self.not_null(f, v)
-    }
-
-    /// The type of a value once it is present.
-    pub(super) fn payload(&self, ty: TypeId) -> TypeId {
-        match self.plan.types[ty.0 as usize] {
-            TypeDef::Optional { value } => value,
-            _ => ty,
-        }
     }
 
     pub(super) fn present_or(

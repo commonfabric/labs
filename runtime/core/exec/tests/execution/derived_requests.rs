@@ -307,6 +307,31 @@ fn a_page_asks_with_the_label_of_each_row() {
     }
 }
 
+/// On a page, only the value of the row whose prompt throws is unavailable.
+#[test]
+fn a_prompt_that_throws_leaves_the_other_requests_unchanged() {
+    let check = r#"const check = (text: string): string => {
+  if (text === "") throw new Error("empty");
+  return text;
+};"#;
+    let list = r#"{ [UI]: <main>{s.tasks.map((t) => {
+  const answer = generateText({ prompt: check(t.text) });
+  return <p>{answer.pending ? "busy" : answer.result}</p>;
+})}</main> }"#;
+    let mut tasks = row_labels::Tasks::with_functions(check, list);
+    for (id, text) in [(1, "fig"), (2, ""), (3, "plum")] {
+        tasks.insert(id, row_labels::PUBLIC, text, None);
+    }
+    let mut output = None;
+    let asked = asks(&mut tasks, |tasks| output = tasks.view().ok());
+    let owners: Vec<_> = asked.iter().map(|asked| asked.owner).collect();
+    assert_eq!(owners, [1, 3].map(|id| Some(row_labels::row_id(id))));
+    let rows = output.unwrap().rows;
+    let failed: Vec<_> = rows.iter().map(|row| row.record.reason()).collect();
+    let error = commonfabric_core_ir::plan::UnavailableReason::Error;
+    assert_eq!(failed, [None, Some(error), None]);
+}
+
 const ASK_ON_PAGE: &str =
     "{ list: s.tasks.map((t) => ({ busy: generateText({ prompt: t.text }).pending })) }";
 
