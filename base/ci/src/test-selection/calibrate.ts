@@ -18,11 +18,14 @@
  *
  * The inputs are the lane's own measurements of itself, which travel to
  * the store as ordinary records. A lane writes one per capability it
- * opened and five per batch: what the batch spent, what its tests and
+ * opened and six per batch: what the batch spent, what its tests and
  * their units' hooks took between them, how many times its passes opened
- * a unit, how many passes it made, and what the packer charged the lane
- * for it. It writes one more for each time a pass opened a unit whose
- * hooks its report timed, which is what a unit's hooks are charged from.
+ * a unit, how many passes it made, what the packer priced their tests and
+ * hooks at, and what the packer charged the lane for it. Where its stop
+ * cut a batch short, those fail and it writes one more, the floor of the
+ * passes it made, which says the six bound the suite's charge from below.
+ * It writes one more for each time a pass opened a unit whose hooks its
+ * report timed, which is what a unit's hooks are charged from.
  * None of the batch's figures can be recovered from the records the batch
  * produced, because a reader cannot tell which of a report's records came
  * from which batch. A lane also writes three figures about its work as a
@@ -45,8 +48,10 @@ import {
 import { maxOf, minOf } from "@commonfabric/collections/math";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { Calibration, SuiteFit } from "./manifest.ts";
+import type { SuiteShape } from "./plan.ts";
 import {
   batchMeasurement,
+  type BatchMeasurementKind,
   hooksMeasurement,
   laneMeasurement,
   setupMeasurement,
@@ -70,6 +75,7 @@ import {
 export type LaneObservation =
   | { day: string; capability: string; seconds: number }
   | ({ day: string; projected?: number } & BatchObservation)
+  | ({ day: string } & StoppedBatch)
   | ({ day: string } & LaneRun);
 
 /**
@@ -83,12 +89,19 @@ export function isLaneObservation(value: unknown): value is LaneObservation {
   const one = value as Record<string, unknown>;
   if (typeof one.day !== "string") return false;
   if (typeof one.capability === "string") return Number.isFinite(one.seconds);
+  if (one.stopped !== undefined) {
+    return typeof one.suite === "string" &&
+      typeof one.measured === "boolean" && Number.isFinite(one.stopped) &&
+      Number.isFinite(one.units) && isPassCount(one.passes) &&
+      Number.isFinite(one.tests) && Number.isFinite(one.floor);
+  }
   if (one.suite === undefined) {
     return Number.isFinite(one.spent) && Number.isFinite(one.projected) &&
       Number.isFinite(one.bound);
   }
   return typeof one.suite === "string" && Number.isFinite(one.ran) &&
     (one.projected === undefined || Number.isFinite(one.projected)) &&
+    (one.priced === undefined || Number.isFinite(one.priced)) &&
     Number.isFinite(one.spent) && Number.isFinite(one.units) &&
     typeof one.measured === "boolean" && isPassCount(one.passes);
 }
@@ -117,6 +130,15 @@ export interface BatchObservation {
   spent: number;
 
   /**
+   * Seconds the packer priced the tests of the units the batch ran at, and
+   * their hooks, each pass counted whole: what the suite's correction
+   * multiplies, and so what it is fitted against. Absent from a batch
+   * stored before the lanes priced their batches, which is fitted against
+   * what its tests took instead.
+   */
+  priced?: number;
+
+  /**
    * How many times the batch's passes opened a unit, a unit counting once
    * for each pass that ran it. A unit's own tests are in `ran`; what this
    * counts is the runner started and the modules loaded to reach them,
@@ -130,6 +152,23 @@ export interface BatchObservation {
    * pass.
    */
   passes: number;
+}
+
+/**
+ * One batch the lane's stop cut short, which is a bound rather than a
+ * measurement: the passes it made, the one the stop cut short counted
+ * whole, take at least `stopped`, and the other figures are what the
+ * packer charges those passes by.
+ */
+export interface StoppedBatch extends SuiteShape {
+  /** The suite the batch ran. */
+  suite: string;
+
+  /** Whether coverage was on for the batch. */
+  measured: boolean;
+
+  /** Seconds the batch had run when the stop cut it short. */
+  stopped: number;
 }
 
 /** What one batch spent, against what the packer charged the lane for it. */
@@ -162,6 +201,9 @@ export interface Observations {
   /** Each batch a lane both charged for and ran. */
   batches: BatchObservation[];
 
+  /** Each batch the lane's stop cut short, as the bound it sets. */
+  stopped: StoppedBatch[];
+
   /**
    * Each of those batches whose lane recorded what it was charged. Nothing
    * is fitted from these; they say how far the fit a lane was packed by
@@ -183,14 +225,27 @@ export function laneObservations(
 ): Observations {
   const setup = new Map<string, number[]>();
   const batches: BatchObservation[] = [];
+  const stopped: StoppedBatch[] = [];
   const charges: BatchCharge[] = [];
   const lanes: LaneRun[] = [];
   for (const one of kept) {
     if ("capability" in one) {
       setup.getOrInsertComputed(one.capability, () => []).push(one.seconds);
+    } else if ("stopped" in one) {
+      const { day: _, ...batch } = one;
+      stopped.push(batch);
     } else if ("suite" in one) {
-      const { suite, measured, ran, spent, units, passes, projected } = one;
-      batches.push({ suite, measured, ran, spent, units, passes });
+      const { suite, measured, ran, spent, units, passes, projected, priced } =
+        one;
+      batches.push({
+        suite,
+        measured,
+        ran,
+        spent,
+        units,
+        passes,
+        ...(priced === undefined ? {} : { priced }),
+      });
       if (projected !== undefined) charges.push({ suite, spent, projected });
     } else {
       lanes.push({
@@ -200,7 +255,7 @@ export function laneObservations(
       });
     }
   }
-  return { setup, batches, charges, lanes };
+  return { setup, batches, stopped, charges, lanes };
 }
 
 /**
@@ -211,10 +266,12 @@ export function laneObservations(
  *
  * A batch is read only where what it spent, what its tests took, how many
  * units it opened, and how many passes it made are all present. Some of
- * them without the rest say nothing a fit can use, and a lane stopped part
- * way through a batch leaves exactly that — a lane writes a batch's
- * measurements together, so a batch that never finished contributes none
- * of them. What it was charged is read where it is present.
+ * them without the rest say nothing a fit can use, and a batch's figures
+ * are read only where those four passed. A batch the lane's stop cut
+ * short writes its figures as failed, since they describe only the part it
+ * ran, and a passing floor beside them, and is read as a `StoppedBatch`
+ * from the four, what its tests were priced at and the floor. What a batch
+ * was charged and what its tests were priced at are read where present.
  *
  * A lane's measurements of its work as a whole are read where all three
  * are present, which is where the lane finished every batch it held and
@@ -232,70 +289,98 @@ export function laneObservationsOf(
   day: string,
 ): LaneObservation[] {
   const setup = new Map<string, number[]>();
-  const ran = new Map<string, number>();
-  const spent = new Map<string, number>();
-  const units = new Map<string, number>();
-  const passes = new Map<string, number>();
-  const projected = new Map<string, number>();
-  const batchOf = new Map<string, { suite: string; measured: boolean }>();
+  // Each batch's figures, passing or not, by the kind of each.
+  const batches = new Map<
+    string,
+    {
+      suite: string;
+      measured: boolean;
+      figures: Partial<
+        Record<BatchMeasurementKind, { value: number; passed: boolean }>
+      >;
+    }
+  >();
   const lane: Partial<LaneRun> = {};
   for (const record of records) {
     if (!isLaneMeasurement(record.test)) continue;
-    // Only a passing measurement says what the work costs. A batch that
-    // went red stopped at the first invocation that failed, and a
-    // capability that failed to open stopped part way through opening;
-    // either reads as the work being cheap. The fold draws the same line
-    // for a test's own duration and for the same reason.
-    if (record.outcome !== "pass") continue;
+    const passed = record.outcome === "pass";
     const seconds = record.durationMs / 1000;
+    const batch = batchMeasurement(record.test.n);
+    if (batch !== undefined) {
+      // The suite and the coverage marker, not the name: a batch's
+      // measurements are named differently, and that is what tells them
+      // apart. The marker is in the key so that a batch run with coverage
+      // on pairs with the time its own tests took rather than with an
+      // uninstrumented batch's.
+      const one = batches.getOrInsertComputed(
+        `${run}\t${batch.suite}\t${batch.measured}`,
+        () => ({ suite: batch.suite, measured: batch.measured, figures: {} }),
+      );
+      // A count is not a duration. The record format carries one number
+      // and calls it a duration, and the name is what says which figure
+      // this is, so a count is read back as it was written.
+      const count = batch.kind === "units" || batch.kind === "passes";
+      one.figures[batch.kind] = {
+        value: count ? record.durationMs : seconds,
+        passed,
+      };
+      continue;
+    }
+    // Only a passing measurement says what the work costs. A capability
+    // that failed to open stopped part way through opening, and a lane
+    // that went red stopped early; either reads as the work being cheap.
+    // The fold draws the same line for a test's own duration and for the
+    // same reason.
+    if (!passed) continue;
     const capability = setupMeasurement(record.test.n);
     if (capability !== undefined) {
       setup.getOrInsertComputed(capability, () => []).push(seconds);
       continue;
     }
     const whole = laneMeasurement(record.test.n);
-    if (whole !== undefined) {
-      lane[whole] = seconds;
-      continue;
-    }
-    const batch = batchMeasurement(record.test.n);
-    if (batch === undefined) continue;
-    // The suite and the coverage marker, not the name: a batch's five
-    // measurements are named differently, and that is what tells them
-    // apart. The marker is in the key so that a batch run with coverage
-    // on pairs with the time its own tests took rather than with an
-    // uninstrumented batch's.
-    const key = `${run}\t${batch.suite}\t${batch.measured}`;
-    batchOf.set(key, { suite: batch.suite, measured: batch.measured });
-    // A count is not a duration. The record format carries one number and
-    // calls it a duration, and the name is what says which of the five
-    // this is, so a count is read back as it was written.
-    if (batch.kind === "units") units.set(key, record.durationMs);
-    else if (batch.kind === "passes") {
-      if (isPassCount(record.durationMs)) passes.set(key, record.durationMs);
-    } else if (batch.kind === "ran") ran.set(key, seconds);
-    else if (batch.kind === "projected") projected.set(key, seconds);
-    else spent.set(key, seconds);
+    if (whole !== undefined) lane[whole] = seconds;
   }
   const observed: LaneObservation[] = [...setup].flatMap(([capability, all]) =>
     all.map((seconds) => ({ day, capability, seconds }))
   );
-  for (const [key, took] of spent) {
-    const tests = ran.get(key);
-    const opened = units.get(key);
-    const made = passes.get(key);
-    if (tests === undefined || opened === undefined || made === undefined) {
+  for (const { suite, measured, figures } of batches.values()) {
+    const { spent, ran, units, passes, projected, priced, stoppedFloor } =
+      figures;
+    if (
+      spent === undefined || ran === undefined || units === undefined ||
+      passes === undefined || !isPassCount(passes.value)
+    ) {
       continue;
     }
-    const charge = projected.get(key);
+    // A batch the stop cut short wrote its figures as failed and a passing
+    // floor beside them, which says they bound the passes it made.
+    if (stoppedFloor?.passed && priced !== undefined) {
+      observed.push({
+        day,
+        suite,
+        measured,
+        stopped: spent.value,
+        units: units.value,
+        passes: passes.value,
+        tests: priced.value,
+        floor: stoppedFloor.value,
+      });
+      continue;
+    }
+    // Only a passing batch says what running it costs: one that went red
+    // stopped at the first invocation that failed, which reads as the
+    // suite being cheap.
+    if (![spent, ran, units, passes].every((one) => one.passed)) continue;
     observed.push({
       day,
-      ...batchOf.get(key)!,
-      ran: tests,
-      spent: took,
-      units: opened,
-      passes: made,
-      ...(charge === undefined ? {} : { projected: charge }),
+      suite,
+      measured,
+      ran: ran.value,
+      spent: spent.value,
+      units: units.value,
+      passes: passes.value,
+      ...(projected?.passed ? { projected: projected.value } : {}),
+      ...(priced?.passed ? { priced: priced.value } : {}),
     });
   }
   const { spent: took, projected: expected, bound } = lane;
@@ -396,7 +481,19 @@ function squaredError(
 /**
  * What a suite costs a lane, fitted to what its batches spent: `overhead`
  * for each pass, `unitOverhead` for each time a pass opened a unit, and
- * `correction` for each second its tests and their units' hooks took.
+ * `correction` for each second its tests and their units' hooks were
+ * priced at.
+ *
+ * The correction is fitted against the tests' prices because the packer
+ * multiplies it by their prices. Fitted against what the tests took, it
+ * says nothing of what slows a run that the prices take no account of:
+ * a test's price is read from every run of it alike, so a suite run with
+ * coverage on, slower by whatever instrumenting costs, would be charged by
+ * a correction near one and run past its charge by that factor. A batch
+ * stored before the lanes priced their batches is fitted against what its
+ * tests took, the nearest figure it holds, until the suite's batches that
+ * say a price could be fitted a correction from by themselves, as
+ * `fittedOn()` says, so that one fit never mixes the two.
  *
  * The correction is read far outside the range it was fitted over: a suite
  * whose every batch anybody has seen held six seconds of tests may be
@@ -404,12 +501,13 @@ function squaredError(
  * range what a batch spends apart from its tests and hooks dominates and
  * the slope is noise, so it is fitted only where at least
  * `MIN_CORRECTION_SAMPLES` batches disagree by `MIN_CORRECTION_SPAN_SECONDS`
- * about what their tests and hooks took. A fit that comes out at zero says
+ * about what their tests and hooks were priced at. A fit that comes out at
+ * zero says
  * a batch grows no dearer the more of the suite it holds, which would let a
  * lane pack the suite without limit, and a manifest carrying a correction
  * of zero is refused whole. Either way the correction is one, which is the
  * reading that needs no evidence, and the other two are fitted to what the
- * batches spent beyond their tests and hooks.
+ * batches spent beyond what their tests and hooks were priced at.
  *
  * Batches that open one unit for each pass cannot say whether what they
  * spent beyond their tests and hooks was the pass's or the unit's, and the
@@ -417,17 +515,14 @@ function squaredError(
  * those batches held, where the pass would err low.
  */
 export function fitSuite(
-  batches: readonly BatchObservation[],
+  given: readonly BatchObservation[],
   dials: Dials,
 ): SuiteFit {
+  const { batches, tests } = fittedOn(given);
   const spent = batches.map((o) => o.spent);
-  if (
-    batches.length >= dials.MIN_CORRECTION_SAMPLES &&
-    maxOf(batches.map((o) => o.ran)) - minOf(batches.map((o) => o.ran)) >=
-      dials.MIN_CORRECTION_SPAN_SECONDS
-  ) {
+  if (correctable(tests, dials)) {
     const [unitOverhead, overhead, correction] = nonNegativeLeastSquares(
-      batches.map((o) => [o.units, o.passes, o.ran]),
+      batches.map((o, at) => [o.units, o.passes, tests[at]!]),
       spent,
     );
     if (correction! > 0) {
@@ -440,13 +535,85 @@ export function fitSuite(
   }
   const [unitOverhead, overhead] = nonNegativeLeastSquares(
     batches.map((o) => [o.units, o.passes]),
-    batches.map((o) => o.spent - o.ran),
+    batches.map((o, at) => o.spent - tests[at]!),
   );
   return {
     overhead: overhead ?? 0,
     correction: 1,
     unitOverhead: unitOverhead ?? 0,
   };
+}
+
+/**
+ * Whether batches whose tests and hooks took or were priced at `tests`
+ * say enough to fit a correction from: `MIN_CORRECTION_SAMPLES` of them,
+ * disagreeing by `MIN_CORRECTION_SPAN_SECONDS`.
+ */
+function correctable(
+  tests: readonly number[],
+  dials: Pick<Dials, "MIN_CORRECTION_SAMPLES" | "MIN_CORRECTION_SPAN_SECONDS">,
+): boolean {
+  return tests.length >= dials.MIN_CORRECTION_SAMPLES &&
+    maxOf(tests) - minOf(tests) >= dials.MIN_CORRECTION_SPAN_SECONDS;
+}
+
+/**
+ * The batches of `given` a suite's fit reads, and the seconds of each's
+ * tests and hooks it reads: what they were priced at, or what they took.
+ * One fit reads one of the two, so that it never mixes them. It reads the
+ * prices wherever any batch says them, since they are what the packer
+ * charges the fit against, and what the tests took only where none does.
+ */
+export function fittedOn(
+  given: readonly BatchObservation[],
+): { batches: BatchObservation[]; tests: number[] } {
+  const priced = given.flatMap((o) =>
+    o.priced === undefined ? [] : [{ batch: o, priced: o.priced }]
+  );
+  return priced.length > 0
+    ? {
+      batches: priced.map(({ batch }) => batch),
+      tests: priced.map(({ priced }) => priced),
+    }
+    : { batches: [...given], tests: given.map((o) => o.ran) };
+}
+
+/**
+ * `fit`, with its correction raised to the least at which every batch in
+ * `stopped` is charged at least what it was seen to take.
+ *
+ * A batch the lane's stop cut short is censored: it says only that the
+ * passes it made take at least `stopped`, not what they take. Reading it as
+ * a batch that finished in `stopped` would fit the suite to a time it was
+ * not seen to finish in, and passing it over leaves a suite whose batches
+ * the stop always cuts short charged by no evidence for ever, and every
+ * lane packed with one cut short again. So a stopped batch bounds the
+ * charge from below, and where none binds, the charge stands.
+ * `calibrate()` says which stopped batches bound which charge.
+ *
+ * The correction is the figure the bound moves. It is the one the fit
+ * already reads far outside the range its batches held, which is where a
+ * batch too long to finish lies, and it is the one that lets the packer
+ * spread a suite's tests over more lanes: a larger charge per unit or per
+ * pass would be paid in full by every lane that opens one. What a stopped
+ * batch spent beyond its passes and units is charged as its tests' charge
+ * is, the larger of the corrected tests and the floor their longest units
+ * set, so a bound the floor already meets moves nothing. One whose tests are
+ * priced at nothing has nothing for a correction to raise, and is passed
+ * over.
+ */
+export function heldToStopped(
+  fit: SuiteFit,
+  stopped: readonly StoppedBatch[],
+): SuiteFit {
+  let { correction } = fit;
+  for (const batch of stopped) {
+    const beyond = batch.stopped - fit.overhead * batch.passes -
+      fit.unitOverhead * batch.units;
+    if (beyond <= batch.floor || !(batch.tests > 0)) continue;
+    correction = Math.max(correction, beyond / batch.tests);
+  }
+  return correction === fit.correction ? fit : { ...fit, correction };
 }
 
 /**
@@ -459,7 +626,7 @@ export function fitSuite(
  * packer counts them with the unit's tests.
  */
 export function calibrate(
-  observations: Pick<Observations, "setup" | "batches">,
+  observations: Pick<Observations, "setup" | "batches" | "stopped">,
   dials: Dials,
   hooks: Readonly<Record<string, Readonly<Record<string, DaySamples>>>> = {},
 ): Calibration {
@@ -486,28 +653,82 @@ export function calibrate(
   // Instrumenting a run costs it time, and how much is a property of the
   // suite, so a suite's batches run with coverage on are fitted apart
   // from the ones run without.
-  const fitted = (measured: boolean) =>
-    Object.fromEntries(
-      [
-        ...Map.groupBy(
-          observations.batches.filter((o) => o.measured === measured),
-          (o) => o.suite,
-        ),
-      ].map(([suite, batches]) => {
-        const units = unitHooks.get(measured)?.get(suite);
-        return [
+  const batchesBy = new Map(
+    [false, true].map((measured) => [
+      measured,
+      Map.groupBy(
+        observations.batches.filter((o) => o.measured === measured),
+        (o) => o.suite,
+      ),
+    ]),
+  );
+  const fitted = new Map(
+    [...batchesBy].map(([measured, bySuite]) => [
+      measured,
+      new Map(
+        [...bySuite].map(([suite, batches]) => [
           suite,
-          {
-            ...fitSuite(batches, dials),
-            ...(units ? { unitHooks: units } : {}),
-          },
-        ];
+          fitSuite(batches, dials),
+        ]),
+      ),
+    ]),
+  );
+  // A stopped batch bounds its suite's charge from below where it is
+  // larger, in its tests' prices, than every batch of the suite run the
+  // same way that finished, by more than the fit can tell two batches
+  // apart by, `MIN_CORRECTION_SPAN_SECONDS`: there the fit is read beyond
+  // the batches it came from, which is where a batch too long to finish
+  // lies. One no larger is a batch that would have finished but for
+  // something, such as a test that hung, and is passed over; a fit of
+  // averages would otherwise be raised to the slowest such batch for the
+  // whole cost window.
+  const beyond = [
+    ...Map.groupBy(observations.stopped, (o) => `${o.suite}\t${o.measured}`)
+      .values(),
+  ].flatMap((cut) => {
+    const { suite, measured } = cut[0]!;
+    const finished = batchesBy.get(measured)!.get(suite) ?? [];
+    const most = maxOf([0, ...finished.flatMap((o) => o.priced ?? [])]);
+    const past = cut.filter((o) =>
+      o.tests > most + dials.MIN_CORRECTION_SPAN_SECONDS
+    );
+    return past.length === 0 ? [] : [{ suite, measured, cut: past }];
+  });
+  // A bound starts from the charge a run of its kind makes of the suite:
+  // the fit of its finished batches run the same way, or where there are
+  // none the charge such a run falls back on, the other way's, as
+  // `pricedCalibration()` says, or the reading that needs no evidence. It
+  // is raised twice, so that a suite neither of whose ways has finished is
+  // bounded from what the other way is charged once its own bounds are
+  // in: a run of either kind is then charged no less than the other's
+  // bounds, which errs high for one without coverage, rather than letting
+  // one way's bound lower what a run of it falls back on.
+  const raised = (
+    charged: ReadonlyMap<boolean, ReadonlyMap<string, SuiteFit>>,
+  ) => {
+    const next = new Map(
+      [...fitted].map(([measured, fits]) => [measured, new Map(fits)]),
+    );
+    for (const { suite, measured, cut } of beyond) {
+      const base = fitted.get(measured)!.get(suite) ??
+        charged.get(!measured)!.get(suite) ?? fitSuite([], dials);
+      const held = heldToStopped(base, cut);
+      if (held !== base) next.get(measured)!.set(suite, held);
+    }
+    return next;
+  };
+  const charged = raised(raised(fitted));
+  const suitesOf = (measured: boolean) =>
+    Object.fromEntries(
+      [...charged.get(measured)!].map(([suite, fit]) => {
+        const units = unitHooks.get(measured)?.get(suite);
+        return [suite, { ...fit, ...(units ? { unitHooks: units } : {}) }];
       }),
     );
   return {
     setupCost,
-    suites: fitted(false),
-    suitesWithCoverage: fitted(true),
+    suites: suitesOf(false),
+    suitesWithCoverage: suitesOf(true),
     prologue: dials.LANE_PROLOGUE_SECONDS,
   };
 }
@@ -523,8 +744,9 @@ export interface Pricing {
 
   /**
    * The suites whose charge was fitted from batches run the way this run
-   * runs them. Every other suite is charged what its batches cost when
-   * run the other way, or nothing where no lane has run it at all.
+   * runs them, or raised by those of them the lane's stop cut short. Every
+   * other suite is charged what its batches cost when run the other way,
+   * or nothing where no lane has run it at all.
    */
   fitted: ReadonlySet<string>;
 }

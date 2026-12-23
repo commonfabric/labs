@@ -297,7 +297,7 @@ export function census(
       }
       for (const entry of recorded) entries.push(entry);
       if (reason === undefined) continue;
-      for (const entry of recorded) {
+      for (const entry of touchedIn(suite, unit, recorded, changed)) {
         mandatory.set(testIdentityKey(entry.test), reason);
       }
     }
@@ -331,6 +331,38 @@ export function census(
     unmeasured,
     gates,
   };
+}
+
+/**
+ * The recorded tests of `unit`, a unit `changed` touches, that the change
+ * makes mandatory: all of them, or where `suite` says which files each is
+ * written in, those written in a changed file. Where a changed file holding
+ * tests has none of them written in it, and so may hold tests nothing has
+ * recorded, which run only where the unit does, the cheapest of them runs
+ * too, which runs the unit.
+ */
+function touchedIn(
+  suite: Suite,
+  unit: Unit,
+  recorded: readonly ManifestEntry[],
+  changed: ReadonlySet<string>,
+): readonly ManifestEntry[] {
+  const filesOf = suite.filesOfTest;
+  if (filesOf === undefined) return recorded;
+  const written = recorded.map((entry) => filesOf(unit, entry.test));
+  const touched = recorded.filter((_, i) =>
+    written[i]!.some((at) => changed.has(at))
+  );
+  // Where none is touched, no changed file is one any of them is written in.
+  const unrecorded = (suite.filesHoldingTests?.(unit) ?? []).some((at) =>
+    changed.has(at)
+  );
+  if (touched.length > 0 || !unrecorded) return touched;
+  return [
+    recorded.reduce((cheapest, entry) =>
+      entry.cost < cheapest.cost ? entry : cheapest
+    ),
+  ];
 }
 
 /** What the topology declares unavailable, as a manifest records it. */

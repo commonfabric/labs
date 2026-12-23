@@ -10,6 +10,8 @@ import {
   type BatchObservation,
   calibrate,
   fitSuite,
+  fittedOn,
+  heldToStopped,
   isLaneObservation,
   laneObservations,
   laneObservationsOf,
@@ -22,6 +24,7 @@ import {
   hooksMeasurementName,
   laneMeasurementName,
 } from "../lane-measurement.ts";
+import { shapeCharge } from "./plan.ts";
 import { samplesOf } from "./score.ts";
 import { observationsOf, TEST_DIALS } from "./testing.ts";
 
@@ -61,6 +64,41 @@ function batch(
   ];
 }
 
+/**
+ * What a lane writes about a batch its stop cut short: its own figures,
+ * which fail, and the floor of the passes it made, which passes.
+ */
+function stoppedBatch(
+  suite: string,
+  shape: {
+    stopped: number;
+    units: number;
+    passes: number;
+    tests: number;
+    floor: number;
+  },
+  coverage = false,
+): TestRecord[] {
+  const failed: TestRecord[] = [
+    ...batch(
+      suite,
+      shape.tests / 3,
+      shape.stopped,
+      shape.units,
+      coverage,
+      shape.passes,
+    ),
+    measured(batchMeasurementName(suite, coverage, "priced"), shape.tests),
+  ].map((record) => ({ ...record, outcome: "fail" }));
+  return [
+    ...failed,
+    measured(
+      batchMeasurementName(suite, coverage, "stoppedFloor"),
+      shape.floor,
+    ),
+  ];
+}
+
 /** What a lane writes about its work as a whole: the three figures. */
 function lane(spent: number, projected: number, bound: number): TestRecord[] {
   return [
@@ -77,7 +115,7 @@ function lane(spent: number, projected: number, bound: number): TestRecord[] {
 function observed(
   figures:
     & Pick<BatchObservation, "ran" | "spent" | "units">
-    & Partial<Pick<BatchObservation, "passes" | "measured">>,
+    & Partial<Pick<BatchObservation, "passes" | "measured" | "priced">>,
 ): BatchObservation {
   return { suite: "s", measured: false, passes: 1, ...figures };
 }
@@ -337,6 +375,53 @@ describe("calibrate", () => {
         .toEqual([]);
     });
 
+    it("takes the bound a batch the stop cut short sets, and nothing from its own figures", () => {
+      const cut = stoppedBatch("loom-daemon", {
+        stopped: 3540,
+        units: 156,
+        passes: 1,
+        tests: 1455,
+        floor: 655,
+      }, true);
+      const observed = observationsOf([{ run: "a", records: cut }]);
+      expect(observed.batches).toEqual([]);
+      expect(observed.stopped).toEqual([{
+        suite: "loom-daemon",
+        measured: true,
+        stopped: 3540,
+        units: 156,
+        passes: 1,
+        tests: 1455,
+        floor: 655,
+      }]);
+    });
+
+    it("takes no bound from a stopped batch missing one of its figures", () => {
+      const cut = stoppedBatch("s", {
+        stopped: 300,
+        units: 4,
+        passes: 2,
+        tests: 100,
+        floor: 20,
+      }).filter(({ test }) =>
+        test.n !== batchMeasurementName("s", false, "priced")
+      );
+      const observed = observationsOf([{ run: "a", records: cut }]);
+      expect([observed.stopped, observed.batches]).toEqual([[], []]);
+    });
+
+    it("takes nothing from a stopped batch whose floor failed, one of its commands having failed by itself", () => {
+      const cut = stoppedBatch("s", {
+        stopped: 300,
+        units: 4,
+        passes: 2,
+        tests: 100,
+        floor: 20,
+      }).map((record) => ({ ...record, outcome: "fail" as const }));
+      const observed = observationsOf([{ run: "a", records: cut }]);
+      expect([observed.stopped, observed.batches]).toEqual([[], []]);
+    });
+
     it("takes nothing from a capability that failed to open", () => {
       const seen = observationsOf([{
         run: "a",
@@ -436,6 +521,29 @@ describe("calibrate", () => {
       }]);
     });
 
+    it("carries what a batch's tests were priced at, where the lane wrote that", () => {
+      const kept = laneObservationsOf(
+        "object-1",
+        [
+          ...batch("pattern-unit", 900, 1400, 5),
+          measured(batchMeasurementName("pattern-unit", false, "priced"), 350),
+        ],
+        "2026-09-12",
+      );
+      expect(kept).toEqual([{
+        day: "2026-09-12",
+        suite: "pattern-unit",
+        measured: false,
+        ran: 900,
+        spent: 1400,
+        units: 5,
+        passes: 1,
+        priced: 350,
+      }]);
+      expect(isLaneObservation(kept[0])).toBe(true);
+      expect(isLaneObservation({ ...kept[0], priced: "350" })).toBe(false);
+    });
+
     it("carries what a batch was charged and what its lane came to", () => {
       const kept = laneObservationsOf(
         "object-1",
@@ -459,6 +567,33 @@ describe("calibrate", () => {
         },
         { day: "2026-09-12", spent: 31, projected: 26, bound: 260 },
       ]);
+    });
+
+    it("carries a stopped batch's bound, which reads back as an observation", () => {
+      const kept = laneObservationsOf(
+        "object-1",
+        stoppedBatch("s", {
+          stopped: 300,
+          units: 4,
+          passes: 2,
+          tests: 100,
+          floor: 20,
+        }),
+        "2026-09-12",
+      );
+      expect(kept).toEqual([{
+        day: "2026-09-12",
+        suite: "s",
+        measured: false,
+        stopped: 300,
+        units: 4,
+        passes: 2,
+        tests: 100,
+        floor: 20,
+      }]);
+      expect(kept.every(isLaneObservation)).toBe(true);
+      const { floor: _, ...partial } = kept[0] as Record<string, unknown>;
+      expect(isLaneObservation(partial)).toBe(false);
     });
 
     it("carries the day, so a stored observation can be aged", () => {
@@ -559,6 +694,28 @@ describe("calibrate", () => {
     });
   });
 
+  describe("fittedOn()", () => {
+    const priced = observed({ ran: 25, spent: 30, units: 1, priced: 10 });
+    const unpriced = [
+      observed({ ran: 100, spent: 300, units: 1 }),
+      observed({ ran: 200, spent: 600, units: 1 }),
+    ];
+
+    it("reads the prices of the batches that say one, wherever any does", () => {
+      expect(fittedOn([priced, ...unpriced])).toEqual({
+        batches: [priced],
+        tests: [10],
+      });
+    });
+
+    it("reads what the tests took where no batch says a price", () => {
+      expect(fittedOn(unpriced)).toEqual({
+        batches: unpriced,
+        tests: [100, 200],
+      });
+    });
+  });
+
   describe("fitting one suite", () => {
     /**
      * Batches spending 4 seconds a pass, half a second a unit, and three
@@ -575,6 +732,21 @@ describe("calibrate", () => {
         ran,
         spent: 4 * passes + 0.5 * units + 0.3 * ran,
       });
+    });
+
+    it("fits the correction against what the tests were priced at, where the lanes recorded that", () => {
+      // The tests took two and a half times their prices, as a run with
+      // coverage on takes where the prices take no account of it. Fitted
+      // against what they took, the correction comes out at two fifths of
+      // what the packer must multiply their prices by.
+      const slower = exact.map((o) => ({
+        ...o,
+        priced: o.ran,
+        ran: o.ran * 2.5,
+      }));
+      expect(fitSuite(slower, TEST_DIALS).correction).toBeCloseTo(0.3, 6);
+      const unpriced = exact.map(({ ran, ...o }) => ({ ...o, ran: ran * 2.5 }));
+      expect(fitSuite(unpriced, TEST_DIALS).correction).toBeCloseTo(0.12, 6);
     });
 
     it("recovers what a suite charges a pass, a unit, and a second of its tests", () => {
@@ -934,6 +1106,47 @@ describe("calibrate", () => {
     });
   });
 
+  describe("heldToStopped()", () => {
+    const fit = { overhead: 2, correction: 1, unitOverhead: 1 };
+    const cut = { suite: "s", measured: true, units: 10, passes: 1 };
+
+    it("raises the correction to the least that charges a stopped batch what it took", () => {
+      const stopped = { ...cut, stopped: 1000, tests: 300, floor: 50 };
+      const held = heldToStopped(fit, [stopped]);
+      expect(held).toEqual({ ...fit, correction: 988 / 300 });
+      // As the packer charges it, the part it reached is charged what it ran.
+      expect(shapeCharge(held, stopped)).toBeCloseTo(stopped.stopped);
+    });
+
+    it("raises it for the stopped batch that needs most", () => {
+      expect(
+        heldToStopped(fit, [
+          { ...cut, stopped: 400, tests: 300, floor: 50 },
+          { ...cut, stopped: 612, tests: 200, floor: 50 },
+        ]).correction,
+      ).toBe(3);
+    });
+
+    it("returns the fit itself where its charge already meets every bound", () => {
+      expect(
+        heldToStopped(fit, [{ ...cut, stopped: 200, tests: 300, floor: 50 }]),
+      )
+        .toBe(fit);
+    });
+
+    it("moves nothing where the floor of a stopped batch's longest units meets its bound", () => {
+      expect(
+        heldToStopped(fit, [{ ...cut, stopped: 900, tests: 300, floor: 888 }]),
+      )
+        .toBe(fit);
+    });
+
+    it("passes over a stopped batch whose tests are priced at nothing", () => {
+      expect(heldToStopped(fit, [{ ...cut, stopped: 900, tests: 0, floor: 0 }]))
+        .toBe(fit);
+    });
+  });
+
   describe("calibrate()", () => {
     it("names every capability and every suite it was given", () => {
       const workspace = {
@@ -949,6 +1162,7 @@ describe("calibrate", () => {
             suite: "runner-unit",
           },
         ],
+        stopped: [],
       }, TEST_DIALS);
       expect(Object.keys(fitted.setupCost).sort()).toEqual(["browser", "fuse"]);
       expect(Object.keys(fitted.suites).sort()).toEqual([
@@ -972,6 +1186,7 @@ describe("calibrate", () => {
         const fitted = calibrate({
           setup: new Map([["fuse", openings]]),
           batches: [],
+          stopped: [],
         }, TEST_DIALS);
         expect(fitted.setupCost["fuse"]).toBe(90);
       }
@@ -988,6 +1203,7 @@ describe("calibrate", () => {
         const charged = calibrate({
           setup: new Map([["fuse", openings]]),
           batches: [],
+          stopped: [],
         }, TEST_DIALS).setupCost["fuse"]!;
         expect(charged).toBeLessThanOrEqual(maxOf(typical));
         const held = openings.filter((seconds) => seconds <= charged);
@@ -1012,6 +1228,7 @@ describe("calibrate", () => {
       const fitted = calibrate({
         setup: new Map(),
         batches: [without, withCoverage],
+        stopped: [],
       }, TEST_DIALS);
       expect(fitted.suites).toEqual({
         s: { overhead: 0, correction: 1, unitOverhead: 13 },
@@ -1021,10 +1238,210 @@ describe("calibrate", () => {
       });
     });
 
+    it("fits a suite no lane finished a batch of to the bounds its stopped batches set", () => {
+      // Every measured batch of the suite was cut short, about two and a
+      // half times what its tests are priced at into its first pass.
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 3600,
+          units: 156,
+          passes: 1,
+          tests: 1455,
+          floor: 655,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suites).toEqual({});
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 3600 / 1455, unitOverhead: 0 },
+      });
+    });
+
+    it("leaves a suite to the other way's fit where its stopped batches run this way raise nothing", () => {
+      // The coverage-off fit charges thirteen a unit, which already covers
+      // what the stopped batch had run, so a run with coverage on still
+      // falls back on that fit, and counts the suite as unfitted that way.
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [observed({ ran: 40, spent: 92, units: 4 })],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 30,
+          units: 4,
+          passes: 1,
+          tests: 40,
+          floor: 10,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suitesWithCoverage).toEqual({});
+      const priced = pricedCalibration(fitted, new Map([["s", true]]));
+      expect(priced.calibration.suites.s).toEqual({
+        overhead: 0,
+        correction: 1,
+        unitOverhead: 13,
+      });
+      expect(priced.fitted.has("s")).toBe(false);
+    });
+
+    it("raises the other way's fit where a stopped batch run this way needs more", () => {
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [observed({ ran: 40, spent: 92, units: 4 })],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 352,
+          units: 4,
+          passes: 1,
+          tests: 100,
+          floor: 10,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suites).toEqual({
+        s: { overhead: 0, correction: 1, unitOverhead: 13 },
+      });
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 3, unitOverhead: 13 },
+      });
+    });
+
+    it("passes over a stopped batch no larger than one that finished", () => {
+      // A batch as large finished in 150 seconds, so the one stopped after
+      // an hour would have finished but for something, such as a hang.
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [
+          observed({
+            ran: 40,
+            spent: 150,
+            units: 4,
+            measured: true,
+            priced: 40,
+          }),
+        ],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 3600,
+          units: 4,
+          passes: 1,
+          tests: 40 + TEST_DIALS.MIN_CORRECTION_SPAN_SECONDS,
+          floor: 10,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 1, unitOverhead: 27.5 },
+      });
+    });
+
+    it("bounds a suite from its finished fit with a stopped batch larger than any that finished", () => {
+      // A small batch finished, and a far larger one was cut short.
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [observed({ ran: 10, spent: 25, units: 1, measured: true })],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 3600,
+          units: 10,
+          passes: 1,
+          tests: 1455,
+          floor: 655,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: {
+          overhead: 0,
+          correction: (3600 - 15 * 10) / 1455,
+          unitOverhead: 15,
+        },
+      });
+    });
+
+    it("bounds a suite with the stopped batches larger than every finished one by more than the fit tells apart", () => {
+      // The finished batch's tests were priced at forty seconds. Of the
+      // stopped batches, the one no more than `MIN_CORRECTION_SPAN_SECONDS`
+      // past it is passed over however long it ran, and the one past that
+      // raises the correction.
+      const span = TEST_DIALS.MIN_CORRECTION_SPAN_SECONDS;
+      const cut = (tests: number, stopped: number) => ({
+        suite: "s",
+        measured: true,
+        stopped,
+        units: 1,
+        passes: 1,
+        tests,
+        floor: 0,
+      });
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [
+          observed({
+            ran: 40,
+            spent: 50,
+            units: 1,
+            measured: true,
+            priced: 40,
+          }),
+        ],
+        stopped: [cut(40 + span, 9000), cut(41 + span, 3 * (41 + span) + 10)],
+      }, TEST_DIALS);
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 3, unitOverhead: 10 },
+      });
+    });
+
+    it("bounds a suite from what the other way is charged once its own bounds are in", () => {
+      // Neither way has finished a batch. Without coverage, a bound raises
+      // the correction to ten; with coverage, one that needs three alone
+      // would cut what a run with coverage falls back on from ten to three.
+      const stopped = (measured: boolean, ranFor: number) => ({
+        suite: "s",
+        measured,
+        stopped: ranFor,
+        units: 1,
+        passes: 1,
+        tests: 100,
+        floor: 0,
+      });
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [],
+        stopped: [stopped(false, 1000), stopped(true, 300)],
+      }, TEST_DIALS);
+      expect(fitted.suites.s?.correction).toBe(10);
+      expect(fitted.suitesWithCoverage).toEqual({});
+      expect(
+        pricedCalibration(fitted, new Map([["s", true]])).calibration.suites.s
+          ?.correction,
+      ).toBe(10);
+    });
+
+    it("raises a suite from the stopped batches a lane's records hold", () => {
+      const observations = observationsOf([{
+        run: "a",
+        records: stoppedBatch("s", {
+          stopped: 3600,
+          units: 156,
+          passes: 1,
+          tests: 1455,
+          floor: 655,
+        }, true),
+      }]);
+      expect(calibrate(observations, TEST_DIALS).suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 3600 / 1455, unitOverhead: 0 },
+      });
+    });
+
     it("fits a suite run only with coverage on under that alone", () => {
       const fitted = calibrate({
         setup: new Map(),
         batches: [observed({ ran: 40, spent: 150, units: 4, measured: true })],
+        stopped: [],
       }, TEST_DIALS);
       expect(fitted.suites).toEqual({});
       expect(Object.keys(fitted.suitesWithCoverage ?? {})).toEqual(["s"]);
@@ -1043,6 +1460,7 @@ describe("calibrate", () => {
             observed({ ran: 40, spent: 92, units: 4 }),
             observed({ ran: 40, spent: 150, units: 4, measured: true }),
           ],
+          stopped: [],
         },
         TEST_DIALS,
         {
@@ -1070,11 +1488,15 @@ describe("calibrate", () => {
 
     it("fits nothing from a hooks figure whose name names no suite and unit", () => {
       const batches = [observed({ ran: 40, spent: 92, units: 4 })];
-      const fitted = calibrate({ setup: new Map(), batches }, TEST_DIALS, {
-        "hooks without a unit": { "2026-08-20": samplesOf([500]) },
-      });
+      const fitted = calibrate(
+        { setup: new Map(), batches, stopped: [] },
+        TEST_DIALS,
+        {
+          "hooks without a unit": { "2026-08-20": samplesOf([500]) },
+        },
+      );
       expect(fitted).toEqual(
-        calibrate({ setup: new Map(), batches }, TEST_DIALS),
+        calibrate({ setup: new Map(), batches, stopped: [] }, TEST_DIALS),
       );
       expect(fitted.suites.s).not.toHaveProperty("unitHooks");
     });
@@ -1083,6 +1505,7 @@ describe("calibrate", () => {
       const fitted = calibrate({
         setup: new Map(),
         batches: [observed({ ran: 40, spent: 92, units: 4 })],
+        stopped: [],
       }, TEST_DIALS);
       expect(fitted.suites.s).not.toHaveProperty("unitHooks");
     });
@@ -1091,6 +1514,7 @@ describe("calibrate", () => {
       const fitted = calibrate({
         setup: new Map(),
         batches: [observed({ ran: 40, spent: 92, units: 4 })],
+        stopped: [],
       }, TEST_DIALS);
       expect(Object.keys(fitted.suites)).toEqual(["s"]);
       expect(fitted.suitesWithCoverage).toEqual({});
