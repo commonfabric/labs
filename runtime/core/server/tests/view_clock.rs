@@ -215,6 +215,7 @@ async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Optio
         held_plan_hashes: vec![],
         positions,
         include_changes: false,
+        session_values: vec![],
     });
     send(socket, request.encode().unwrap()).await;
 }
