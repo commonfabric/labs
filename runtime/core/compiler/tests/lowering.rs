@@ -117,6 +117,7 @@ interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSes
 type Typed={{ detail: {{ value: string }} }};
 const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
 const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
+const reset=handler<void, State>((_, s) => {{ s.query = ""; s.all = false; }});
 const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
 export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>
   {view}
@@ -136,7 +137,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
     let blank = |fields: &str, view: &str, advice: &str| {
         for tag in ["cf-input", "cf-textarea"] {
             let error = refused(&source(fields, "", &view.replace("TAG", tag)), "CLIENT-62");
-            assert_eq!(error.line, 10, "{view}: {error:?}");
+            assert_eq!(error.line, 11, "{view}: {error:?}");
             assert!(error.message.contains(advice), "{view}: {error:?}");
         }
     };
@@ -149,7 +150,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
             "<TAG value={s.query} oncf-change={set(s)} />",
             "<TAG value={s.query ?? ''} oncf-input={set(s)} />",
             "<TAG value={s.query} oncf-input={s.all ? undefined : set(s)} />",
-            "<div onClick={s.all ? undefined : both(s)}><TAG value={s.query} oncf-input={set(s)} /></div>",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} oncf-input={set(s)} /></div>",
             // A public field, and values that can hold public text.
             "<TAG value={s.title} oncf-input={name(s)} />",
             "<TAG value={s.all ? s.query : s.title} oncf-input={name(s)} />",
@@ -169,7 +170,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
             "<TAG value={s.query} oncf-input={name(s)} />",
             "<TAG value={s.query} oncf-input={set(s)} oncf-change={set(s)} />",
             "<TAG value={s.query} oncf-input={s.all ? undefined : both(s)} />",
-            "<div onClick={s.all ? undefined : both(s)}><TAG value={s.query} /></div>",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} /></div>",
         ] {
             blank(&fields, view, one);
         }
@@ -183,7 +184,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
     let view =
         "{s.all ? <cf-input value={s.query} /> : null}<b />\n<cf-textarea value={s.query} />";
     let error = refused(&source(&private("PerUser"), "", view), "CLIENT-62");
-    assert_eq!(error.line, 10, "{error:?}");
+    assert_eq!(error.line, 11, "{error:?}");
 }
 
 #[test]
