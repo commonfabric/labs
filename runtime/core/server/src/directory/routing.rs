@@ -3528,6 +3528,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3537,7 +3539,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;

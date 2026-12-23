@@ -639,6 +639,96 @@ fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] 
     [first, count]
 }
 
+// T-EFFECT-23
+/// No response is stored for the reference, so each request is pending. What
+/// the request holds decides which one it is.
+#[test]
+fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = RuleId(0);
+    plan.rules.insert(
+        rule,
+        RuleDef {
+            query: QueryId(2),
+            trigger: RuleTrigger::Demand { view: ViewId(0) },
+            handler: HandlerId(0),
+            principal: RulePrincipal::InstalledBy,
+            mode: RuleMode::LatestState,
+            budget: RuleBudget {
+                fuel: 100,
+                effects: 1,
+                interval_seconds: 1,
+            },
+        },
+    );
+    let pending = FieldType {
+        ty: BOOL,
+        optional: false,
+        requires_integrity: None,
+    };
+    let reply = add_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: BTreeMap::from([(1, pending)]),
+        },
+    );
+    let mut body = Body::new(&[ROW]);
+    let asked = body.add(
+        Operation::Request {
+            rule,
+            arguments: vec![],
+            owner: Some(v(0)),
+        },
+        Some(reply),
+    );
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(asked.0)),
+        reply,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let mut query = plan.queries[&QueryId(2)].clone();
+    query.nodes.truncate(1);
+    query.nodes.push(QueryNode {
+        row_type: reply,
+        operator: Operator::Map {
+            from: edge(0, ROW),
+            function,
+            sub_key: None,
+        },
+    });
+    query.output = edge(1, reply);
+    let asks = QueryId(plan.queries.len() as u32);
+    plan.queries.insert(asks, query);
+
+    let mut labels = vec![];
+    for hidden in [false, true] {
+        if hidden {
+            hide_first(&mut fixture, 5);
+        }
+        let run = evaluate(&mut fixture, &plan, asks, 4096);
+        let result = run.result.unwrap();
+        let Value::Array(rows) = &*result.value else {
+            panic!("expected a row set")
+        };
+        for row in rows.iter() {
+            let Value::Record(fields) = &*row.value else {
+                panic!("expected a reply")
+            };
+            assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [1]);
+            assert_eq!(*fields[&1].value, Value::Bool(true));
+            labels.push((hidden, row.label == fixture.secret));
+        }
+    }
+    // The request reads all rows, so one hidden number hides each of them.
+    assert!(!labels.is_empty());
+    assert!(labels.iter().all(|(hidden, secret)| hidden == secret));
+}
+
 fn new_record(body: &mut Body, ty: TypeId, fields: &[(FieldId, ValueId)]) -> ValueId {
     let field = |&(field, value): &(FieldId, ValueId)| RecordEntry {
         field: field.0,
