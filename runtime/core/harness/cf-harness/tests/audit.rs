@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use harness_kit::{
     binary::{SUBJECT, SURFACE},
     driver::Captures,
@@ -1275,8 +1276,7 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
 
 #[test]
 fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
-    // The reference endpoint serves this image for each attachment it names.
-    let photo = include_bytes!("../../reference-endpoint/sample.png");
+    let photo = b"a photo of the shelf";
     let digest = Digest::of(photo);
     let mut script = bakery();
     script.tools[1].descriptor.view_bytes = Some(200);
@@ -1293,6 +1293,7 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
         .zip([json!(1), json!({"loaves":"2".repeat(200)})])
     {
         call.outcome.view = serde_json::from_value(view(fields)).unwrap();
+        call.attachments = vec![STANDARD.encode(photo)];
     }
     let world = World::with_endpoint(
         vec![

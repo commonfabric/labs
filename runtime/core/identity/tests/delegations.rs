@@ -572,7 +572,16 @@ fn browsing_is_conveyed_only_by_links_that_each_grant_it() {
     let device = SigningKey::from_seed(&[2; 32]);
     let agent = SigningKey::from_seed(&[3; 32]);
     let link = |key: &SigningKey, to: &SigningKey, kind, scope| {
-        Delegation::issue(key, to.did().clone(), Some(server()), kind, scope, 0, Some(10)).unwrap()
+        Delegation::issue(
+            key,
+            to.did().clone(),
+            Some(server()),
+            kind,
+            scope,
+            0,
+            Some(10),
+        )
+        .unwrap()
     };
     let direct = [link(&person, &agent, Kind::ActsFor, Scope::EVERYTHING)];
     let authority = verify_chain(&direct, agent.did(), None, 1, |_| false).unwrap();
