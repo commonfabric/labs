@@ -18,7 +18,7 @@ mod installed;
 mod socket;
 
 use commonfabric_core_compiler::CompiledPlan;
-use commonfabric_core_ir::plan::{InputId, PlanHash, SinkClass, decode_executable};
+use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
@@ -112,17 +112,6 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         .map(|link| write(&link.plan_hash, &link.plan_bytes))
         .collect::<Vec<_>>();
     let root = write(&compiled.plan_hash, &compiled.plan_bytes);
-    // A wish finds its value in another place. A stored one would hide it.
-    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
-    let wishes = inputs
-        .iter()
-        .filter(|[id, ..]| {
-            let input = plan.inputs.get(&InputId(*id));
-            input.is_some_and(|input| input.wish.is_some())
-        })
-        .map(|&[_, relation, field]| (relation, field))
-        .collect::<Vec<_>>();
-    inputs.retain(|&[_, relation, field]| !wishes.contains(&(relation, field)));
     installed::seed(
         path,
         space,
@@ -130,7 +119,7 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         PlanAssets::with_libraries(&[root], &libraries).unwrap(),
         &[1, 2, 3],
         Bootstrap {
-            inputs,
+            inputs: gesture::stored_inputs(compiled, &plan),
             ..Default::default()
         },
     );

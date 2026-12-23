@@ -24,7 +24,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
     isolated::{read_frame, write_frame},
 };
-use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
 use commonfabric_core_server::{HostResult, protocol::*};
 use futures_util::SinkExt;
 use serde::Deserialize;
@@ -33,6 +33,22 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 const SPACE: u8 = 7;
+
+/// The inputs of a compiled pattern that a fixture binds to stored fields.
+pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
+    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
+    // A wish finds its value in another place. A stored one would hide it.
+    let wishes = inputs
+        .iter()
+        .filter(|[id, ..]| {
+            let input = plan.inputs.get(&InputId(*id));
+            input.is_some_and(|input| input.wish.is_some())
+        })
+        .map(|&[_, relation, field]| (relation, field))
+        .collect::<Vec<_>>();
+    inputs.retain(|&[_, relation, field]| !wishes.contains(&(relation, field)));
+    inputs
+}
 
 /// Compiles an inline entry. Multi-file tests can pass their own CompiledPlan to install.
 pub fn compile(source: &str) -> CompiledPlan {
@@ -439,7 +455,7 @@ impl Harness {
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
-        let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
+        let mut inputs = stored_inputs(&plan, &reader);
         let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
