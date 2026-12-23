@@ -743,6 +743,19 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
+    pub async fn later(&mut self, index: usize) -> String {
+        let viewer = &mut self.viewers[index];
+        let mut seen = 0;
+        while let Ok(message) =
+            timeout(std::time::Duration::from_secs(2), receive(&mut viewer.socket)).await
+        {
+            eprintln!("DIAG frame {message:?}");
+            viewer.deliver(&message, 0);
+            seen += 1;
+        }
+        format!("{seen}")
+    }
+
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {

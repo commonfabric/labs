@@ -952,6 +952,38 @@ async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
             r#"<p>{s.saved}</p><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
         );
     assert_ne!(answers, drafts);
+    for (name, source) in [("engine", drafts), ("directory", &answers)] {
+        for reconnects in [false, true] {
+            let mut app = Harness::install(compile(source), &[1]).await;
+            let print = |app: &Harness, step: &str| {
+                let view = app.view(0);
+                eprintln!(
+                    "DIAG {name} {reconnects} {step}: span={:?} input={:?} p={:?}",
+                    view.one("span").text,
+                    view.one("cf-input").value,
+                    view.one("p").text
+                );
+            };
+            app.fire(0, edit("Rolls")).await;
+            print(&app, "edited");
+            if reconnects {
+                app.reconnect(0).await;
+                print(&app, "reconnected");
+            }
+            let saved = app.fire(0, click("Save draft")).await;
+            print(&app, "saved");
+            eprintln!("DIAG {:?} {:?}", saved.outcome, saved.submission.event);
+            eprintln!("DIAG later frames {}", app.later(0).await);
+            print(&app, "later");
+            app.fire(0, edit("Bread")).await;
+            print(&app, "edited again");
+            app.fire(0, click("Save draft")).await;
+            print(&app, "saved again");
+            app.shutdown().await;
+        }
+    }
+    panic!("diagnostic run");
+    #[allow(unreachable_code)]
     for source in [drafts, &answers] {
         let mut app = Harness::install(compile(source), &[1]).await;
         let shows = |app: &Harness, draft: &str| {
