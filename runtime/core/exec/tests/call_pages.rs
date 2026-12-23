@@ -10,7 +10,7 @@ use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
-    type PerSession,type Text,myRole,UI} from "@commonfabric/pattern-language";
+    type PerSession,type Text,type Writable,myRole,UI} from "@commonfabric/pattern-language";
 type Room = InstanceRef<{n:number;join:Verb<{by:number}>}>;
 type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:{room:Room;id:number}[];
     page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
@@ -19,7 +19,7 @@ type State = {
     note:Default<string,"">; items:Default<number[],[]>; boards:Default<{board:Board}[],[]>;
     draft:PerSession<Default<string,"">>; tab:PerSession<Default<string,"a">>;
     pick?:PerSession<string>; marks:PerSession<Default<string[],[]>>;
-    pad:PerSession<Default<Text,"">>;
+    pad:PerSession<Writable<Default<Text,"">>>;
 };
 "#;
 
@@ -37,14 +37,25 @@ impl View {
 
     /// Compiles a view that also has the statements in `body`.
     fn with(declarations: &str, body: &str, markup: &str) -> Self {
-        Self::exporting(declarations, body, "", markup)
+        Self::exporting(declarations, body, ("", ""), markup)
     }
 
-    /// Compiles a view that also has the given exports.
-    fn exporting(declarations: &str, body: &str, exports: &str, markup: &str) -> Self {
+    /// Compiles a view that also has exports, given by their declared types, if
+    /// it declares any, and their values.
+    fn exporting(
+        declarations: &str,
+        body: &str,
+        (types, exports): (&str, &str),
+        markup: &str,
+    ) -> Self {
+        let head = if types.is_empty() {
+            "((s:PatternState<State>)".to_owned()
+        } else {
+            format!("<State,{{{types}}}>((s)")
+        };
         let source = format!(
             "{DECLARATIONS}{declarations}
-export const View = pattern((s:PatternState<State>)=>{{
+export const View = pattern{head}=>{{
     const {{board,other,main}}=s;
     {body}
     return {{{exports}[UI]:<div>{markup}</div>}};
@@ -616,13 +627,18 @@ fn an_input_from_outside_can_name_another_instance_later() {
 fn a_draft_that_other_instances_can_write_is_not_supplied() {
     let send = r#"const send = handler<void,State>((_,s)=>{
         if (s.board===undefined) throw new Error("Not connected.");
-        s.board.post({text:s.pad.trim()});
+        s.board.post({text:s.pad.get()});
     });"#;
     let markup = "<button onClick={send(s)}>Send</button>";
-    for (exports, stored) in [("", false), ("pad:s.pad,", true)] {
+    for (exports, stored) in [
+        (("", ""), false),
+        // Without a declared type, the export is read-only.
+        (("", "pad:s.pad,"), false),
+        (("pad:Writable<Text>", "pad:s.pad,"), true),
+    ] {
         let view = View::exporting(send, "", exports, markup);
         let session = view.page().session;
-        assert_eq!(session.contains(&view.field("pad")), stored, "{exports}");
+        assert_eq!(session.contains(&view.field("pad")), stored, "{exports:?}");
     }
 }
 

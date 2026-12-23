@@ -1187,43 +1187,59 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     assert_eq!(refused(&connected), None, "{connected:?}");
     // The watcher stores the count where more people can read it.
     spaces.restart(|s| s.open(s.board)).await;
-    // A change of the board wakes this rule only if somebody has read its call.
-    // What arms a rule is not the subject of this test.
+    // Somebody reads the rule's call, in case the rule needs a reader. When a
+    // rule needs one is not the subject of this test.
     let server = spaces.server.as_ref().unwrap();
     let (mut waiting, mut reader) = (server.connect(1).await, server.connect(1).await);
     let [pending, seen] = ["pending", "seen"].map(|name| export(&shape, name).id);
     subscribe(&mut waiting, watcher, pending).await;
     subscribe(&mut reader, watcher, seen).await;
 
-    let limited = scope(&[10, 11], Covered::All, Ceiling::Writer);
-    let mut agent = agent(&spaces, limited).await;
-    let event = spaces.exported("addOne", []);
-    let called = reply(&mut agent, event).await;
-    assert_eq!(refused(&called), None, "{called:?}");
-    let called = spaces.verb("addOne", []).await;
-    assert_eq!(refused(&called), None, "{called:?}");
-
-    loop {
-        let shown = rows(&mut spaces.owner, watcher, seen, None).await;
-        let shows = |n: f64| contains_value(&shown, Value::Number(n.to_bits()));
-        assert!(!shows(1.0), "the rule ran after the agent's call");
-        if shows(2.0) {
-            break;
+    // The first agent may also write in the watcher's space, and the second may
+    // not. The last call is the person's own.
+    for (count, covered) in [
+        (1.0, Some(&[10, 11, 12][..])),
+        (2.0, Some(&[10, 11][..])),
+        (3.0, None),
+    ] {
+        let mut agent = match covered {
+            Some(numbers) => {
+                let limited = scope(numbers, Covered::All, Ceiling::Writer);
+                Some(agent(&spaces, limited).await)
+            }
+            None => None,
+        };
+        let event = spaces.exported("addOne", []);
+        let caller = agent.as_mut().unwrap_or(&mut spaces.tab);
+        let called = reply(caller, event).await;
+        assert_eq!(refused(&called), None, "{count} {called:?}");
+        // Only the number of runs shows that a call caused none.
+        while count != 2.0
+            && !contains_value(
+                &rows(&mut spaces.owner, watcher, seen, None).await,
+                Value::Number(count.to_bits()),
+            )
+        {
+            receive(&mut reader).await;
         }
-        receive(&mut reader).await;
     }
     spaces.stop().await;
     let database = spaces.database(watcher);
-    let mut outcomes = database
-        .prepare("SELECT outcome FROM events WHERE outcome IS NOT NULL")
+    // The target of a run ends with its marker, and that of a scan for rules
+    // with the plan.
+    let mut runs = database
+        .prepare(
+            "SELECT outcome FROM events WHERE substr(target,1,32)=?1
+             AND length(target)=68 AND substr(target,37)<>?2 AND outcome IS NOT NULL",
+        )
         .unwrap();
-    let outcomes = outcomes.query_map([], |row| row.get::<_, Vec<u8>>(0));
-    // The scans for rules have outcomes of another form.
-    let outcomes = outcomes
-        .unwrap()
-        .filter_map(|outcome| EventOutcome::decode(&outcome.unwrap()).ok());
-    let applied = outcomes.filter(|outcome| !matches!(outcome, EventOutcome::Refused(_)));
-    assert_eq!(applied.count(), 2, "the connection and one run of the rule");
+    let targets = [&watcher.1[..], &shape.plan_hash.0[..]];
+    let runs = runs.query_map(targets, |row| row.get::<_, Vec<u8>>(0));
+    let applied = runs.unwrap().filter(|outcome| {
+        let outcome = EventOutcome::decode(outcome.as_ref().unwrap());
+        outcome.unwrap().applied()
+    });
+    assert_eq!(applied.count(), 2, "one for each call except the second");
 }
 
 /// The grant ends with the session, and the server does not store it.
