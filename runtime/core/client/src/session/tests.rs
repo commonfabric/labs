@@ -311,6 +311,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
     profile.chain.push(Delegation::issue(
         &person.signer,
         profile.signer.did().clone(),
+        Some(server.did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         0,
@@ -320,6 +321,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
     let grant = ReadDelegation::issue(
         &person.signer,
         profile.signer.did().clone(),
+        Some(server.did().clone()),
         ReadsFor,
         Scope {
             role: Role::Reader,

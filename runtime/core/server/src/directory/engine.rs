@@ -680,22 +680,29 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             // Parallel recipients share this lock. Release the exclusive
             // destination turn before the next recipient tries to acquire it.
             let mut reads = self.reads.lock().unwrap();
+            let reserved = reads.reserved.contains_key(&target.space);
             let turn = reads.target(&directory, target.space)?;
-            let live = turn.slot.live.as_ref()?;
-            let role = peer.access(live).filter(|r| r.can_read())?;
-            let address = Address::new(
-                peer.authority.clone(),
-                Some(crate::auth::did(&target.space)),
-                Some(Entity::Row(*target.instance.as_bytes())),
-                vec![],
-            )
-            .ok()?;
-            return match live.resolve(role, &address, &peer, None)? {
-                commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => {
-                    Some(canonical)
+            let result = (|| {
+                let live = turn.slot.live.as_ref()?;
+                let role = peer.access(live).filter(|r| r.can_read())?;
+                let address = Address::new(
+                    peer.authority.clone(),
+                    Some(crate::auth::did(&target.space)),
+                    Some(Entity::Row(*target.instance.as_bytes())),
+                    vec![],
+                )
+                .ok()?;
+                match live.resolve(role, &address, &peer, None)? {
+                    commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => {
+                        Some(canonical)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            };
+            })();
+            if reserved {
+                reads.reserved.insert(target.space, turn);
+            }
+            return result;
         }
         let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
@@ -761,10 +768,18 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let Some(directory) = self.directory.upgrade() else {
             return Ok(None);
         };
-        let Some(turn) = ({
-            let mut reads = self.reads.lock().unwrap();
-            reads.target(&directory, target.space)
-        }) else {
+        // Concurrent recipients share these source turns. A second reader
+        // must wait until the first has returned its borrowed reservations.
+        let mut reads = self.reads.lock().unwrap();
+        // A handle resolved by Home has no local address lease. Record the
+        // direct dependency even when the first acquire needs a retry.
+        reads
+            .upstream
+            .entry((peer.id, *handle.as_bytes()))
+            .or_default()
+            .insert(target.space);
+        let held = reads.reserved.contains_key(&target.space);
+        let Some(turn) = reads.target(&directory, target.space) else {
             return Ok(None);
         };
         let Some(remote) = turn.slot.live.as_ref() else {
@@ -776,9 +791,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let previous = worker.observed.take();
         let busy = worker.busy_sources.take();
         let dependencies = worker.remote_dependencies.take();
-        let reserved = worker
-            .sources
-            .replace(std::mem::take(&mut self.reads.lock().unwrap().reserved));
+        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
         let path = worker.held.replace(vec![self.space]);
         let cuts = worker.cuts.take();
         let result = remote.project_external_handle(
@@ -790,13 +803,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             target,
             labels,
         );
-        let mut reads = self.reads.lock().unwrap();
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
         let observed = worker.observed.replace(previous);
         let nested_busy = worker.busy_sources.replace(busy);
         let dependencies = worker.remote_dependencies.replace(dependencies);
+        if held {
+            reads.reserved.insert(target.space, turn);
+        }
         let sources = reads
             .upstream
             .entry((peer.id, *handle.as_bytes()))
@@ -1482,22 +1497,36 @@ impl Live {
         _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
-            // A source may still hold its writer turn when its notification
-            // arrives. Reserve changed instance sources before rendering so
-            // contention cannot publish a temporary withdrawal. finish_sources
-            // schedules the retry in space order.
+            // Refreshing one source renders the entire session. Reserve the
+            // wrapper and its other inputs as well as the source that changed.
+            // Otherwise a busy sibling can look like a withdrawn projection.
             let mut waiting = std::collections::BTreeSet::new();
-            let mut changed = std::collections::BTreeSet::new();
-            for (target, source) in &self.application.leases {
-                if matches!(target, crate::exec_core::Target::Handle(_)) && homes.contains(source) {
-                    changed.insert(*source);
+            let mut needed = std::collections::BTreeSet::new();
+            let mut pending = Vec::new();
+            for (&id, client) in &engine.clients {
+                let Some(peer) = client.peer.upgrade().filter(|p| p.active()) else {
+                    continue;
+                };
+                let session = client.session.acting.id;
+                let mut interested = homes.iter().any(|&s| peer.uses_home(s));
+                let mut inputs = std::collections::BTreeSet::new();
+                for target in engine.core.borrow().session_targets(session) {
+                    let direct = self.application.leases.get(target);
+                    interested |= direct.is_some_and(|s| homes.contains(s));
+                    if let crate::exec_core::Target::Handle(handle) = target {
+                        inputs.extend(direct.copied());
+                        if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
+                            inputs.extend(upstream);
+                        }
+                    }
+                }
+                if interested || !inputs.is_disjoint(&homes) {
+                    needed.extend(inputs.iter().copied());
+                    pending.push((session, inputs));
                 }
             }
-            for sources in engine.upstream.values() {
-                changed.extend(sources.intersection(&homes).copied());
-            }
             if let Some(directory) = self.application.directory.upgrade() {
-                for source in changed {
+                for source in needed {
                     if self.application.sources.get_mut().contains_key(&source) {
                         continue;
                     }
@@ -1517,38 +1546,9 @@ impl Live {
                 .remote_dependencies
                 .get_mut()
                 .extend(&waiting);
-            for (&id, client) in &engine.clients {
-                let Some(peer) = client.peer.upgrade().filter(|p| p.active()) else {
-                    continue;
-                };
-                let interested = |sources: &std::collections::BTreeSet<SpaceId>| {
-                    if sources.iter().any(|&s| peer.uses_home(s)) {
-                        return true;
-                    }
-                    engine
-                        .core
-                        .borrow()
-                        .session_targets(client.session.acting.id)
-                        .any(|target| {
-                            if self
-                                .application
-                                .leases
-                                .get(target)
-                                .is_some_and(|s| sources.contains(s))
-                            {
-                                return true;
-                            }
-                            let crate::exec_core::Target::Handle(handle) = target else {
-                                return false;
-                            };
-                            engine
-                                .upstream
-                                .get(&(id, *handle))
-                                .is_some_and(|deps| !deps.is_disjoint(sources))
-                        })
-                };
-                if interested(&homes) && (waiting.is_empty() || !interested(&waiting)) {
-                    engine.queue.source_changed(client.session.acting.id);
+            for (session, inputs) in pending {
+                if inputs.is_disjoint(&waiting) {
+                    engine.queue.source_changed(session);
                 }
             }
             let (store, resume) = self.core.pause_rows()?;

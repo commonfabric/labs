@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame},
+    exec_core::composition::{Declaration, Frame, MemberSelection},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -270,6 +270,35 @@ pub(crate) struct Program {
     name: String,
 }
 
+struct QueryPlan {
+    assets: Arc<PlanAssets>,
+    hash: PlanHash,
+    identity: Option<Arc<SpaceIdentity>>,
+}
+
+impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        self.assets.entries[&self.hash].installed.verified()
+    }
+
+    fn identity(&self) -> Option<&SpaceIdentity> {
+        self.identity.as_deref()
+    }
+}
+
+impl Program {
+    fn query_plan(
+        &self,
+        identity: Option<&Arc<SpaceIdentity>>,
+    ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
+        std::rc::Rc::new(QueryPlan {
+            assets: self.assets.clone(),
+            hash: self.hash,
+            identity: identity.cloned(),
+        })
+    }
+}
+
 fn root_prefix(path: &str) -> Option<&str> {
     if let Some(hash) = path.find('#') {
         let tail = &path[hash + 1..];
@@ -367,6 +396,7 @@ impl Program {
             &reader.plan,
             site,
             &provider.declaration(),
+            || provider.query_plan(None),
             identity,
             labels,
             source.map(|d| (d, mark)),
@@ -516,7 +546,7 @@ impl Live {
         reader: &commonfabric_core_exec::VerifiedPlan,
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
-        labels: &mut LabelDictionary,
+        (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
     ) -> Option<ProviderExpiry> {
         if let Some(address) = external {
             let (handle, interface, label) = edge;
@@ -601,6 +631,7 @@ impl Live {
                             reader,
                             site,
                             &source.program.declaration(),
+                            || source.program.query_plan(Some(&source.identity)),
                             &source.identity,
                             labels,
                             Some((&mut dictionary, audience.clone())),
@@ -629,7 +660,7 @@ impl Live {
                 reader,
                 (handle, interface, label),
                 Some((live, address)),
-                labels,
+                (labels, dependencies),
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
@@ -641,7 +672,7 @@ impl Live {
             observed?;
             result
         } else {
-            self.project_provider(peer, host, reader, edge, None, labels)
+            self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
         }
     }
 
@@ -653,14 +684,42 @@ impl Live {
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         instance: Space,
-        wrapper: (&Frame, &mut LabelDictionary),
+        wrapper: (
+            &Frame,
+            &mut LabelDictionary,
+            &mut std::collections::BTreeSet<Space>,
+        ),
         site: crate::exec_core::composition::ReferenceSite,
         world: &mut commonfabric_core_exec::World,
         session: &commonfabric_core_exec::cfc::Session,
         labels: &mut LabelDictionary,
     ) -> Option<ProviderExpiry> {
         let contract = reader.interface.requires.get(&site.interface)?;
+        world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
+        for (&query, required) in &contract.queries {
+            if matches!(
+                reader.types[required.row_type.0 as usize],
+                TypeDef::Row { .. }
+            ) {
+                continue;
+            }
+            // A missing entry refuses only the calls to this query.
+            let Some((owner, installed)) =
+                self.member_owner(peer, instance, &required.name).ok()?
+            else {
+                continue;
+            };
+            if installed.existence != Default::default() {
+                return None;
+            }
+            owners
+                .entry(owner)
+                .or_insert_with(|| (installed, MemberSelection::default()))
+                .1
+                .queries
+                .insert(query);
+        }
         for (&field, required) in &contract.outputs {
             let Some((owner, installed)) =
                 self.member_owner(peer, instance, &required.name).ok()?
@@ -678,12 +737,14 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                .or_insert_with(|| (installed, MemberSelection::default()))
                 .1
+                .fields
                 .insert(field);
         }
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, fields)) in owners {
+            wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
             let extra;
@@ -692,6 +753,7 @@ impl Live {
             } else {
                 nested = self.projection(peer, owner, &installed, true)?;
                 expiry.include(nested.provider_expiry);
+                wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
                 (&extra, &mut nested.labels)
             };
@@ -707,6 +769,7 @@ impl Live {
                         label: site.label.clone(),
                     },
                     &program.declaration(),
+                    || program.query_plan(Some(&self.application.identity)),
                     &self.application.identity,
                     labels,
                     Some((source, site.audience.clone())),
@@ -791,7 +854,7 @@ impl Live {
                 peer,
                 reader,
                 *address.instance.as_bytes(),
-                (&frame, &mut nested.labels),
+                (&frame, &mut nested.labels, &mut nested.dependencies),
                 site,
                 world,
                 session,
@@ -803,6 +866,7 @@ impl Live {
                     reader,
                     site,
                     &pd,
+                    || provider.query_plan(Some(&self.application.identity)),
                     &self.application.identity,
                     labels,
                     Some((&mut nested.labels, audience.clone())),
@@ -833,7 +897,7 @@ impl Live {
         reader: &commonfabric_core_exec::VerifiedPlan,
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
-        labels: &mut LabelDictionary,
+        (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
     ) -> Option<ProviderExpiry> {
         let (handle, interface, label) = edge;
         let (live, id, external) = match remote {
@@ -949,8 +1013,12 @@ impl Live {
             None
         };
         let identity = live.application.identity.clone();
-        let spread = external.is_some() && target.plan.interface.delegate.is_some();
+        let spread = target.plan.interface.delegate.is_some();
+        let queried = reader.interface.requires[&interface].has_member_queries();
         let prepared = external.is_some() && (spread || nested.provider_rows.is_none());
+        // Prepared values cannot answer a later query with different
+        // arguments. Keep the upstream observations for invalidation.
+        exports.dependencies_only = prepared && queried;
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
             handle,
@@ -959,7 +1027,18 @@ impl Live {
             audience: audience.clone(),
             role,
         };
-        if spread {
+        if spread && external.is_none() {
+            nested.provider_expiry.include(live.project_inherited(
+                peer,
+                reader,
+                *id.as_bytes(),
+                (&frame, &mut nested.labels, &mut nested.dependencies),
+                site(),
+                &mut host.world,
+                &host.session,
+                labels,
+            )?);
+        } else if spread {
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
@@ -971,7 +1050,7 @@ impl Live {
                     peer,
                     reader,
                     *id.as_bytes(),
-                    (&frame, &mut nested.labels),
+                    (&frame, &mut nested.labels, &mut nested.dependencies),
                     site(),
                     &mut host.world,
                     &host.session,
@@ -995,7 +1074,7 @@ impl Live {
             }
             exports.record_sources(&self.application, live.core.space_id())?;
             nested.provider_expiry.include(result?);
-        } else if prepared {
+        } else if prepared && !queried {
             let mut counters = Default::default();
             Frame::project_exports(
                 reader,
@@ -1070,12 +1149,13 @@ impl Live {
                 cached,
             );
         }
-        if !prepared {
+        if !spread && (!prepared || queried) {
             frame
                 .project_reference(
                     reader,
                     site(),
                     &pd,
+                    || provider.query_plan(Some(&identity)),
                     &identity,
                     labels,
                     Some((&mut nested.labels, audience)),
@@ -1089,6 +1169,9 @@ impl Live {
                 handle,
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
+        }
+        if external.is_none() {
+            dependencies.append(&mut nested.dependencies);
         }
         Some(nested.provider_expiry)
     }
@@ -1128,6 +1211,7 @@ pub(crate) fn unavailable_instance(
     interface: InterfaceId,
     mark: commonfabric_core_kernel::TimedLabel,
 ) {
+    world.member_queries.remove(&(id, interface));
     for export in std::iter::once(None).chain(
         plan.interface.requires[&interface]
             .outputs
@@ -1269,7 +1353,7 @@ impl Live {
                     &d.plan,
                     (id, interface, &mut mark),
                     external,
-                    &mut current.labels,
+                    (&mut current.labels, &mut current.dependencies),
                 ) {
                     current.provider_expiry.include(expiry);
                 } else {
@@ -1296,7 +1380,7 @@ impl Live {
                         &d.plan,
                         (id, interface, &mut mark),
                         external,
-                        &mut current.labels,
+                        (&mut current.labels, &mut current.dependencies),
                     ) {
                         current.home_inputs.extend(
                             program
@@ -1337,7 +1421,7 @@ impl Live {
                     .interface
                     .requires
                     .get(interface)
-                    .is_none_or(|c| c.outputs.is_empty())
+                    .is_none_or(|c| c.outputs.is_empty() && !c.has_member_queries())
             }) {
                 continue;
             }
@@ -1367,7 +1451,27 @@ impl Live {
                 if target.plan.interface.delegate.is_some() {
                     // Every occurrence keeps its original identity. Group fields
                     // by owner before evaluating any of their queries.
+                    host.world.member_queries.remove(&(id, interface));
                     let mut groups = BTreeMap::new();
+                    for (&query, required) in &contract.queries {
+                        if matches!(
+                            d.plan.types[required.row_type.0 as usize],
+                            TypeDef::Row { .. }
+                        ) {
+                            continue;
+                        }
+                        if let Some((owner, installed)) = self
+                            .member_owner(peer, *id.as_bytes(), &required.name)
+                            .ok()?
+                        {
+                            groups
+                                .entry(owner)
+                                .or_insert_with(|| (installed, MemberSelection::default()))
+                                .1
+                                .queries
+                                .insert(query);
+                        }
+                    }
                     for (&export, required) in &contract.outputs {
                         let Some((owner, installed)) = self
                             .member_owner(peer, *id.as_bytes(), &required.name)
@@ -1383,8 +1487,9 @@ impl Live {
                         };
                         groups
                             .entry(owner)
-                            .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                            .or_insert_with(|| (installed, MemberSelection::default()))
                             .1
+                            .fields
                             .insert(export);
                     }
                     let view = ExportName {
@@ -1421,7 +1526,7 @@ impl Live {
                             &extra
                         };
                         if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
-                            for &export in &fields {
+                            for &export in &fields.fields {
                                 let name = &contract.outputs[&export].name;
                                 let Some(output) = declaration
                                     .plan
@@ -1458,6 +1563,7 @@ impl Live {
                                     role: peer.access(self)?,
                                 },
                                 &declaration,
+                                || selected.query_plan(None),
                                 &self.application.identity,
                                 &mut current.labels,
                                 None,
@@ -1481,10 +1587,12 @@ impl Live {
                     continue;
                 }
                 // Nested occurrences have no column of their own to bind.
-                if !matches!(
-                    *host.world.rows[&row].fields[&field].value,
-                    Value::Reference(Reference::Handle(_))
-                ) {
+                if (input.is_none() && contract.has_member_queries())
+                    || !matches!(
+                        *host.world.rows[&row].fields[&field].value,
+                        Value::Reference(Reference::Handle(_))
+                    )
+                {
                     let site = crate::exec_core::composition::ReferenceSite {
                         selected: None,
                         handle: id,
@@ -1498,6 +1606,7 @@ impl Live {
                             &d.plan,
                             site,
                             &pd,
+                            || provider.query_plan(None),
                             &self.application.identity,
                             &mut current.labels,
                             None,
@@ -2341,6 +2450,20 @@ enum Check {
     Transitive,
     Diamond,
     Triangle,
+    Between,
+}
+
+// The reader reaches the leaf through a page in a third space. Its last value
+// stays until both spaces can be read, so the first update has the new title.
+#[tokio::test]
+async fn a_busy_space_between_reader_and_source_does_not_withdraw_the_title() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">};
+const rename=handler<void,State>((_,s)=>{s.name="After";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    foreign_windows(leaf, Check::Between).await
 }
 
 #[tokio::test]
@@ -2759,6 +2882,106 @@ export const Rooms = pattern((s:PatternState<State>)=>{
                 );
             }
         }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
+    if matches!(check, Check::Between) {
+        async fn install_bound(
+            client: &mut Client,
+            n: u8,
+            text: &str,
+            card: &Address,
+        ) -> HostResult<(Address, PlanLock)> {
+            let (create, saved) = save_source(client, n, text).await?;
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let input = lock.exports.active["input:entry#Page.card"].to_string();
+            let args = json!({
+                "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
+            });
+            let reply = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
+            Ok((instance, lock))
+        }
+        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+            use commonfabric_core_protocol::payload::{Edit, decode_projection};
+            let expected = commonfabric_core_store::schema::Value::text(&text.into());
+            decode_projection(rows, delta)
+                .unwrap()
+                .values()
+                .flatten()
+                .filter_map(|edit| match edit {
+                    Edit::Update { fields, .. } => Some(fields),
+                    _ => None,
+                })
+                .flat_map(|fields| fields.values().flatten())
+                .any(|field| field.value.as_ref() == Some(&expected))
+        }
+
+        let (between, _) = install_bound(
+            &mut client,
+            20,
+            r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:s.card.title+" here"
+}));
+"#,
+            &note,
+        )
+        .await?;
+        let (page, lock) = install_bound(
+            &mut client,
+            40,
+            r#"
+import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    [UI]: <p>{s.card.title}</p>
+}));
+"#,
+            &between,
+        )
+        .await?;
+        let Some(Entity::Row(instance)) = page.entity() else {
+            panic!()
+        };
+        let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+        let (mut reader, first) = socket::subscription(
+            reader,
+            space(&page)?.to_vec(),
+            instance.to_vec(),
+            false,
+            lock.views.active["entry#Page.[UI]"],
+        )
+        .await;
+        assert!(has_text(&first.rows, false, "Before here"));
+
+        let held = shared.turn(space(&between)?).await.unwrap();
+        let mut consumer = shared.turn(space(&page)?).await.unwrap();
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        let reply = client
+            .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        // Run the refresh here, so it meets the busy space every time.
+        let leaf = space(&note)?;
+        let source = shared.turn(leaf).await.unwrap();
+        consumer.slot.update(|mut live| {
+            live.application.sources.get_mut().insert(leaf, source);
+            let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        drop(consumer);
+        drop(held);
+        let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+            panic!("Expected the renamed title")
+        };
+        assert_eq!(update.deltas.len(), 1);
+        assert!(has_text(&update.deltas[0].delta, true, "After here"));
         stop.cancel();
         server.await??;
         return Ok(());

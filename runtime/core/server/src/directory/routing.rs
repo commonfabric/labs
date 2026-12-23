@@ -4858,6 +4858,11 @@ impl Live {
                         // and the snapshot used when a writer disconnects.
                         (Some(read), Publication::Removed(instance))
                             if demand.branch == branch && read.dependencies.contains(instance) => {}
+                        // A compatible provider upgrade keeps the reader's
+                        // plan hash, but can change every projected value.
+                        (Some(read), Publication::Space | Publication::Private)
+                            if !read.dependencies.is_empty()
+                                && read.current(self, &peer, demand.branch).is_some() => {}
                         (Some(read), Publication::Space | Publication::Removed(_))
                             if read.overlay.is_some()
                                 || read.mounted_membership
@@ -5464,6 +5469,7 @@ pub(super) mod tests {
             let grant = Delegation::issue(
                 &owner,
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 start,
@@ -5507,6 +5513,7 @@ pub(super) mod tests {
             let grant = ReadDelegation::issue(
                 &SigningKey::from_seed(&[issuer; 32]),
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 ReadsFor,
                 Scope {
                     spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),

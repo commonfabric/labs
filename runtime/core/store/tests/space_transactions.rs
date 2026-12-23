@@ -725,6 +725,7 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         Delegation::issue(
             &key,
             delegate.did().clone(),
+            Some(SigningKey::from_seed(&[91; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             0,
