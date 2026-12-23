@@ -1861,8 +1861,8 @@ impl Harness {
     }
 
     /// Closes a terminal request from its verified log without restoring
-    /// the session. Its providers are opened again only to end what they
-    /// hold for it (TOOL-1).
+    /// the session. A provider that holds something for it beyond the
+    /// process is opened again only to end that (TOOL-1); no other is.
     pub async fn close_stored(&self, session: &SessionId) -> Result<(), Failure> {
         let store = &self.setup().store;
         let stored = store
@@ -1902,6 +1902,7 @@ impl Harness {
             let Some(provider) = entry
                 .ok()
                 .and_then(|entry| setup.providers.provider(&entry).ok())
+                .filter(|provider| provider.holds_beyond_process())
             else {
                 continue;
             };

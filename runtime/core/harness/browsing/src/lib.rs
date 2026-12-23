@@ -1379,6 +1379,10 @@ impl Provider for Browsing {
         Box::pin(async {})
     }
 
+    fn holds_beyond_process(&self) -> bool {
+        self.settings.role == Role::Job
+    }
+
     fn end(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
             // The scope is its job session's, and ends with it ("Browsing

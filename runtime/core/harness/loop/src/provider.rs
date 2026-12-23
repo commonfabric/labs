@@ -327,6 +327,12 @@ pub trait Provider: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Whether `end` ends anything the provider holds beyond the process: a
+    /// session closed from its log opens again only a provider that does.
+    fn holds_beyond_process(&self) -> bool {
+        false
+    }
+
     /// Closes the provider for the session.
     fn close(&self) -> BoxFuture<'_, ()>;
 
