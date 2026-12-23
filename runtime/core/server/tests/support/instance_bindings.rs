@@ -99,6 +99,21 @@ fn items(lock: &PlanLock, title: &str) -> Value {
     Value::Array(vec![Some(Value::Record([(field, text(title))].into()))])
 }
 
+/// Makes an instance the root of its space, whose genesis names its lineage.
+async fn designate(owner: &mut Socket, root: Space) {
+    let designate = ClientMessage::DesignateRoot {
+        space: root.0.to_vec(),
+        instance: Some(root.1.to_vec()),
+        client_event_id: vec![5; 32],
+    };
+    let reply = exchange(owner, designate.encode().unwrap()).await;
+    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert!(
+        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
+        "{outcome:?}"
+    );
+}
+
 /// Subscribes to a view. Another turn can hold a space that the view reads, and
 /// the server then says when to ask again.
 async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
@@ -230,13 +245,18 @@ fn alice() -> Label {
     }
 }
 
-async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
-    let server = Server::start(dir, 99).await;
-    let mut owner = server.connect(1).await;
+/// Creates a space whose root is an instance of `CARD`.
+async fn space_for_root(owner: &mut Socket) -> Space {
     let mut space = genesis(10, 1, 7);
     space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
     space.genesis.sign(&key(10)).unwrap();
-    let target = (id(10), create(&mut owner, &space).await);
+    (id(10), create(owner, &space).await)
+}
+
+async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
+    let server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
     commit(
         &mut owner,
         target,
@@ -748,17 +768,7 @@ async fn a_private_root_publishes_only_to_its_reader() {
     let card = pattern(&mut owner, target, CARD, 1).await;
     let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
     let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
-    let designate = ClientMessage::DesignateRoot {
-        space: target.0.to_vec(),
-        instance: Some(root.1.to_vec()),
-        client_event_id: vec![5; 32],
-    };
-    let reply = exchange(&mut owner, designate.encode().unwrap()).await;
-    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert!(
-        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
-        "{outcome:?}"
-    );
+    designate(&mut owner, root).await;
     let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
@@ -770,20 +780,11 @@ async fn a_private_root_publishes_only_to_its_reader() {
 async fn a_handler_reads_a_space_wish(name: &str, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
     let card = pattern(&mut owner, target, CARD, 1).await;
     let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
-    let designate = ClientMessage::DesignateRoot {
-        space: target.0.to_vec(),
-        instance: Some(root.1.to_vec()),
-        client_event_id: vec![5; 32],
-    };
-    let reply = exchange(&mut owner, designate.encode().unwrap()).await;
-    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert!(
-        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
-        "{outcome:?}"
-    );
+    designate(&mut owner, root).await;
     let source = r#"
 import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 type State = {name?:Wish<string,"space","NAME">, seen:Default<string,"nothing">};
