@@ -9,6 +9,9 @@ enum Payload {
     Number,
     #[cfg(not(target_arch = "wasm32"))]
     Text(&'static str),
+    /// A field that can be empty. Its policy holds for both cases.
+    #[cfg(not(target_arch = "wasm32"))]
+    Note(Option<&'static str>),
     Profile(&'static str),
     Link,
 }
@@ -33,6 +36,8 @@ impl Root for Source {
                 Payload::Number => Value::Int(*n),
                 #[cfg(not(target_arch = "wasm32"))]
                 Payload::Text(text) => Value::Text(text.into()),
+                #[cfg(not(target_arch = "wasm32"))]
+                Payload::Note(text) => Value::Text(text.unwrap_or_default().into()),
                 Payload::Profile(name) => Value::Record(
                     [(0, Datum::new(Value::Text(name.into()), labels.public()))].into(),
                 ),
@@ -46,17 +51,17 @@ impl Root for Source {
                 data.existence.insert(OFFER, labels.public());
                 data.field_labels.insert((OFFER, KEY), labels.public());
             }
-            data.rows.insert(
-                row,
-                Row {
-                    existence: labels.public(),
-                    fields: [(
-                        KEY,
-                        Datum::new(value, labels.intern(label.clone()).unwrap()),
-                    )]
-                    .into(),
-                },
-            );
+            let label = labels.intern(label.clone()).unwrap();
+            let mut fields = [(KEY, Datum::new(value, label.clone()))].into();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Payload::Note(note) = self.payload {
+                data.field_labels.insert((OFFER, KEY), label);
+                if note.is_none() {
+                    fields = Default::default();
+                }
+            }
+            let existence = labels.public();
+            data.rows.insert(row, Row { existence, fields });
         }
         Ok(data)
     }
@@ -110,20 +115,25 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
     let ty = match payload {
         Payload::Link => REF,
         #[cfg(not(target_arch = "wasm32"))]
-        Payload::Text(_) => {
+        Payload::Text(_) | Payload::Note(_) => {
             plan.types.push(TypeDef::String);
             TypeId(plan.types.len() as u32 - 1)
         }
         _ => profile_type(plan),
     };
+    let mut ty = field(ty);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(payload, Payload::Note(_)) {
+        ty.optional = true;
+    }
     root.payload = payload;
     let row_type = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Row {
-        fields: [(KEY, field(ty))].into(),
+        fields: [(KEY, ty.clone())].into(),
     });
     let mut relation = plan.relations[&REL].clone();
     relation.row_type = row_type;
-    relation.fields.get_mut(&KEY).unwrap().ty = field(ty);
+    relation.fields.get_mut(&KEY).unwrap().ty = ty.clone();
     plan.relations.insert(OFFER, relation);
     let query = QueryId(2);
     let view = ViewId(2);
@@ -156,7 +166,7 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
     );
     let mut output = plan.interface.outputs.remove(&VIEW).unwrap();
     output.row_type = row_type;
-    output.fields.get_mut(&ExportFieldId(0)).unwrap().ty = field(ty);
+    output.fields.get_mut(&ExportFieldId(0)).unwrap().ty = ty.clone();
     plan.interface.outputs.insert(view, output);
     Arc::new(root)
 }
@@ -231,9 +241,10 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     };
     data.wishes
         .designate(local, source("count", Some((7, private))));
+    // LANG-114: An offer that Bob may not read is not the same as no offer.
     assert_eq!(
-        *read(&plan, &data, &mut labels).unwrap().value,
-        Value::Undefined
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Refused
     );
     let plan = reader(WishSource::Space, INT);
     assert_eq!(
@@ -571,4 +582,148 @@ fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
             assert_eq!(outcomes, expected, "{first}; {last}: {note}");
         }
     }
+}
+
+/// Renders `body` for Bob in a space with each of `roots`. Returns the values
+/// that each page shows, or nothing for a page that is refused as a whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn pages(wish: &str, body: &str, roots: &[Option<Arc<Source>>]) -> Vec<Option<Vec<String>>> {
+    let compiled = compile_pattern(&format!(
+        r#"
+import {{ isRefused, isUnavailable, pattern, type Default, type PatternState, UI, type Wish }} from "@commonfabric/pattern-language";
+interface State {{ saved: Default<{{ note: string }}[], []>; {wish} }}
+export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
+"#
+    ));
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let query = plan.views.values().next().unwrap().query;
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (bindings, authority) = Default::default();
+    let render = |root: &Option<Arc<Source>>| {
+        let mut data = world(&labels);
+        for (&relation, definition) in &plan.relations {
+            data.existence.insert(relation, labels.public());
+            for &field in definition.fields.keys() {
+                data.field_labels.insert((relation, field), labels.public());
+            }
+        }
+        data.wishes.reset([7; 32]);
+        match root {
+            Some(root) => data.wishes.designate([7; 32], root.clone()),
+            None => data.wishes.no_root([7; 32]),
+        }
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut counts = EvalCounters::default();
+        let output = evaluator
+            .available_query(query, &[], &mut labels, 1_000_000, &mut counts)
+            .ok()?;
+        let [row] = output.rows.as_slice() else {
+            panic!("one row, not {}", output.rows.len())
+        };
+        let Value::Record(fields) = &*row.record.value else {
+            return None;
+        };
+        let shown = |value: &Datum| match &*value.value {
+            Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
+            Value::Number(number) => f64::from_bits(number.bits()).to_string(),
+            Value::Reason(reason) => format!("{reason:?}"),
+            value => panic!("{value:?}"),
+        };
+        Some(fields.values().map(shown).collect())
+    };
+    roots.iter().map(render).collect()
+}
+
+/// A home that offers nothing, an offer of another type, one that Bob may not
+/// read, and one that he may.
+#[cfg(not(target_arch = "wasm32"))]
+fn offers() -> [Option<Arc<Source>>; 5] {
+    [
+        None,
+        Some(source("other", None)),
+        Some(source("profile", None)),
+        offered_text(Some("Alice")),
+        offered_text(None),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
+    let page = |text: [&str; 2]| Some(text.map(String::from).to_vec());
+    let body =
+        r#"<main><i>{s.saved.length}</i><b>{s.offer === undefined ? "none" : s.offer}</b></main>"#;
+    assert_eq!(
+        pages(
+            r#"offer?: Wish<string, "space", "profile">"#,
+            body,
+            &offers()
+        ),
+        [
+            page(["0", "none"]),
+            page(["0", "none"]),
+            page(["0", "Error"]),
+            page(["0", "Error"]),
+            page(["0", "Hello"]),
+        ]
+    );
+    let body = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
+    assert_eq!(
+        pages(
+            r#"offer: Wish<string, "space", "profile">"#,
+            body,
+            &offers()
+        ),
+        [
+            None,
+            None,
+            page(["0", "Error"]),
+            page(["0", "Error"]),
+            page(["0", "Hello"]),
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_guard_tells_an_absent_offer_from_one_that_cannot_be_read() {
+    let body = r#"<main><i>{isRefused(s.offer) ? "refused" : isUnavailable(s.offer) ? "error" : s.offer === undefined ? "none" : s.offer}</i></main>"#;
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &offers(),
+    );
+    let expected = ["none", "none", "error", "refused", "Hello"];
+    assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
+}
+
+/// VIEW-83: Bob may not learn whether Alice wrote a note.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_withheld_offer_looks_the_same_whether_it_is_empty() {
+    let note = |audience: &str, note| {
+        let clause = vec![Atom::User(audience.into())];
+        let confidentiality = [clause].into_iter().collect();
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        Some(offered_profile(Payload::Note(note), label))
+    };
+    let body = r#"<main><i>{isUnavailable(s.offer) ? "unavailable" : s.offer === undefined ? "none" : s.offer}</i></main>"#;
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &[
+            note("Alice", Some("Hello")),
+            note("Alice", None),
+            note("Bob", Some("Hello")),
+            note("Bob", None),
+        ],
+    );
+    let expected = ["unavailable", "unavailable", "Hello", "none"];
+    assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
 }

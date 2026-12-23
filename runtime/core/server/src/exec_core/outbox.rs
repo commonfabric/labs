@@ -486,10 +486,18 @@ impl Invocation<'_> {
         };
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
-            args.push(match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => checked(evaluator.input(input, dictionary))?,
-            });
+            let value = match home_inputs.get(&input) {
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, dictionary),
+            };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => true,
+            };
+            if missing && let Some(refusal) = evaluator.wish_refusal(input) {
+                return Ok((decision(refusal, false), vec![]));
+            }
+            args.push(checked(value)?);
         }
         let (run, mut disposition) =
             match evaluator.invoke(handler, args, event.ingress, dictionary, fuel, &viewer) {

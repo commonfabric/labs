@@ -512,6 +512,42 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A wish reads as `undefined` only if the home or the space offers nothing under
+that name. If it offers something of another type, or something that this person
+may not read, the wish is unavailable. An expression that uses it then shows
+nothing, and the rest of the page stays. That also holds for a comparison with
+`undefined`. To show something else, ask `isUnavailable` first, and offer to make
+a profile only where the wish reads as `undefined`:
+
+```tsx
+// Shown at module scope.
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+  type Wish,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  profile?: Wish<{ name: string }, "home", "profile">;
+}
+export const Greeting = pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <p>
+      {isUnavailable(s.profile)
+        ? "Your profile cannot be shown here."
+        : s.profile === undefined
+        ? "You have no profile yet."
+        : `Hello ${s.profile.name}`}
+    </p>
+  ),
+}));
+```
+
+A handler whose state holds such a wish is refused with a message that names the
+wish. Leave the wish out of the state of a handler that can do without it.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later

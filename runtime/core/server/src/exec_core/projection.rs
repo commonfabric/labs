@@ -449,7 +449,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind_selected(
+            let offered = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -817,17 +817,25 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            for (plan, wish) in world.wishes.take_misfits() {
+                diagnostics::misfit(plan, &wish);
+            }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters.clearance_denied
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || offered.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }

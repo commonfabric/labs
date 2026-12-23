@@ -2951,12 +2951,18 @@ impl Execution<'_> {
         };
         let mut args = vec![argument];
         for &input in definition.state.values() {
-            args.push(match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator
-                    .input(input, &mut labels)
-                    .map_err(|error| self.application.unread(&world, error.into()))?,
-            })
+            let value = match home_inputs.get(&input) {
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, &mut labels),
+            };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => world.withheld.read().is_none(),
+            };
+            if missing && let Some(refusal) = evaluator.wish_refusal(input) {
+                return declined(refusal);
+            }
+            args.push(value.map_err(|error| self.application.unread(&world, error.into()))?);
         }
         let invoke = |args, labels: &mut _| {
             let invoked =

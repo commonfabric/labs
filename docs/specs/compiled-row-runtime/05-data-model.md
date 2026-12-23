@@ -396,11 +396,14 @@ core reads the wish from a _root instance_.
   fields the root's plan exports (DATA-34) is a function of the two
   plans, computed once for each pair of plan hashes. A wish takes the whole
   value of a field, so a record inside it has exactly the wisher's type.
-  Where the source
-  space does not exist, has no root instance, or exports no such name,
-  and where the export fails the match, the input is unavailable with a
-  reason (VIEW-79). It becomes available when a commit changes that, with
-  nothing done by the wisher.
+  Where the source space does not exist, has no root instance, or exports
+  no such name, the space offers nothing: the input reads as `undefined`
+  if its type includes that, and is unavailable otherwise. Where the
+  export fails the match, the input is unavailable with the reason error,
+  and where the reader may not read the offer, with the reason refused
+  (VIEW-79, VIEW-83). Neither reads as `undefined`, whatever the input's
+  type. All of this ends when a commit changes the source, with nothing
+  done by the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished
@@ -896,11 +899,13 @@ they typed.
   offers. Each view shows that person's own value, and neither session
   receives a byte of the other's. One person changes what their home
   offers, and their open view changes with no reload while the other's
-  does not. A third person's home has no root instance, a fourth's root
-  exports no such name, and a fifth's exports it with another type: each
-  reads the input as unavailable, with a reason a guard tells apart from
-  an empty offer, and the third's becomes available when their home gets
-  a root. The same plan applied with the input bound reads the binding
+  does not. A third person's home has no root instance, and a fourth's
+  root exports no such name: each reads an optional input as `undefined`
+  and another one as unavailable. A fifth's exports it with another type:
+  they read either input as unavailable, with a reason a guard tells apart
+  from an empty offer, and still see the rest of the page. The third's
+  becomes available when their home gets a root. The same plan applied
+  with the input bound reads the binding
   and reads no home. A wish from `space` reads the root of the instance's
   own space, and is unavailable until an owner makes that root. One
   home offers a reference to an instance in a third space, and a

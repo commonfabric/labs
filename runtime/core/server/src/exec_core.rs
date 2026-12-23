@@ -1454,16 +1454,20 @@ impl BrowserBindings {
         };
         let mut args = vec![event];
         for &input in definition.state.values() {
-            if let Some(value) = home_inputs.get(&input) {
-                args.push(value.clone());
-                continue;
-            }
-            match evaluator.input(input, dictionary) {
-                Ok(value) => args.push(value),
+            let value = match home_inputs.get(&input) {
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, dictionary),
+            };
+            match value {
                 Err(_) if world.withheld.read().is_some() => {
                     return decline(ReasonClass::Unavailable);
                 }
-                Err(_) => return decline(ReasonClass::NotFound),
+                Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
+                value => match (evaluator.wish_refusal(input), value) {
+                    (Some(refusal), _) => return finish(refusal),
+                    (None, Ok(value)) => args.push(value),
+                    (None, Err(_)) => return decline(ReasonClass::NotFound),
+                },
             }
         }
         let (execution, observation) =

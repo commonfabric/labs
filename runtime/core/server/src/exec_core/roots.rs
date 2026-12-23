@@ -14,6 +14,12 @@ enum Home {
     Published(HeadReader),
 }
 
+enum Offers {
+    From(Arc<Snapshot>),
+    Nothing,
+    Unknown,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
@@ -36,20 +42,32 @@ impl Homes {
     }
 
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<Snapshot>> {
+        match self.find(id) {
+            Offers::From(home) => Some(home),
+            Offers::Nothing | Offers::Unknown => None,
+        }
+    }
+
+    /// What the home of the principal `id` offers. A head that does not name
+    /// them as its owner says nothing about it (LANG-114).
+    fn find(&self, id: [u8; 32]) -> Offers {
+        let published = |head: &engine::PublishedSpaceHead| {
+            if head.space != id || head.roles.role(PrincipalId(id)) != Some(Role::Owner) {
+                return Offers::Unknown;
+            }
+            head.home().cloned().map_or(Offers::Nothing, Offers::From)
+        };
         if let Some(head) = self.heads.get(id) {
-            return (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
-                .then(|| head.home().cloned())
-                .flatten();
+            return published(&head);
         }
         match self.snapshots.read().expect("home snapshots").get(&id) {
-            Some(Home::Published(reader)) => {
-                let head = reader.load()?;
-                (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
-                    .then(|| head.home().cloned())
-                    .flatten()
-            }
-            Some(Home::Ready(snapshot)) => Some(snapshot.clone()),
-            _ => None,
+            Some(Home::Published(reader)) => reader
+                .load()
+                .map_or(Offers::Unknown, |head| published(&head)),
+            Some(Home::Ready(snapshot)) => Offers::From(snapshot.clone()),
+            // A caller asks after `load_home`, which fails for a home that
+            // exists and cannot be read now.
+            Some(Home::Unregistered) | None => Offers::Nothing,
         }
     }
 
@@ -171,9 +189,17 @@ impl Homes {
                 ..Default::default()
             };
         }
-        let own = self
-            .get(actor.0)
-            .filter(|_| verified.is_none_or(|v| v.covers(&actor.0)));
+        // A session that may not read the home does not learn whether it
+        // offers something.
+        let offers = match verified {
+            Some(auth) if !auth.covers(&actor.0) => Offers::Unknown,
+            _ => self.find(actor.0),
+        };
+        let nothing = matches!(offers, Offers::Nothing);
+        let own = match offers {
+            Offers::From(home) => Some(home),
+            Offers::Nothing | Offers::Unknown => None,
+        };
         if let Some((person, root)) =
             verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan))
         {
@@ -194,8 +220,11 @@ impl Homes {
                 root: Some(root),
                 ..Default::default()
             };
+        }
+        if nothing {
+            world.wishes.no_root(address);
         } else {
-            world.wishes.no_root(address)
+            world.wishes.unread(address);
         }
         WishInputs::default()
     }
@@ -317,9 +346,10 @@ impl WishInputs {
                 .iter()
                 .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
         };
+        let mut values = BTreeMap::new();
         // A versioned refusal takes precedence over the materializable
         // rows from the source. Do not fall back to a different supplier.
-        for (input, def) in inputs() {
+        for (&input, def) in inputs() {
             let Some(wish) = &def.wish else { continue };
             let supplier = match wish.source {
                 WishSource::Space => self.local.as_ref(),
@@ -330,13 +360,13 @@ impl WishInputs {
                     .filter(|s| s.exports(&wish.name))
                     .or(self.root.as_ref()),
             };
-            if !world.inputs.contains_key(input)
+            if !world.inputs.contains_key(&input)
                 && supplier.is_some_and(|s| s.refused.contains(&wish.name))
             {
-                return Err(WishRefused.into());
+                let refused = Value::Reason(UnavailableReason::Refused);
+                values.insert(input, Datum::new(refused, labels.public()));
             }
         }
-        let mut values = BTreeMap::new();
         if self.empty_home {
             for (&input, def) in inputs() {
                 if optional_home(plan.executable(), def) && !world.inputs.contains_key(&input) {
@@ -355,10 +385,13 @@ impl WishInputs {
                     && !world.inputs.contains_key(&input)
                     && profile.exports(&wish.name)
                 {
-                    values.insert(input, eval.wish(input, labels).map_err(|_| WishRefused)?);
+                    values
+                        .entry(input)
+                        .or_insert_with(|| eval.wish_or_reason(input, labels));
                 }
             }
-        } else {
+        }
+        if values.is_empty() {
             return Ok(values);
         }
         for (&id, query) in &plan.queries {
@@ -983,23 +1016,21 @@ impl Roots {
         )
     }
 
-    /// Releases session-specific roots and Home values before cache admission.
+    /// Releases session-specific roots and wished values before cache admission.
     pub(super) fn detach(plan: &ExecutablePlan, world: &mut World) {
         world.wishes = Default::default();
-        Self::clear_home_parameters(plan, world);
+        Self::clear_wish_parameters(plan, world);
     }
 
-    fn clear_home_parameters(plan: &ExecutablePlan, world: &mut World) {
+    /// Removes the values and reasons of the last read, so that a wish shows
+    /// what its source offers now.
+    fn clear_wish_parameters(plan: &ExecutablePlan, world: &mut World) {
         world.query_parameters.retain(|(id, param), _| {
             !plan.queries[id].parameters.iter().any(|p| {
                 let ParameterSource::Input { input } = p.source else {
                     return false;
                 };
-                p.id == *param
-                    && plan.inputs[&input]
-                        .wish
-                        .as_ref()
-                        .is_some_and(|w| w.source == WishSource::Home)
+                p.id == *param && plan.inputs[&input].wish.is_some()
             })
         });
     }
@@ -1010,7 +1041,7 @@ impl Roots {
         plan: &ExecutablePlan,
         world: &mut World,
     ) -> WishInputs {
-        Self::clear_home_parameters(plan, world);
+        Self::clear_wish_parameters(plan, world);
         world.wishes.reset(self.space);
         if let Some(root) = self.local.get(&actor.principal.0) {
             world.wishes.designate(self.space, root.clone());

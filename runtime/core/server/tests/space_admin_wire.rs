@@ -2194,6 +2194,81 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// A wish has to ask for the exact record that the home offers. Otherwise the
+/// rest of the page is there, and the page can tell that something is offered.
+#[tokio::test]
+async fn a_wish_that_does_not_fit_leaves_the_rest_of_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let home = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+type State = {name: Default<string,"Ada">; age: Default<number,3>};
+export const Home = pattern((s: PatternState<State>) => ({
+    profile: {name: s.name, age: s.age}
+}));
+"#;
+    let modules = [("main.tsx", home)];
+    install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let source = r#"
+import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
+    type Wish} from '@commonfabric/pattern-language';
+type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,Pick<State,"count">>((_, s) => { s.count = s.count + 1; });
+const greet = handler<void,State>((_, s) => {
+    if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), greet: greet(s), count: s.count,
+    offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = |name: &str| lock.views.active[&format!("entry#Page.{name}")];
+    // The second person has no home.
+    for (person, offer) in [(1, "Not readable"), (2, "Make one")] {
+        let url = format!("ws://{}/ws", server.addr);
+        let browser = socket::authenticate_url(url, person).await;
+        socket::subscription(
+            browser,
+            id(10).to_vec(),
+            instance.clone(),
+            false,
+            view("[UI]"),
+        )
+        .await;
+        let mut socket = server.connect(person).await;
+        let shown = rows(&mut socket, app, view("offer"), None).await;
+        assert_value(&shown, Value::text(&offer.into()));
+    }
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 5).await;
+    let greet = unit_event(&mut owner, app, "greet", 6).await;
+    let refused = invoke(&mut owner, greet).await;
+    let Outcome::Refused { reason } = &refused.outcomes[0].kind else {
+        panic!("{refused:?}")
+    };
+    let message = "The wish \"profile\" is not available.";
+    let detail =
+        commonfabric_core_store::schema::outcome::Detail::Handler(message.encode_utf16().collect());
+    assert_eq!(reason.detail(), Some(&detail));
+    let count = rows(&mut owner, app, view("count"), None).await;
+    assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn outside_link_in_a_role_view_requires_public_read_access() {
     let source = r#"

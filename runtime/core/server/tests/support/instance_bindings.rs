@@ -910,14 +910,16 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential
         };
         bytes = lock;
         let delta = direct_delta(&mut reader).await;
-        if rev == 1 && required {
-            assert_removed(&delta);
-            assert!(matches!(
-                open(&server, 1, app, &page).await,
-                ServerMessage::Refusal(_)
-            ));
-        } else if rev == 1 {
-            assert_value(&delta, text("missing"));
+        if rev == 1 {
+            // The page stays and its text is gone. An offer that the reader
+            // may not read is not the same as none (LANG-114).
+            assert!(!contains_value(&delta, text("missing")));
+            let ServerMessage::First(first) = open(&server, 1, app, &page).await else {
+                panic!("Expected the page without its wish")
+            };
+            for old in ["initial", "renamed", "missing"] {
+                assert!(!contains_value(&first.rows, text(old)), "{old}");
+            }
         } else {
             assert_value(&delta, text("renamed"));
         }
