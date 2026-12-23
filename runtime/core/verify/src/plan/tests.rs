@@ -6910,7 +6910,7 @@ fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
 
 #[test]
 fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
-    let mut plan = plan();
+    let mut plan = fixture();
     let mut ty = |def| {
         plan.types.push(def);
         TypeId(plan.types.len() as u32 - 1)
@@ -6952,18 +6952,19 @@ fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
             plan.constants.push(Constant::Json { ty, shape })
         });
     }
-    for (ty, value) in [
-        (null, Literal::Null),
+    for (expected, ty, value) in [
+        (StoredNull(null), null, Literal::Null),
         (
+            StoredNull(null),
             nullable,
             Literal::Union {
                 tag: 0,
                 payload: Box::new(Literal::Null),
             },
         ),
-        (STRING, Literal::Null),
+        (InvalidConstant, STRING, Literal::Null),
     ] {
-        mutation(&plan, InvalidConstant, |plan| {
+        mutation(&plan, expected, |plan| {
             plan.constants.push(Constant::Value { ty, value })
         });
     }

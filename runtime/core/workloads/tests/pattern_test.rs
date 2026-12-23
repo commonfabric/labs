@@ -520,6 +520,7 @@ export const App = pattern((s: PatternState<State>) => {
     const order: Order = JSON.parse(s.text === "" ? '{"closed":null}' : '{"closed":"now"}');
     return {
         write: send,
+        seen: {
         direct: note(s.text) === null ? "none" : "some",
         literal: word(null),
         word: word(s.text === "" ? null : s.text),
@@ -528,6 +529,7 @@ export const App = pattern((s: PatternState<State>) => {
         closed: order.closed !== null,
         row: first(s.items) === null ? "none" : "some",
         named: s.items.filter((i) => (i.name === "b" ? null : i.name) !== null).length,
+        },
         [UI]: <div>
             <button disabled={note(s.text) === null} onClick={() => send({ text: "c" })}>{text === null ? "empty" : text}</button>
         </div>,
@@ -539,13 +541,13 @@ export const nulls = test("null decides outputs and views", (t) => {
     const ada = t.owner("Ada");
     const app = App({ items: [] });
     return [
-        ada.sees(app, { direct: "none", literal: "none", word: "none", mark: "-", reply: "no note", closed: false, row: "none", named: 0 }),
+        ada.sees(app.seen, { direct: "none", literal: "none", word: "none", mark: "-", reply: "no note", closed: false, row: "none", named: 0 }),
         ada.sends(app.write, { text: "b" }),
-        ada.sees(app, { direct: "some", literal: "none", word: "b", mark: "open", reply: "null", closed: true, row: "none", named: 0 }),
+        ada.sees(app.seen, { direct: "some", literal: "none", word: "b", mark: "open", reply: "null", closed: true, row: "none", named: 0 }),
         ada.presses(button("b", app)),
-        ada.sees(app, { word: "c", named: 1 }),
+        ada.sees(app.seen, { word: "c", named: 1 }),
         ada.sends(app.write, { text: "a" }),
-        ada.sees(app, { row: "some", named: 2 }),
+        ada.sees(app.seen, { row: "some", named: 2 }),
     ];
 });"#;
     let report = list_test(main, tests);
