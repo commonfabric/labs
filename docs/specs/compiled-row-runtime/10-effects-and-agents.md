@@ -367,7 +367,8 @@ leaves from a handler's commit.
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. A part of the prompt is the
   requester's direct command only where its value carries the requester's
-  authorship unchanged (LABEL-108); every other part is context, and a run
+  authorship unchanged (LABEL-108). Every other part is context, including
+  one that an agent wrote for the requester (LABEL-112), and a run
   with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no

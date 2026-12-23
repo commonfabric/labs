@@ -126,6 +126,7 @@ pub(super) struct Worker {
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
     composition: super::CompositionPolicy,
+    record_delegate_authors: bool,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -455,6 +456,7 @@ impl Worker {
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,
+            record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,

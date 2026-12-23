@@ -16,6 +16,7 @@ mod reference {
         ingress: u64,
     ) -> Result<Run, SubjectError> {
         let environment = engine::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &machine.world,
             clearance: &machine.clearance,

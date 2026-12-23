@@ -135,7 +135,7 @@ fn retained_authorship(input: &UpgradeCheckInput<'_>, target: Target, atom: &Pol
         return false;
     }
     let plans: [&ExecutablePlan; 2] = [input.current, input.candidate];
-    atom.kind == atom_kind::AUTHORED_BY
+    matches!(atom.kind, atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR)
         && matches!(
             atom.parameters.as_slice(),
             [AtomParameter::Context {

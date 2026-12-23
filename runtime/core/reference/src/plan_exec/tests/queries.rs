@@ -545,6 +545,7 @@ fn evaluate(fixture: &mut Fixture, plan: &ExecutablePlan, query: QueryId, fuel: 
     let library = BTreeMap::new();
     let environment = Environment {
         origin: Default::default(),
+        delegate: None,
         world: &fixture.world,
         clearance: &fixture.reader,
         reader: None,

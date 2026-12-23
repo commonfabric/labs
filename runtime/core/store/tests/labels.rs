@@ -1970,6 +1970,32 @@ fn policy_updates_compare_the_latest_staged_and_committed_declarations() {
 }
 
 #[test]
+fn a_writer_floor_can_rise_from_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("floor")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let key = (LINEAGE, PolicyId(1));
+    let floor = |kind, who: &str| PolicyDef {
+        integrity: IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Principal { value: who.into() }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        },
+        ..policy(None)
+    };
+    let either = floor(atom_kind::AUTHORED_FOR, "alice");
+    let direct = floor(atom_kind::AUTHORED_BY, "alice");
+    let mut record = |policy| labels.write(&mut store, |tx| tx.record_policy(key, policy));
+    record(either.clone()).unwrap();
+    assert!(record(floor(atom_kind::AUTHORED_BY, "bob")).is_err());
+    record(direct).unwrap();
+    assert!(record(either).is_err());
+}
+
+#[test]
 fn tightening_a_writer_floor_cannot_remove_an_existing_requirement() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("floor")).unwrap();
