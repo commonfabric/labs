@@ -30,14 +30,20 @@ pub(super) fn options<'a>(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// A tuple has no field names, so it does not share the type of a record
+    /// that has some.
     pub(super) fn layout(&mut self, fields: &[TypeId]) -> TypeId {
-        self.ty(TypeDef::Record {
-            fields: fields
-                .iter()
-                .enumerate()
-                .map(|(i, &ty)| (i as u32, field_type(ty)))
-                .collect(),
-        })
+        let fields = (0..).zip(fields.iter().map(|&ty| field_type(ty))).collect();
+        let layout = TypeDef::Record { fields };
+        let types = (0..).map(TypeId).zip(&self.plan.types);
+        for (id, ty) in types {
+            if *ty == layout && !self.names.contains_key(&id) {
+                return id;
+            }
+        }
+        let id = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(layout);
+        id
     }
 
     pub(super) fn value_record(&self, f: &mut Frame, ty: TypeId, values: &[Value]) -> Value {

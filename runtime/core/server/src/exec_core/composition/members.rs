@@ -395,7 +395,7 @@ impl Frame {
                             reader.accepts_export(inner, &provider.plan, c.ty.ty)
                         })
                 });
-                if let Some(shape) = reader.array_result(required, &provider.plan) {
+                if let Some(shape) = reader.field_result(required, &provider.plan) {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     lookup(&name, &required.ty, Some(&shape), labels)?
                 } else if let Some(column) = matched
@@ -931,7 +931,7 @@ fn contract(
         .ok_or("Missing member contract")?;
     if reader
         .plan
-        .array_result(expected, &provider.plan)
+        .field_result(expected, &provider.plan)
         .is_some_and(|shape| shape.view == view)
     {
         return Ok((interface, field));

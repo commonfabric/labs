@@ -11,11 +11,13 @@ pub enum Translation {
     // The provider omits the column itself when the value is absent.
     OptionalColumn(Box<Self>),
     Array(Box<Self>),
-    Record(Vec<Column>),
+    // The keys are copied. Only the values can hold fields to select.
+    Map(Box<Self>),
+    Record(Vec<MemberColumn>),
 }
 
 #[derive(Clone, Debug)]
-pub struct Column {
+pub struct MemberColumn {
     pub source: u32,
     pub target: u32,
     pub optional: bool,
@@ -29,7 +31,7 @@ impl Translation {
         match self {
             Self::Copy => true,
             Self::Array(value) => value.direct(),
-            Self::Optional(_) | Self::OptionalColumn(_) | Self::Record(_) => false,
+            Self::Optional(_) | Self::OptionalColumn(_) | Self::Map(_) | Self::Record(_) => false,
         }
     }
 }
@@ -63,6 +65,20 @@ impl MemberResult {
 }
 
 impl PlanSchema<'_> {
+    /// Whether a value of the provider's type supplies every field that this
+    /// plan's type names. A read through the pair drops the other fields.
+    pub fn reads_type(&self, wanted: TypeId, provider: &PlanSchema<'_>, supplied: TypeId) -> bool {
+        translate(self, wanted, provider, supplied, 0, &mut 65_536).is_some()
+    }
+
+    fn names(&self, record: TypeId) -> Option<&Vec<Text>> {
+        self.interface.record_names.get(&record)
+    }
+
+    fn names_records(&self, provider: &PlanSchema<'_>) -> bool {
+        !self.interface.record_names.is_empty() && !provider.interface.record_names.is_empty()
+    }
+
     pub fn inherits_query(
         &self,
         contract: &ContractQuery,
@@ -115,6 +131,10 @@ impl VerifiedPlan<'_> {
         if parameters.next().is_some() {
             return None;
         }
+        // The provider's query has no access to an instance its caller names.
+        if self.holds_instance(required.ty, None) {
+            return None;
+        }
         let argument = translate(provider, parameter.ty, self, required.ty, 0, &mut 65_536)?;
         // A caller may use the full declared argument. Check both directions
         // so an independently published query cannot silently ignore a key.
@@ -122,14 +142,47 @@ impl VerifiedPlan<'_> {
         Some(MemberQuery { argument, result })
     }
 
-    /// A plain array field cannot stand in for a method that needs a caller.
-    /// The optional wrapper belongs to the reader when the export is required.
+    /// Whether the provider's column has exactly the shape the reader states.
+    /// An optional wrapper can belong to the reader alone.
+    pub fn copies_field(&self, field: &ContractField, provider: &VerifiedPlan<'_>) -> bool {
+        self.array_type(field).is_none()
+            && provider.interface.outputs.iter().any(|(view, out)| {
+                !provider.interface.sequences.contains(view)
+                    && out.name.accepts(&field.name)
+                    && out.fields.values().any(|column| {
+                        column.name.accepts(&field.name)
+                            && [field.ty.ty, self.present_type(field)]
+                                .iter()
+                                .any(|&ty| self.accepts_export(ty, provider, column.ty.ty))
+                    })
+            })
+    }
+
     pub fn array_result(
         &self,
         field: &ContractField,
         provider: &VerifiedPlan<'_>,
     ) -> Option<MemberResult> {
-        let ty = self.array_type(field)?;
+        self.array_type(field)?;
+        self.field_result(field, provider)
+    }
+
+    /// Resolves an array, or a value from which the reader selects fields by
+    /// name (DATA-34). A caller copies any other value whole when
+    /// [`Self::copies_field`] accepts it.
+    ///
+    /// A plain array field cannot stand in for a method that needs a caller.
+    /// The optional wrapper belongs to the reader when the export is required.
+    pub fn field_result(
+        &self,
+        field: &ContractField,
+        provider: &VerifiedPlan<'_>,
+    ) -> Option<MemberResult> {
+        let ty = self.present_type(field);
+        let array = self.array_type(field).is_some();
+        if self.copies_field(field, provider) {
+            return None;
+        }
         let mut shape = self
             .member_result(&field.name, field.ty.ty, provider)
             .or_else(|| {
@@ -141,9 +194,7 @@ impl VerifiedPlan<'_> {
                 // A singleton array in a plan without record names can still
                 // satisfy the existing positional contract. Never retry a failed
                 // named match positionally.
-                if !self.interface.record_names.is_empty()
-                    && !provider.interface.record_names.is_empty()
-                {
+                if !array || self.names_records(provider) {
                     return None;
                 }
                 let mut outputs = provider
@@ -178,10 +229,11 @@ impl VerifiedPlan<'_> {
                     Translation::Optional(_) | Translation::OptionalColumn(_)
                 ));
         let query = &provider.queries[&provider.views[&shape.view].query];
-        (!query
-            .parameters
-            .iter()
-            .any(|p| p.source == ParameterSource::Caller))
+        ((array || !shape.sequence)
+            && !query
+                .parameters
+                .iter()
+                .any(|p| p.source == ParameterSource::Caller))
         .then_some(shape)
     }
 
@@ -191,29 +243,20 @@ impl VerifiedPlan<'_> {
         provider: &VerifiedPlan<'_>,
         supplied: &ContractField,
     ) -> bool {
-        if self.array_type(required).is_some()
-            && !self.interface.record_names.is_empty()
-            && !provider.interface.record_names.is_empty()
-        {
-            translate(
-                self,
-                required.ty.ty,
-                provider,
-                supplied.ty.ty,
-                0,
-                &mut 65_536,
-            )
-            .is_some()
-        } else {
-            self.accepts_export(required.ty.ty, provider, supplied.ty.ty)
+        self.reads_type(required.ty.ty, provider, supplied.ty.ty)
+            || (self.array_type(required).is_none() || !self.names_records(provider))
+                && self.accepts_export(required.ty.ty, provider, supplied.ty.ty)
+    }
+
+    fn present_type(&self, field: &ContractField) -> TypeId {
+        match self.types[field.ty.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => field.ty.ty,
         }
     }
 
     pub fn array_type(&self, field: &ContractField) -> Option<TypeId> {
-        let ty = match self.types[field.ty.ty.0 as usize] {
-            TypeDef::Optional { value } => value,
-            _ => field.ty.ty,
-        };
+        let ty = self.present_type(field);
         matches!(self.types[ty.0 as usize], TypeDef::Array { .. }).then_some(ty)
     }
 
@@ -253,7 +296,10 @@ impl VerifiedPlan<'_> {
                     };
                     if sequence
                         || !field.ty.optional
-                        || !matches!(self.types[value.0 as usize], TypeDef::Array { .. })
+                        || !matches!(
+                            self.types[value.0 as usize],
+                            TypeDef::Array { .. } | TypeDef::Record { .. } | TypeDef::Map { .. }
+                        )
                     {
                         return None;
                     }
@@ -293,7 +339,7 @@ impl VerifiedPlan<'_> {
             if fields.next().is_some() || field.ty.optional && !required.optional {
                 return None;
             }
-            columns.push(Column {
+            columns.push(MemberColumn {
                 source: field.field.0,
                 target,
                 optional: required.optional,
@@ -326,8 +372,16 @@ fn translate(
     *budget = budget.checked_sub(1)?;
     match (&target.types[to.0 as usize], &source.types[from.0 as usize]) {
         (TypeDef::Record { fields: required }, TypeDef::Record { fields: provided }) => {
-            let target_names = target.interface.record_names.get(&to)?;
-            let source_names = source.interface.record_names.get(&from)?;
+            let (target_names, source_names) = match (target.names(to), source.names(from)) {
+                (Some(ours), Some(theirs)) => (ours, theirs),
+                // A tuple has no names. It is matched whole.
+                (None, None) if target.names_records(source) => {
+                    return target
+                        .accepts_export(to, source, from)
+                        .then_some(Translation::Copy);
+                }
+                _ => return None,
+            };
             let mut columns = Vec::new();
             for (&dest, field) in required {
                 *budget = budget.checked_sub(source_names.len())?;
@@ -339,7 +393,7 @@ fn translate(
                 if supplied.optional && !field.optional {
                     return None;
                 }
-                columns.push(Column {
+                columns.push(MemberColumn {
                     source: index,
                     target: dest,
                     optional: field.optional,
@@ -361,12 +415,39 @@ fn translate(
                 budget,
             )?)))
         }
-        // These shapes need their own name and identity translation.
-        // Ordinal equality alone cannot establish a record's meaning.
+        // Two keys that differ only in a dropped field would become one.
+        (TypeDef::Map { key: a, value: x }, TypeDef::Map { key: b, value: y }) => {
+            translate(target, *a, source, *b, depth + 1, budget)?;
+            if !target.accepts_export(*a, source, *b) {
+                return None;
+            }
+            let value = translate(target, *x, source, *y, depth + 1, budget)?;
+            Some(Translation::Map(Box::new(value)))
+        }
+        (TypeDef::Set { element: a }, TypeDef::Set { element: b }) => {
+            translate(target, *a, source, *b, depth + 1, budget)?;
+            target
+                .accepts_export(*a, source, *b)
+                .then_some(Translation::Copy)
+        }
+        // The contract of an instance names its members in both plans.
         (
-            TypeDef::Map { .. }
-            | TypeDef::Set { .. }
-            | TypeDef::Row { .. }
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            },
+            _,
+        ) => target
+            .accepts_export(to, source, from)
+            .then_some(Translation::Copy),
+        // A plan does not state the tag of a case, so a field added to one
+        // case could make it match another. The union is matched whole.
+        (TypeDef::Union { .. }, TypeDef::Union { .. }) => target
+            .accepts_export(to, source, from)
+            .then_some(Translation::Copy),
+        // These shapes need their own identity translation. Equal numbers in
+        // two plans do not name the same column.
+        (
+            TypeDef::Row { .. }
             | TypeDef::Union { .. }
             | TypeDef::Signature { .. }
             | TypeDef::Available { .. }

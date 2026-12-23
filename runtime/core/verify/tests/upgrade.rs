@@ -820,6 +820,7 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
         bound: &current,
         verbs: [VERB].into(),
         views: [(VIEW, [ExportFieldId(10)].into())].into(),
+        read: Default::default(),
         queries: [(ExportQueryId(8), [F].into())].into(),
     }];
     let check = |p: &ExecutablePlan, together: bool| {
@@ -873,6 +874,7 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
         bound: &open,
         verbs: [VERB].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     assert!(bound.accepts(&open));

@@ -911,6 +911,7 @@ fn consumer<'a>(plan: &'a VerifiedPlan<'a>) -> ConsumerContract<'a> {
         bound: plan,
         verbs: [VERB].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     }
 }

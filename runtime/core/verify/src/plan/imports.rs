@@ -100,6 +100,20 @@ fn compatible(
         if seen.insert((local, remote), true).is_some() {
             continue;
         }
+        // The key of a record field is its position in one plan, so two plans
+        // can give one key to different fields (XSPACE-38). A tuple has no
+        // names, and a plan can state none at all.
+        let (ours, theirs) = (
+            &plan.interface.record_names,
+            &imported.interface.record_names,
+        );
+        if !ours.is_empty() && !theirs.is_empty() {
+            let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
+            budget.charge(ours.map_or(0, |names| names.len()))?;
+            if ours != theirs {
+                return Ok(false);
+            }
+        }
         let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
         let remote = imported
             .types
@@ -491,18 +505,8 @@ impl VerifiedPlan<'_> {
                             && self.forwarded_field(f, provider, p)
                     })
                 })
-                || if self.array_type(f).is_some() {
-                    self.array_result(f, provider).is_some()
-                } else {
-                    provider.interface.outputs.iter().any(|(view, out)| {
-                        !provider.interface.sequences.contains(view)
-                            && out.name.accepts(&f.name)
-                            && out.fields.values().any(|field| {
-                                field.name.accepts(&f.name)
-                                    && self.accepts_export(f.ty.ty, provider, field.ty.ty)
-                            })
-                    })
-                }
+                || self.field_result(f, provider).is_some()
+                || self.copies_field(f, provider)
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.

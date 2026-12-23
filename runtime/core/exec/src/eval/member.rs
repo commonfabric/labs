@@ -2,7 +2,7 @@
 //! and results cross a dictionary boundary independently.
 
 use super::*;
-use commonfabric_core_verify::{MemberResult, Translation};
+use commonfabric_core_verify::{MemberColumn, MemberResult, Translation};
 use std::{cell::RefCell, rc::Rc};
 
 /// Methods and plain fields use independent ordinal spaces.
@@ -179,14 +179,17 @@ fn translate(
                 .map(|v| translate(v, ty, labels, remaining))
                 .collect::<Result<_, _>>()?,
         ),
+        (Translation::Map(ty), Value::Map(entries)) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), translate(v, ty, labels, remaining)?)))
+                .collect::<Result<_, _>>()?,
+        ),
         (Translation::Record(columns), Value::Record(fields)) => {
             let mut result = PlanTable::new();
             for column in columns {
                 if let Some(v) = fields.get(&column.source) {
-                    result.insert(
-                        column.target,
-                        translate(v, &column.value, labels, remaining)?,
-                    );
+                    result.insert(column.target, member(v, column, labels, remaining)?);
                 } else if !column.optional {
                     return Err(Refusal::Missing);
                 } else {
@@ -201,6 +204,32 @@ fn translate(
         .without_authorship(&value.label)
         .map_err(|_| Refusal::Refused)?;
     Ok(Datum::new(data, label))
+}
+
+/// Translates one field. A pattern computes an optional field as `Some` or
+/// `Undefined`. An input holds it bare, so the value takes the label of its
+/// presence.
+fn member(
+    value: &Datum,
+    column: &MemberColumn,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<Datum, Refusal> {
+    match &*value.value {
+        Value::Undefined if column.optional => Ok(value.clone()),
+        Value::Some(inner)
+            if column.optional
+                && !matches!(
+                    column.value,
+                    Translation::Optional(_) | Translation::OptionalColumn(_)
+                ) =>
+        {
+            let mut inner = translate(inner, &column.value, labels, remaining)?;
+            inner.label = join(labels, &inner.label, &value.label)?;
+            Ok(inner)
+        }
+        _ => translate(value, &column.value, labels, remaining),
+    }
 }
 
 /// The rows that one projected list can hold.
@@ -496,6 +525,90 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    // Storage has the bare value or no field where a pattern computes `Some`
+    // or `Undefined`. The label of each part survives the selection.
+    #[test]
+    fn a_selected_record_keeps_absent_fields_and_the_label_of_each_value() {
+        use commonfabric_core_kernel::{IntegrityAtom, Label};
+        let mut labels = LabelDictionary::new();
+        let mut label = |reader: &str, authored: bool| {
+            let represents = IntegrityAtom::RepresentsPrincipal {
+                subject: reader.into(),
+            };
+            let author = IntegrityAtom::AuthoredBy {
+                sender: reader.into(),
+                message_id: None,
+            };
+            let mut integrity = vec![represents];
+            integrity.extend(authored.then_some(author));
+            let confidentiality = vec![vec![Atom::User(reader.into())]];
+            labels
+                .intern(Label {
+                    confidentiality,
+                    integrity,
+                })
+                .unwrap()
+        };
+        let [whole, presence, inner, load, dropped] =
+            ["whole", "presence", "inner", "load", "dropped"].map(|name| label(name, true));
+        let [bare_whole, bare_inner] = ["whole", "inner"].map(|name| label(name, false));
+        let joined = labels.join_ids(&bare_inner, &presence).unwrap();
+        let record = |fields: Vec<(u32, Datum)>, label: &TimedLabel| {
+            Datum::new(Value::Record(fields.into_iter().collect()), label.clone())
+        };
+        let column = |source, target, optional, value| MemberColumn {
+            source,
+            target,
+            optional,
+            value,
+        };
+        let shape = Translation::Record(vec![column(1, 0, false, Translation::Copy)]);
+        let shape = Translation::Record(vec![column(3, 0, true, shape)]);
+        let int = |n, label: &TimedLabel| Datum::new(Value::Int(n), label.clone());
+        let stored = record(vec![(0, int(9, &dropped)), (1, int(7, &load))], &inner);
+        let selected = |label| record(vec![(0, int(7, &load))], label);
+        let absent = Datum::new(Value::Undefined, presence.clone());
+        let computed = Datum::new(Value::Some(stored.clone()), presence.clone());
+        for (given, expected) in [
+            (None, None),
+            (Some(absent.clone()), Some(absent)),
+            (Some(stored), Some(selected(&bare_inner))),
+            (Some(computed), Some(selected(&joined))),
+        ] {
+            let field = |v: Option<Datum>| v.map(|v| (3, v)).into_iter();
+            let source = record(
+                field(given).chain([(4, int(5, &dropped))]).collect(),
+                &whole,
+            );
+            let read = translate(&source, &shape, &mut labels, &mut 20).unwrap();
+            let expected = expected.map(|v| (0, v)).into_iter().collect();
+            assert_eq!(read, record(expected, &bare_whole));
+        }
+    }
+
+    #[test]
+    fn a_map_keeps_its_keys_and_translates_each_value() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = Translation::OptionalColumn(Box::new(Translation::Copy));
+        let shape = Translation::Map(Box::new(shape));
+        let datum = |value| Datum::new(value, public.clone());
+        let map = datum(Value::Map(vec![(
+            datum(Value::Int(3)),
+            datum(Value::Int(7)),
+        )]));
+        assert!(matches!(
+            translate(&map, &shape, &mut labels, &mut 2),
+            Err(Refusal::Limit)
+        ));
+        let read = translate(&map, &shape, &mut labels, &mut 3).unwrap();
+        let present = datum(Value::Some(datum(Value::Int(7))));
+        assert_eq!(
+            *read.value,
+            Value::Map(vec![(datum(Value::Int(3)), present)])
+        );
     }
 
     #[test]

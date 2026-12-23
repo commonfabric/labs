@@ -17,8 +17,8 @@ pub mod upgrade;
 pub use plan::with_plan_imports;
 
 pub use plan::{
-    BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup, MemberQuery,
-    MemberResult, PlanRejection, PlanSchema, ReferenceLookup, TextEditor, Translation,
+    BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup, MemberColumn,
+    MemberQuery, MemberResult, PlanRejection, PlanSchema, ReferenceLookup, TextEditor, Translation,
     VerifiedPlan, member_lookup, numeric_window_sort, reference_lookup, row_field_sort, row_lookup,
     safe_preview_url, safe_property, safe_url, sorted_window_key, verify_plan,
     verify_plan_with_imports,

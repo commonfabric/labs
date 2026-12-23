@@ -322,8 +322,19 @@ that holds its plan's hash and its owner.
   hold no value, and by whether a row-set read may skip withheld rows. An
   input or an export of a function type, such as a query or a verb, is
   matched by the types of its parameters and of its result. A
-  source may export fields the reader does not ask for. No registry of
-  field identifiers is shared between patterns. The binding stores the map
+  source may export fields the reader does not ask for. The same holds
+  for the fields of a record inside an exported value, at any depth. The
+  reader receives the fields its type names and no others. The selection
+  lowers no label. Each value keeps the confidentiality it has in the
+  source, and a record made by selection does not count as a direct copy
+  of the source's record. A key of a map and an element of a set have
+  exactly the reader's type, because two of them that differ only in a
+  dropped field would become one. A tuple and a tagged union have exactly
+  the reader's type too. The cases of a tagged union are compared in the
+  order the source declares them. A plan does not state their tags, so the
+  check does not find a source that renames a tag, or that reorders cases
+  whose fields have the same types. No registry
+  of field identifiers is shared between patterns. The binding stores the map
   from each of the reader's field identifiers to the source's, and from
   then on the two agree by identifier, so a rename that either lock
   records keeps the binding. A binding that fails the check is refused
@@ -375,7 +386,9 @@ core reads the wish from a _root instance_.
 - **DATA-93.** A wish writes no binding and stores nothing in either
   space. The match between the fields the wisher's plan asks for and the
   fields the root's plan exports (DATA-34) is a function of the two
-  plans, computed once for each pair of plan hashes. Where the source
+  plans, computed once for each pair of plan hashes. A wish takes the whole
+  value of a field, so a record inside it has exactly the wisher's type.
+  Where the source
   space does not exist, has no root instance, or exports no such name,
   and where the export fails the match, the input is unavailable with a
   reason (VIEW-79). It becomes available when a commit changes that, with
@@ -775,7 +788,11 @@ they typed.
 - **T-DATA-10. Binding checks.** A source with a missing field, a reordered
   field list, a field of another type, and an incompatible skip policy: the
   first three are judged by field identifier, and each incompatible binding
-  is refused when it is made.
+  is refused when it is made. A record inside an exported value gains a
+  field that sorts before the others, and a reader bound before the change
+  reads the same values after it, and again after the source takes the field
+  back. The same holds for an optional record that the source computes, both
+  when it is present and when it is absent.
 - **T-DATA-11. Refusal is not empty.** A refused source, a missing binding,
   and a source that is empty are three different results at the reader.
 - **T-DATA-12. Collections of instances.** A list of 500 instances of five
