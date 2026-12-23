@@ -617,8 +617,8 @@ fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
 fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
     // The call is still pending, or it took effect while the worker was
     // down. No provider is asked where another worker has claimed the request
-    // since, or where a changed profile refuses the restore. The declared sink
-    // lets a request place an order.
+    // since, or where a changed profile refuses the restore. Under
+    // `enforce-explicit` the declared sink lets a request place an order.
     for (resolved, taken, changed) in [
         (false, false, false),
         (true, false, false),
@@ -640,6 +640,7 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         }))
         .unwrap();
         let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
+        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
         world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
         world.write_profiles();
         let worker = run_leased(&mut pattern, &world, LONG_LEASE);
