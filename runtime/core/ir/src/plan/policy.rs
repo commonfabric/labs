@@ -23,7 +23,7 @@ pub mod atom_kind {
     pub const MODULE_POLICY: u32 = 11;
     /// One writer alternative binds a handler to its complete UI contract.
     pub const REVIEWED_HANDLER: u32 = 12;
-    /// RULING-PENDING(LABEL-112) A principal wrote it, or a delegate did for them.
+    /// A principal wrote it, or a delegate did for them.
     pub const AUTHORED_FOR: u32 = 13;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
@@ -106,7 +106,7 @@ impl PolicyDef {
 
 impl PolicyAtom {
     /// Whether evidence that meets this requirement also meets `required`.
-    /// RULING-PENDING(LABEL-112) Requiring that a principal wrote a value is
+    /// Requiring that a principal wrote a value is
     /// stricter than also accepting what a delegate wrote for them.
     pub fn implies(&self, required: &Self) -> bool {
         self == required

@@ -419,8 +419,7 @@ impl Machine<'_, '_, '_> {
                         sender: subject,
                         message_id: None,
                     }),
-                    // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
-                    // RULING-PENDING(LABEL-112)
+                    // §4.9.6: a delegate wrote the value for the principal.
                     (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
                         principal: subject,
                         delegate: delegate.into(),
@@ -814,7 +813,6 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
-                Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
                     return Err(RunFault::InvalidValue.into());
                 }

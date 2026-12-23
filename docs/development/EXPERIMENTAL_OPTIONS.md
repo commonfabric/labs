@@ -29,9 +29,9 @@ that declare authorship. The flag decides only whether a new write stores
 that claim. A requirement for `authored-for` a person accepts `AuthoredBy`
 that person or a stored `AuthoredFor`, whatever the flag says. Turning the
 flag off again leaves stored claims in place, and they still meet such a
-requirement. The flag waits for the ruling on
-[LABEL-112](../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
-Remove it when that is ruled.
+requirement.
+[LABEL-112](../specs/compiled-row-runtime/08-labels-and-policy.md#the-acting-principal-and-evidence)
+states the rule. Remove the flag once every deployment stores the claim.
 
 ## FUSE mount cache tuning
 

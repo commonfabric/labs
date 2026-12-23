@@ -1,5 +1,5 @@
 {
-  "specsCommit": "051dab7adc260668d871572c1a7095d5a83d69b8",
+  "specsCommit": "2f38d0f6095a888f9602ed5a28fdb21cf4cd627b",
   "sections": [
     "1",
     "1.1",
@@ -110,6 +110,7 @@
     "4.9.3",
     "4.9.4",
     "4.9.5",
+    "4.9.6",
     "4.10",
     "5",
     "5.1",
@@ -850,6 +851,24 @@
       "section": "4.9.3",
       "name": "generateRoleFacts",
       "sha256": "dd015057c4865d626a16e9155317afa7e3e988ac0730882925ba43a353361f95"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "authorshipClaims",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "attestsPrincipal",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "satisfiesAuthorship",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
     },
     {
       "file": "05-policy-architecture.md",

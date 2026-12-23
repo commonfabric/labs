@@ -39,7 +39,7 @@ pub enum IntegrityPattern {
     RepresentsPrincipal {
         subject: String,
     },
-    /// RULING-PENDING(LABEL-112) `principal` wrote the value, or a delegate
+    /// `principal` wrote the value, or a delegate
     /// wrote it for them. Direct authorship is the stronger claim, so
     /// `AuthoredBy` satisfies this pattern and `AuthoredFor` does not satisfy
     /// a pattern for `AuthoredBy`.
@@ -173,8 +173,7 @@ impl IntegrityPattern {
             ) => {
                 accepts(sender, Some(actual_sender)) && accepts(message_id, actual_message.as_ref())
             }
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/160
-            // RULING-PENDING(LABEL-112)
+            // §4.9.6: direct authorship ranks above writing for someone.
             (
                 Self::AuthoredFor { principal },
                 IntegrityAtom::AuthoredBy { sender: actual, .. }
