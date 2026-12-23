@@ -311,6 +311,27 @@ impl Live {
     }
 }
 
+/// Whether a change in another space can fire a rule of `plan`.
+fn fires_for_space(plan: &ExecutablePlan) -> bool {
+    plan.rules.values().any(|r| {
+        matches!(
+            r.principal,
+            RulePrincipal::Writer {
+                scope: Scope::PerSpace,
+                ..
+            }
+        )
+    })
+}
+
+/// When a queued rule that did not finish runs again.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::directory) enum RuleRetry {
+    At(u64),
+    /// An instance of the space runs a plan that this build refuses (LIFE-98).
+    Reopened,
+}
+
 impl Live {
     /// VIEW-90 binds a space trigger to the causing session, including
     /// its live delegation chain and write bound.
@@ -320,7 +341,7 @@ impl Live {
         peer: Option<&Peer>,
         current: bool,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         if !current
@@ -347,18 +368,19 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let Some(installed) = self.installation(id, actor, row.plan)? else {
-                continue;
-            };
-            if !installed.plan.rules.values().any(|r| {
-                matches!(
-                    r.principal,
-                    RulePrincipal::Writer {
-                        scope: Scope::PerSpace,
-                        ..
+            let installed = match self.delayed(id, actor, row.plan)? {
+                Delayed::Ready(installed) => installed,
+                Delayed::Refused => {
+                    let plan = self.core.executable_bytes(row.plan)?;
+                    let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
+                    if plan.is_none_or(|plan| fires_for_space(&plan)) {
+                        retry = retry.into_iter().chain([RuleRetry::Reopened]).min();
                     }
-                )
-            }) {
+                    continue;
+                }
+                Delayed::Gone => continue,
+            };
+            if !fires_for_space(&installed.plan) {
                 continue;
             }
             let target = *id.as_bytes();
@@ -373,7 +395,7 @@ impl Live {
                 (None, Some(cause.id)),
                 settings,
             )?;
-            retry = retry.into_iter().chain(deferred).min();
+            retry = retry.into_iter().chain(deferred.map(RuleRetry::At)).min();
             if changed {
                 self.publish_response(target)?;
             }

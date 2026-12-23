@@ -34,7 +34,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    InstalledPlan, PlanSchema,
+    PlanRejection, PlanSchema,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork,
         SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
@@ -82,6 +82,15 @@ impl From<history::Error> for AdminError {
 }
 
 type Result<T> = std::result::Result<T, AdminError>;
+
+/// Refuses a request that needs the declarations of a stored plan whose form
+/// this build no longer decodes.
+fn undecodable(error: Error) -> AdminError {
+    match error {
+        Error::Plan(_) => ReasonClass::Unavailable.into(),
+        error => AdminError::Store(error),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SaveCondition {
@@ -1160,13 +1169,9 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
-    /// Reads a stored plan for a request that needs its declarations. A plan
-    /// whose form this build no longer decodes is unavailable.
+    /// Reads a stored plan for a request that needs its declarations.
     fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
-        self.plan(hash).map_err(|error| match error {
-            Error::Plan(_) => ReasonClass::Unavailable.into(),
-            error => AdminError::Store(error),
-        })
+        self.plan(hash).map_err(undecodable)
     }
 
     pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
@@ -1406,14 +1411,14 @@ impl SpaceInstance {
         let prior = current
             .as_ref()
             .zip(previous)
-            .map(|(plan, saved)| {
+            .map(|(plan, saved)| -> Result<_> {
                 // Read the closure at the chosen revision, including a branch's
                 // frozen base. A stored schema grants no execution authority.
                 let dependencies = match peers.get(&lineage) {
-                    None => self.schema_imports(saved, plan)?,
-                    Some((_, private)) if private.imports.is_empty() => {
-                        self.referenced_imports(plan, imports)?
-                    }
+                    None => self.schema_imports(saved, plan).map_err(undecodable)?,
+                    Some((_, private)) if private.imports.is_empty() => self
+                        .referenced_imports(plan, imports)
+                        .map_err(undecodable)?,
                     Some((_, private)) => private
                         .imports
                         .iter()
@@ -1423,9 +1428,16 @@ impl SpaceInstance {
                                 decode_executable(&arg.value)?,
                             ))
                         })
-                        .collect::<binding::Result<Vec<_>>>()?,
+                        .collect::<binding::Result<Vec<_>>>()
+                        .map_err(undecodable)?,
                 };
-                PlanSchema::stored_bundle(plan, saved.plan_hash, &dependencies).map_err(|_| INVALID)
+                PlanSchema::stored_bundle(plan, saved.plan_hash, &dependencies).map_err(|reason| {
+                    match reason {
+                        PlanRejection::HashMismatch => INVALID.into(),
+                        // This build refuses the declarations themselves.
+                        _ => ReasonClass::Unavailable.into(),
+                    }
+                })
             })
             .transpose()?;
         let verified = prior.as_ref().unwrap_or(&candidate);
@@ -1739,24 +1751,6 @@ pub fn reserved_instance(store: &Store) -> binding::Result<Id> {
 pub struct PrivatePlan<'a> {
     pub root: &'a [u8],
     pub imports: &'a [LoggedArgument],
-}
-
-impl PrivatePlan<'_> {
-    /// Rebuilds the dependency closure without installing it on main.
-    pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
-        let mut imports = Vec::with_capacity(self.imports.len());
-        for arg in self.imports {
-            let hash = PlanHash(content_hash(&arg.value));
-            let plan = InstalledPlan::install_with_imports(
-                &arg.value,
-                hash,
-                &imports.iter().collect::<Vec<_>>(),
-            )
-            .map_err(|_| INVALID)?;
-            imports.push(plan);
-        }
-        Ok(imports)
-    }
 }
 
 /// The executable and lock installed by a private source save or release.

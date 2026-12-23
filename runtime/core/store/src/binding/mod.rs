@@ -55,7 +55,7 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
+    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
     decode_hashed_executable, encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
@@ -522,21 +522,26 @@ pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<Execut
     Ok(plan)
 }
 
+/// A retained plan, or why this build cannot decode it although its bytes
+/// match its hash.
+type Retained = std::result::Result<ExecutablePlan, CodecError>;
+
 /// Reads the hash and executable at the start of a plan catalog row.
-fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, ExecutablePlan)> {
+fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
     let key = PlanHash(row.get(0)?);
     let bytes = row
         .get_ref(1)?
         .as_blob()
         .map_err(|_| Error::Format("Invalid retained executable"))?;
-    Ok((key, decode_retained_plan(key, bytes)?))
+    let intact = || commonfabric_core_ir::bundle::content_hash(bytes) == key.0;
+    match decode_retained_plan(key, bytes) {
+        Err(Error::Plan(error)) if intact() => Ok((key, Err(error))),
+        plan => Ok((key, Ok(plan?))),
+    }
 }
 
 /// Visits one revision at a time, including plans needed only for replay.
-fn visit_retained_plans(
-    db: &Database,
-    mut visit: impl FnMut(PlanHash, ExecutablePlan),
-) -> Result<()> {
+fn visit_retained_plans(db: &Database, mut visit: impl FnMut(PlanHash, Retained)) -> Result<()> {
     db.scan("SELECT hash, executable FROM plans", [], |row| {
         let (key, plan) = retained_plan_row(row)?;
         visit(key, plan);
@@ -552,10 +557,17 @@ pub struct PlanDeclarations {
     pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
 }
 
+/// The declarations of the retained plans that this build can decode.
+pub struct RetainedDeclarations {
+    pub plans: Vec<PlanDeclarations>,
+    /// Whether every retained plan is among them.
+    pub complete: bool,
+}
+
 struct DeclarationCache {
     version: i64,
     changes: u64,
-    plans: Arc<[PlanDeclarations]>,
+    retained: Arc<RetainedDeclarations>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -1034,7 +1046,7 @@ impl Store {
 
     /// Shares immutable declarations across branch reads. Active versions,
     /// labels and overrides are resolved independently for each read.
-    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+    pub fn retained_declarations(&self) -> Result<Arc<RetainedDeclarations>> {
         // Both counters belong to this connection. Only cache committed
         // snapshots so a rollback cannot leave provisional declarations.
         let changes = self.db.db.total_changes();
@@ -1047,33 +1059,40 @@ impl Store {
             && cache.version == version
             && cache.changes == changes
         {
-            return Ok(cache.plans.clone());
+            return Ok(cache.retained.clone());
         }
-        let mut plans = Vec::new();
-        visit_retained_plans(&self.db, |hash, plan| {
-            plans.push(PlanDeclarations {
+        let mut retained = RetainedDeclarations {
+            plans: Vec::new(),
+            complete: true,
+        };
+        visit_retained_plans(&self.db, |hash, plan| match plan {
+            Ok(plan) => retained.plans.push(PlanDeclarations {
                 hash,
                 lineage: plan.header.lineage,
                 relations: plan.relations,
                 policies: plan.policies,
-            });
+            }),
+            Err(_) => retained.complete = false,
         })?;
-        let plans: Arc<[_]> = plans.into();
+        let retained = Arc::new(retained);
         if committed {
             self.db.declarations.replace(Some(DeclarationCache {
                 version,
                 changes,
-                plans: plans.clone(),
+                retained: retained.clone(),
             }));
         }
-        Ok(plans)
+        Ok(retained)
     }
 
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         let mut plans = Vec::new();
         visit_retained_plans(&self.db, |_, plan| plans.push(plan))?;
-        Ok(plans)
+        plans
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(Error::Plan)
     }
 
     /// Reads each installation descriptor in lineage order, marking the
@@ -1106,13 +1125,13 @@ impl Store {
                         |row| Ok(retained_plan_row(row)),
                     )?;
                     let plan = plans.into_iter().next();
-                    let lineage = match plan.ok_or(Error::Format("Missing retained plan"))? {
-                        Ok((_, plan)) => plan.header.lineage,
-                        Err(Error::Plan(_)) if self.intact(hash)? => match self.running(hash)? {
+                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
+                    let lineage = match plan {
+                        Ok(plan) => plan.header.lineage,
+                        Err(_) => match self.running(hash)? {
                             Some(lineage) => lineage,
                             None => continue,
                         },
-                        Err(error) => return Err(error),
                     };
                     lineages.insert(hash, lineage);
                     lineage
@@ -1121,11 +1140,6 @@ impl Store {
             retained.push((hash, lineage));
         }
         Ok(retained)
-    }
-
-    fn intact(&self, hash: PlanHash) -> Result<bool> {
-        let bytes = self.read(|snapshot| snapshot.plan_bytes(hash))?;
-        Ok(bytes.is_some_and(|bytes| commonfabric_core_ir::bundle::content_hash(&bytes) == hash.0))
     }
 
     /// Finds the installed lineage whose current plan is `hash`.

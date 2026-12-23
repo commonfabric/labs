@@ -11,7 +11,7 @@ use crate::{
     directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
-    plans::verified::SpacePlans,
+    plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
 };
@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
+pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
@@ -706,7 +707,7 @@ impl Live {
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let Some(target) = self.authorize(peer, message, branch) else {
             let withheld = message.instance.as_slice().try_into().ok();
-            if withheld.is_some_and(|id| self.withheld(peer, id).is_some()) {
+            if withheld.is_some_and(|id| self.withheld(peer, id, branch).is_some()) {
                 return self.settled(peer, message, rejected(ReasonClass::Unavailable));
             }
             return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
@@ -2043,7 +2044,7 @@ impl ExecSpaceCore {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
         let Some(installed) = live.instance_plan(peer, instance, None) else {
-            if live.withheld(peer, instance).is_none() {
+            if live.withheld(peer, instance, None).is_none() {
                 return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
             }
             return live.settled(peer, message, rejected(ReasonClass::Unavailable));

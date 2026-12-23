@@ -6,7 +6,7 @@ use super::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
-use commonfabric_core_verify::REFUSED;
+use commonfabric_core_verify::{REFUSED, UNDECLARED};
 
 // The session field makes the engine evaluate the page. Without one, an index
 // serves a list this short.
@@ -170,35 +170,67 @@ impl Desk {
     }
 
     /// Checks that the members of the space learn that an instance is
-    /// unavailable, and that a stranger learns nothing about it.
+    /// unavailable, and that a stranger gets the answers for an instance that
+    /// does not exist.
     async fn withheld(&mut self, app: &App) {
         let (space, instance) = app.address;
-        let describe = Describe {
-            space,
-            instance,
-            request_id: 5,
+        let describe = |instance| {
+            let request_id = 5;
+            let describe = Describe {
+                space,
+                instance,
+                request_id,
+            };
+            describe.encode().unwrap()
         };
-        let page = subscription(space, instance, app.page);
+        let page = |instance| subscription(space, instance, app.page);
         for person in [1, 2, 3] {
             let mut tab = self.tab(person).await;
-            let expected = match person {
-                3 => Refusal::NotFound,
-                _ => Refusal::Unavailable,
-            };
-            let reply = exchange(&mut tab, page.clone()).await;
-            let reply = ServerMessage::decode(&reply).unwrap();
-            assert!(
-                matches!(&reply, ServerMessage::Refusal(refusal) if refusal.reason == expected),
-                "{person}: {reply:?}"
-            );
-            let reply = exchange(&mut tab, describe.encode().unwrap()).await;
-            let reply = ServerMessage::decode(&reply);
-            let unavailable = matches!(
-                &reply,
-                Ok(ServerMessage::Refusal(refusal)) if refusal.reason == Refusal::Unavailable
-            );
-            assert_eq!(unavailable, person != 3, "{person}: {reply:?}");
+            for request in [page(instance), describe(instance)] {
+                let reply = exchange(&mut tab, request).await;
+                let reply = ServerMessage::decode(&reply);
+                let unavailable = matches!(
+                    &reply,
+                    Ok(ServerMessage::Refusal(refusal)) if refusal.reason == Refusal::Unavailable
+                );
+                assert_eq!(unavailable, person != 3, "{person}: {reply:?}");
+            }
         }
+        let mut stranger = self.tab(3).await;
+        for request in [page, describe] as [&dyn Fn([u8; 32]) -> Vec<u8>; 2] {
+            let withheld = exchange(&mut stranger, request(instance)).await;
+            let missing = exchange(&mut stranger, request([9; 32])).await;
+            assert_eq!(withheld, missing);
+        }
+    }
+
+    /// Opens the page of an instance on a branch that starts at the last batch.
+    async fn on_new_branch(&mut self, app: &App) -> ServerMessage {
+        let path = sharded_path(&self.dir.path().join("directory/data"), self.space.0);
+        let head = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))
+            .unwrap()
+            .head();
+        let at = one(head.batch.to_le_bytes());
+        let n = self.next();
+        let fork = event(self.space, n, SpaceVerbId::Branch, at, None);
+        let frame = invoke(&mut self.owner, fork).await;
+        let Value::Bytes(branch) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+        read(&mut self.owner, app.address, app.page, vec![], Some(branch)).await
+    }
+
+    /// Undoes event `n` of the owner.
+    async fn undo(&mut self, n: u8) -> Outcome {
+        let undo = event(
+            self.space,
+            self.next(),
+            SpaceVerbId::Undo,
+            one([n; 32]),
+            None,
+        );
+        self.outcome(&undo).await
     }
 }
 
@@ -308,11 +340,25 @@ async fn a_new_version_replaces_a_refused_plan() {
     desk.works(&root, 0).await;
     desk.withheld(&refused).await;
     let source = source.replace("neighbor d", "neighbor d, corrected");
+    // The declarations of the old plan must pass for the comparison.
+    UNDECLARED.lock().unwrap().insert(refused.plan);
+    let saved = replace(&mut desk, &refused, &source).await;
+    assert_unavailable(&saved);
+    UNDECLARED.lock().unwrap().remove(&refused.plan);
+    desk.works(&root, 1).await;
     let saved = replace(&mut desk, &refused, &source).await;
     assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
     desk.works(&refused, 1).await;
-    desk.works(&root, 1).await;
+    desk.works(&root, 2).await;
     desk.server.stop().await;
+}
+
+/// Checks that a save was refused because the server cannot compare the plans.
+fn assert_unavailable(saved: &(SaveResult, Option<String>)) {
+    assert!(
+        matches!(saved, (SaveResult::Refused, Some(reason)) if reason == "unavailable"),
+        "{saved:?}"
+    );
 }
 
 const SHOWS_ANOTHER: &str = r#"
@@ -346,16 +392,10 @@ async fn a_page_that_shows_a_refused_instance_keeps_its_own_state() {
     assert_value(&first, text("gone"));
     let n = desk.next();
     let copy = unit_event(&mut desk.owner, page, "copy", n).await;
-    let reply = exchange(
-        &mut desk.owner,
-        ClientMessage::Event(copy).encode().unwrap(),
-    )
-    .await;
-    let reply = ServerMessage::decode(&reply).unwrap();
+    let outcome = desk.outcome(&copy).await;
     assert!(
-        !matches!(&reply, ServerMessage::Frame(frame)
-            if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
-        "{reply:?}"
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
+        "{outcome:?}"
     );
     let kept = rows(&mut desk.owner, page, copied, None).await;
     assert_value(&kept, number(7));
@@ -370,27 +410,90 @@ async fn a_page_that_shows_a_refused_instance_keeps_its_own_state() {
 }
 
 #[tokio::test]
+async fn a_page_and_the_refused_instance_it_shows_can_both_be_replaced() {
+    let source = PAGE.replace("NAME", "neighbor h");
+    let (mut desk, _root) = Desk::rooted(&PAGE.replace("NAME", "root h")).await;
+    let shown = desk.install(&source).await;
+    desk.works(&shown, 0).await;
+    let n = desk.next();
+    let page_source = SHOWS_ANOTHER.replace("gone", "gone h");
+    let lock = pattern(&mut desk.owner, desk.space, &page_source, n).await;
+    let n = desk.next();
+    let other = [("other", Value::Ref(shown.address.1))];
+    let address = instance(&mut desk.owner, desk.space, &lock, n, &other).await;
+    let page = App {
+        address,
+        plan: PlanHash(
+            unit_event(&mut desk.owner, address, "copy", 0)
+                .await
+                .plan
+                .unwrap(),
+        ),
+        count: lock.views.active["entry#Page.copied"],
+        page: lock.views.active["entry#Page.[UI]"],
+        lock,
+    };
+
+    // Each end is saved while this build refuses the plan of the other one.
+    REFUSED.lock().unwrap().insert(page.plan);
+    desk = desk.stricter(shown.plan).await;
+    desk.withheld(&shown).await;
+    desk.withheld(&page).await;
+    let page_source = page_source.replace("gone h", "gone h, corrected");
+    let source = source.replace("neighbor h", "neighbor h, corrected");
+    for (app, source, text_shown) in [
+        (&page, &page_source, "gone h, corrected"),
+        (&shown, &source, "1"),
+    ] {
+        let saved = replace(&mut desk, app, source).await;
+        assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+        let first = rows(&mut desk.owner, page.address, page.page, None).await;
+        assert_value(&first, text(text_shown));
+    }
+    desk.server.stop().await;
+}
+
+#[tokio::test]
 async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root f")).await;
     let old = desk.install(&PAGE.replace("NAME", "old f")).await;
     let neighbor = desk.install(&PAGE.replace("NAME", "neighbor f")).await;
-    for app in [&root, &old, &neighbor] {
+    let parent = desk.install(&PARENT.replace("NAME", "parent f")).await;
+    let import = linked(&desk, &parent);
+    for app in [&root, &neighbor, &parent, &old] {
         desk.works(app, 0).await;
     }
+    let before = desk.events;
 
-    UNREADABLE.lock().unwrap().extend([old.plan, root.plan]);
+    let unreadable = [old.plan, root.plan, import];
+    UNREADABLE.lock().unwrap().extend(unreadable);
     desk = desk.restart().await;
     desk.withheld(&old).await;
     desk.withheld(&root).await;
+    desk.withheld(&parent).await;
     // Nothing can show what a new version would change.
     let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
+    assert_unavailable(&saved);
+    let saved = replace(&mut desk, &parent, &PARENT.replace("NAME", "new parent f")).await;
+    assert_unavailable(&saved);
+    desk.works(&neighbor, 1).await;
+
+    // The history of the space stays usable.
+    let last = desk.events;
+    let outcome = desk.undo(last).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let outcome = desk.undo(before).await;
+    assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
+    let page = desk.on_new_branch(&neighbor).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    let page = desk.on_new_branch(&old).await;
     assert!(
-        matches!(&saved, (SaveResult::Refused, Some(reason)) if reason == "unavailable"),
-        "{saved:?}"
+        matches!(&page, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
+        "{page:?}"
     );
     desk.works(&neighbor, 1).await;
 
-    let decodes = |plan: &PlanHash| ![old.plan, root.plan].contains(plan);
+    let decodes = |plan: &PlanHash| ![old.plan, root.plan, import].contains(plan);
     UNREADABLE.lock().unwrap().retain(decodes);
     desk = desk.restart().await;
     desk.works(&old, 1).await;
@@ -410,23 +513,32 @@ async fn rejected(socket: &mut Socket, event: &EventMessage, class: ReasonClass)
 #[tokio::test]
 async fn an_event_to_a_refused_plan_is_rejected_and_can_be_sent_again() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root g")).await;
-    let refused = desk.install(&PAGE.replace("NAME", "neighbor g")).await;
-    let n = desk.next();
-    let settled = unit_event(&mut desk.owner, refused.address, "add", n).await;
-    let committed = desk.outcome(&settled).await;
-    assert!(
-        matches!(committed, Outcome::Committed { .. }),
-        "{committed:?}"
-    );
-    let mut waiting = settled.clone();
-    waiting.client_event_id = vec![desk.next(); 32];
+    let refused = desk.install(&PAGE.replace("NAME", "refused g")).await;
+    let neighbor = desk.install(&PAGE.replace("NAME", "neighbor g")).await;
+    let mut events = Vec::new();
+    for app in [&root, &refused] {
+        let n = desk.next();
+        let settled = unit_event(&mut desk.owner, app.address, "add", n).await;
+        let committed = desk.outcome(&settled).await;
+        assert!(
+            matches!(committed, Outcome::Committed { .. }),
+            "{committed:?}"
+        );
+        let mut waiting = settled.clone();
+        waiting.client_event_id = vec![desk.next(); 32];
+        events.push((settled, committed, waiting));
+    }
 
+    REFUSED.lock().unwrap().insert(root.plan);
     desk = desk.stricter(refused.plan).await;
-    rejected(&mut desk.owner, &waiting, ReasonClass::Unavailable).await;
-    // An event that settled before keeps its outcome.
-    assert_eq!(desk.outcome(&settled).await, committed);
-    let mut stranger = desk.tab(3).await;
-    rejected(&mut stranger, &waiting, ReasonClass::NotFound).await;
+    for (settled, committed, waiting) in &events {
+        // This is the first request that reaches the instance.
+        rejected(&mut desk.owner, waiting, ReasonClass::Unavailable).await;
+        // An event that settled before keeps its outcome.
+        assert_eq!(desk.outcome(settled).await, *committed);
+        let mut stranger = desk.tab(3).await;
+        rejected(&mut stranger, waiting, ReasonClass::NotFound).await;
+    }
 
     // No instance can be made of a plan that does not run.
     let mut create = instantiate(desk.space, &refused.lock, Default::default());
@@ -436,11 +548,14 @@ async fn an_event_to_a_refused_plan_is_rejected_and_can_be_sent_again() {
         matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
         "{outcome:?}"
     );
-    desk.works(&root, 0).await;
+    desk.works(&neighbor, 0).await;
 
+    REFUSED.lock().unwrap().remove(&root.plan);
     desk = desk.repaired(refused.plan).await;
-    let outcome = desk.outcome(&waiting).await;
-    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-    desk.works(&refused, 2).await;
+    for (app, (_, _, waiting)) in [&root, &refused].into_iter().zip(&events) {
+        let outcome = desk.outcome(waiting).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        desk.works(app, 2).await;
+    }
     desk.server.stop().await;
 }

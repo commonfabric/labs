@@ -174,7 +174,7 @@ impl Links {
             return Ok(Some(bytes));
         }
         for data in &self.imports {
-            if executable_hash(&decode_executable(data)?)? == hash {
+            if intact(hash, data) {
                 return Ok(Some(data.clone()));
             }
         }

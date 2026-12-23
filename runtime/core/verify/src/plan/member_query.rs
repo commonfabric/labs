@@ -94,13 +94,11 @@ impl PlanSchema<'_> {
             )
             .is_some()
     }
-}
 
-impl VerifiedPlan<'_> {
     pub fn member_query(
         &self,
         contract: &ContractQuery,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberQuery> {
         let [required] = contract.parameters.as_slice() else {
             return None;
@@ -130,7 +128,7 @@ impl VerifiedPlan<'_> {
     pub fn array_result(
         &self,
         field: &ContractField,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
         let ty = self.array_type(field)?;
         let mut shape = self
@@ -191,7 +189,7 @@ impl VerifiedPlan<'_> {
     pub(super) fn forwarded_field(
         &self,
         required: &ContractField,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         supplied: &ContractField,
     ) -> bool {
         if self.array_type(required).is_some()
@@ -224,7 +222,7 @@ impl VerifiedPlan<'_> {
         &self,
         name: &ExportName,
         ty: TypeId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
         let mut matches = provider
             .interface

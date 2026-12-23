@@ -126,12 +126,16 @@ impl Policy {
         let labels = LabelStore::open(store)?;
         let mut relations = BTreeMap::new();
         let mut declarations = PolicySet::new();
-        for plan in store.retained_declarations()?.iter() {
+        // A lineage whose running plan does not decode has no declarations
+        // here, so no undo or merge can write its rows.
+        let retained = store.retained_declarations()?;
+        for plan in &retained.plans {
             let lineage = plan.lineage;
-            if let Some(head) = store.active_plan(lineage)?
-                && head != plan.hash
-            {
-                continue;
+            match store.active_plan(lineage)? {
+                Some(head) if head != plan.hash => continue,
+                // Another plan can declare the relation differently.
+                None if !retained.complete => continue,
+                _ => {}
             }
             for (&relation, def) in &plan.relations {
                 let key = RelationKey { lineage, relation };

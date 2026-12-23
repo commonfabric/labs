@@ -252,17 +252,27 @@ source with the plan.
   because the plan verifier refuses it or its bytes no longer decode. Such a
   plan never runs. The instances of its lineage are unavailable, and so are
   those of every plan that links it, directly or through another import. All
-  other instances, saves and administration work as before. Rows,
-  installations and waiting work of an unavailable instance stay as they
-  are: a rule's event and an effect's reply wait until a plan of the lineage
-  runs. An owner can save a new version meanwhile, unless the bytes of the
-  plan no longer decode, because then nothing shows what the new version
-  changes (LIFE-10). The server's log names the plan by its hash and gives
-  the refusal, once for each time the space is opened. A session that may see
-  an unavailable instance gets the reason `unavailable` (CALL-14) for it. A
-  session that may not gets `not-found`, as for an instance that does not
-  exist. Bytes that do not match the hash of their plan are damage to the
-  store, and the space does not open.
+  other instances, saves and administration work as before. The rows and
+  installations of an unavailable instance stay as they are. A rule's event,
+  a rule that another space's change fires, and an effect's reply wait as
+  long as the lineage keeps that plan, and run when a build of the core runs
+  it. An upgrade of the lineage treats them as it treats those of any
+  instance. A rule on new members does not run for those who join while its
+  plan cannot run.
+
+  An owner can save a new version of an unavailable instance, or of one that
+  is bound to it. The comparison (LIFE-10) needs the declarations of the
+  plan and its imports. When they do not decode or do not pass the checks,
+  the save is refused as `unavailable`. An undo, a merge or a recovery that
+  would write rows of a lineage is refused when the plan it runs does not
+  decode.
+
+  The server's log names the plan by its hash and gives the refusal, once
+  for each time the space is opened. A session that opens, describes or
+  invokes an unavailable instance that it may see gets the reason
+  `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
+  for an instance that does not exist. Bytes that do not match the hash of
+  their plan are damage to the store, and the space does not open.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -966,9 +976,13 @@ an outcome, a retry key, and a place in the batch log
   answers reads and events, and one of the refused plan, or of a plan that
   links it, answers `unavailable` to a session that may see it and
   `not-found` to one that may not. The same holds where the refused plan is
-  the root's. The owner saves a new version of the refused lineage, and its
-  instances run with the rows they had. After a restart with a verifier that
-  accepts the plan, every instance runs with the rows it had.
+  the root's. The owner saves a new version of a page that shows the refused
+  instance, and then of the refused lineage, whose instances run with the rows
+  they had. An effect's reply and a rule that another space fires wait while
+  the plan is refused, and run once it is accepted. After a restart with a
+  verifier that accepts the plan, every instance runs with the rows it had.
+  Where the bytes of a plan do not decode, an undo and a branch of the other
+  instances work.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

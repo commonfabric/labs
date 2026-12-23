@@ -228,7 +228,8 @@ pub(super) fn resolve(
 
 /// A fresh fork has no shadowed rows. Check the retained declarations once
 /// per relation so enumerating a public window does not decode every plan
-/// once per row. Any label, declaration or overlay uses checked point reads.
+/// once per row. Any label, declaration or overlay uses checked point reads,
+/// and so does every row while a retained plan does not decode.
 pub(super) fn public_base(
     branch: &Branch,
     store: &Store,
@@ -240,6 +241,10 @@ pub(super) fn public_base(
         return Some(());
     }
     let retained = store.retained_declarations().ok()?;
+    if !retained.complete {
+        return Some(());
+    }
+    let retained = &retained.plans;
     for (&key, rows) in base {
         let def = &plan.relations[&key.relation];
         let p = &def.policies;

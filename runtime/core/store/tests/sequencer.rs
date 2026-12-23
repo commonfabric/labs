@@ -1272,11 +1272,11 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("declarations");
     let mut store = Store::open(&path)?;
-    assert!(store.retained_declarations()?.is_empty());
+    assert!(store.retained_declarations()?.plans.is_empty());
     let mut installed = plan();
     store.install_plan(&installed)?;
     assert_eq!(
-        store.retained_declarations()?[0].relations,
+        store.retained_declarations()?.plans[0].relations,
         installed.relations
     );
 
@@ -1297,7 +1297,7 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
         [executable_hash(&installed)?.0],
     )?;
     assert_eq!(
-        store.retained_declarations()?[0].relations,
+        store.retained_declarations()?.plans[0].relations,
         installed.relations
     );
     Ok(())

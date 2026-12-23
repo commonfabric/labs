@@ -292,8 +292,9 @@ impl Live {
                 let executable = self.core.executable_bytes(hash)?;
                 let executable = executable.ok_or(ReasonClass::NotFound)?;
                 let store = self.core.store();
-                let runnable = self.application.plans.plan(store, hash, &executable);
-                if !matches!(runnable, Ok(Some(_)))
+                let plans = &self.application.plans;
+                if plans.plan(store, hash, &executable)?.is_none()
+                    && plans.refusal(hash).is_some()
                     && self
                         .core
                         .creation_receipt(actor, &m.client_event_id)

@@ -22,6 +22,7 @@ use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
+use crate::http::socket::Request;
 use crate::plans::verified::PlanAsset;
 use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
 
@@ -396,6 +397,30 @@ pub(super) struct InstancePlan {
     )>,
 }
 
+/// The code that an instance names, before this build has checked it.
+struct Located {
+    row: commonfabric_core_store::instances::Instance,
+    existence: Label,
+    hash: PlanHash,
+    bytes: Vec<u8>,
+    lock: Option<Vec<u8>>,
+    branch: Option<(
+        commonfabric_core_exec::space_instance::BranchView,
+        super::branch::Image,
+    )>,
+}
+
+/// The instance that a subscription, an event or a description names.
+pub(super) fn target_of(request: &Request) -> Option<[u8; 32]> {
+    use crate::protocol::ClientMessage;
+    match request {
+        Request::View(ClientMessage::Subscribe(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::View(ClientMessage::Event(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::Describe(m) => Some(m.instance),
+        _ => None,
+    }
+}
+
 impl InstancePlan {
     /// Returns the plan if it can run by itself. A plan that links another one
     /// runs with the imports of its installation, and a private branch has
@@ -567,29 +592,29 @@ impl Live {
         self.instance_with_asset(peer, id, branch, |_| None)
     }
 
-    /// Finds an instance that `peer` may see and whose plan this build has
-    /// refused to run.
+    /// Finds an instance that `peer` may see and whose plan this build refuses
+    /// to run.
     pub(super) fn withheld(
         &self,
         peer: &super::Peer,
         id: [u8; 32],
+        branch: Option<u64>,
     ) -> Option<commonfabric_core_store::instances::Instance> {
-        let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
-        self.application.plans.refusal(row.plan).map(|_| row)
+        let found = self.located(peer, id, branch)?;
+        let plans = &self.application.plans;
+        if plans.refusal(found.hash).is_none() {
+            plans
+                .plan(self.core.store(), found.hash, &found.bytes)
+                .ok()?;
+        }
+        plans.refusal(found.hash).map(|_| found.row)
     }
 
     /// Refuses a request that found nothing to run. Someone who may see the
     /// instance learns that it is unavailable. For anyone else it does not
     /// exist.
-    pub(super) fn refuse(&self, peer: &super::Peer, request: &crate::http::socket::Request) {
-        use crate::{http::socket::Request, protocol::ClientMessage};
-        let instance = match request {
-            Request::View(ClientMessage::Subscribe(m), _) => m.instance.as_slice().try_into().ok(),
-            Request::View(ClientMessage::Event(m), _) => m.instance.as_slice().try_into().ok(),
-            Request::Describe(m) => Some(m.instance),
-            _ => None,
-        };
-        match instance.and_then(|id| self.withheld(peer, id)) {
+    pub(super) fn refuse(&self, peer: &super::Peer, request: &Request, branch: Option<u64>) {
+        match target_of(request).and_then(|id| self.withheld(peer, id, branch)) {
             Some(_) => peer.refuse_unavailable(request),
             None => peer.refuse(request),
         }
@@ -604,6 +629,43 @@ impl Live {
         branch: Option<u64>,
         asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
+        let Located {
+            row,
+            existence,
+            hash,
+            bytes,
+            mut lock,
+            branch: snapshot,
+        } = self.located(peer, id, branch)?;
+        let plan = if let Some(asset) = asset(hash) {
+            if hash != asset.verified().hash() || asset.bytes != bytes {
+                return None;
+            }
+            asset.clone()
+        } else {
+            self.application
+                .plans
+                .plan(self.core.store(), hash, &bytes)
+                .ok()??
+        };
+        if plan.header.lineage != row.lineage {
+            return None;
+        }
+        if branch.is_none() {
+            lock = self.core.lineage_lock(row.lineage).ok().flatten();
+        }
+        Some(InstancePlan {
+            existence,
+            ui: None,
+            hash,
+            plan,
+            lock,
+            branch: snapshot,
+        })
+    }
+
+    /// Finds the plan that an instance runs for `peer`, on main or on a branch.
+    fn located(&self, peer: &super::Peer, id: [u8; 32], branch: Option<u64>) -> Option<Located> {
         let id = Id::from_bytes(id);
         let (row, existence) = if branch.is_some() {
             self.readable_instance(peer, id, branch)?
@@ -628,28 +690,11 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = if let Some(asset) = asset(hash) {
-            if hash != asset.verified().hash() || asset.bytes != bytes {
-                return None;
-            }
-            asset.clone()
-        } else {
-            self.application
-                .plans
-                .plan(self.core.store(), hash, &bytes)
-                .ok()??
-        };
-        if plan.header.lineage != row.lineage {
-            return None;
-        }
-        if branch.is_none() {
-            lock = self.core.lineage_lock(row.lineage).ok().flatten();
-        }
-        Some(InstancePlan {
+        Some(Located {
+            row,
             existence,
-            ui: None,
             hash,
-            plan,
+            bytes,
             lock,
             branch: snapshot,
         })
@@ -705,7 +750,7 @@ impl Live {
                 } if !peer.verified.bounded() => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
                     let Some(p) = self.instance_plan(peer, *entity, None) else {
-                        let row = self.withheld(peer, *entity)?;
+                        let row = self.withheld(peer, *entity, None)?;
                         return self.found(address, *entity, unavailable(&row));
                     };
                     if let Kind::Export { export, what } = kind {
@@ -752,7 +797,7 @@ impl Live {
                     _ => return None,
                 };
                 let Some(mut p) = self.instance_plan(peer, entity, branch) else {
-                    let row = self.withheld(peer, entity)?;
+                    let row = self.withheld(peer, entity, branch)?;
                     return self.found(address, entity, unavailable(&row));
                 };
                 let kind = if let [name] = address.tokens() {
@@ -956,7 +1001,8 @@ impl Demand {
                 roles: &roles,
             };
             let ids = peer.ids.lock().ok()?;
-            let direct = resolver.read_row(live.core.store(), &ids, m, options);
+            let plans = &live.application.plans;
+            let direct = resolver.read_row(live.core.store(), plans, &ids, m, options);
             match direct {
                 Some(row) => Some(row),
                 None => {
@@ -965,7 +1011,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(live.core.store(), &ids, m, options)?;
+                    let row = resolver.read_row(live.core.store(), plans, &ids, m, options)?;
                     if !peer.verified.admits_read_label(&row.existence)
                         || row
                             .fields

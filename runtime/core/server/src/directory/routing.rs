@@ -23,9 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     SpaceId,
+    application::RuleRetry,
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
-    views::{self, Demand},
+    views::{self, Demand, target_of},
 };
 use crate::{
     HostResult,
@@ -1241,7 +1242,7 @@ struct RuleTurn {
     cause: PendingRule,
     peer: Option<Arc<Peer>>,
     current: bool,
-    deferred: Arc<Mutex<BTreeMap<i64, u64>>>,
+    deferred: Arc<Mutex<BTreeMap<i64, RuleRetry>>>,
     #[cfg(test)]
     executed: Arc<Mutex<BTreeSet<i64>>>,
 }
@@ -3091,9 +3092,11 @@ impl Shared {
                 pending
                     .iter()
                     .filter(|c| !blocked.contains(&c.consumer))
-                    .filter_map(|c| deferred.get(&c.id))
+                    .filter_map(|c| match deferred.get(&c.id) {
+                        Some(&RuleRetry::At(at)) => Some(at),
+                        _ => None,
+                    })
                     .min()
-                    .copied()
             };
             if failed {
                 // Recovery replays the intact queue before resuming the outbox.
@@ -3115,12 +3118,15 @@ impl Shared {
                     }
                 }
                 // A failed wave keeps its rules until a restart. A refused or
-                // deferred one keeps those that no fence blocks.
+                // deferred one keeps those that no fence and no refused plan
+                // blocks.
+                let deferred = deferred.lock().unwrap();
                 for id in owned.into_iter().filter(|_| !failed) {
-                    let blocks = pending
-                        .iter()
-                        .find(|item| item.id == id)
-                        .is_none_or(|item| blocked.contains(&item.consumer));
+                    let blocks = deferred.get(&id) == Some(&RuleRetry::Reopened)
+                        || pending
+                            .iter()
+                            .find(|item| item.id == id)
+                            .is_none_or(|item| blocked.contains(&item.consumer));
                     if finished.contains(&id) {
                         waves.owned.remove(&id);
                     } else if blocks {
@@ -4872,8 +4878,9 @@ impl Shared {
                             .try_into()
                             .ok()
                             .is_none_or(|id| live.instance_plan(peer, id, None).is_none()))
+                    && target_of(&request).is_none_or(|id| live.withheld(peer, id, None).is_none())
                 {
-                    live.refuse(peer, &request);
+                    peer.refuse(&request);
                     return Ok(());
                 }
                 if m.instance.len() != 32 {
@@ -5016,7 +5023,7 @@ impl Shared {
             }
             peer.send(bytes);
         } else {
-            live.refuse(peer, &request);
+            live.refuse(peer, &request, branch);
         }
         Ok(())
     }
@@ -14164,6 +14171,28 @@ export const Marks=pattern((s:PatternState<State>)=>{
         refused.lock().unwrap().insert(hash);
         retry(&mut turn)?;
         assert!(super::super::restore::deferred_scan(&path, ingress)?.is_some());
+
+        // The log names the import and the plan that links it, once for each
+        // time the space opens.
+        let refusals = || {
+            let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            let refusals = lines.into_iter().filter(|l| l.starts_with("Plan "));
+            refusals.collect::<Vec<_>>()
+        };
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        refusals();
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.withheld(&first, space.instance, None).is_some());
+        assert!(live.withheld(&first, space.instance, None).is_some());
+        let lines = refusals();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for plan in [hash.0, space.hash] {
+            let plan = format!("Plan {} refused: ", crate::auth::hex(&plan));
+            assert!(lines.iter().any(|l| l.starts_with(&plan)), "{lines:?}");
+        }
         refused.lock().unwrap().remove(&hash);
 
         // An import is missing.
@@ -14183,6 +14212,64 @@ export const Marks=pattern((s:PatternState<State>)=>{
             |r| r.get(0),
         )?;
         assert_eq!(outcome, b"delivered");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_in_another_space_waits_for_a_rule_whose_plan_is_refused() -> HostResult<()> {
+        use commonfabric_core_ir::plan::{PlanHash, RulePrincipal, Scope};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type PerSpace,type Default} from "@commonfabric/pattern-language";
+interface State {incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<string,"">>}
+const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const saved=once(send,{text:s.incoming},s.incoming);
+ return {send,stamp:s.stamp,pending:saved.pending};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| ()).await?;
+        let mut rules = space.plan.rules.values().map(|rule| &rule.principal);
+        assert!(rules.any(|p| matches!(
+            p,
+            RulePrincipal::Writer {
+                scope: Scope::PerSpace,
+                ..
+            }
+        )));
+
+        let (source, _) = create_seeded(&directory, &first, 5)?;
+        directory.park_idle(std::time::Duration::ZERO)?;
+        let path = super::super::sharded_path(&dir.path().join("data"), source);
+        let read = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))?;
+        let cut = RuleCut {
+            source,
+            generation: read.head().generation,
+            position: read.head().space_position,
+        };
+        let writer = RuleWriter::new(first.session.principal, None);
+        let targets = [space.id].into();
+        let position = (cut.generation, cut.position);
+        let queue = &shared.catalog;
+        queue.queue_rules(source, position, &writer, &targets)?;
+
+        let refused = &commonfabric_core_verify::REFUSED;
+        refused.lock().unwrap().insert(PlanHash(space.hash));
+        shared.resume_cut(cut, None)?;
+        reservation_ends(shared, space.id).await;
+        assert_eq!(queue.pending_rules(Some(cut))?.len(), 1);
+        assert_eq!(shared.completed_rule_count(cut, space.id), 0);
+
+        refused.lock().unwrap().remove(&PlanHash(space.hash));
+        directory.park_idle(std::time::Duration::ZERO)?;
+        shared.resume_stalled()?;
+        reservation_ends(shared, space.id).await;
+        assert!(queue.pending_rules(Some(cut))?.is_empty());
+        assert_eq!(shared.completed_rule_count(cut, space.id), 1);
         Ok(())
     }
 

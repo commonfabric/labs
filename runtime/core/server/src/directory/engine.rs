@@ -1256,7 +1256,7 @@ impl Live {
                 .is_none_or(|id| self.inspect_plan(peer, id, |_, _| ()).is_none())
         {
             let request = crate::http::socket::Request::View(message, Default::default());
-            self.refuse(peer, &request);
+            self.refuse(peer, &request, None);
             return Ok(self);
         }
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
@@ -4075,6 +4075,16 @@ mod recovery {
                 })?;
                 let live = turn.slot.live.as_ref().unwrap();
                 assert_eq!(batch(live)?, sent + u64::from(!refused));
+                // The request is settled only when its receiver could run.
+                let path = super::super::sharded_path(&dir.path().join("data"), id);
+                let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+                let settled: bool = db.query_row(
+                    "SELECT count(*) = 1 FROM events JOIN outbox_responses USING(ingress)
+                     WHERE outcome IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(settled, !refused);
             }
             return Ok(());
         }
