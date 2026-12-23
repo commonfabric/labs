@@ -873,7 +873,7 @@ fn a_release_offers_no_new_plan_that_sets_an_unlisted_attribute() {
     let mut renamed = 0;
     for template in unlisted.templates.values_mut() {
         if let TemplateNode::Element { attributes, .. } = &mut template.root
-            && let Some(value) = attributes.remove("title")
+            && let Some(value) = attributes.remove(&"title".into())
         {
             attributes.insert("popover".into(), value);
             renamed += 1;
