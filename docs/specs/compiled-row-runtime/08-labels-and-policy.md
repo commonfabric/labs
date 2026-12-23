@@ -131,7 +131,7 @@ across viewers is in
 - **LABEL-64.** Expiry is evaluated at each check, against the time of the
   event or of the delivery. No check treats a label as live after its
   expiry, whatever state a timer is in. A view over rows that expire takes
-  the time bucket as one of its inputs.
+  their next expiry as one of its inputs (VIEW-38).
 - **LABEL-65.** Which partition a row is stored in is decided from its
   existence label. That decision is not copied into the row's declared
   label.
@@ -1007,8 +1007,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   updates before the next tick. A caller invoking an export and a service
   subscriber wait for the tick to receive row deltas.
 - **T-LABEL-17. Expiry.** A label is live at its expiry and refused at the
-  first check after it, with no timer running. A view over
-  rows that expire changes when the time bucket does.
+  first check after it, with no timer running. A row that expires leaves
+  the views over it as T-VIEW-20 says.
 - **T-LABEL-18. One set of authored examples.** While the Cell runtime is in
   use, the same authored policies run through handlers and derived views on
   both runtimes. The expected decisions come from the specification: who
