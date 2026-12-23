@@ -54,6 +54,5 @@ T-XSPACE-19
 T-LABEL-44
 
 # Effects and agents: the answers to the requests of each row are stored with
-# no viewer. Run by server/tests/gesture_delivery.rs and the retry tests in
-# server/src/directory/routing.rs.
+# no viewer. Run by server/tests/gesture_delivery.rs.
 T-EFFECT-23

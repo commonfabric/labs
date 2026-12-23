@@ -1,6 +1,6 @@
 //! Offline connector driver. Admission, budget, grant checks and response
 //! commits run normally. Only the exchange with the remote endpoint is mocked.
-use super::*;
+use super::{execution::Snapshot, rules::row_order, *};
 use commonfabric_core_exec::{
     demand::Consumer,
     eval::EventOrigin,
@@ -10,19 +10,19 @@ use commonfabric_core_exec::{
         derived::{Binding, Demand, DerivedFailure, Site},
         native::{self, Request, Slot, input},
     },
-    requests::{Asked, Host},
+    requests::{Asked, Classes, Host},
 };
 use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom};
 use commonfabric_core_server::connectors::AgentPayload;
 use commonfabric_core_store::{
     events::{Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore, Shapes},
+    labels::{Grant, LabelStore},
     outbox::{Egress, Outbox},
     sequencer::QueuedEvent,
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeSet as Set, VecDeque},
+    collections::{BTreeSet as Set, VecDeque, btree_map::Entry},
     num::NonZeroU64,
     ops::{Deref, DerefMut},
     rc::Rc,
@@ -155,6 +155,10 @@ pub(super) fn event(
 pub(super) type Refused = Map<DerivedRequestKey, &'static str>;
 
 struct Projected {
+    /// The position among the requests of the projection.
+    order: usize,
+    /// The list row that the request belongs to.
+    owner: Option<commonfabric_core_ir::identity::Id>,
     rule: RuleId,
     payload: Vec<u8>,
     label: FactoredLabel,
@@ -166,9 +170,7 @@ struct Projected {
 /// Collects the requests of one projection. The runner sends them afterward.
 pub(super) struct Requests {
     sites: Map<RuleId, (Site, Id)>,
-    classes: Shapes,
-    /// Names the class of a label that no committed class has.
-    unassigned: u32,
+    classes: Classes,
     time: u64,
     refused: Refused,
     asked: RefCell<Map<DerivedRequestKey, Projected>>,
@@ -183,18 +185,19 @@ impl Host for Requests {
     ) -> std::result::Result<DerivedRequestKey, &'static str> {
         let (site, sink) = &self.sites[&rule];
         let label = labels.resolve(&request.label).map_err(|_| "Denied")?;
-        let class = self.classes.get(label).copied().unwrap_or(self.unassigned);
+        let class = self.classes.name(label).ok_or("Denied")?;
         let key = request.key(site, *sink, class, self.time);
-        self.asked
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| Projected {
-                rule,
-                payload: request.bytes.clone(),
-                label: label.clone(),
-                absent: false,
-                unsettled: false,
-            });
+        let mut asked = self.asked.borrow_mut();
+        let order = asked.len();
+        asked.entry(key).or_insert_with(|| Projected {
+            order,
+            owner: None,
+            rule,
+            payload: request.bytes.clone(),
+            label: label.clone(),
+            absent: false,
+            unsettled: false,
+        });
         Ok(key)
     }
 
@@ -209,6 +212,7 @@ impl Host for Requests {
         }
         let mut requests = self.asked.borrow_mut();
         if let Some(request) = requests.get_mut(&asked.key) {
+            request.owner = asked.owner;
             request.absent = true;
             request.unsettled = true;
         }
@@ -217,6 +221,7 @@ impl Host for Requests {
 
     fn unsettled(&self, asked: Asked) {
         if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
+            request.owner = asked.owner;
             request.unsettled = true;
         }
     }
@@ -328,28 +333,23 @@ impl Runner<'_> {
         let classes = LabelStore::open(&self.store).map_err(debug)?;
         Ok(Some(Rc::new(Requests {
             sites,
-            classes: classes.shapes(),
-            unassigned: classes.next_class(0).map_err(debug)?,
+            classes: Classes::new(&classes),
             time: self.time as u64,
             refused,
             asked: Default::default(),
         })))
     }
 
-    /// Sends the requests that one projection of `view` computed. Returns the
-    /// ones that the dispatcher refused.
+    /// Sends the requests that one projection for `consumer` computed. Returns
+    /// the ones that the dispatcher refused.
     pub(super) fn send_requests(
         &mut self,
         actor: usize,
         index: usize,
-        view: ViewId,
-        identity: &commonfabric_core_ir::identity::SpaceIdentity,
+        consumer: Consumer,
+        snap: &Snapshot,
         projected: &Requests,
     ) -> Result<Refused> {
-        let consumer = Consumer::Subscription {
-            session: actor as u64,
-            id: view.0.into(),
-        };
         let viewer = self.actors[self.session_principals[actor]]
             .session
             .principal;
@@ -357,12 +357,16 @@ impl Runner<'_> {
         let installer = self.effects.installer;
         let now = self.time as u64;
         let asked = projected.asked.take();
+        let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
+        // Replies are given in this order.
+        let order = row_order(&snap.world);
+        let place = |row| order.get(&row).copied();
+        asked.sort_by_key(|(_, request)| (request.owner.map(place), request.order));
         let mut refused = Map::new();
         for (&id, (site, sink_id)) in &projected.sites {
             let mut rows = Set::new();
-            let mut keys = vec![];
-            let mut absent = false;
-            for (key, request) in asked.iter().filter(|(_, r)| r.rule == id && r.unsettled) {
+            let mut sent = vec![];
+            for (key, request) in asked.iter().filter(|(_, r)| r.rule == id) {
                 let mut classes = LabelStore::open(&self.store).map_err(debug)?;
                 let class = match classes.find_class(&request.label) {
                     Some(class) => class,
@@ -372,66 +376,75 @@ impl Runner<'_> {
                 };
                 let key = DerivedRequestKey {
                     label_class: class,
-                    ..*key
+                    ..**key
                 };
-                let row = key.row_id(identity);
-                rows.insert(row);
-                keys.push(key);
-                absent |= request.absent;
-                self.effects
-                    .requests
-                    .entry((index, id))
-                    .or_insert_with(|| {
-                        DerivedRequests::new(
-                            site.clone(),
-                            Binding {
-                                sink_id: *sink_id,
-                                parameters: vec![],
-                                allow_demand: true,
-                                payer: Some(PayerConfig::Installer(installer)),
-                                grant: grant(*sink_id, installer),
-                                expires_at_ms: i64::MAX,
-                                debounce_ms: 0,
-                                max_requests: plan.rules[&id].budget.effects,
-                                charge_per_request: 0,
-                                charge_limit: 0,
-                                interval_ms: NonZeroU64::MIN,
-                            },
-                        )
-                    })
-                    .demand(
-                        Demand { consumer, row },
-                        viewer,
-                        class,
-                        request.payload.clone(),
-                        now,
-                    );
+                rows.insert(key.row_id(&snap.identity));
+                sent.push((key, *request));
             }
-            let Some(requests) = self.effects.requests.get_mut(&(index, id)) else {
-                continue;
-            };
-            requests.retain(consumer, &rows);
-            if !absent {
+            let requests = self.effects.requests.entry((index, id));
+            if sent.is_empty() && matches!(requests, Entry::Vacant(_)) {
                 continue;
             }
-            let queued = event(
-                &mut self.store,
-                self.time,
-                installer,
-                plan.hash().0,
-                site.target(),
-            )?;
-            requests
-                .fire(
-                    &mut self.store.0,
-                    &OutboxCheck {
-                        sinks: &self.effects.sinks,
-                        subject: did,
+            let requests = requests.or_insert_with(|| {
+                DerivedRequests::new(
+                    site.clone(),
+                    Binding {
+                        sink_id: *sink_id,
+                        parameters: vec![],
+                        allow_demand: true,
+                        payer: Some(PayerConfig::Installer(installer)),
+                        grant: grant(*sink_id, installer),
+                        expires_at_ms: i64::MAX,
+                        debounce_ms: 0,
+                        max_requests: plan.rules[&id].budget.effects,
+                        charge_per_request: 0,
+                        charge_limit: 0,
+                        interval_ms: NonZeroU64::MIN,
                     },
-                    queued,
                 )
-                .map_err(debug)?;
-            for key in keys {
+            });
+            requests.retain(consumer, &rows);
+            // The outbox orders the requests of one batch by their keys, so each
+            // is a batch of its own until the rate refuses one.
+            let last = sent.iter().rposition(|(_, request)| request.absent);
+            let mut over = false;
+            for (position, (key, request)) in sent.iter().enumerate() {
+                requests.demand(
+                    Demand {
+                        consumer,
+                        row: key.row_id(&snap.identity),
+                    },
+                    viewer,
+                    key.label_class,
+                    request.payload.clone(),
+                    now,
+                );
+                if !request.absent || over && Some(position) != last {
+                    continue;
+                }
+                let queued = event(
+                    &mut self.store,
+                    self.time,
+                    installer,
+                    plan.hash().0,
+                    site.target(),
+                )?;
+                requests
+                    .fire(
+                        &mut self.store.0,
+                        &OutboxCheck {
+                            sinks: &self.effects.sinks,
+                            subject: did,
+                        },
+                        queued,
+                    )
+                    .map_err(debug)?;
+                over |= requests.refusal(key) == Some(&DerivedFailure::Budget);
+            }
+            if last.is_none() {
+                continue;
+            }
+            for (key, _) in sent {
                 if let Some(failure) = requests.refusal(&key) {
                     refused.insert(
                         key,

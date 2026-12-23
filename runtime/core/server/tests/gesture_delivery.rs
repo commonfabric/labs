@@ -1910,35 +1910,44 @@ async fn serve_requests(
     connector: serde_json::Value,
 ) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
+    use commonfabric_core_ir::plan::PlanHash;
     use commonfabric_core_kernel::Atom;
     use commonfabric_core_server::launch;
     use commonfabric_core_store::{
         binding::Store,
         labels::{Grant, LabelStore},
     };
+    use commonfabric_core_verify::InstalledPlan;
     use socket::{hex, key};
     use tokio::net::TcpListener;
 
     let sink = [7; 32];
     let grant = [8; 32];
     std::fs::create_dir_all(root.join("public")).unwrap();
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let mut store = Store::open(installed::path(root, 7)).unwrap();
-    let instance = *store
-        .configured_instance(plan.header.lineage)
+    let lineage = decode_executable(&compiled.plan_bytes)
         .unwrap()
-        .as_bytes();
-    let children = compiled.links.iter();
-    let children = children.map(|link| decode_executable(&link.plan_bytes).unwrap());
+        .header
+        .lineage;
+    let instance = *store.configured_instance(lineage).unwrap().as_bytes();
+    // A link names only plans that come before it.
+    let links = compiled.links.iter();
+    let links = links.map(|link| (&link.plan_bytes, link.plan_hash));
+    let mut plans: Vec<InstalledPlan> = vec![];
+    for (bytes, hash) in links.chain([(&compiled.plan_bytes, compiled.plan_hash)]) {
+        let imports: Vec<_> = plans.iter().collect();
+        let plan = InstalledPlan::install_with_imports(bytes, PlanHash(hash), &imports);
+        plans.push(plan.unwrap());
+    }
     let (mut sites, mut bindings) = (vec![], vec![]);
-    for plan in children.chain([plan]) {
-        let mut rules = plan.rules.iter();
+    for plan in &plans {
+        let verified = plan.verified();
+        let mut rules = verified.executable().rules.iter();
         let Some((&rule, _)) =
             rules.find(|(_, rule)| matches!(rule.trigger, RuleTrigger::Demand { .. }))
         else {
             continue;
         };
-        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let site = Site::from_plan(&verified, instance, rule, name).unwrap();
         bindings.push(json!({
             "plan_hash":hex(&verified.hash().0), "effect":rule.0, "name":name,
@@ -2242,7 +2251,6 @@ async fn exercise_generation(source: &str) {
     );
 }
 
-/// Answers each prompt with its own text and records it.
 /// Answers each prompt with its text in angle brackets. The prompt "slow"
 /// waits for `release`, and the prompt "fails" gets a server error.
 async fn answer_prompts(
@@ -2493,8 +2501,14 @@ async fn wait_for_texts(addr: std::net::SocketAddr, compiled: &CompiledPlan, tex
 }
 
 async fn wait_for_prompts(prompts: &std::sync::Mutex<Vec<String>>, count: usize) {
-    while prompts.lock().unwrap().len() < count {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let arrive = async {
+        while prompts.lock().unwrap().len() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(60);
+    if tokio::time::timeout(limit, arrive).await.is_err() {
+        panic!("{} of {count} prompts", prompts.lock().unwrap().len());
     }
 }
 

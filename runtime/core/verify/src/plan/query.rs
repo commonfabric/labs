@@ -467,11 +467,8 @@ impl QueryCheck<'_, '_> {
                         target: relation, ..
                     }
                     | ViewInput::BindingRelation { relation, .. } => {
-                        // A reply has the label of the row that asked for it,
-                        // so the policy of that row's relation decides.
-                        let reply = self.schema.plan.reply(RuleId(relation.0)).is_some();
-                        let definition = self.schema.relation(*relation)?;
-                        require(reply || definition.allow_skip, QueryRowSetMode)?
+                        let allowed = self.schema.relation(*relation)?.allow_skip;
+                        require(allowed || self.only_asks(*relation)?, QueryRowSetMode)?
                     }
                     ViewInput::Members { interface, .. } => require(
                         self.schema.interface(*interface)?.allow_skip,
@@ -482,6 +479,27 @@ impl QueryCheck<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether this query reads replies only for the rows that it lists. Such
+    /// a reply has the label of the row that asked for it, so the policy of
+    /// that row's relation decides whether it can be left out.
+    fn only_asks(&self, relation: RelationId) -> Check<bool> {
+        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+            return Ok(false);
+        }
+        self.schema.charge_scan(self.query.nodes.len())?;
+        Ok(!self.query.nodes.iter().any(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { relation: read }
+                    | Operator::PointRead { relation: read, .. }
+                    | Operator::CollectionPointRead {
+                        collection: CollectionSource::Relation { relation: read },
+                        ..
+                    } if read == relation
+            )
+        }))
     }
 
     fn function_dependencies(&self, id: FunctionId) -> Check {

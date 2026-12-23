@@ -7,7 +7,7 @@ use crate::{
     protocol::ReasonClass, queue::journal,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, RowKey, Value, World,
+    Datum, Reference, Refusal, RowKey, Value, World,
     across::transfer,
     demand::Consumer,
     eval::{Evaluator, constant_datum},
@@ -16,7 +16,7 @@ use commonfabric_core_exec::{
         derived::{Binding, Demand, Site, request_digest},
         native,
     },
-    requests::{Asked, Host},
+    requests::{Asked, Classes, Host},
     space_instance::{PrincipalId, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -24,7 +24,6 @@ use commonfabric_core_kernel::{Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::Store,
     events::{Admission, AdmissionConfig, EventAdmission},
-    labels::Shapes,
     outbox::Outbox,
 };
 use std::{
@@ -302,9 +301,15 @@ impl Activation {
         if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
             return Err(ReasonClass::Policy);
         }
+        let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
             let mut work = Default::default();
-            let result = eval.query(rule.query, params, labels, *fuel, &mut work)?;
+            let result = match eval.query(rule.query, params, labels, *fuel, &mut work) {
+                Ok(result) => result,
+                // A request that alone needs more than all fuel never passes.
+                Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
+                Err(refusal) => return Err(refusal.into()),
+            };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
                 return Err(ReasonClass::Invalid);
@@ -386,7 +391,8 @@ impl Activation {
             };
             match accept() {
                 Ok(argument) => arguments.push(argument),
-                // Only a request over the rate can pass later.
+                // Only a request over the rate, or over the fuel that the ones
+                // before it left, can pass later.
                 Err(_) if refused == ReasonClass::Budget => {}
                 Err(reason) => refused = reason,
             }
@@ -729,13 +735,11 @@ pub(crate) struct Requests {
     time: i64,
     viewer: Clearance,
     sponsors: BTreeMap<RuleId, Sponsor>,
-    classes: Shapes,
-    /// Dispatch reserves the number of a new class under the directory lock
-    /// before writing the first request.
-    unassigned: Option<u32>,
+    classes: Classes,
     sent: RefCell<BTreeMap<(RuleId, u32), usize>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
-    for_rule: Cell<bool>,
+    /// Whether a request over the rate reads as pending and not as an error.
+    waits: Cell<bool>,
 }
 
 impl Requests {
@@ -774,18 +778,18 @@ impl Requests {
             time,
             viewer: caller.clearance().clone(),
             sponsors,
-            classes: classes.shapes(),
-            unassigned: classes.next_class(0).ok(),
+            classes: Classes::new(classes),
             sent: Default::default(),
             missing: Default::default(),
-            for_rule: Cell::new(false),
+            waits: Cell::new(false),
         }
     }
 
-    /// Makes a request over the rate read as pending. A rule waits for it
-    /// (VIEW-69), and an event made from a passing error would be permanent.
-    pub(super) fn read_for_rule(&self) {
-        self.for_rule.set(true);
+    /// Makes a request over the rate read as pending from now on. A rule waits
+    /// for it (VIEW-69), and an event made from a passing error would be
+    /// permanent.
+    pub(super) fn wait_over_rate(&self) {
+        self.waits.set(true);
     }
 
     /// Returns the last second at which this projection names the same
@@ -858,13 +862,7 @@ impl Host for Requests {
         {
             return Err("Denied");
         }
-        // A new join has no stored response.
-        let class = self
-            .classes
-            .get(shape)
-            .copied()
-            .or(self.unassigned)
-            .ok_or("Denied")?;
+        let class = self.classes.name(shape).ok_or("Denied")?;
         Ok(request.key(&sponsor.site, sponsor.sink.sink_id, class, self.time as u64))
     }
 
@@ -874,7 +872,7 @@ impl Host for Requests {
         world: &World,
         labels: &LabelDictionary,
     ) -> Result<(), &'static str> {
-        let over_rate = if self.for_rule.get() {
+        let over_rate = if self.waits.get() {
             Ok(())
         } else {
             Err("Budget")

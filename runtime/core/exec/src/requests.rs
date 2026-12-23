@@ -7,7 +7,12 @@ use crate::{
     outbox::{DerivedRequestKey, native::Request},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary, TimedLabel};
+use commonfabric_core_store::{
+    LabelClassId,
+    labels::{LabelStore, Shapes},
+};
+use std::{cell::RefCell, collections::HashMap};
 
 /// The label class and time are part of the key, so only the host can form it.
 pub trait Host {
@@ -51,6 +56,39 @@ impl Host for Unsent {
     }
 
     fn unsettled(&self, _: Asked) {}
+}
+
+/// Names the label class of each request in one evaluation. A label that has no
+/// committed class gets a number of its own, under which no response is stored.
+/// A shared number would count such requests against one rate.
+pub struct Classes {
+    committed: Shapes,
+    next: Option<LabelClassId>,
+    new: RefCell<HashMap<FactoredLabel, LabelClassId>>,
+}
+
+impl Classes {
+    pub fn new(classes: &LabelStore) -> Self {
+        Self {
+            committed: classes.shapes(),
+            next: classes.next_class(0).ok(),
+            new: Default::default(),
+        }
+    }
+
+    /// Returns `None` where the space has no class number left.
+    pub fn name(&self, label: &FactoredLabel) -> Option<LabelClassId> {
+        if let Some(&class) = self.committed.get(label) {
+            return Some(class);
+        }
+        let mut new = self.new.borrow_mut();
+        if let Some(&class) = new.get(label) {
+            return Some(class);
+        }
+        let class = self.next?.checked_add(new.len().try_into().ok()?)?;
+        new.insert(label.clone(), class);
+        Some(class)
+    }
 }
 
 /// One evaluated request. The rule's query computes its payload again from
@@ -107,5 +145,30 @@ impl Reply {
             }
         }
         Value::Record(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    #[test]
+    fn each_new_label_has_a_class_of_its_own() {
+        let store = LabelStore::default();
+        let classes = Classes::new(&store);
+        let mut labels = LabelDictionary::new();
+        let [ada, ben] = ["ada", "ben"].map(|name| {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                ..Default::default()
+            };
+            let id = labels.intern(label).unwrap();
+            labels.resolve(&id).unwrap().clone()
+        });
+        let first = classes.name(&ada).unwrap();
+        assert_ne!(classes.name(&ben), Some(first));
+        assert_eq!(classes.name(&ada), Some(first));
+        assert_eq!(store.next_class(0).unwrap(), first);
     }
 }

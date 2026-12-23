@@ -502,7 +502,7 @@ impl Live {
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
         if let Some(requests) = &projected.requests {
-            requests.read_for_rule();
+            requests.wait_over_rate();
         }
         let sent = issues::trigger(
             verified,

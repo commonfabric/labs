@@ -1315,6 +1315,80 @@ fn replies_go_to_the_runs_of_a_list_in_row_order() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+const REVIEW_TOPICS: &str = r#"import {generateText, handler, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Review { text: string; topic?: string }
+type State = { reviews: Default<Review[], []> };
+const addReviews = handler<{ texts: string[] }, State>(({ texts }, s) => {
+  for (const text of texts) s.reviews.push({ text });
+});
+const editReview = handler<{ from: string; to: string }, State>(({ from, to }, s) => {
+  const review = s.reviews.find(r => r.text === from);
+  if (review) review.text = to;
+});
+const setTopic = handler<{ review: Review; topic: string }, State>(({ review, topic }) => {
+  review.topic = topic;
+});
+export default pattern((s: PatternState<State>) => {
+  const save = setTopic(s);
+  return {
+    add: addReviews(s), edit: editReview(s), save, reviews: s.reviews,
+    waiting: s.reviews.map((review) => {
+      const answer = generateText({ system: "Name the topic.", prompt: review.text });
+      const topic = answer.error ? `error ${answer.error}` : answer.result;
+      return once(save, topic ? { review, topic } : undefined, review.text).pending;
+    }),
+  };
+});"#;
+
+fn topics_test(steps: &str) -> Report {
+    let tests = format!(
+        r#"import {{mock, test, wait}} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {{
+  const ada = t.owner("Ada");
+  const app = Reviews({{}});
+  return [{steps}];
+}});"#
+    );
+    list_test(REVIEW_TOPICS, &tests)
+}
+
+#[test]
+fn a_rule_stores_the_reply_to_each_row_in_row_order() {
+    let report = topics_test(
+        r#"mock("model", { ok: "price" }), mock("model", { error: "Timeout" }), mock("model", { ok: "taste" }),
+    ada.sends(app.add, { texts: ["cheap", "slow", "sweet"] }),
+    wait(1),
+    ada.sees(app.reviews, [{ topic: "price" }, { topic: "error Timeout" }, { topic: "taste" }]),
+    ada.sees(app.waiting, [false, false, false]),
+    mock("model", { ok: "size" }),
+    ada.sends(app.edit, { from: "sweet", to: "large" }),
+    wait(1),
+    ada.sees(app.reviews, [{ topic: "price" }, { topic: "error Timeout" }, { topic: "size" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// One interval admits 64 requests. The others are sent in the next one, also
+/// without another step.
+#[test]
+fn a_rule_sends_the_requests_over_the_rate_in_the_next_interval() {
+    let list = |entry: fn(usize) -> String| Vec::from_iter((0..70).map(entry)).join(", ");
+    let texts = list(|n| format!(r#""review {n}""#));
+    let mocks = list(|n| format!(r#"mock("model", {{ ok: "topic {n}" }})"#));
+    let report = topics_test(&format!(
+        r#"{mocks},
+    ada.sends(app.add, {{ texts: [{texts}] }}),
+    wait(1),
+    ada.sees(app.reviews, rows => rows.filter(row => row.topic !== undefined).length === 64),
+    ada.sees(app.waiting, rows => rows.filter(pending => pending).length === 6),
+    wait(1000),
+    ada.sees(app.waiting, rows => rows.every(pending => !pending)),
+    ada.sees(app.reviews, rows => rows.filter(row => row.topic !== undefined).length === 70)"#
+    ));
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// A run is a request of the member whose step caused it, and each member may
 /// ask the harness.
 #[test]

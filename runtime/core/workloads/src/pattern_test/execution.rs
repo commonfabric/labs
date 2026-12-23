@@ -5,6 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{Session, resolve_readers},
     client::views,
+    demand::Consumer,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
@@ -788,7 +789,11 @@ impl Runner<'_> {
         };
         snap.world.requests = Some(host.clone());
         let mut delivered = self.deliver(index, view, params.clone(), &snap)?;
-        let refused = self.send_requests(actor, index, view, &snap.identity, &host)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
         if !refused.is_empty()
             && let Some(host) = self.requests(index, refused)?
         {

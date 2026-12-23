@@ -343,10 +343,10 @@ export default pattern((s: PatternState<State>) => {
   stored. An answer to the old text that arrives later is not stored.
 - A failed request is not repeated. Store `answer.error` in the same way to
   show it.
-- Each call site sends at most 64 requests per second, or `maxRequests` if
-  you set it. The rest follow in the next seconds. Nothing limits the number
-  of requests per day. Importing 5,000 reviews sends 5,000 requests in about
-  80 seconds.
+- Each call site sends at most 64 requests per second for rows with the same
+  readers, or `maxRequests` if you set it. The rest follow in the next
+  seconds. Nothing limits the number of requests per day. Importing 5,000
+  reviews sends 5,000 requests in about 80 seconds.
 - Write the instruction in `system` and pass the stored text as `prompt`. The
   rows of a long list share the work of one evaluation ("Send an event for each
   row" below). With 1,000 reviews, a review of up to about 7,800 characters is
@@ -357,6 +357,8 @@ export default pattern((s: PatternState<State>) => {
   `toSorted` or `slice`. In a list that the pattern returns, as `waiting`
   above, the callback cannot use a constant that is computed before the `map`.
   Write that expression in the request.
+- In a test, each `mock("model", { ok: "price" })` supplies one reply. The rows
+  get the replies in the order of the list.
 - A pattern used as an element, such as `<Card text={review.text} />`, cannot
   make a request. Make the request in the outer pattern and pass the answer to
   the element.

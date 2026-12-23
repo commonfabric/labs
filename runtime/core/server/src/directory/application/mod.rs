@@ -1790,7 +1790,7 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if installed.branch.is_none() && plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
+            if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &commonfabric_core_verify::verify_plan(plan).ok()?,
@@ -1806,7 +1806,12 @@ impl Execution<'_> {
                 ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
-                requests = Some(host);
+                // A branch sends no request, so its views only wait (LIFE-21).
+                if installed.branch.is_some() {
+                    host.wait_over_rate();
+                } else {
+                    requests = Some(host);
+                }
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);

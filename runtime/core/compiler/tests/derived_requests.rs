@@ -691,6 +691,25 @@ export const List=pattern((s:PatternState<State>)=>({[UI]:<ul>
     assert!(!plan.relations[&response].allow_skip);
     let skips = |query: &QueryDef| query.row_set_mode == RowSetMode::Skip;
     assert!(plan.queries.values().any(skips));
+    // A list of the responses themselves still needs their own permission.
+    let mut listed = plan.clone();
+    let row_type = listed.relations[&response].row_type;
+    let list = QueryId(listed.queries.keys().last().unwrap().0 + 1);
+    let node = QueryNode {
+        operator: Operator::Scan { relation: response },
+        row_type,
+    };
+    let query = QueryDef {
+        nodes: vec![node],
+        output: QueryEdge {
+            node: NodeId(0),
+            row_type,
+        },
+        ..listed.queries.values().find(|q| skips(q)).unwrap().clone()
+    };
+    listed.queries.insert(list, query);
+    let error = commonfabric_core_verify::verify_plan(&listed).unwrap_err();
+    assert_eq!(error, commonfabric_core_verify::PlanRejection::QueryRowSetMode);
     for (&id, relation) in plan.relations.iter_mut() {
         if id != response {
             relation.allow_skip = false;
