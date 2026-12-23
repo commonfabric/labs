@@ -293,27 +293,23 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
 
     #[test]
     fn only_the_queries_that_a_rule_reads_decide_its_events() {
-        let known = "const known=s.names.filter(row=>row.name===task.text).length;";
-        let (plan, found) = once(known, "known>0?{text:task.text}:undefined");
-        assert!(found.is_some());
+        let (mut plan, _) = once("", "{text:task.text}");
         let writer = |r: &&RuleDef| matches!(r.principal, RulePrincipal::Writer { .. });
         let query = plan.rules.values().find(writer).unwrap().query;
-        let mut read = 0;
-        plan.queries[&query].walk_dependencies(&plan, |_, _| read += 1);
-        assert!(read > 1);
-        let mut decide = 0;
-        for id in plan.queries.keys() {
-            let mut plan = plan.clone();
-            plan.queries.get_mut(id).unwrap().row_set_mode = RowSetMode::Skip;
-            decide += usize::from(reads(&plan, query).is_none());
-        }
-        assert_eq!(decide, read);
-        let mut plan = plan.clone();
         let mut other = plan.queries[&query].clone();
         other.row_set_mode = RowSetMode::Skip;
         let id = QueryId(plan.queries.keys().map(|id| id.0).max().unwrap() + 1);
         plan.queries.insert(id, other);
         assert!(reads(&plan, query).is_some());
+        let function = *plan.queries[&query]
+            .dependencies(&plan)
+            .1
+            .iter()
+            .next()
+            .unwrap();
+        let effects = &mut plan.functions[function.0 as usize].effects;
+        effects.reads.queries.insert(id);
+        assert!(reads(&plan, query).is_none());
     }
 
     #[test]
