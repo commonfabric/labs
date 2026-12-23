@@ -13743,7 +13743,7 @@ import {pattern,handler,once,type PatternState,type Default} from "@commonfabric
 interface State {tasks:Default<{text:string}[],[]>; unread:Default<{note:string}[],[]>; saved:Default<{copy:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
 const fill=handler<void,State>((_,s)=>{s.unread.push({note:"note"});});
-const save=handler<{text:string},State>(({text},s)=>{const old=s.saved.find(row=>row.copy===text);if(!old)s.saved.push({copy:text});});
+const save=handler<{text:string},State>(({text},s)=>{const copy=text;const old=s.saved.find(row=>row.copy===copy);if(!old)s.saved.push({copy});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),fill:fill(s),send,unread:s.unread.map(row=>row.note),
