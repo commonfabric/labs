@@ -912,18 +912,25 @@ impl<'a> Lower<'a, '_> {
         let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
-        self.plan.handlers.insert(
-            id,
-            HandlerDef {
-                function,
-                argument_row_type,
-                state,
-                result,
-                exported_verb: None,
-                bound: false,
-                effects,
-            },
-        );
+        let handler = HandlerDef {
+            function,
+            argument_row_type,
+            state,
+            result,
+            exported_verb: None,
+            bound: false,
+            effects,
+        };
+        if self.server_only(function) && self.changes_session(&handler) {
+            return Err(self.plan_error(
+                file,
+                body.params.span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
 
@@ -2244,6 +2251,7 @@ impl<'a> Lower<'a, '_> {
                     value.trace,
                 )
             }
+            TypeDef::Opaque => return Err(f.fail(UNKNOWN)),
             _ => return Err(f.fail("expected a printable scalar")),
         })
     }
@@ -2404,6 +2412,7 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }
