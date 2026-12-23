@@ -15280,6 +15280,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             drop(db);
             let directory = super::super::Directory::open(dir.path(), Default::default())?;
             let shared = &directory.shared;
+            // The server sends a held event itself at its deadline.
+            shared.tasks.close();
+            shared.tasks.wait().await;
             let mut turn = shared.turn(id).await.unwrap();
             turn.slot.wake(shared, id)?;
             let sent = |turn: &Turn| -> HostResult<Vec<([u8; 32], Value)>> {
@@ -15287,7 +15290,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 Ok(rows.iter().map(|r| (r.id, r.fields[&7].clone())).collect())
             };
-            assert_eq!(sent(&turn)?.len(), 1, "Only the seed should have fired");
+            let ended = matches!(case, LocalRetry::OlderEnded);
+            assert_eq!(sent(&turn)?.len(), if ended { 1 } else { 2 });
             turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
             space.submit(shared, &mut turn, 3, &first, "y")?;
             for wait in [2_000, 4_000] {
