@@ -68,11 +68,9 @@ impl Refusal {
     }
 
     pub(super) fn decode(error: ir::DecodeError) -> Self {
-        let location = match error.rule {
-            _ => Location::Byte {
-                section: "executable",
-                offset: error.offset,
-            },
+        let location = Location::Byte {
+            section: "executable",
+            offset: error.offset,
         };
         Self::new("invalid_plan", format!("{:?}", error.rule), location)
     }
