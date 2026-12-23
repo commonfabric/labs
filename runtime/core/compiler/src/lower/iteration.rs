@@ -1099,7 +1099,7 @@ impl<'a> Lower<'a, '_> {
                 let name = self
                     .header_name(f, c)
                     .ok_or_else(|| f.fail("expected a literal header name"))?;
-                return self.member(f, headers, name, c.span);
+                return self.member(f, headers, &name, c.span);
             }
             (Ty::Number | Ty::Numeric(_), "toString") if args.is_empty() => {
                 let value = self.expr(f, m.object())?;

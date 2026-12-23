@@ -1,6 +1,6 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
-use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, readable_response_header};
+use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
     fn args(&self, args: &'a [Argument<'a>]) -> Result<Vec<&'a Expression<'a>>> {
@@ -133,13 +133,9 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        let mut callee = match call.callee.as_member_expression() {
-            Some(m) if crate::frontend::chain_links(m)[0].optional() => {
-                let callee = self.chain(m)?;
-                self.save(m.span(), &callee)?;
-                callee
-            }
-            _ => self.expr(&call.callee, None)?,
+        let mut callee = match self.optional_header(call)? {
+            Some(callee) => callee,
+            None => self.expr(&call.callee, None)?,
         };
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
@@ -470,6 +466,26 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
+    /// The type of `get` in `response?.headers.get(name)`. No other method can
+    /// be called in an optional chain.
+    fn optional_header(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
+        let Some(m) = call.callee.as_member_expression() else {
+            return Ok(None);
+        };
+        if m.static_property_name() != Some("get") || !crate::frontend::chain_links(m)[0].optional()
+        {
+            return Ok(None);
+        }
+        let callee = self.chain(m)?;
+        let headers = matches!(&callee, T::Optional(get)
+            if matches!(&**get, T::Method(owner, _) if matches!(**owner, T::Headers(_))));
+        if !headers {
+            return Ok(None);
+        }
+        self.save(m.span(), &callee)?;
+        Ok(Some(callee))
+    }
+
     fn header_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic {
             rule: "EFFECT-75".into(),
@@ -517,12 +533,11 @@ impl<'a> Checker<'a, '_> {
                 ));
             };
             let lower = name.value.to_ascii_lowercase();
-            if !readable_response_header(&lower) {
+            if let Some(reason) = refused_response_header(&lower) {
                 return Err(self.header_error(
                     name.span,
                     format!(
-                        "A pattern cannot read the response header `{}`. Cookies and \
-                         authentication headers stay with the server.",
+                        "A pattern cannot read the response header `{}`. {reason}",
                         name.value
                     ),
                 ));

@@ -1408,7 +1408,7 @@ impl<'a> Lower<'a, '_> {
                     && let Some(member) = call.callee.as_member_expression()
                     && let Some(name) = self.header_name(f, call)
                 {
-                    return self.chain(f, member, Some(name));
+                    return self.chain(f, member, Some(&name));
                 }
                 let member = c
                     .expression

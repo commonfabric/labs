@@ -440,6 +440,12 @@ impl<'a> Lower<'a, '_> {
             .cloned()
             .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
         let opts = request_options(f, c)?;
+        if opts.contains_key("responseHeaders") {
+            return Err(f.fail(
+                "a handler does not wait for the response of `fetch`, so it cannot read \
+                 `responseHeaders`",
+            ));
+        }
         if opts.keys().any(|k| {
             !matches!(
                 k.as_str(),

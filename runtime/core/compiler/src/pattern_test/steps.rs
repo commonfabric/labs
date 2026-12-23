@@ -228,7 +228,13 @@ impl Context<'_> {
                     return Err(bad(p.span()));
                 };
                 let name = p.key.static_name().ok_or_else(|| bad(p.span))?;
-                headers.insert(name.to_ascii_lowercase(), m.string(&p.value)?);
+                let value = m.string(&p.value)?;
+                if value.contains(['\r', '\n']) {
+                    return Err(m.error(p.value.span(), "a header is one line"));
+                }
+                if headers.insert(name.to_ascii_lowercase(), value).is_some() {
+                    return Err(m.error(p.span, "case does not matter in the name of a header"));
+                }
             }
         }
         if !fields.is_empty() {

@@ -686,16 +686,14 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The name in a call `headers.get(name)`, which reads that field.
-    pub(super) fn header_name(&self, f: &Frame, call: &'a CallExpression<'a>) -> Option<&'a str> {
+    pub(super) fn header_name(&self, f: &Frame, call: &CallExpression) -> Option<String> {
         let Ok(Ty::Method(owner, _)) = self.graph.operation(&f.file, call) else {
             return None;
         };
         let name = call.arguments.first()?.as_expression()?;
-        match name.get_inner_expression() {
-            Expression::StringLiteral(name)
-                if matches!(**owner, Ty::Headers(_)) && !call.optional =>
-            {
-                Some(name.value.as_str())
+        match self.graph.checked(&f.file, name.span()) {
+            Ok(Ty::Literal(name)) if matches!(**owner, Ty::Headers(_)) && !call.optional => {
+                Some(String::from_utf16_lossy(&name.to_utf16()))
             }
             _ => None,
         }

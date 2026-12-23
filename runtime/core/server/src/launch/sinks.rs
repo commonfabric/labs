@@ -154,7 +154,10 @@ fn authorization(path: &Path, public: &Path, url: &Uri) -> HostResult<HeaderMap>
             .is_ok_and(|ip| ip.is_loopback())
         || credential.origin != format!("http://{authority}")
         || credential.bearer.is_empty()
-        || !credential.bearer.bytes().all(|b| b.is_ascii_graphic())
+        || !credential
+            .bearer
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
     {
         return Err("Unauthorized connector origin or invalid bearer token".into());
     }
@@ -221,9 +224,7 @@ pub(super) fn registries(
                 let mut http =
                     HttpConnector::new(config, methods).map_err(|_| "Invalid HTTP connector")?;
                 if let Some(names) = response_headers {
-                    http = http.with_response_headers(names).map_err(
-                        |_| "A connector cannot return a cookie or an authentication header",
-                    )?;
+                    http = http.with_response_headers(names)?;
                 }
                 registry.register(spec, http, bindings)?;
             }

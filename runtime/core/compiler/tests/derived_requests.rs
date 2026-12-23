@@ -227,7 +227,26 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
         listed,
         r#"page.result === undefined ? "" : page.result.headers.get("Link") ?? """#,
     ));
+    accepted(&page(
+        r#"fetch({ url: "/", responseHeaders: [] })"#,
+        "page.error ?? \"\"",
+    ));
+    accepted(
+        &page(listed, link)
+            .replace("\n    return", "\n    const NAME = \"Link\";\n    return")
+            .replace("get(\"Link\")", "get(NAME)"),
+    );
     for (request, read, message) in [
+        (
+            listed,
+            "page.result?.text.trim() ?? \"\"",
+            "narrow the receiver before reading this field",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a b"] })"#,
+            "page.error ?? \"\"",
+            "`a b`. This is not the name of a header",
+        ),
         (
             listed,
             r#"page.result?.headers.get("link") ?? """#,
@@ -261,8 +280,24 @@ export const App = pattern<{{}}, {{ out: string }}>(() => {{
         assert!(errors[0].message.contains(message), "{errors:?}");
     }
     // The headers are not a value of their own that a row or an export holds.
-    let source = page(listed, "page.result?.headers").replace("{ out: string }", "{ out: object }");
-    assert!(matches!(compile(&source), CompileResponse::Rejected(_)));
+    let source =
+        page(listed, "page.result?.headers").replace("pattern<{}, { out: string }>", "pattern");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("{source}")
+    };
+    assert!(
+        errors[0].message.contains("response headers are not data"),
+        "{errors:?}"
+    );
+}
+
+/// The example in `docs/common/patterns/compiled.md`.
+#[test]
+fn a_view_shows_a_response_by_its_status() {
+    let guide = include_str!("../../../../docs/common/patterns/compiled.md");
+    let section = guide.split("## Read a response and its headers").nth(1);
+    let example = section.unwrap().split("```tsx").nth(1).unwrap();
+    accepted(example.split("```").next().unwrap());
 }
 
 const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";

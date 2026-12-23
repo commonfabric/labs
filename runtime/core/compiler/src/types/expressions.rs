@@ -511,7 +511,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,

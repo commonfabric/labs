@@ -167,6 +167,7 @@ export default pattern((s: PatternState<State>) => {
   const page = fetch({
     url: s.path,
     responseHeaders: ["Link", "Retry-After"],
+    freshness_interval_ms: 60_000,
   });
   const response = page.result;
   return {
@@ -174,13 +175,12 @@ export default pattern((s: PatternState<State>) => {
       <div>
         {page.pending && <p>Loading</p>}
         {page.error && <p>The request failed: {page.error}</p>}
-        {response && response.ok && <pre>{response.text}</pre>}
-        {response && !response.ok && (
+        {response && (response.ok ? <pre>{response.text}</pre> : (
           <p>
             The service answered {response.status}. Try again in{" "}
             {response.headers.get("Retry-After") ?? "some"} seconds.
           </p>
-        )}
+        ))}
         {response?.headers.get("Link") && <p>There are more pages.</p>}
       </div>
     ),
@@ -191,8 +191,11 @@ export default pattern((s: PatternState<State>) => {
 `headers.get` takes a name from `responseHeaders`, written the same way, and
 gives `undefined` if the response has no such header. The server that runs the
 pattern has to allow each header for the destination. If it does not, `error` is
-`Destination` and nothing is sent. Cookies and authentication headers never
-reach a pattern.
+`Destination`, nothing is sent, and the server prints the name of the header.
+Cookies and authentication headers never reach a pattern.
+
+A response is stored and used again, whatever its status is. This page asks
+again after a minute because it sets `freshness_interval_ms`.
 
 Use `fetchText` or `fetchJson` if you need only the body. They give an error for
 a status outside 200 to 299.

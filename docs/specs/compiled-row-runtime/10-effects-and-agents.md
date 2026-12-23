@@ -253,10 +253,14 @@ declares one.
     The compiler refuses any other name.
   - The sink's binding lists the headers that it may return. A request that
     lists another one is refused before it is sent, and reads as an error. The
-    connector stores only the headers that the request lists.
-  - `Set-Cookie` and the headers of HTTP authentication can be in neither list.
-    The compiler refuses the request, and the server does not start with such a
+    connector stores only the headers that the request lists. A response or a
+    refusal that is stored stays as it is, so another list needs a new sink ID.
+  - Cookies and the headers of HTTP authentication can be in neither list, nor
+    can any name that contains `cookie`, `authenticat` or `authoriz`. The
+    compiler refuses the request, and the server does not start with such a
     binding.
+  - Each byte of a header is the character with the same number, as in the
+    `Headers` of the Fetch standard.
   - The status and the headers have the label of the body.
 
 The rule's commit is a durable write that a read caused, and the sink learns

@@ -389,7 +389,7 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
     effect.dispatch(&mut connector);
     let (mut socket, key) = peer.receive(id, "/items?q=one", b"{}").await;
     assert!(!executed.insert(key));
-    socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nLink: </2>; rel=\"next\"\r\nETag: \"unlisted\"\r\nlink: </9>; rel=\"last\"\r\nSet-Cookie: host-only-token\r\nAuthorization: Bearer host-only-token\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nX-Author: Jos\xc3\xa9\r\nRetry-After: \xe9\r\nLink: </2>; rel=\"next\"\r\nETag: \"unlisted\"\r\nlink: </9>; rel=\"last\"\r\nSet-Cookie: host-only-token\r\nAuthorization: Bearer host-only-token\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
     for bytes in [b"abc".as_slice(), b"\xff\0"] {
         chunk(&mut socket, bytes).await;
         assert_eq!(
@@ -409,6 +409,7 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
                 "link".into(),
                 r#"</2>; rel="next", </9>; rel="last""#.into()
             ),
+            ("retry-after".into(), "é".into()),
         ])
     );
     assert_eq!(body, b"abc\xff\0");
@@ -623,6 +624,32 @@ async fn both_the_host_timeout_and_remaining_delivery_lifetime_bound_an_unrespon
 }
 
 #[tokio::test]
+async fn an_http_response_can_be_as_large_as_the_limit() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.http();
+    let head = br#"{"headers":{},"status":200}"#.len() + 1;
+    for (size, whole) in [(3072, true), (4096 - head, true), (4097 - head, false)] {
+        let mut effect = Effect::commit(fetch());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/items?q=one", b"{}").await;
+        let body = "a".repeat(size);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{body}");
+        socket.write_all(response.as_bytes()).await.unwrap();
+        while let Progress::Chunk(..) = effect.next(&connector).await {}
+        match effect.outcome() {
+            OutboxResponse::Ok(bytes) if whole => {
+                assert_eq!(HttpResponse::decode(&bytes).unwrap().1, body.as_bytes());
+            }
+            outcome => assert_eq!(
+                (outcome, whole),
+                (OutboxResponse::Error(Failure::Decode), false),
+                "{size}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_http_responses_and_split_credential_echoes_fail_closed() {
     let peer = Peer::bind().await;
     let mut config = peer.config("/");
@@ -710,8 +737,13 @@ fn invalid_bindings_fail_before_connecting() {
     ] {
         let connector = HttpConnector::new(config(url), vec![Method::GET]).unwrap();
         let listed = connector.with_response_headers([name.into()]);
-        assert!(matches!(listed, Err(Failure::Destination)), "{name}");
+        assert!(listed.err().unwrap().contains(name), "{name}");
     }
+    // JSON writes this token in another way, so an echo would not be found.
+    let mut bound = config(url);
+    let token = HeaderValue::from_static(r#"Bearer a"b"#);
+    bound.headers.insert(AUTHORIZATION, token);
+    assert!(HttpConnector::new(bound, vec![Method::GET]).is_err());
     let mut bound = config(url);
     bound.idempotency_header = AUTHORIZATION;
     assert!(HttpConnector::new(bound, vec![Method::GET]).is_err());
