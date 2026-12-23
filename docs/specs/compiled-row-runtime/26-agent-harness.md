@@ -229,11 +229,16 @@ of a session of its own (AGENT-39).
   failed attempt of the same kind. A service that refuses a credential the
   harness can renew is sent the request once more after the renewal, as one of
   the attempts, and a second refusal fails the run. Any other refusal fails the
-  run at once. A response that holds no text and no tool call is a failed
-  attempt and is sent again under the same bound, and a run whose last attempt
-  is such a response fails with a class of its own. A tool call is sent a second
-  time only under its own identifier and only when its descriptor says it is
-  repeatable (TOOL-2).
+  run at once. A response that holds no text and no tool call is a step of a run
+  that is offered `submit_result` or `finish`. The loop tells the model so once
+  in a run and names the tool to call, which is `submit_result` where both are
+  offered. This notice is not one of the reminders of AGENT-15. A second such
+  response fails the run with a class of its own, and so does one after which
+  the run may send no request. In a run that is offered neither tool, such a
+  response is a failed attempt and the request is sent again under the same
+  bound, and a run whose last attempt is such a response fails with that class.
+  A tool call is sent a second time only under its own identifier and only when
+  its descriptor says it is repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool
   providers' calls and its children, and waits until every process the run
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
@@ -678,9 +683,11 @@ tool endpoint (TOOL-39).
   responds gives three attempts, each an event, and one response. A gateway
   that keeps failing ends the run after the configured number of attempts.
   A run with a limit of five model requests tells the model at the third
-  that two remain, and fails after the fifth with the limit's name. A
-  result larger than its tool's bound is cut in what the model is shown,
-  says so, and is whole in the export (AGENT-53).
+  that two remain, and fails after the fifth with the limit's name. In a run
+  that owes a result, a response with no text and no tool call is followed by
+  one notice, also when the process ends between the two, and a second such
+  response fails the run. A result larger than its tool's bound is cut in what
+  the model is shown, says so, and is whole in the export (AGENT-53).
 - **T-AGENT-17. Failures and the record of a call.** A call of a tool the
   session does not have, and a call whose arguments do not match the
   schema, each give the model a failure with a class, and the kit's tool
