@@ -104,6 +104,11 @@ pub(crate) fn subscription(
     report(None, Some(ViewId(request.view)), "delivery", step, error);
 }
 
+/// Records why a provider is unavailable. Its reader sees only the refusal.
+pub(crate) fn provider(error: &(dyn Error + 'static)) {
+    report(None, None, "composition", "provider", error);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

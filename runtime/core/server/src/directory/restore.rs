@@ -866,8 +866,10 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
     Ok(())
 }
 
-// The open store registers this VFS. All writers must truncate the old WAL
-// frames when starting a new cycle or the store can reject the next open.
+// The open store registers this VFS. It removes old WAL frames when a write
+// starts a new cycle, and those after the last commit at a connection's first
+// write. Without that the store can reject the next open. Each connection from
+// here therefore makes one transaction.
 pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);

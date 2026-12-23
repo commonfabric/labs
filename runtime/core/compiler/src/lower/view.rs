@@ -214,6 +214,16 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Reports an event that changes the view only once the server answers.
+    fn unpredicted(&mut self, f: &Frame, span: Span) {
+        self.notice(
+            &f.file,
+            span,
+            "CLIENT-50",
+            "The server confirms this event before the view updates.",
+        );
+    }
+
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
             || self.plan.field_actions(id).next().is_some()
@@ -560,6 +570,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
                 }
+                self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -577,6 +588,7 @@ impl<'a> Lower<'a, '_> {
                     Ty::Instance(_)
                 )
             {
+                self.unpredicted(f, e.span());
                 return self.member_event(f, p, m, invocation.map(|v| &**v));
             }
         }
@@ -671,12 +683,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if prediction == Prediction::ConfirmedOnly {
-            self.notice(
-                &f.file,
-                e.span(),
-                "CLIENT-50",
-                "The server confirms this event before the view updates.",
-            );
+            self.unpredicted(f, e.span());
         }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },
@@ -1078,6 +1085,15 @@ impl<'a> Lower<'a, '_> {
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        // An instance member can be unavailable while the arm that reads it
+        // is inactive.
+        if self.projections.keys().any(|(name, label)| {
+            f.slots
+                .get(&format!("{name}.{label}"))
+                .is_some_and(|slot| slot.id == value.id)
+        }) {
+            return true;
+        }
         let ty = match self.plan.types[value.ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => value.ty,
@@ -1777,7 +1793,7 @@ impl<'a> Lower<'a, '_> {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
             {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
+                for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let input =
@@ -1818,6 +1834,15 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
+                    if !self.entry {
+                        self.plan.interface.member_inputs.insert(
+                            input,
+                            MemberInput {
+                                instance: slot.input,
+                                export,
+                            },
+                        );
+                    }
                     self.projections.insert((name.clone(), label), input);
                 }
             }
@@ -1930,27 +1955,25 @@ impl<'a> Lower<'a, '_> {
             });
             f.slots.insert(format!("?{name}"), v);
         }
-        for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
-            if let TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } = self.plan.types[ty.0 as usize]
-            {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
-                    let label = String::from_utf16(&field.name.current.to_utf16())
-                        .map_err(|_| f.fail("invalid output name"))?;
-                    let input = self.projections[&(name.clone(), label.clone())];
-                    let ty = self.plan.inputs[&input].ty;
-                    let value = f.param(ty);
-                    f.slots.insert(format!("{name}.{label}"), value.clone());
-                    parameters.push(Parameter {
-                        id: ParameterId(value.id.0),
-                        source: ParameterSource::Input { input },
-                        ty,
-                    });
-                    inputs.insert(ViewInput::Binding { input });
-                }
+        for ((name, label), input) in self.projections.clone() {
+            if !self.state.contains_key(&name) {
+                continue;
             }
+            let ty = self.plan.inputs[&input].ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let value = f.param(ty);
+            let wrapper = f.param(available);
+            for id in [value.id, wrapper.id] {
+                parameters.push(Parameter {
+                    id: ParameterId(id.0),
+                    source: ParameterSource::Input { input },
+                    ty,
+                });
+            }
+            inputs.insert(ViewInput::Binding { input });
+            guard_slots.insert(input, wrapper.id);
+            f.slots.insert(format!("?{name}.{label}"), wrapper);
+            f.slots.insert(format!("{name}.{label}"), value);
         }
         if let Some(param) = body.params.items.first() {
             if param.initializer.is_some() {
@@ -2016,7 +2039,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::PURE) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
