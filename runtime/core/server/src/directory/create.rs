@@ -322,6 +322,7 @@ impl SpaceSlot {
             && self.last_activity.elapsed() >= idle_after
             && self.delivering.is_none()
             && !live.application.pending
+            && !live.application.awaited()
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
@@ -1943,7 +1944,8 @@ impl Shared {
             if self.registry.lock().unwrap().slots[&id].callers != 1 {
                 continue;
             }
-            // Calls that have stalled continue when either space reopens.
+            // A space can park with calls that have stalled. They continue at
+            // its next request, or when a failed space on their way reopens.
             if self.delivers_calls(id) {
                 continue;
             }

@@ -269,6 +269,8 @@ fn acts(node: &TemplateNode, event: &Text) -> bool {
             | (b"cf-checkbox", b"cf-change")
             | (b"cf-select", b"cf-change" | b"change")
             | (b"cf-message-input", b"cf-send")
+            | (b"cf-tabs", b"cf-change")
+            | (b"cf-collapsible", b"cf-toggle")
     )
 }
 
@@ -470,8 +472,8 @@ impl Analysis<'_> {
         carried
     }
 
-    /// Whether the plan passes a verb for `id` to a nested component, whose
-    /// own plan decides what sends it.
+    /// Whether the plan passes a verb for `id` to a nested component or to an
+    /// instance that a handler creates. Their plans decide what sends it.
     fn lends(&self, id: HandlerId) -> bool {
         fn names(binding: &Binding, id: HandlerId) -> bool {
             match binding {
@@ -480,6 +482,10 @@ impl Analysis<'_> {
                 }
                 _ => false,
             }
+        }
+        let mut captures = self.plan.interface.verb_captures.values();
+        if captures.any(|captures| captures.values().any(|c| c.handler == id)) {
+            return true;
         }
         let mut pending: Vec<_> = self.plan.templates.values().map(|t| &t.root).collect();
         while let Some(node) = pending.pop() {

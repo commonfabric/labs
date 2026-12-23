@@ -22,6 +22,7 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
+    events::AdmissionConfig,
     instances::ExternalInstance,
     log::{LoggedSignature, RemoteBasisEntry},
     schema::Value as Stored,
@@ -505,6 +506,12 @@ impl super::super::Worker {
         self.pending || !self.calls.routes.is_empty()
     }
 
+    /// Whether a connected session waits for the outcome of a call.
+    pub(in crate::directory) fn awaited(&self) -> bool {
+        let mut callers = self.calls.callers.values().flatten();
+        callers.any(|caller| caller.peer.strong_count() != 0)
+    }
+
     /// Takes up the calls that waited when the space was last closed.
     pub(in crate::directory) fn restore_calls(
         &mut self,
@@ -833,8 +840,8 @@ impl Live {
     }
 
     /// The outcome of a call that an earlier delivery settled here, whatever
-    /// happened to the called instance since. The answer is `expired` if this
-    /// space may have removed the record of one.
+    /// happened to the called instance since. The answer is `expired` after the
+    /// time for which this space keeps the record of one.
     pub(in crate::directory) fn settled_call(
         &mut self,
         delivery: &Delivery,
@@ -848,8 +855,9 @@ impl Live {
                 .answer(delivery.principal(), &target, outcome)
                 .map(Some);
         }
-        let expired = delivery.call.admitted_at_ms < receipts.trimmed_before_ms();
-        Ok(expired.then(|| Answer::refused(ReasonClass::Expired)))
+        let kept = AdmissionConfig::default().retry_window_ms;
+        let expires = delivery.call.admitted_at_ms.saturating_add_unsigned(kept);
+        Ok((expires < now() as i64).then(|| Answer::refused(ReasonClass::Expired)))
     }
 
     /// Runs a call that another space recorded, under the access its caller

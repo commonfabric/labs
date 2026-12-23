@@ -340,7 +340,8 @@ over authenticated peer connections as follows:
      call, and answers the sessions that wait for it.
 
   One person's calls from one space to another run in the order they were
-  made. They do not wait for the calls of another person or to another space.
+  made. They do not wait for the calls of another person or to another space,
+  except while a space that failed is opened again.
 - **XSPACE-67.** A call carries what the person did and nothing that is
   stored beside the view. Its argument can hold constants, text the person
   typed, their identity, the event's time, and values that the called
@@ -354,14 +355,17 @@ over authenticated peer connections as follows:
   2. The person's act is a click, or an input, change, key or submit event of
      a form or of a control that they type into or choose with: `input`,
      `textarea`, `select`, `cf-input`, `cf-textarea`, `cf-checkbox`,
-     `cf-select`, `cf-submit-input` and `cf-message-input`. A handler that a
+     `cf-select`, `cf-submit-input` and `cf-message-input`. So are a change of
+     `cf-tabs` and the opening or closing of `cf-collapsible`. A handler that a
      view binds to any other event cannot make these calls. A component can
      raise such an event when the page opens or its content changes, and the
      code of a guest can raise its events at any time. The text of a URL
      parameter is not text the person typed, because a link can set it.
-  3. A handler can use session state if every handler that writes session
-     state stores only what a call can carry, and the instance was not created
-     with a value for it.
+  3. A handler can use session state under these conditions, which cover all
+     session state of the view together. Every handler that writes session
+     state is started only by such an act and stores only what a call can
+     carry. The view has no nested component and no presence. The instance was
+     created without a value for any session input.
   4. A control's own visibility is not a condition of its handler. A press
      therefore tells the called space which of the offered constants the
      person chose, and a view that offers different ones by a stored condition
@@ -388,9 +392,10 @@ over authenticated peer connections as follows:
   that needs a reviewed gesture, or that calls another instance or reads its
   exports; any verb of a pattern that declares an effect, of a system pattern,
   or of an instance that an agent works on; and a space that this server does
-  not hold. A call waits without an outcome while the called space cannot run
-  it, or if that space leaves this server after the call is recorded. A person
-  can have 32 calls without an outcome from one space to another.
+  not hold. A session with narrowed authority cannot make them. A call waits
+  without an outcome while the called space cannot run it, or if that space
+  leaves this server after the call is recorded. A person can have 32 calls
+  without an outcome from one space to another.
 
 ### Two commits
 

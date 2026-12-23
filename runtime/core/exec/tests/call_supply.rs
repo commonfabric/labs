@@ -317,9 +317,24 @@ fn a_press_or_an_edit_is_the_persons_act() {
         "<input onChange={add(s)}/>",
         "<cf-input oncf-submit={add(s)}/>",
         "<cf-checkbox oncf-change={add(s)}/>",
+        r#"<cf-tabs value="one" oncf-change={add(s)}><p>One</p></cf-tabs>"#,
+        "<cf-collapsible oncf-toggle={add(s)}><p>More</p></cf-collapsible>",
     ] {
         assert_eq!(call(ADD, control), Carried::Nothing, "{control}");
     }
+}
+
+/// The created instance decides itself when it uses the verb.
+#[test]
+fn a_verb_that_a_created_instance_receives_carries_what_that_instance_shows() {
+    let mut plan = view("", ADD, "<button onClick={add(s)}>Add</button>");
+    let handler = caller(&plan);
+    assert_eq!(carried(&plan, handler, []), Carried::Nothing);
+    let input = InputId(0);
+    let capture = VerbCapture { handler, input };
+    let created = plan.interface.verb_captures.entry(SubPlanUseId(0));
+    created.or_default().insert(input, capture);
+    assert_eq!(carried(&plan, handler, []), Carried::Saved);
 }
 
 /// A guest's code receives stored data and sends events when it likes.
@@ -351,6 +366,19 @@ fn a_nested_component_does_not_change_what_other_verbs_carry() {
     let child = "const Child = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{s.size}</p>}));";
     let markup = "<Child size={s.saved}/><button onClick={add(s)}>Add</button>";
     assert_eq!(call(&format!("{ADD}{child}"), markup), Carried::Nothing);
+}
+
+#[test]
+fn a_draft_stays_typed_in_a_view_with_tabs() {
+    let choose = "const choose = handler<{value:string},State>(({value},s)=>{s.tab=value;});";
+    let markup = r#"<cf-tabs value={s.tab} oncf-change={choose(s)}>
+            <cf-tab-list><cf-tab value="a">A</cf-tab><cf-tab value="b">B</cf-tab></cf-tab-list>
+        </cf-tabs>
+        <cf-input value={s.draft} oncf-input={edit(s)}/>
+        <button onClick={send(s)}>Send</button>"#;
+    let state = r#"tab:PerSession<Default<string,"a">>;"#;
+    let handlers = format!("{EDIT}{SEND}{choose}");
+    assert_eq!(call_with(state, &handlers, markup), Carried::Nothing);
 }
 
 /// A link that the view shows can put stored data into its own address.

@@ -487,17 +487,24 @@ refusal. The text of an error thrown by the board stays in its space, so check
 what you can in your own view.
 
 A call carries what the person did. Start it from a click, or from an input,
-change or submit event of a form control. The server refuses a call from any
-other event, such as scrolling or an event of a guest. Its argument can use
+change, key or submit event of a form control. The server refuses a call from
+any other event, such as scrolling or an event of a guest. Its argument can use
 constants, text the person typed and, if the reference is optional as above,
 the board's own exports.
 
 The server refuses a call as `policy` if its argument, or a condition in its
 handler, uses data saved beside your view. That includes whether another
-reference is set. Put such a condition around the button instead. A
-`PerSession` draft counts as typed text if form controls and constants are all
-that your handlers store in `PerSession` state, and the instance was created
-without a value for it. The value of a `cf-url-param` is not typed text.
+reference is set. Put such a condition around the button instead. The board's
+space then learns that the button was shown, but not the data.
+
+The server treats the `PerSession` state of a view as a whole. A draft counts
+as typed text only if all of this is true:
+
+- Each handler that writes `PerSession` state is started by such an event and
+  stores only constants or what the person typed or chose. The value of a
+  `cf-url-param` is neither.
+- The view has no nested component and no presence.
+- The instance was created without a value for any `PerSession` input.
 
 A handler that calls another space makes that one call and can change
 `PerSession` state, such as clearing a draft. It writes nothing else.

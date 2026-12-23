@@ -4715,7 +4715,7 @@ impl Receipts {
         Ok(Some(self.trimmed_before_ms()))
     }
 
-    pub(crate) fn trimmed_before_ms(&self) -> i64 {
+    fn trimmed_before_ms(&self) -> i64 {
         if self.index.floor <= 1 {
             0
         } else {
