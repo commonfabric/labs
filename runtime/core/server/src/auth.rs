@@ -26,6 +26,8 @@ pub struct Auth {
     pub(crate) dev_reload: bool,
     /// Routers reach the deployment here, besides the session socket.
     pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
+    /// Other servers read the deployment's spaces here.
+    pub(crate) peer_source: Option<crate::peer_protocol::PeerSource>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -39,6 +41,7 @@ impl Auth {
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
             interconnect: None,
+            peer_source: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -54,6 +57,14 @@ impl Auth {
     /// each stream as a session its router authenticated.
     pub fn with_interconnect(mut self, interconnect: crate::interconnect::Interconnect) -> Self {
         self.interconnect = Some(interconnect);
+        self
+    }
+
+    /// Serves the peer streams that `source`'s acceptor receives while the
+    /// server runs. The directory needs a gate, which names the epoch of each
+    /// space.
+    pub fn with_peer_source(mut self, source: crate::peer_protocol::PeerSource) -> Self {
+        self.peer_source = Some(source);
         self
     }
 

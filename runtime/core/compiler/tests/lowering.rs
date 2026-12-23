@@ -697,6 +697,51 @@ export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()})
 }
 
 #[test]
+fn a_build_returns_each_plan_notice_once() {
+    let notices = |source: &str| {
+        let response = parity(&request(source));
+        let CompileResponse::Analyzed {
+            executable: Some(plan),
+            diagnostics,
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        for notice in plan
+            .links
+            .iter()
+            .flat_map(|link| &link.diagnostics)
+            .chain(&plan.diagnostics)
+        {
+            assert_eq!(notice.severity, Severity::Notice);
+            assert_eq!(diagnostics.iter().filter(|d| *d == notice).count(), 1);
+        }
+        diagnostics
+            .into_iter()
+            .map(|d| (d.rule, d.line))
+            .collect::<Vec<_>>()
+    };
+    let at = |line| ("CLIENT-50".to_string(), line);
+    assert_eq!(notices(COUNTER), []);
+    // The child supplies a handler, a verb input and a member's verb.
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Lamp={toggle:Verb<void>;dim:Verb<{by:number}>};
+type State={items:Default<{title:string}[],[]>};
+const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const Controls=pattern((s:PatternState<{lamp:InstanceRef<Lamp>;add:Verb<{title:string}>}>)=>({[UI]:<div>
+<button onClick={()=>s.add({title:"One"})}>Add</button>
+<button onClick={()=>s.lamp.toggle()}>Toggle</button>
+<button onClick={()=>s.lamp.dim({by:1})}>Dim</button>
+</div>}));
+export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI]:<div>
+<button onClick={()=>add(s)({title:"Two"})}>Add</button>
+<Controls lamp={s.lamp} add={add(s)}/>
+</div>}));"#;
+    assert_eq!(notices(source), [at(6), at(7), at(8), at(11)]);
+}
+
+#[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
     assert!(!a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
@@ -2103,6 +2148,89 @@ fn svg_geometry_requires_static_attributes() {
         ),
         "PLAN-7",
     );
+}
+
+#[test]
+fn native_elements_take_language_and_accessibility_attributes() {
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        type State={{n:number;open:boolean;tongue:string;tab:"one"|"two"}};
+        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    for content in [
+        r#"<h1 lang="pl" dir="ltr">Dzień dobry</h1>"#,
+        r#"<p lang={s.tongue} dir={s.open ? "rtl" : undefined}>{s.tongue}</p>"#,
+        r#"<span aria-hidden="true">*</span>"#,
+        r#"<span aria-hidden>*</span>"#,
+        r#"<span aria-hidden={s.open}>*</span>"#,
+        r#"<button aria-expanded={s.open} aria-controls="list" aria-describedby="hint">List</button>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : undefined}>One</a>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : false}>One</a>"#,
+        r#"<div role="progressbar" aria-valuemin={0} aria-valuenow={s.n} aria-valuetext={`${s.n} of 9`}/>"#,
+        r#"<div role="status" aria-live="polite" aria-atomic="true">{s.n}</div>"#,
+        r#"<div role="checkbox" aria-checked="mixed"/>"#,
+        r#"<div role="heading" aria-level={2}>Part</div>"#,
+        r#"<input aria-labelledby="name" aria-invalid={s.open} aria-required="true"/>"#,
+        r#"<svg aria-hidden="true"/>"#,
+        r#"<svg aria-hidden/>"#,
+        r#"<svg aria-hidden={true}><path aria-hidden={false} d="M0 0"/></svg>"#,
+        r#"<svg role="img" aria-label="Full moon"><circle r="4"/></svg>"#,
+        r#"<svg role={"img"} aria-label={"Full moon"}/>"#,
+        r#"<svg aria-hidden={"true"}/>"#,
+        r#"<button aria-hidden={false}>Add</button>"#,
+        r#"<cf-cfc-render-boundary maxConfidentiality={[]}>
+            <div role="heading" aria-level={2}>Part</div>
+        </cf-cfc-render-boundary>"#,
+    ] {
+        accepted(&view(content));
+    }
+    for (content, message) in [
+        (r#"<p dir="up"/>"#, "is not assignable"),
+        (r#"<p lang={s.n}/>"#, "is not assignable"),
+        (r#"<p aria-hidden="yes"/>"#, "is not assignable"),
+        (r#"<p aria-live="loud"/>"#, "is not assignable"),
+        (r#"<p aria-level="two"/>"#, "is not assignable"),
+        (r#"<p aria-owns="other"/>"#, "invalid attribute aria-owns"),
+        (
+            r#"<div role="dialog" aria-modal="true"/>"#,
+            "invalid attribute aria-modal",
+        ),
+        (r#"<p aria-lable="Name"/>"#, "invalid attribute aria-lable"),
+        (r#"<cf-text lang="pl"/>"#, "invalid attribute lang"),
+        (r#"<svg lang="pl"/>"#, "invalid attribute lang"),
+        (
+            r#"<button aria-hidden="true">Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<button aria-hidden={s.open}>Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<svg aria-expanded="true"/>"#,
+            "invalid attribute aria-expanded",
+        ),
+        (
+            "<svg aria-hidden={s.open}/>",
+            "write `aria-hidden` on `svg` as a literal",
+        ),
+        (
+            "<svg><path aria-label={s.tongue}/></svg>",
+            "write `aria-label` on `path` as a literal",
+        ),
+        (
+            r#"<svg role="button"/>"#,
+            "`svg` takes the role `img`, `none` or `presentation`",
+        ),
+    ] {
+        let diagnostic = refused(&view(content), "Type error");
+        assert!(
+            diagnostic.message.contains(message),
+            "{content}: {diagnostic:?}"
+        );
+    }
 }
 
 #[test]
@@ -7297,6 +7425,11 @@ fn guest_contract_and_files_are_verified() {
         commonfabric_core_ir::bundle::content_hash(&[255, 0, 1])
     );
     assert_eq!(frame.bindings.len(), 4);
+    let notice = artifact.diagnostics.iter().find(|d| d.rule == "PLAN-104");
+    assert_eq!(
+        notice.unwrap().message,
+        "The view gives this guest `count`, `increment`, `self`, `title`. Its grants are `gamepad`."
+    );
     for case in 0..5 {
         let mut bad = plan.clone();
         let TemplateNode::Guest { frame, events } =

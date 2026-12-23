@@ -214,6 +214,16 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Reports an event that changes the view only once the server answers.
+    fn unpredicted(&mut self, f: &Frame, span: Span) {
+        self.notice(
+            &f.file,
+            span,
+            "CLIENT-50",
+            "The server confirms this event before the view updates.",
+        );
+    }
+
     fn reviewable(&self, id: HandlerId) -> bool {
         self.plan.interface.reviewed_writers.contains(&id)
             || self.plan.field_actions(id).next().is_some()
@@ -560,6 +570,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
                 }
+                self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -577,6 +588,7 @@ impl<'a> Lower<'a, '_> {
                     Ty::Instance(_)
                 )
             {
+                self.unpredicted(f, e.span());
                 return self.member_event(f, p, m, invocation.map(|v| &**v));
             }
         }
@@ -671,12 +683,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if prediction == Prediction::ConfirmedOnly {
-            self.notice(
-                &f.file,
-                e.span(),
-                "CLIENT-50",
-                "The server confirms this event before the view updates.",
-            );
+            self.unpredicted(f, e.span());
         }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },
@@ -1461,6 +1468,8 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        // The verifier accepts only constants in static vector graphics.
+        let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1538,7 +1547,18 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
-                    } else if component && let Some((ty, value)) = scalar(e) {
+                    } else if vector
+                        && matches!(key, "aria-label" | "aria-hidden" | "role")
+                        && let Expression::StringLiteral(s) = e.get_inner_expression()
+                    {
+                        let ty = self.ty(TypeDef::String);
+                        let value = crate::frontend::literal(s);
+                        Attribute::Constant {
+                            value: self.constant(ty, Literal::String { value }),
+                        }
+                    } else if (component || key.starts_with("aria-"))
+                        && let Some((ty, value)) = scalar(e)
+                    {
                         // A literal is part of the template, so the conditions
                         // around the element add no label to it.
                         let ty = self.ty(ty);

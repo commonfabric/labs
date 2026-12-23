@@ -40,7 +40,9 @@ type NativeIntrinsic = {
 /** Presentation attributes shared by the supported SVG shapes. */
 type ShapeProps = NativeProps<{
   class?: string;
-  role?: string;
+  role?: "img" | "none" | "presentation";
+  "aria-hidden"?: boolean | "true" | "false";
+  "aria-label"?: string;
   fill?: string;
   stroke?: string;
   strokeWidth?: string | number;

@@ -230,6 +230,19 @@ writing. Keep any role requirements on both.
 Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
+**Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
+`Private` value only when its edit handler writes that field and nothing else.
+If the handler also writes another field, the runtime withholds the value and
+the control goes blank while the person types. Derive the other values in the
+view. For example, a search box writes `s.query`, and the view passes
+`s.query` to `searchText`.
+
+When an edit must also change state that the view cannot derive, bind a second
+handler to `onInput`. It runs after the edit handler, receives no text, and
+leaves the private value in its editor. Every edit then sends two events. For
+example, the Topics board forgets which list the viewer chose when they edit
+the search text.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
@@ -495,6 +508,11 @@ an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
 
+The browser shows the result of some events before the server answers. For each
+event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
+notice, and the page shows the result only when the answer arrives. The notice
+is for information. It remains when the control shows a pending action.
+
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
@@ -578,6 +596,39 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Describe a view to a screen reader
+
+A native element takes `lang`, `dir` and the ARIA attributes, with a literal or
+a computed value. State the language of text that is not in the language of the
+page around it, so that a screen reader pronounces it correctly:
+
+```tsx
+<section lang="pl" aria-label="Pralnia">
+  <h1>Dzień dobry</h1>
+  <span aria-hidden="true">🧺</span>
+</section>;
+```
+
+Of these, a component such as `cf-text` takes only `role`, `aria-label` and
+`aria-pressed`. Put `lang` on a native element around it.
+
+The compiler refuses `aria-hidden` on an element that can take focus, such as a
+button. Do not put such an element inside a hidden one either: a person could
+reach it with the keyboard and hear nothing. `cf test` finds no control there.
+
+An attribute that refers to another element, such as `aria-describedby`, takes
+the `id` of that element. An `id` is shared by the whole page, so two instances
+of a pattern that write the same `id` refer to the first one. Prefer
+`aria-label` in a pattern that is shown more than once.
+
+`aria-activedescendant`, `aria-flowto`, `aria-modal` and `aria-owns` are refused,
+because they change how a screen reader presents elements outside the view.
+`aria-dropeffect` and `aria-grabbed` are deprecated and refused too.
+
+In `cf test`, a control's name comes from its `aria-label`, or else from the
+text inside it and the `aria-label` of each `svg` inside it. The labels of other
+elements inside it and `aria-labelledby` are not read.
+
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
@@ -587,6 +638,11 @@ For example, a dot can be drawn with
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
 a native button with an accessible name. Keep handlers and changing values
 outside the SVG.
+
+Give a drawing that carries information a name, as in
+`<svg role="img" aria-label="Full moon" viewBox="0 0 12 12">`. Put
+`aria-hidden="true"` on one that repeats the text beside it. Both take literals
+only.
 
 ## Guest frames
 

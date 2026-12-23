@@ -49,12 +49,7 @@ pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<St
 }
 
 fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
-    let deployment = &state.auth.deployment;
-    let expected = deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let expected = state.authority();
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let local = host == expected
         || state.address.ip().is_loopback()
@@ -419,9 +414,10 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     })
 }
 
-struct Routing {
+/// A session's place in the directory, which it leaves when dropped.
+pub(crate) struct Routing {
     state: Arc<HttpState>,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     output: DeliveryQueue,
     /// What an interconnect stream's session may act on, and the gate's
     /// changes since it opened.
@@ -764,7 +760,13 @@ impl Routing {
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
             return match directory
-                .enqueue(state, peer, (admission, permit), request, extensions)
+                .enqueue(
+                    &state.lookups,
+                    peer,
+                    (admission, permit),
+                    request,
+                    extensions,
+                )
                 .await
             {
                 Ok(()) => Ok(()),
@@ -975,7 +977,7 @@ struct Packet {
 
 // Publish the authenticated peer before the welcome makes its token
 // usable by the HTTP bootstrap route.
-fn register(
+pub(crate) fn register(
     state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
@@ -2005,13 +2007,7 @@ pub(super) async fn routed(
         .as_ref()
         .and_then(|router| RoutedSession::new(router, &header));
     let router_identity = router.map(|router| router.name);
-    let authority = state
-        .auth
-        .deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let authority = state.authority();
     let client_kind = match header.client_kind() {
         Ok(kind) => kind,
         Err(reason) => {

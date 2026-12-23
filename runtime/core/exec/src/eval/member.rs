@@ -171,6 +171,11 @@ impl QuerySource {
         }
     }
 
+    /// Returns the space of the first withheld member this source has read.
+    pub(crate) fn withheld_read(&self) -> Option<crate::runtime::WithheldSource> {
+        self.world.withheld.read()
+    }
+
     pub(crate) fn call(
         &self,
         reader: &Evaluator<'_>,
