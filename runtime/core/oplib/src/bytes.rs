@@ -260,7 +260,7 @@ mod tests {
                 assert_eq!(result, Ok(data(expected)), "{case}");
             }
         }
-        assert_eq!((vectors.len(), refusals), (537, 196));
+        assert_eq!((vectors.len(), refusals), (587, 196));
     }
 
     #[test]

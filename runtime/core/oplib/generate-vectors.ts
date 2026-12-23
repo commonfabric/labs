@@ -970,7 +970,20 @@ const base64Samples = [
   "AA==\u000b",
 ];
 const hexSamples = ["", "00fF", "0", "0g", "00 ff", "\uff100"];
-const utf8Samples = [[0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]];
+const utf8Samples = [
+  [0xef, 0xbb, 0xbf],
+  [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf],
+  // The first and the last character of each length, and those beside the
+  // surrogates.
+  ...[
+    "\x7f",
+    "\x80\u07ff",
+    "\u0800\uffff",
+    "\ud7ff\ue000",
+    "\u{10000}\u{10ffff}",
+  ]
+    .map((text) => [...new TextEncoder().encode(text)]),
+];
 for (let index = 0; index < 32; index++) {
   base64Samples.push(pick([..."AB9/+-_===== \t\n!"]).join(""));
   base64Samples.push(pick([..."Aaz09"]).join("") + "=".repeat(index % 4));

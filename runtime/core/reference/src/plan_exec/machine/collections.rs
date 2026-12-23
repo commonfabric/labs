@@ -121,7 +121,7 @@ impl Machine<'_, '_, '_> {
                     _ => return Err(RunFault::InvalidPlan.into()),
                 };
                 if let ArrayLen { .. } = operation
-                    && let Value::Bytes(bytes) = &*self.arg(frame, *array)?.value
+                    && let Value::Bytes(bytes) = &*self.arg(frame, array)?.value
                 {
                     self.branch_on()?;
                     self.charge(1)?;

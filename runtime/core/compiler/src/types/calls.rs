@@ -53,6 +53,10 @@ impl<'a> Checker<'a, '_> {
         }
         let args = self.args(&n.arguments)?;
         if matches!(id.name.as_str(), "TextEncoder" | "TextDecoder") {
+            if let Some(types) = &n.type_arguments {
+                let message = format!("{} takes no type argument", id.name);
+                return Err(self.error(types.span, &message));
+            }
             match args.as_slice() {
                 [] => {}
                 [label, options @ ..] if id.name == "TextDecoder" && options.len() < 2 => {

@@ -1533,6 +1533,10 @@ fn a_byte_conversion_writes_its_options_in_the_call() {
             "new TextEncoder('utf-8').encode('a').toHex()",
             Some("wrong constructor arity"),
         ),
+        (
+            "new TextEncoder<string>().encode('a').toHex()",
+            Some("TextEncoder takes no type argument"),
+        ),
         ("sha256(bytes).toHex()", None),
         (
             "sha256('a').toHex()",

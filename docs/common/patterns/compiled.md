@@ -296,8 +296,8 @@ Text that is not base64 or not hexadecimal refuses the event, as text that is
 not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
 and refuses the event instead with `{ fatal: true }`.
 
-One text holds at most 1,048,576 characters. That is 786,432 bytes as base64 and
-524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
+One text holds at most 1,048,576 UTF-16 code units, which its `length` counts.
+That is 786,432 bytes as base64 and 524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
 the field receives all of its bytes. For a file that a person picks, use
 `BlobRef`.
 
