@@ -3075,6 +3075,7 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
         let link = Delegation::issue(
             &key(1),
             key(3).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             start,
