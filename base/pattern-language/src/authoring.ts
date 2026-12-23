@@ -626,6 +626,12 @@ interface DemandResult<T> {
 type IssuePart = string | number | boolean | Principal | RowRef;
 type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
+/** A length of time in whole hours and minutes, which are added. */
+interface Period {
+  hours?: number;
+  minutes?: number;
+}
+
 /** When an event of `once` is sent, and what counts as another event. */
 interface IssueOptions {
   /** The call sends one event for each value. */
@@ -656,6 +662,23 @@ export declare function once<Result = never>(
   target: ((event: never) => void) & { readonly [verb]: true },
   event: [Result] extends [never] ? never : NonNullValue,
   options?: IssueOptions,
+): DemandResult<Result>;
+
+/**
+ * Sends the event once in each period, as the creator of the instance. The
+ * first is sent one period after the instance was created. Several that came
+ * due while no server ran are sent as one. The value is that of the latest
+ * event. The period is written as a literal of one minute or more.
+ */
+export declare function every<Event>(
+  period: Period,
+  target: ((event: Event) => void) & { readonly [verb]: true },
+  event: NoInfer<Event> | undefined,
+): DemandResult<boolean>;
+export declare function every<Result = never>(
+  period: Period,
+  target: ((event: never) => void) & { readonly [verb]: true },
+  event: [Result] extends [never] ? never : NonNullValue,
 ): DemandResult<Result>;
 
 /** A scoped harness request. Inputs remain references until the run reads them. */

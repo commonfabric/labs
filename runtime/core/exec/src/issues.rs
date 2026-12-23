@@ -60,6 +60,12 @@ pub(crate) fn time(value: &Value) -> Option<i64> {
     }
 }
 
+/// The marker of a call with a period. An instance has one, which holds the
+/// result of the latest event.
+pub fn periodic(space: &SpaceIdentity, instance: Id, site: SiteId) -> Result<Id, Refusal> {
+    marker(space, instance, site, None, None, &Value::Undefined)
+}
+
 pub fn marker(
     space: &SpaceIdentity,
     instance: Id,

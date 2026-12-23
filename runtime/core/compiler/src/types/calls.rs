@@ -188,7 +188,18 @@ impl<'a> Checker<'a, '_> {
                 _ => return Err(self.bad(s, "write both pattern type arguments or type the first parameter as PatternState<Input>")),
             }
         }
-        if matches!(&callee, T::Author(n) if n == "once" || n == "agent") {
+        if matches!(&callee, T::Author(n) if n == "every") {
+            if !attributes.is_empty() {
+                return Err(self.error(s, "LANG-146 allows no scope for `every`"));
+            }
+            if self.bodies.len() != 1 {
+                return Err(self.error(
+                    s,
+                    "LANG-146 requires `every` in the body of a pattern, outside of callbacks",
+                ));
+            }
+        }
+        if matches!(&callee, T::Author(n) if matches!(n.as_str(), "once" | "agent" | "every")) {
             if attributes
                 .iter()
                 .any(|(n, _)| !matches!(n.as_str(), "PerSpace" | "PerUser" | "MaxConfidentiality"))
@@ -774,6 +785,19 @@ impl<'a> Checker<'a, '_> {
                 let obj = self.checked(x, &reasons)?;
                 let reason = self.member(obj, "reason", s)?;
                 self.reason(&reason, s)?
+            }
+            ("every", [] | [_], [period, verb, event]) => {
+                let T::Verb(input) = self.expr(verb, None)? else {
+                    return Err(self.error(s, "LANG-146 requires a verb reference"));
+                };
+                self.checked(event, &(*input).clone().optional())?;
+                // The lowering reads the period from the source.
+                self.expr(period, None)?;
+                T::record([
+                    ("error", T::String.optional()),
+                    ("pending", T::Bool),
+                    ("result", ts.first().cloned().unwrap_or(T::Bool).optional()),
+                ])
             }
             ("once", [] | [_], [verb, event, ..]) if args.len() <= 3 => {
                 let T::Verb(input) = self.expr(verb, None)? else {

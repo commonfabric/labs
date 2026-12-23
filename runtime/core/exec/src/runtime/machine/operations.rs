@@ -1206,31 +1206,34 @@ impl Machine<'_, '_, '_> {
                 else {
                     return Err(Failure::invalid_plan());
                 };
-                let marker = crate::issues::marker(
-                    self.environment.identity,
-                    instance,
-                    site,
-                    owner,
-                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
-                    &key.value,
-                )
+                let identity = self.environment.identity;
+                let trigger = &self.plan.rules[rule].trigger;
+                let repeats = matches!(trigger, RuleTrigger::Schedule { .. });
+                let marker = if repeats {
+                    crate::issues::periodic(identity, instance, site)
+                } else {
+                    let user =
+                        (scope == Scope::PerUser).then(|| self.environment.session.principal_key());
+                    crate::issues::marker(identity, instance, site, owner, user, &key.value)
+                }
                 .map_err(|_| Failure::invalid_value())?;
                 let row = crate::RowKey {
                     relation: RelationId(rule.0),
                     id: marker,
                 };
-                if let Some(prior) = world
+                let sends = world.issues.as_ref().filter(|p| p.rule == *rule);
+                // An event of a period does not depend on the one before it.
+                let sent = world
                     .rows
                     .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
+                    .filter(|_| self.environment.in_scope(&row) && !(repeats && sends.is_some()));
+                if let Some(prior) = sent {
                     self.use_read_label(&prior.existence)?;
                     if let Some(out) = prior.fields.get(&FieldId(11)) {
                         self.use_read_label(&out.label)?;
                         return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
                     }
-                } else if let Some(pending) = &world.issues
-                    && pending.rule == *rule
+                } else if let Some(pending) = sends
                     && time != Some(None)
                     && !matches!(&*event.value, Value::Undefined)
                 {

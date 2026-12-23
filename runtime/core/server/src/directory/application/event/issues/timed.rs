@@ -32,7 +32,93 @@ pub(super) struct Found<'a> {
     pub time: i64,
 }
 
+/// The time after `now` at which an event with a period is due, where it was
+/// due at `at`.
+fn after(at: i64, period: i64, now: i64) -> i64 {
+    at.saturating_add(((now - at) / period + 1).saturating_mul(period))
+}
+
+/// The key under which the event of a period is admitted once for each time.
+pub(super) fn retry_key(marker: [u8; 32], at: i64) -> [u8; 32] {
+    content_hash(&[&marker[..], &at.to_be_bytes()].concat())
+}
+
 impl Live {
+    /// Returns when the event of the period of `rule` was due, where that was
+    /// at `now` or earlier. The first evaluation with this period starts it.
+    pub(super) fn period_due(
+        mut self,
+        (instance, id): ([u8; 32], RuleId),
+        rule: &RuleDef,
+        now: i64,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<i64>)> {
+        let (RuleTrigger::Schedule { minutes }, RulePrincipal::Writer { site, .. }) =
+            (&rule.trigger, &rule.principal)
+        else {
+            return Err("Missing period".into());
+        };
+        let period = i64::try_from(minutes * 60_000)?;
+        let marker = issues::periodic(&self.application.identity, Id::from_bytes(instance), *site)
+            .map_err(|_| "Invalid period")?;
+        let recorded = self.core.store().due_events(instance, id.0)?;
+        if let [due] = &recorded[..]
+            && due.period == Some(period)
+            && due.target.owning_row == Some(*marker.as_bytes())
+        {
+            let at = due.at;
+            return Ok((self, (at <= now).then_some(at)));
+        }
+        let gone = Vec::from_iter(recorded.iter().map(|due| due.target));
+        let due = DueEvent {
+            target: EventTarget {
+                instance,
+                handler: rule.handler.0,
+                owning_row: Some(*marker.as_bytes()),
+            },
+            owner: None,
+            user: None,
+            rule: id.0,
+            at: now.saturating_add(period),
+            period: Some(period),
+            class: 0,
+        };
+        self = self.set_due_times(&[due], &gone, settings)?;
+        Ok((self, None))
+    }
+
+    /// Moves the time of a period past `now`, once its event was sent or there
+    /// was none to send.
+    pub(super) fn next_period(
+        self,
+        (instance, id): ([u8; 32], RuleId),
+        now: i64,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let recorded = self.core.store().due_events(instance, id.0)?;
+        let next = recorded.into_iter().filter_map(|due| {
+            let at = after(due.at, due.period?, now);
+            (due.at <= now).then_some(DueEvent { at, ..due })
+        });
+        self.set_due_times(&Vec::from_iter(next), &[], settings)
+    }
+
+    /// Stores the times, and wakes the space at the first of those in `set`.
+    fn set_due_times(
+        mut self,
+        set: &[DueEvent],
+        gone: &[EventTarget],
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        self = self.record_due_times(settings, |store| Ok(store.set_due_events(set, gone)?))?;
+        if let Some(at) = set.iter().map(|due| due.at).min()
+            && let Some(directory) = self.application.directory.upgrade()
+        {
+            directory.wake_by(self.core.space_id(), at)?;
+        }
+        Ok(self)
+    }
+
     /// Returns the events to send now. Records the times of the others, and
     /// removes those of events that were withdrawn.
     pub(super) fn wait_for_time(
@@ -72,6 +158,7 @@ impl Live {
                             user,
                             rule: found.rule.0,
                             at,
+                            period: None,
                             class: 0,
                         };
                         set.push((due, event.shape));
@@ -160,9 +247,8 @@ impl Live {
             });
             let gone = Vec::from_iter(gone.into_iter().map(|due| due.target));
             if !gone.is_empty() {
-                self = self.record_due_times(settings, |store| {
-                    Ok(store.set_due_events(&[], &gone)?)
-                })?;
+                self =
+                    self.record_due_times(settings, |store| Ok(store.set_due_events(&[], &gone)?))?;
             }
             let Some(installed) = installed.filter(|_| !due.is_empty()) else {
                 continue;

@@ -644,6 +644,7 @@ pub(super) fn declarations<'a>(
                     name.as_str(),
                     "agent"
                         | "once"
+                        | "every"
                         | "embed"
                         | "generateText"
                         | "generateObject"
@@ -663,7 +664,7 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
-                if !matches!(name.as_str(), "embed" | "once" | "agent") {
+                if !matches!(name.as_str(), "embed" | "once" | "every" | "agent") {
                     decl.exports.push(format!("response:{path}"));
                 }
                 if name == "llmDialog" {

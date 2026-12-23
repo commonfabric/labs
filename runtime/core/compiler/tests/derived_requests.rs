@@ -314,6 +314,94 @@ fn t_lang_30() {
     accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));
 }
 
+const CHECKS: &str = r#"import { pattern, once, every, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State { tasks:{text:string}[]; last:string }
+const check=handler<{text:string},State>(({text},s)=>{s.last=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=check(s);
+ const run=every({hours:1,minutes:30},send,{text:s.last});
+ return {send,pending:run.pending,failed:run.error,done:run.result,tasks:s.tasks.map(task=>({text:task.text}))};
+});"#;
+
+#[test]
+fn a_period_is_a_rule_with_a_schedule_and_one_event_for_each_instance() {
+    let plan = decode_executable(&accepted(CHECKS).plan_bytes).unwrap();
+    let [(&id, rule)] = &Vec::from_iter(&plan.rules)[..] else {
+        panic!("{:?}", plan.rules)
+    };
+    assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes: 90 });
+    assert!(matches!(
+        rule.principal,
+        RulePrincipal::Writer {
+            scope: Scope::PerSpace,
+            agent: false,
+            ..
+        }
+    ));
+    let verify = |edit: &dyn Fn(&mut RuleDef)| {
+        let mut plan = plan.clone();
+        edit(plan.rules.get_mut(&id).unwrap());
+        commonfabric_core_verify::verify_plan(&plan).is_ok()
+    };
+    assert!(verify(&|_| {}));
+    for minutes in [0, u64::MAX] {
+        assert!(!verify(
+            &|rule| rule.trigger = RuleTrigger::Schedule { minutes }
+        ));
+    }
+    // A period has one event for the whole instance.
+    let once = decode_executable(
+        &accepted(&TASKS.replace("task.ready?{text:task.text}:undefined", "{text:task.text}"))
+            .plan_bytes,
+    )
+    .unwrap();
+    for id in once.rules.keys() {
+        let mut plan = once.clone();
+        plan.rules.get_mut(id).unwrap().trigger = RuleTrigger::Schedule { minutes: 1 };
+        assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+    }
+}
+
+#[test]
+fn a_period_is_a_literal_of_at_least_one_minute_in_the_body_of_a_pattern() {
+    let call = "every({hours:1,minutes:30},send,{text:s.last})";
+    for (period, minutes) in [("{minutes:1}", 1), ("{hours:24}", 1_440)] {
+        let source = CHECKS.replace("{hours:1,minutes:30}", period);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes });
+    }
+    for (bad, message) in [
+        ("every({minutes:0},send,{text:s.last})", "from 1 to"),
+        ("every({},send,{text:s.last})", "from 1 to"),
+        (
+            "every({minutes:0.5},send,{text:s.last})",
+            "whole hours and minutes",
+        ),
+        (
+            "every({days:1},send,{text:s.last})",
+            "`hours` and `minutes`",
+        ),
+        (
+            "every({hours:s.tasks.length},send,{text:s.last})",
+            "literal numbers",
+        ),
+        (
+            "every<PerUser<boolean>>({hours:1},send,{text:s.last})",
+            "no scope",
+        ),
+    ] {
+        let response = format!("{:?}", compile(&CHECKS.replace(call, bad)));
+        assert!(response.contains(message), "{bad}: {response}");
+    }
+    let inside = CHECKS.replace(
+        "text:task.text",
+        "text:task.text,again:every({hours:1},send,{text:task.text}).pending",
+    );
+    let response = format!("{:?}", compile(&inside));
+    assert!(response.contains("outside of callbacks"), "{response}");
+}
+
 fn tasks_plan() -> ExecutablePlan {
     decode_executable(&accepted(TASKS).plan_bytes).unwrap()
 }
