@@ -1935,11 +1935,20 @@ export default pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
         "({now:time({minutes:15})})",
         "{const later=(n:number)=>time({minutes:15})+n; return {now:later(60)};}",
         "({now:time({minutes:15})>s.count?time({hours:1}):0})",
-        "({[UI]:<Part now={time({minutes:15})}/>})",
         "{const later=(time:number)=>time+1; return {now:later(s.count)};}",
     ] {
         accepted(&source(body));
     }
+    // A plan with a child pattern is verified together with the child's plan.
+    let response = parity(&source("({[UI]:<Part now={time({minutes:15})}/>})"));
+    let CompileResponse::Analyzed {
+        executable: Some(page),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(page.links.len(), 1);
     for body in [
         "({now:time})",
         "({now:time?1:2})",
