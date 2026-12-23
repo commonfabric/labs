@@ -20,9 +20,9 @@ fn cause(principal: u8, event: &[u8]) -> Cause<'_> {
     }
 }
 
-fn insert(store: &mut Store, cause: Cause<'_>, destination: [u8; 32]) -> Option<u64> {
+fn insert(store: &mut Store, cause: Cause<'_>, destination: [u8; 32]) -> u64 {
     store
-        .write(|w| calls::insert(w, cause, &destination, cause.event, 2))
+        .write(|w| calls::insert(w, cause, &destination, cause.event))
         .unwrap()
 }
 
@@ -47,9 +47,9 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");
     let mut store = Store::open(&path).unwrap();
-    let first = insert(&mut store, cause(1, b"a"), NEAR).unwrap();
-    let second = insert(&mut store, cause(1, b"b"), NEAR).unwrap();
-    let other = insert(&mut store, cause(2, b"a"), FAR).unwrap();
+    let first = insert(&mut store, cause(1, b"a"), NEAR);
+    let second = insert(&mut store, cause(1, b"b"), NEAR);
+    let other = insert(&mut store, cause(2, b"a"), FAR);
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
@@ -87,9 +87,9 @@ fn a_call_waits_across_a_restart_until_it_is_removed() {
 fn the_events_behind_waiting_calls_are_in_the_order_of_the_calls() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
-    let first = insert(&mut store, cause(2, b"b"), NEAR).unwrap();
-    insert(&mut store, cause(1, b"a"), FAR).unwrap();
-    insert(&mut store, cause(2, b"a"), NEAR).unwrap();
+    let first = insert(&mut store, cause(2, b"b"), NEAR);
+    insert(&mut store, cause(1, b"a"), FAR);
+    insert(&mut store, cause(2, b"a"), NEAR);
     let waiting = |principal, event: &[u8]| Waiting {
         principal: PrincipalId([principal; 32]),
         target: [9; 32],
@@ -126,7 +126,7 @@ fn a_damaged_table_is_an_error_and_not_an_empty_queue() {
         assert!(store.read(|s| calls::waiting(s, cause(1, b"a"))).is_err());
         assert!(store.read(|s| calls::next(s, &NEAR, person)).is_err());
         assert!(store.read(calls::causes).is_err());
-        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a", 2));
+        let inserted = store.write(|w| calls::insert(w, cause(1, b"a"), &NEAR, b"a"));
         assert!(inserted.is_err());
     }
 }
@@ -135,29 +135,16 @@ fn a_damaged_table_is_an_error_and_not_an_empty_queue() {
 fn a_sequence_is_not_reused() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
-    let first = insert(&mut store, cause(1, b"a"), NEAR).unwrap();
+    let first = insert(&mut store, cause(1, b"a"), NEAR);
     store.write(|w| calls::remove(w, first)).unwrap();
-    assert!(insert(&mut store, cause(1, b"b"), NEAR).unwrap() > first);
-}
-
-#[test]
-fn a_principal_waits_for_a_limited_number_of_calls_to_each_destination() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path().join("space")).unwrap();
-    let first = insert(&mut store, cause(1, b"a"), NEAR).unwrap();
-    insert(&mut store, cause(1, b"b"), NEAR).unwrap();
-    assert_eq!(insert(&mut store, cause(1, b"c"), NEAR), None);
-    assert!(insert(&mut store, cause(1, b"d"), FAR).is_some());
-    assert!(insert(&mut store, cause(2, b"c"), NEAR).is_some());
-    store.write(|w| calls::remove(w, first)).unwrap();
-    assert!(insert(&mut store, cause(1, b"c"), NEAR).is_some());
+    assert!(insert(&mut store, cause(1, b"b"), NEAR) > first);
 }
 
 #[test]
 fn a_call_is_removed_only_with_its_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
-    let sequence = insert(&mut store, cause(1, b"a"), NEAR).unwrap();
+    let sequence = insert(&mut store, cause(1, b"a"), NEAR);
     let aborted: Result<(), _> = store.write(|w| {
         calls::remove(w, sequence)?;
         Err(Error::Format("Aborted batch"))

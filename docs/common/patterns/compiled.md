@@ -731,33 +731,21 @@ checks it as for a call made there. If it refuses, the person sees the kind of
 refusal. The text of an error thrown by the board stays in its space, so check
 what you can in your own view.
 
-A call carries what the person did. Start it from a click, from an input,
-change, key or submit event of a form control, or from choosing a tab of
-`cf-tabs` or toggling a `cf-collapsible`. The server refuses a call from any
-other event, such as scrolling or an event of a guest. Its argument can use
-constants, text the person typed and, if the reference is optional as above,
-the board's own exports.
-
-The server refuses a call as `policy` if its argument, or a condition in its
-handler, uses data saved beside your view. That includes whether another
-reference is set. Put such a condition around the button instead. The board's
-space then learns that the button was shown, but not the data.
-
-The server treats the `PerSession` state of a view as a whole. A draft counts
-as typed text only if all of this is true:
-
-- Each handler that writes `PerSession` state is started by such an event and
-  stores only constants or what the person typed or chose. The value of a
-  `cf-url-param` is neither.
-- The view has no nested component and no presence.
-- The instance was created without a value for any `PerSession` input.
+Data keeps its label when a call takes it to the board. If the handler uses
+data saved beside your view, in the argument or in a condition, that data goes
+to the board with the label of your view's space. A field of the board admits
+it if everybody can read your view's space, or if the field declares
+confidentiality for people who can read it. Any other field refuses it, and the
+person sees `policy`. What the person typed, constants, and the board's own
+exports do not add this label.
 
 A handler that calls another space makes that one call and can change
-`PerSession` state, such as clearing a draft. It writes nothing else.
+`PerSession` state, such as clearing a draft. It cannot write anything else
+yet.
 
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
-list what is refused, including verbs that need a reviewed gesture and spaces
-on another server.
+say how labels cross and which calls the runtime does not support yet, such as
+several calls in one handler and calls to a space on another server.
 
 ## Show a pending action
 

@@ -12,7 +12,7 @@ use super::{
     routing::{RuleCause, RuleWriter},
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::{Busy, PrincipalId, Role};
+use commonfabric_core_exec::space_instance::{Busy, PrincipalId};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 /// The calls by one person from one space to another. They run in the order
@@ -244,10 +244,10 @@ impl Shared {
                 Err(error)
             };
         }
-        let charge = || {
+        let charge = |cap| {
             let mut spaces = self.ingress.lock().unwrap();
             let space = spaces.get_mut(&id).ok_or(Busy)?;
-            space.charge(delivery.principal(), Role::Owner, now())
+            space.charge(delivery.principal(), cap, now())
         };
         let mut answer = None;
         turn.slot.update(|live| {

@@ -6,34 +6,31 @@
 //! steps and holds the turn of one space at a time.
 use super::*;
 use crate::{
-    directory::{create::Shared, system, views::members_label},
+    directory::{create::Shared, follow, system, views::members_label},
     exec_core::Retry,
     interconnect::GateRefusal,
     persistence,
 };
 use commonfabric_core_exec::{
-    Reference, World,
-    across::supply::{Carried, Source, carried, receiver},
+    World,
+    across::receiver::{Source, receivers},
     client::views::Field,
     members::member_argument,
-    runtime::Staged,
+    runtime::{Observations, Run},
     space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
+use commonfabric_core_kernel::{Label, LabelDictionary, join_confidentiality};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
     events::AdmissionConfig,
     instances::ExternalInstance,
     log::{LoggedSignature, RemoteBasisEntry},
     schema::Value as Stored,
+    space::Provenance,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Weak};
-
-/// The number of calls by one person that can wait in a space for an outcome
-/// from one other space.
-const WAITING_CALLS: usize = 32;
 
 /// The calls this space made that have no outcome yet.
 #[derive(Default)]
@@ -43,6 +40,10 @@ pub(in crate::directory) struct Calls {
     /// The sessions to answer, by the sequence of the call. They are not
     /// durable. A client that reconnects sends its event or a query again.
     callers: BTreeMap<u64, Vec<Caller>>,
+    /// The sessions whose grant limits the calls they made, by the sequence
+    /// of the call. A grant is not durable, so such a call is refused if its
+    /// session has ended or the server has restarted.
+    limited: BTreeMap<u64, Weak<Peer>>,
 }
 
 struct Caller {
@@ -89,7 +90,7 @@ pub(in crate::directory::application) struct Settled {
     pub signed: Option<SignedBy>,
 }
 
-/// A field of a call's argument. Its labels hold integrity alone.
+/// A field of a call's argument, with the label of each value in it.
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Argument {
     wrapped: bool,
@@ -107,6 +108,13 @@ struct Call {
     principal: [u8; 32],
     /// The identifier of the session's key, which the called handler can read.
     session_key: String,
+    /// Whether the session's grant limits what the call can do.
+    limited: bool,
+    /// Who signed for the person, as the commits of the call record it.
+    provenance: Option<Provenance>,
+    /// Who the called space records as the creator of an instance, if that is
+    /// not the person.
+    delegate: Option<PrincipalId>,
 
     // The event that made the call, as the log records it with the outcome.
     caller: [u8; 32],
@@ -146,6 +154,7 @@ pub(in crate::directory) struct Delivery {
     call: Call,
     /// The plan that made the call, whose contract the argument follows.
     program: Option<super::super::compose::Program>,
+    session: Option<Weak<Peer>>,
 }
 
 impl Delivery {
@@ -174,6 +183,8 @@ impl Answer {
 
 /// The event that a call becomes in the called space.
 pub(in crate::directory::application) struct Received<'a> {
+    /// The session that made the call, if its grant limits the call.
+    pub session: Option<&'a Peer>,
     pub key: &'a [u8],
     pub session_key: &'a str,
     pub argument: &'a Datum,
@@ -237,23 +248,6 @@ fn reads_home(plan: &ExecutablePlan) -> bool {
     plan.inputs.values().any(wishes_home)
 }
 
-/// The part of a label that goes with a call. The ceiling of the call has
-/// already admitted its confidentiality, and the called space gives stored
-/// values its own. A certificate speaks for the plan that issued it, which
-/// the called space has not reviewed. A session's input counts as written by
-/// the person even where the calling view chose it, so that does not go along
-/// either.
-fn evidence(mut label: Label) -> Label {
-    label.confidentiality.clear();
-    label.integrity.retain(|atom| {
-        !matches!(
-            atom,
-            IntegrityAtom::PolicyCertified { .. } | IntegrityAtom::AuthoredBy { .. }
-        )
-    });
-    label
-}
-
 impl Execution<'_> {
     /// The instance of another space that a handle stored here names.
     pub(super) fn foreign_instance(
@@ -269,125 +263,82 @@ impl Execution<'_> {
         })
     }
 
-    /// What a call by a handler of `instance` can carry.
-    fn carries(
+    /// Lets a handler's calls take along the labels of what it read. The
+    /// field that receives a value in another space decides whether it admits
+    /// the label. A space that knows no instance elsewhere keeps the ceiling.
+    pub(super) fn admit_calls(
         &self,
         plan: &ExecutablePlan,
         handler: HandlerId,
-        instance: SpaceId,
-    ) -> HostResult<Carried> {
-        let id = Id::from_bytes(instance);
-        let bound = self.reader.borrow_mut().read(|s| s.bindings(id))?;
-        Ok(carried(plan, handler, bound.into_keys()))
-    }
-
-    /// Lets a handler return exports to the space it read them from: raises
-    /// the ceiling of its calls to that space's readers. Returns the space,
-    /// or `None` if the handler can also read exports from anywhere else.
-    pub(super) fn admit_exports(
-        &self,
-        plan: &ExecutablePlan,
-        handler: HandlerId,
-        instance: SpaceId,
         world: &mut World,
         known: &BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
-    ) -> Option<SpaceId> {
-        let calls = plan
-            .handlers
-            .get(&handler)?
-            .effects
-            .sends
-            .iter()
-            .filter_map(|target| match target {
-                commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
-                    Some(Destination::Member(*interface, *verb))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if calls.is_empty() {
+    ) -> Option<()> {
+        let sends = &plan.handlers.get(&handler)?.effects.sends;
+        let calls = sends.iter().filter_map(|target| match target {
+            commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
+                Some(Destination::Member(*interface, *verb))
+            }
+            _ => None,
+        });
+        let mut calls = calls.peekable();
+        calls.peek()?;
+        let mut reader = self.reader.borrow_mut();
+        if known.is_empty() && !reader.read(|s| s.has_external_instances()).ok()? {
             return None;
         }
-        let providers = world
-            .member_values
-            .keys()
-            .map(|(id, ..)| *id)
-            .collect::<BTreeSet<_>>();
-        let mut spaces = providers
-            .into_iter()
-            .map(|id| self.foreign_instance(known, id).map(|at| at.space));
-        let space = spaces.next()??;
-        if spaces.any(|other| other != Some(space))
-            || self.carries(plan, handler, instance).ok()? != Carried::Exports
-        {
-            return None;
-        }
-        let ceiling = labels.intern(self.live?.audience(space)?).ok()?;
+        // Every label is within a clause that nobody satisfies.
+        let ceiling = labels.intern(Label {
+            confidentiality: vec![vec![]],
+            integrity: vec![],
+        });
+        let ceiling = ceiling.ok()?;
         for call in calls {
-            world.destinations.insert(
-                call,
-                WritePolicy {
-                    ceiling: ceiling.clone(),
-                    integrity: None,
-                },
-            );
+            let policy = WritePolicy {
+                ceiling: ceiling.clone(),
+                integrity: None,
+            };
+            world.destinations.insert(call, policy);
         }
-        Some(space)
+        Some(())
     }
 
     /// Checks a handler's only change as a call into another space. Returns
-    /// `None` if it is not one. `exporter` is what [`Self::admit_exports`]
-    /// returned, and `plain` is false for an event that also carries a review
-    /// or a paired edit.
+    /// `None` if it is not one. `plain` is false for an event that also
+    /// carries a review or a paired edit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
         input: Input<'_>,
         installed: &InstancePlan,
-        handler: HandlerId,
-        instance: SpaceId,
-        changes: &[Staged],
+        run: &Run,
+        given: &Given,
+        world: &World,
         known: &BTreeMap<Id, ExternalInstance>,
-        exporter: Option<SpaceId>,
         plain: bool,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Outgoing>, ReasonClass> {
-        let [entry] = changes else { return Ok(None) };
+        let [entry] = run.changes.as_slice() else {
+            return Ok(None);
+        };
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Ok(None);
         };
-        let Value::Reference(Reference::Handle(handle)) = *target.value else {
+        let Some(handle) = target.instance() else {
             return Ok(None);
         };
         let Some(to) = self.foreign_instance(known, handle) else {
             return Ok(None);
         };
+        if self.core.is_some_and(|core| core.space_id() == to.space) {
+            return Ok(None);
+        }
+        // A branch, a rule, a review and an edit in the same event do not
+        // have a way to wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
             return Err(ReasonClass::Policy);
         };
-        if to.space == live.core.space_id() {
-            return Ok(None);
-        }
-        if !plain
-            || installed.branch.is_some()
-            || self.request.is_some()
-            || peer.session.acts_for
-            || !peer.verified.unrestricted()
-        {
-            return Err(ReasonClass::Policy);
-        }
-        // A press releases the call itself. Data that its argument or its
-        // conditions depend on is not released (§8.9.2).
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/159
-        let plan = &installed.plan;
-        let carries = self.carries(plan, handler, instance);
-        let released = match carries.map_err(|_| ReasonClass::Unavailable)? {
-            Carried::Nothing => true,
-            Carried::Exports => exporter == Some(to.space),
-            Carried::Saved => false,
-        };
-        if !released {
+        if !plain || installed.branch.is_some() || self.request.is_some() {
             return Err(ReasonClass::Policy);
         }
         live.application
@@ -395,6 +346,7 @@ impl Execution<'_> {
             .upgrade()
             .ok_or(ReasonClass::Unavailable)?
             .hosts(to.space)?;
+        let plan = &installed.plan;
         let contract = plan
             .interface
             .requires
@@ -407,9 +359,44 @@ impl Execution<'_> {
         ) else {
             return Err(ReasonClass::Invalid);
         };
+
+        let reads = Reads {
+            given,
+            observed: &run.observations,
+            called: handle,
+        };
+        let space = |id| self.foreign_instance(known, id).map(|at| at.space);
+        let stored = reads.stored(space).then(|| members_label(live));
+        // Only what the read exports say about themselves is known here. The
+        // label of a linked row, of a Home value or of a field with a policy
+        // stays, even if it equals the label of the called space.
+        let returned = world.references.is_empty()
+            && !reads_home(plan)
+            && peer.verified.write_bound().is_none()
+            && (stored.is_none() || plan.policies.is_empty())
+            && reads.returns_to(to.space, space);
+        let returned = if returned {
+            let audience = live.audience(to.space).ok_or(ReasonClass::Unavailable)?;
+            let audience = labels.intern(audience).map_err(|_| ReasonClass::Policy)?;
+            let audience = labels.resolve(&audience).map_err(|_| ReasonClass::Policy)?;
+            audience.confidentiality().to_vec()
+        } else {
+            vec![]
+        };
+        let carried = |mut label: Label| {
+            label
+                .confidentiality
+                .retain(|clause| !returned.contains(clause));
+            if let Some(stored) = &stored {
+                label.confidentiality =
+                    join_confidentiality(&label.confidentiality, &stored.confidentiality);
+            }
+            label
+        };
         let mut fields = BTreeMap::new();
         for (&slot, value) in values.iter() {
             let ty = types.get(&FieldId(slot)).ok_or(ReasonClass::Invalid)?;
+            // References and files do not cross yet.
             if !portable(value) {
                 return Err(ReasonClass::Policy);
             }
@@ -419,7 +406,7 @@ impl Execution<'_> {
                 Argument {
                     wrapped: packed.wrapped,
                     value: packed.value,
-                    labels: packed.labels.into_iter().map(evidence).collect(),
+                    labels: packed.labels.into_iter().map(&carried).collect(),
                 },
             );
         }
@@ -427,17 +414,82 @@ impl Execution<'_> {
             .join_ids(&entry.label, &target.label)
             .and_then(|label| labels.join_ids(&label, &event.label))
             .map_err(|_| ReasonClass::Policy)?;
-        let shape = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+        let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+        let label = super::super::bindings::portable(label).ok_or(ReasonClass::Policy)?;
         Ok(Some(Outgoing {
             to,
             interface: *interface,
             verb: *verb,
             fields,
-            label: evidence(Label {
-                confidentiality: vec![],
-                integrity: shape.integrity().to_vec(),
-            }),
+            label: carried(label),
         }))
+    }
+}
+
+/// What the inputs that a handler received as values say about its space.
+#[derive(Default)]
+pub(super) struct Given {
+    /// Whether an input holds data that the space stores.
+    stored: bool,
+    instances: BTreeSet<Id>,
+}
+
+impl Given {
+    /// Records an input. `supplied` says that the session sent the value.
+    pub(super) fn add(
+        &mut self,
+        plan: &ExecutablePlan,
+        input: InputId,
+        value: &Datum,
+        supplied: bool,
+    ) {
+        let ty = plan.inputs.get(&input).map(|input| input.ty);
+        match ty.and_then(|ty| plan.types.get(ty.0 as usize)) {
+            // The handler reads what these name by itself.
+            Some(TypeDef::Reference {
+                kind: RefKind::Collection { .. } | RefKind::Writable { .. },
+            }) => {}
+            // The label of a Home value already says whose it is.
+            _ if plan.inputs.get(&input).is_some_and(wishes_home) => {}
+            _ if value.instance().is_some() => self.instances.extend(value.instance()),
+            _ => self.stored |= !supplied,
+        }
+    }
+}
+
+/// What a handler read before it made a call.
+struct Reads<'a> {
+    given: &'a Given,
+    observed: &'a Observations,
+    /// The called instance. The call itself names it.
+    called: Id,
+}
+
+impl Reads<'_> {
+    /// The other instances that the handler learned the space refers to.
+    fn others(&self) -> impl Iterator<Item = Id> {
+        let named = self.given.instances.iter().chain(&self.observed.instances);
+        named.copied().filter(|id| *id != self.called)
+    }
+
+    /// Whether the handler read data of its own space. `space` returns the
+    /// space of an instance that is in another one.
+    fn stored(&self, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
+        self.given.stored
+            || self.observed.stored
+            || self.others().next().is_some()
+            || self.observed.members.keys().any(|&id| space(id).is_none())
+    }
+
+    /// Whether `to` holds everything that the handler read elsewhere, without
+    /// a label besides that of the space. It can then go back without that
+    /// label, since `to` gives it the same one.
+    fn returns_to(&self, to: SpaceId, space: impl Fn(Id) -> Option<SpaceId>) -> bool {
+        let mut members = self.observed.members.iter();
+        members.all(|(&id, &plain)| match space(id) {
+            Some(at) => plain && at == to,
+            None => true,
+        }) && self.others().all(|id| space(id).is_none_or(|at| at == to))
     }
 }
 
@@ -531,8 +583,7 @@ impl super::super::Worker {
 
 impl Live {
     /// Whether a page's event calls an instance of another space, or has made
-    /// a call that waits. A handler that can make such a call takes only the
-    /// reference to that instance.
+    /// a call that waits.
     pub(in crate::directory) fn calls_elsewhere(
         &self,
         peer: &Peer,
@@ -547,28 +598,28 @@ impl Live {
         {
             return true;
         }
-        let Some(source) = receiver(&installed.plan, HandlerId(event.handler)) else {
-            return false;
-        };
-        let possible = match &source {
-            // The caller's Home can name an instance of any space.
-            Source::Input(input, _) if wishes_home(&installed.plan.inputs[input]) => return true,
-            Source::Event(..) => true,
-            _ => {
-                let mut reader = self.reader.borrow_mut();
-                reader.read(|s| s.has_external_instances()).unwrap_or(false)
-            }
-        };
-        let named = possible
-            .then(|| self.named_instance(peer, event, instance, installed, source))
-            .flatten();
-        named.is_some_and(|id| {
-            let homes = &self.application.homes;
-            let person = peer.session.principal;
-            self.execution()
-                .foreign_instance(&BTreeMap::new(), id)
-                .is_some()
+        let homes = &self.application.homes;
+        let person = peer.session.principal;
+        let elsewhere = |id| {
+            let known = BTreeMap::new();
+            self.execution().foreign_instance(&known, id).is_some()
                 || homes.external(person, Some(&peer.verified), id).is_some()
+        };
+        let mut sources = receivers(&installed.plan, HandlerId(event.handler)).into_iter();
+        sources.any(|source| {
+            let possible = match &source {
+                // The caller's Home can name an instance of any space.
+                Source::Input(input) if wishes_home(&installed.plan.inputs[input]) => return true,
+                Source::Event(_) => true,
+                _ => {
+                    let mut reader = self.reader.borrow_mut();
+                    reader.read(|s| s.has_external_instances()).unwrap_or(false)
+                }
+            };
+            possible
+                && self
+                    .named_instances(peer, event, instance, installed, source)
+                    .is_some_and(|named| named.into_iter().any(elsewhere))
         })
     }
 
@@ -584,32 +635,24 @@ impl Live {
             })
     }
 
-    /// The handle that an event's handler finds at `source`.
-    fn named_instance(
+    /// The handles that an event's handler can find at `source`.
+    fn named_instances(
         &self,
         peer: &Peer,
         event: &EventMessage,
         instance: SpaceId,
         installed: &InstancePlan,
         source: Source,
-    ) -> Option<Id> {
+    ) -> Option<Vec<Id>> {
         use commonfabric_core_abi::Core;
-        let handle = |value: &Datum| match &*value.value {
-            Value::Reference(Reference::Handle(id)) => Some(*id),
-            Value::Some(value) => match &*value.value {
-                Value::Reference(Reference::Handle(id)) => Some(*id),
-                _ => None,
-            },
-            _ => None,
-        };
         let labels = LabelDictionary::new();
         let public = labels.public();
-        if let Source::Event(_, field) = source {
+        if let Source::Event(field) = source {
             let arguments = Core::pending_arguments(&event.arguments, &public)?;
             let Value::Record(fields) = &*arguments.value else {
                 return None;
             };
-            return handle(fields.get(&field.0)?);
+            return Some(fields.get(&field.0)?.instances());
         }
         let relations = match &source {
             Source::Field(field) => BTreeSet::from([field.relation]),
@@ -625,9 +668,9 @@ impl Live {
             Some(super::super::cursor::Named::rows(relations)),
         )?;
         let column = match source {
-            Source::Input(input, _) => state.policy.inputs.get(&input)?.clone(),
+            Source::Input(input) => state.policy.inputs.get(&input)?.clone(),
             Source::Field(field) => field,
-            Source::Event(..) => return None,
+            Source::Event(_) => return None,
         };
         // The page sends the session's fields with its event.
         let session = Core::session_inputs(&event.session_values, &public, &Default::default())?;
@@ -635,11 +678,12 @@ impl Live {
             .iter()
             .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
         {
-            return handle(value);
+            return Some(value.instances());
         }
-        let mut rows = state.world.rows.iter();
-        let (_, row) = rows.find(|(key, _)| key.relation == column.relation)?;
-        handle(row.fields.get(&column.field)?)
+        let rows = state.world.rows.iter();
+        let rows = rows.filter(|(key, _)| key.relation == column.relation);
+        let named = rows.filter_map(|(_, row)| row.fields.get(&column.field));
+        Some(named.flat_map(Datum::instances).collect())
     }
 
     /// Whether the called pattern reads the caller's Home space.
@@ -747,6 +791,11 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
+            limited: peer.session.acts_for
+                || !peer.verified.unrestricted()
+                || peer.verified.has_read_grant(),
+            provenance: peer.provenance(),
+            delegate: peer.creator_delegate(),
             caller: target.instance,
             handler: target.handler,
             owning_row: target.owning_row,
@@ -774,14 +823,16 @@ impl Live {
         };
         let space = call.to.space;
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes, WAITING_CALLS))?;
+        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes))?;
         self.core = resume(store)?;
-        let Some(sequence) = sequence else {
-            return Ok((self, Some(rejected(ReasonClass::Budget))));
-        };
         self.application.receipts.wait(record.retry());
         let calls = &mut self.application.calls;
         calls.routes.insert((space, cause.principal));
+        if record.limited {
+            calls
+                .limited
+                .insert(sequence, self.application.writer.clone());
+        }
         calls.callers.insert(
             sequence,
             vec![Caller {
@@ -822,6 +873,12 @@ impl Live {
             sequence: pending.sequence,
             key,
             program: self.program(PlanHash(call.plan))?,
+            session: self
+                .application
+                .calls
+                .limited
+                .get(&pending.sequence)
+                .cloned(),
             call,
         }))
     }
@@ -866,13 +923,14 @@ impl Live {
 
     /// Runs a call that another space recorded, under the access its caller
     /// has here now. [`Self::settled_call`] has found no earlier outcome.
-    /// `charge` takes a place in this space's queue if the caller's rate here
-    /// admits one more event. The call keeps the place until it has run.
+    /// `charge` takes a place in this space's queue if the caller's rate here,
+    /// at most that of the given role, admits one more event. The call keeps
+    /// the place until it has run.
     pub(in crate::directory) fn receive_call(
         mut self,
         delivery: &Delivery,
         settings: &CreationPolicy,
-        charge: impl FnOnce() -> Result<QueueSlot, Busy>,
+        charge: impl FnOnce(Role) -> Result<QueueSlot, Busy>,
     ) -> HostResult<(Self, Answer)> {
         let call = &delivery.call;
         let actor = delivery.principal();
@@ -911,7 +969,24 @@ impl Live {
         // From here on the event passes the checks of a direct call.
         let handler = export.handler;
         let required = verb_role(provider.plan.executable(), handler);
-        let role = self.core.role(actor);
+        let session = delivery.session.as_ref().and_then(Weak::upgrade);
+        let session = session.as_deref();
+        if call.limited && session.is_none() {
+            return Ok((self, Answer::refused(ReasonClass::Unavailable)));
+        }
+        let role = match session {
+            Some(peer) => peer.access(&self),
+            None => self.core.role(actor),
+        };
+        if let Some(peer) = session {
+            let plan = provider.plan.executable();
+            if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
+                return Ok((self, Answer::refused(ReasonClass::NotFound)));
+            }
+            if peer.verified.live(now()).is_err() || !peer.active() {
+                return Ok((self, Answer::refused(ReasonClass::Policy)));
+            }
+        }
         let installed = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?;
         let Some(installed) = installed else {
             return Ok((self, Answer::refused(ReasonClass::NotFound)));
@@ -925,7 +1000,8 @@ impl Live {
             };
             return Ok((self, Answer::refused(class)));
         }
-        let Ok(_slot) = charge() else {
+        let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
+        let Ok(_slot) = charge(cap) else {
             return Ok((self, Answer::refused(ReasonClass::Budget)));
         };
         let interface = &installed.plan.interface;
@@ -935,12 +1011,13 @@ impl Live {
             return Ok((self, Answer::refused(ReasonClass::Evidence)));
         }
         let registry = self.application.effects.clone();
-        if system::standalone(row.plan)
-            || row.plan == system::HOME_ROOT.hash()
-            || row.plan == system::PROFILE_ROOT.hash()
-            || registry.harness_target(call.instance).is_some()
-            || !installed.plan.effects.is_empty()
-        {
+        let acting = Acting {
+            principal: actor,
+            role,
+            delegated: session.is_some_and(|peer| peer.session.acts_for),
+            signer: &call.session_key,
+        };
+        if !self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
             return Ok((self, Answer::refused(ReasonClass::Policy)));
         }
         let mut labels = LabelDictionary::new();
@@ -952,12 +1029,47 @@ impl Live {
         ) else {
             return Ok((self, Answer::refused(ReasonClass::Invalid)));
         };
+        let Value::Record(fields) = &*argument.value else {
+            return Ok((self, Answer::refused(ReasonClass::Invalid)));
+        };
+        let proposals = &*system::PROPOSALS;
+        if row.plan == proposals.hash()
+            && verb.0 == proposals.verb("propose")
+            && !fields.get(&1).is_some_and(|key| {
+                matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
+            })
+        {
+            return Ok((self, Answer::refused(ReasonClass::Policy)));
+        }
+        let mut request = None;
+        if registry.harness_target(call.instance).is_some() {
+            let fields = fields.iter().map(|(&id, value)| (id, value.clone()));
+            let arguments = encode_resolved(&fields.collect())
+                .map_err(|_| "Unencodable request arguments")?;
+            let opened = registry.open_request(
+                self.core.store(),
+                actor,
+                session
+                    .and_then(|peer| peer.verified.write_bound())
+                    .as_ref(),
+                call.instance,
+                verb.0,
+                &arguments,
+            )?;
+            match opened {
+                Ok(opened) => request = Some(opened),
+                Err(class) => return Ok((self, Answer::refused(class))),
+            }
+        }
         self = self.prepare_actor(actor, call.instance, &installed, settings)?;
         if reads_home(&installed.plan) {
             let (mut store, resume) = self.core.pause_rows()?;
-            self.application
-                .homes
-                .prepare_labels(actor, None, &installed.plan, &mut store)?;
+            self.application.homes.prepare_labels(
+                actor,
+                session.map(|peer| &peer.verified),
+                &installed.plan,
+                &mut store,
+            )?;
             self.core = resume(store)?;
         }
         self = self.with_ingress()?;
@@ -985,8 +1097,12 @@ impl Live {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-        let prepared = self.execution().run(
+        let notice = request.as_ref().map(|request| *request.row.id.as_bytes());
+        let mut execution = self.execution();
+        execution.request = request;
+        let prepared = execution.run(
             Input::Call(&Received {
+                session,
                 key: &delivery.key,
                 session_key: &call.session_key,
                 argument: &argument,
@@ -998,7 +1114,7 @@ impl Live {
             &queued,
             &registry,
         );
-        let (mut overlay, requests, effects) = match prepared {
+        let (mut overlay, requests, mut effects) = match prepared {
             Ok(prepared) => prepared,
             Err(
                 class @ (ReasonClass::Invalid | ReasonClass::NotFound | ReasonClass::Unavailable),
@@ -1022,7 +1138,17 @@ impl Live {
         if role == Some(Role::Sender) {
             overlay.sender_limits = Some(settings.sender_limits());
         }
-        let issues = self.stage_issues(&queued, None, call.instance, &installed, &mut overlay)?;
+        effects.writer = call.provenance.clone();
+        effects.creator_delegate = call.delegate;
+        if let Some(id) = notice {
+            self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
+        }
+        let marked = effects.destination.as_ref().map(|(id, _)| *id);
+        let mut issues =
+            self.stage_issues(&queued, session, call.instance, &installed, &mut overlay)?;
+        if let Some((target, plan)) = &effects.destination {
+            issues |= self.stage_issues(&queued, session, *target, plan, &mut overlay)?;
+        }
         let report;
         (self, report) = self.commit_alone(
             Some(&installed.plan),
@@ -1033,9 +1159,12 @@ impl Live {
         self.application.pending |= !report.outbox.is_empty();
         if !report.changed.is_empty() {
             self.publish_response(call.instance)?;
+            if let Some(marked) = marked {
+                self.publish_response(marked)?;
+            }
         }
         if issues {
-            (self, _) = self.drain_issues(None, settings)?;
+            (self, _) = self.drain_issues(session, settings)?;
         }
         let Some((_, EventOutcome::Invocation { receipt, .. })) =
             report.outcomes.into_iter().last()
@@ -1135,6 +1264,7 @@ impl Live {
                 let mut effects = Effects::default();
                 effects.basis = call.basis;
                 effects.settles = Some(Settled { sequence, signed });
+                effects.writer = call.provenance;
                 let report;
                 (self, report) = self.commit_alone(
                     None,
@@ -1159,6 +1289,7 @@ impl Live {
             return Err("Missing call receipt".into());
         };
         self.application.receipts.settled(&retry);
+        self.application.calls.limited.remove(&sequence);
         let routes = self.reader.borrow_mut().read(table::routes)?;
         self.application.calls.routes = routes.into_iter().collect();
         let committed = matches!(receipt.disposition, Disposition::Committed { .. });
@@ -1234,7 +1365,8 @@ impl Live {
         let registry = self.application.effects.clone();
         let rows_alone = effects.removed_owners.is_empty()
             && effects.external.is_empty()
-            && effects.patterns.is_empty();
+            && effects.patterns.is_empty()
+            && effects.child.is_none();
         let refusable = effects.settles.is_none();
         let mut decision = overlay.commit_decision.clone();
         let (mut store, resume) = self.core.pause_rows()?;
@@ -1263,6 +1395,8 @@ impl Live {
         if rows_alone {
             self.core = resume(store)?;
         } else {
+            // A created instance can bring the assets of its plan.
+            self.application.asset_position.set(None);
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }

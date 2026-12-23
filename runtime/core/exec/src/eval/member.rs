@@ -373,6 +373,15 @@ fn transfer_size(value: &Datum) -> Result<usize, Refusal> {
     Ok(bytes)
 }
 
+/// The result of a query that another instance ran.
+pub(crate) struct Answer {
+    pub value: Datum,
+    pub bytes: usize,
+    /// Whether the value comes from another space, and its label is only that
+    /// of the space.
+    pub plain: bool,
+}
+
 impl QuerySource {
     pub fn new(
         plan: Rc<dyn SourcePlan>,
@@ -404,7 +413,7 @@ impl QuerySource {
         args: &[Datum],
         labels: &mut LabelDictionary,
         remaining: &mut u64,
-    ) -> Result<(Datum, usize), Refusal> {
+    ) -> Result<Answer, Refusal> {
         if reader.session.principal_key() != self.session.principal_key()
             || args
                 .iter()
@@ -491,7 +500,7 @@ impl QuerySource {
             let bytes = transfer_size(&answer)?;
             Ok::<_, Refusal>((answer, bytes))
         };
-        let (value, bytes) = if let Some(source) = &self.labels {
+        let (value, bytes, plain) = if let Some(source) = &self.labels {
             let mut dictionary = source.try_borrow_mut().map_err(|_| Refusal::Limit)?;
             let arg = argument
                 .as_ref()
@@ -501,16 +510,22 @@ impl QuerySource {
             (
                 crate::across::transfer_observing(&value, &dictionary, labels, &self.audience)?,
                 bytes,
+                crate::across::unrestricted(&value, &dictionary),
             )
         } else {
-            evaluate(argument, labels)?
+            let (value, bytes) = evaluate(argument, labels)?;
+            (value, bytes, false)
         };
         if !cfc::readable(&value, reader.session.clearance(), labels)
             .map_err(|_| Refusal::Refused)?
         {
             return Err(Refusal::Refused);
         }
-        Ok((value, bytes))
+        Ok(Answer {
+            value,
+            bytes,
+            plain,
+        })
     }
 }
 
@@ -641,7 +656,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
                 isolated: true,
                 ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
             };
-            let (value, _) = source
+            let answer = source
                 .call(
                     &evaluator,
                     contract,
@@ -651,7 +666,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
                     &mut fuel,
                 )
                 .unwrap();
-            (value.reason().is_some(), 1_000_000 - fuel)
+            (answer.value.reason().is_some(), 1_000_000 - fuel)
         };
         let (failed, answered) = call("a b c d");
         assert!(!failed);

@@ -719,6 +719,34 @@ impl Live {
         self.invoke_application(peer, message, settings, registry, branch, target, false)
     }
 
+    /// Whether a system pattern admits a verb from a session. Any other
+    /// pattern does.
+    fn system_admits(
+        &self,
+        registry: &Registry,
+        hash: PlanHash,
+        instance: SpaceId,
+        verb: u32,
+        acting: Acting<'_>,
+    ) -> bool {
+        use crate::directory::system::{PROPOSALS, REQUESTS};
+        if hash == PROPOSALS.hash()
+            && (acting.principal.0 != self.core.space_id()
+                || verb != PROPOSALS.verb("propose")
+                    && (!acting.role.is_some_and(Role::is_owner) || acting.delegated))
+        {
+            return false;
+        }
+        match registry.harness_target(instance) {
+            None => hash != REQUESTS.hash(),
+            Some(_) if hash != REQUESTS.hash() => false,
+            // An agent cannot end or erase the run it works for.
+            Some(_) if crate::connectors::ends_request(verb) => !acting.delegated,
+            // RULING-PENDING(IDENT-4) The worker signs for the requester.
+            Some(queue) => queue.workers.iter().any(|key| did(key) == acting.signer),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_application(
         mut self,
@@ -744,26 +772,17 @@ impl Live {
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
-        use crate::directory::system::{PROPOSALS, REQUESTS};
+        use crate::directory::system::PROPOSALS;
         let proposals = installed.hash == PROPOSALS.hash();
         let queue = registry.harness_target(instance);
-        if proposals
-            && (branch.is_some()
-                || actor.0 != self.core.space_id()
-                || message.handler != PROPOSALS.verb("propose")
-                    && (!peer.access(&self).is_some_and(Role::is_owner) || peer.session.acts_for))
-            || installed.hash == REQUESTS.hash() && queue.is_none()
-            || queue.is_some_and(|q| {
-                branch.is_some()
-                    || installed.hash != REQUESTS.hash()
-                    || if crate::connectors::ends_request(message.handler) {
-                        // An agent cannot end or erase the run it works for.
-                        peer.session.acts_for
-                    } else {
-                        // RULING-PENDING(IDENT-4) The worker signs for the requester.
-                        !q.workers.contains(&peer.session.session_signing_key)
-                    }
-            })
+        let acting = Acting {
+            principal: actor,
+            role: peer.access(&self),
+            delegated: peer.session.acts_for,
+            signer: &did(&peer.session.session_signing_key),
+        };
+        if branch.is_some() && (proposals || queue.is_some())
+            || !self.system_admits(registry, installed.hash, instance, message.handler, acting)
         {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
@@ -1348,13 +1367,10 @@ impl Live {
                         if self.core.role(actor) == Some(Role::Sender) {
                             overlay.0.sender_limits = Some(settings.sender_limits());
                         }
-                        if let Some(id) = notice
-                            && overlay.0.commit_decision.applied()
-                            && (message.handler == REQUESTS.verb("claim")
-                                || message.handler == REQUESTS.verb("reportProgress")
-                                || message.handler == REQUESTS.verb("recordProgress"))
-                        {
-                            destination = self.progress_marker(id, &overlay.0, &mut overlay.2)?;
+                        if let Some(id) = notice {
+                            let (decision, _, effects) = &mut overlay;
+                            destination =
+                                self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         staged_issues = self.stage_issues(
                             &queued,
@@ -1371,20 +1387,6 @@ impl Live {
                                 Some(peer),
                                 *target,
                                 plan,
-                                &mut overlay.0,
-                            )?;
-                        }
-                        if let Some(id) = notice
-                            && (message.handler == REQUESTS.verb("claim")
-                                || message.handler == REQUESTS.verb("recordResult")
-                                || crate::connectors::ends_request(message.handler))
-                            && overlay.0.commit_decision.applied()
-                        {
-                            self.stage_internal(
-                                &queued,
-                                instance,
-                                id,
-                                crate::connectors::NOTICE,
                                 &mut overlay.0,
                             )?;
                         }
@@ -2104,6 +2106,16 @@ impl ExecSpaceCore {
     }
 }
 
+/// Who asks a system pattern for a verb.
+struct Acting<'a> {
+    principal: PrincipalId,
+    role: Option<Role>,
+    /// Whether an agent acts for the person.
+    delegated: bool,
+    /// The identifier of the session's key.
+    signer: &'a str,
+}
+
 fn verb_access(
     peer: &Peer,
     handler: u32,
@@ -2115,7 +2127,7 @@ fn verb_access(
     let handler = export.handler;
     let required = verb_role(plan, handler);
     if plan.handlers.get(&handler)?.exported_verb != Some(verb)
-        || !crate::directory::follow::permits(core, peer, plan, verb)
+        || !crate::directory::follow::permits(core, &peer.verified, plan, verb)
     {
         return None;
     }
@@ -2245,8 +2257,8 @@ impl Execution<'_> {
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
-            Input::Call(_) => (
-                None,
+            Input::Call(call) => (
+                call.session,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -2650,11 +2662,9 @@ impl Execution<'_> {
             }
             supplied = Some(argument);
         }
-        let exporter = if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
-            self.admit_exports(plan, handler, instance, &mut world, &external, &mut labels)
-        } else {
-            None
-        };
+        if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
+            self.admit_calls(plan, handler, &mut world, &external, &mut labels);
+        }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
@@ -2927,6 +2937,22 @@ impl Execution<'_> {
                 )?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
+                // What the caller read decided that there is a call. That
+                // the handler ran shows it, even if it reads no argument.
+                let caused = labels
+                    .resolve(&argument.label)
+                    .map_err(|_| ReasonClass::Policy)?
+                    .confidentiality()
+                    .to_vec();
+                if !caused.is_empty() {
+                    trigger = labels
+                        .intern(commonfabric_core_kernel::Label {
+                            confidentiality: caused,
+                            ..Default::default()
+                        })
+                        .map_err(|_| ReasonClass::Policy)?;
+                    evaluator.trigger = Some(&trigger);
+                }
                 argument
             }
             Input::Response(response) => {
@@ -2958,13 +2984,18 @@ impl Execution<'_> {
             }
         };
         let mut args = vec![argument];
+        let mut given = calls::Given::default();
         for &input in definition.state.values() {
-            args.push(match home_inputs.get(&input) {
+            let value = match home_inputs.get(&input) {
                 Some(value) => value.clone(),
                 None => evaluator
                     .input(input, &mut labels)
                     .map_err(|error| self.application.unread(&world, error.into()))?,
-            })
+            };
+            let place = world.inputs.get(&input);
+            let supplied = place.is_some_and(|place| values.contains_key(place));
+            given.add(plan, input, &value, supplied);
+            args.push(value);
         }
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
@@ -3056,11 +3087,10 @@ impl Execution<'_> {
         effects.call = self.outgoing(
             input,
             installed,
-            handler,
-            instance,
-            &run.changes,
+            &run,
+            &given,
+            &world,
             &effects.external,
-            exporter,
             claim.is_none() && prefix.is_none(),
             &mut labels,
         )?;
@@ -3076,6 +3106,16 @@ impl Execution<'_> {
         let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
+            // Labels do not go with a send inside one space yet, so the
+            // receiver gets only public data.
+            let public = labels.public();
+            if !labels.can_write_ids(&entry.label, &public).unwrap_or(false) {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
@@ -3291,7 +3331,8 @@ impl Execution<'_> {
                 }
                 Change::CreateInstance { .. } if installed.branch.is_none() => {
                     let live = self.live.ok_or(ReasonClass::Policy)?;
-                    if effects.child.is_some() || !matches!(input, Input::Verb(..)) {
+                    if effects.child.is_some() || !matches!(input, Input::Verb(..) | Input::Call(_))
+                    {
                         return Err(ReasonClass::Policy);
                     }
                     let child = if entry.bound_verbs.is_empty() {
@@ -3370,7 +3411,10 @@ impl Execution<'_> {
                             match &*payload.value {
                                 Value::Record(_)
                                     if !effect.repeatable
-                                        && matches!(input, Input::Verb(..) | Input::Issue(..)) =>
+                                        && matches!(
+                                            input,
+                                            Input::Verb(..) | Input::Issue(..) | Input::Call(_)
+                                        ) =>
                                 {
                                     commonfabric_core_exec::outbox::native::Request::public(
                                         payload, &labels, false,
@@ -4563,7 +4607,7 @@ fn commit_batch(
             event.provenance.as_ref().map(|p| p.delegate),
         ),
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
-        None => (effects.refused_writer.clone(), None),
+        None => (effects.writer.clone(), effects.creator_delegate),
     };
     if let Some(child) = &effects.child {
         child.prepare(store, actor)?;

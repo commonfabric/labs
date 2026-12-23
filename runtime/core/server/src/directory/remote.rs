@@ -29,7 +29,7 @@ use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
     interconnect::GateRefusal,
 };
 
@@ -187,7 +187,11 @@ impl ExportImage {
                 let value = (!self.pending.contains(name))
                     .then(|| self.export(&plan, name, ty, shape, labels))
                     .flatten();
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;

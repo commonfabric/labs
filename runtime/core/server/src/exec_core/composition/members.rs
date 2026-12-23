@@ -31,21 +31,27 @@ pub enum Unreadable {
     Withheld(WithheldSource),
 }
 
+/// A member's value for one reader.
+pub(crate) struct Exported {
+    pub value: Datum,
+    /// Whether another space holds the value, and only the readers of that
+    /// space limit who can read it.
+    pub plain: bool,
+}
+
 /// Moves an export, or the label of its reason, into the reader's dictionary.
 pub(crate) fn transfer_export(
     export: MemberOutcome<Projection>,
     source: &LabelDictionary,
     labels: &mut LabelDictionary,
     audience: &TimedLabel,
-) -> HostResult<MemberOutcome<Datum>> {
-    use commonfabric_core_exec::across::transfer_observing;
+) -> HostResult<MemberOutcome<Exported>> {
+    use commonfabric_core_exec::across::{transfer_observing, unrestricted};
     Ok(match export {
-        Ok(export) => Ok(checked(transfer_observing(
-            &export.datum,
-            source,
-            labels,
-            audience,
-        ))?),
+        Ok(export) => Ok(Exported {
+            value: checked(transfer_observing(&export.datum, source, labels, audience))?,
+            plain: unrestricted(&export.datum, source),
+        }),
         Err(Unreadable::Refused(reason)) => {
             let reason = Datum::new(Value::Undefined, reason);
             let reason = checked(transfer_observing(&reason, source, labels, audience))?;
@@ -317,7 +323,10 @@ impl Frame {
                 } else {
                     Ok(self
                         .export_member(provider, identity, labels, name, shape, &mut counters)?
-                        .map(|p| p.datum))
+                        .map(|p| Exported {
+                            value: p.datum,
+                            plain: false,
+                        }))
                 }
             },
         )?;
@@ -360,7 +369,7 @@ impl Frame {
             &FieldType,
             Option<&MemberResult>,
             &mut LabelDictionary,
-        ) -> HostResult<MemberOutcome<Datum>>,
+        ) -> HostResult<MemberOutcome<Exported>>,
     ) -> HostResult<()> {
         let ReferenceSite {
             selected,
@@ -395,6 +404,17 @@ impl Frame {
                 _ => None,
             };
             let is_optional = required.ty.optional || optional_inner.is_some();
+            let mut plain = false;
+            let mut lookup = |name: &str,
+                              ty: &FieldType,
+                              shape: Option<&MemberResult>,
+                              labels: &mut LabelDictionary|
+             -> HostResult<MemberOutcome<Datum>> {
+                Ok(lookup(name, ty, shape, labels)?.map(|export| {
+                    plain = export.plain;
+                    export.value
+                }))
+            };
             // A read does not grant a writable endpoint; an optional setter
             // stays absent until the host supplies a grant.
             if optional_inner.is_some_and(|inner| {
@@ -405,7 +425,7 @@ impl Frame {
                     }
                 )
             }) {
-                projected.push((slot, Ok(Datum::new(Value::Undefined, label.clone()))));
+                projected.push((slot, false, Ok(Datum::new(Value::Undefined, label.clone()))));
                 continue;
             }
             let output = provider
@@ -477,7 +497,7 @@ impl Frame {
                 }
                 value => value,
             };
-            projected.push((slot, value));
+            projected.push((slot, plain, value));
         }
         // A later field can still fail its contract. Install nothing until all
         // fields have been checked.
@@ -496,8 +516,14 @@ impl Frame {
         for slot in windows {
             world.member_values.remove(&slot);
             world.member_unavailable.remove(&slot);
+            world.plain_members.remove(&slot);
         }
-        for (slot, value) in projected {
+        for (slot, plain, value) in projected {
+            if plain {
+                world.plain_members.insert(slot);
+            } else {
+                world.plain_members.remove(&slot);
+            }
             match value {
                 Ok(value) => {
                     let status = unavailable(Some(&value), &label, labels)?;

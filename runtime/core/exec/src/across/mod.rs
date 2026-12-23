@@ -14,7 +14,7 @@ mod read;
 #[cfg(not(target_arch = "wasm32"))]
 pub use read::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod supply;
+pub mod receiver;
 
 /// Resolves DATA-34 once. A strict export can satisfy an optional reader.
 pub fn bind(reader: &Shape, source: &Shape) -> Result<FieldMap, Refusal> {
@@ -54,6 +54,14 @@ pub fn translate(
 ) -> Result<TimedLabel, Refusal> {
     to.intern(from.resolve(label).map_err(|_| Refusal::Refused)?.clone())
         .map_err(|_| Refusal::Refused)
+}
+
+/// Whether no part of a value has a label that limits who can read it.
+pub fn unrestricted(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels
+        .resolve(&value.label)
+        .is_ok_and(|label| label.confidentiality().is_empty() && label.exchange_units().is_empty())
+        && value.children().all(|child| unrestricted(child, labels))
 }
 
 /// Rebuilds a value without aliases, provider fields or nested foreign IDs.

@@ -173,7 +173,6 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | Trigger reads | Executor maintainers | Verify every trigger read joins the program counter. |
 | Existence and index observations | Store maintainers | Verify wildcard, cross-space and delete and re-create cases against the specification. |
 | Open rulings listed above | Maintainers of each listed subsystem | Implement each ruling, verify its correspondence and remove its marker. |
-| [specs#159](https://github.com/commonfabric/specs/pull/159) a person's gesture releases a call into another space | Engine maintainers | Align the check of XSPACE-68 with the ruling, or refuse these calls if it is declined. |
 | LABEL-101 prompt binding | Kernel maintainers | Implement and test the ruled capture predicate. |
 | LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
 | IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |

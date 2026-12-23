@@ -39,28 +39,15 @@ fn exists(db: &Database) -> Result<bool> {
     Ok(!db.query(EXISTS, [], |_| Ok(()))?.is_empty())
 }
 
-/// Records a call and returns its sequence, or `None` if `limit` calls of the
-/// same principal already wait for an outcome from `destination`.
+/// Records a call and returns its sequence.
 pub fn insert(
     writer: &Writer<'_>,
     cause: Cause<'_>,
     destination: &[u8; 32],
     record: &[u8],
-    limit: usize,
-) -> Result<Option<u64>> {
+) -> Result<u64> {
     writer.write_op(|db| {
         db.batch(TABLE)?;
-        let waiting: usize = db
-            .query(
-                "SELECT count(*) FROM outgoing_calls WHERE principal=? AND destination=?",
-                [cause.principal.0.as_slice(), destination.as_slice()],
-                |r| r.get(0),
-            )?
-            .pop()
-            .ok_or(Error::Format("Missing call count"))?;
-        if waiting >= limit {
-            return Ok(None);
-        }
         db.execute(
             "INSERT INTO outgoing_calls(principal, target, event, destination, record)
              VALUES (?, ?, ?, ?, ?)",
@@ -72,7 +59,7 @@ pub fn insert(
                 record
             ],
         )?;
-        find(db, cause)
+        find(db, cause)?.ok_or(Error::Format("Missing recorded call"))
     })
 }
 

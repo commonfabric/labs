@@ -55,7 +55,14 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Observes the label of data that the run's own space stores.
     pub(super) fn use_read_label(&mut self, label: &TimedLabel) -> Step<()> {
+        self.overlay.reads.stored = true;
+        self.use_label(label)
+    }
+
+    /// Observes the label of data that is not stored in the run's own space.
+    pub(super) fn use_label(&mut self, label: &TimedLabel) -> Step<()> {
         if let Some(inputs) = &mut self.handler_inputs
             && inputs.last() != Some(label)
         {
@@ -295,6 +302,22 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
+        let stored = self.overlay.reads.stored;
+        let value = self.read_stored_field(key, field, link)?;
+        let supplied = self
+            .environment
+            .session_inputs
+            .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
+        let instance = value.instance();
+        self.overlay.reads.instances.extend(instance);
+        // The host knows which space the named instance is in.
+        if supplied || instance.is_some() {
+            self.overlay.reads.stored = stored;
+        }
+        Ok(value)
+    }
+
+    fn read_stored_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let column = FieldUse {
             relation: key.relation,
             field,
@@ -454,7 +477,7 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(floor, &actual.label)? {
                     return Err(Failure::read_refused());
                 }
-                self.use_read_label(floor)?;
+                self.use_label(floor)?;
             }
         }
         // RULING-PENDING(LABEL-93) Read the referenced evidence before dispatch.
@@ -463,18 +486,20 @@ impl Machine<'_, '_, '_> {
                 let row = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
                 let instance = self.read_field(Self::row_key(row)?, check.via, row)?;
                 let world = self.environment.world;
-                let member = (
+                let slot = (
                     Self::handle(&instance)?,
                     check.interface,
                     Some(check.export),
                 );
-                world.withheld.read_member(&member);
+                world.withheld.read_member(&slot);
                 let member = world
                     .member_values
-                    .get(&member)
+                    .get(&slot)
                     .filter(|member| member.reason().is_none())
                     .ok_or_else(Failure::read_refused)?;
-                self.use_read_label(&member.label)?;
+                let plain = world.plain_members.contains(&slot);
+                self.overlay.reads.read_member(slot.0, plain);
+                self.use_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;
             }
         }
@@ -570,7 +595,7 @@ impl Machine<'_, '_, '_> {
             .session
             .parameter(&ParameterSource::Viewer, self.labels)
             .ok_or_else(Failure::policy_unavailable)?;
-        self.use_read_label(&value.label)?;
+        self.use_label(&value.label)?;
         match &*value.value {
             Value::Principal(principal) => Ok(principal.clone()),
             _ => Err(Failure::invalid_value()),

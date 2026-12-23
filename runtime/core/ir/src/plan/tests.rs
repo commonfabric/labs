@@ -3,7 +3,6 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 use super::*;
 
 mod golden;
-mod operands;
 mod wire;
 
 const ROW: TypeId = TypeId(7);

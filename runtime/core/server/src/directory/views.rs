@@ -416,7 +416,7 @@ impl InstancePlan {
             if export.callable.is_some()
                 && (!super::follow::permits(
                     Some(core),
-                    peer,
+                    &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
                 ))

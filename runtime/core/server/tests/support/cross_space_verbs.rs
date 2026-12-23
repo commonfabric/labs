@@ -2,6 +2,7 @@
 
 use super::*;
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_identity::Covered;
 use commonfabric_core_ir::{
     identity::Id,
     plan::{Number, PlanHash, Text},
@@ -365,6 +366,22 @@ impl Spaces {
         assert_value(&shown, value);
     }
 
+    /// Checks the field of the board that only person 2 can read.
+    async fn kept(&mut self, value: f64) {
+        let view = export(&self.board_shape, "kept").id;
+        let shown = rows(&mut self.tab, self.board, view, None).await;
+        assert_value(&shown, Value::Number(value.to_bits()));
+    }
+
+    /// Lets everybody read the stopped view's space.
+    fn open_view(&self) {
+        let file = self.file(self.view);
+        let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
+        store
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+    }
+
     async fn count(&mut self, n: f64) {
         self.board_shows("n", Value::Number(n.to_bits())).await;
     }
@@ -506,8 +523,6 @@ async fn a_call_carries_a_structured_argument() {
     spaces.stop().await;
 }
 
-/// A page sends what the person typed with its event. The handler's change to
-/// the draft takes effect only if the board accepts the call.
 /// The view with a draft, and a button that sends it.
 fn drafting() -> String {
     VIEW.replace("type Default,", "type Default,type PerSession,")
@@ -535,18 +550,22 @@ fn drafting() -> String {
 /// Whoever installs a view chooses the values it is created with, and a call
 /// without a page reads them.
 #[tokio::test]
-async fn a_call_does_not_carry_a_draft_that_the_view_was_created_with() {
+async fn a_call_labels_a_draft_that_the_view_was_created_with() {
     let settings = || serde_json::json!({});
     let draft = [("View.draft", Value::Number(7.0f64.to_bits()))];
-    for (inputs, expected) in [(&draft[..], Some(ReasonClass::Policy)), (&[], None)] {
-        let mut spaces = Spaces::configured(settings(), BOARD, &drafting(), inputs).await;
-        let called = spaces.verb("send", []).await;
-        assert_eq!(refused(&called), expected, "{called:?}");
-        spaces.count(0.0).await;
-        spaces.stop().await;
-    }
+    let mut spaces = Spaces::configured(settings(), BOARD, &drafting(), &draft).await;
+    let called = spaces.verb("send", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.restart(Spaces::open_view).await;
+    let called = spaces.verb("send", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(7.0).await;
+    spaces.stop().await;
 }
 
+/// A page sends what the person typed with its event. The handler's change to
+/// the draft takes effect only if the board accepts the call.
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
     let mut spaces = Spaces::new(&drafting()).await;
@@ -799,30 +818,255 @@ async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
     assert!(withheld.is_none_or(|clauses| clauses.is_empty()));
 }
 
+/// A board with a field that only the person who wrote it can read.
+fn keeping() -> String {
+    BOARD
+        .replace(
+            "type Principal,",
+            "type Principal,type Confidential,type CurrentPrincipal,",
+        )
+        .replace(
+            "last?:Principal}",
+            r#"last?:Principal;kept:Confidential<Default<number,0>,readonly [
+                {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+            ]>}"#,
+        )
+        .replace(
+            "const reset =",
+            "const keep = handler<{by:number},State>(({by},s)=>{s.kept=by;});
+            const touch = handler<{by:number},State>((_,s)=>{s.n=s.n+1;});
+            const reset =",
+        )
+        .replace(
+            "add:add(s),",
+            "add:add(s),keep:keep(s),touch:touch(s),kept:s.kept,",
+        )
+}
+
+/// A view that calls that board with what it has stored and what it reads.
+fn storing() -> String {
+    let bodies = [
+        ("keepSaved", "s.board.keep({by:s.saved});"),
+        ("touchSaved", "s.board.touch({by:s.saved});"),
+        ("addIfSaved", "if (s.saved===5) s.board.add({by:1});"),
+        ("keepIfSaved", "if (s.saved===5) s.board.keep({by:1});"),
+        ("addKept", "s.board.add({by:s.board.kept});"),
+        ("keepKept", "s.board.keep({by:s.board.kept+1});"),
+        (
+            "keepOther",
+            r#"if (s.other===undefined) throw new Error("Not connected.");
+            s.other.keep({by:2});"#,
+        ),
+    ];
+    let handlers: String = bodies
+        .iter()
+        .map(|(name, body)| {
+            format!(
+                r#"const {name} = handler<void,State>((_,s)=>{{
+                    if (s.board===undefined) throw new Error("Not connected.");
+                    {body}
+                }});
+                "#
+            )
+        })
+        .collect();
+    let exports: String = bodies
+        .iter()
+        .map(|(name, _)| format!("{name}:{name}(s),"))
+        .collect();
+    VIEW.replace(
+        "reset:Verb<{}>}>",
+        "reset:Verb<{}>;kept:number;keep:Verb<{by:number}>;touch:Verb<{by:number}>}>",
+    )
+    .replace("board?:Board;", "board?:Board; other?:Board;")
+    .replace("s.board=board;", "s.board=board; s.other=board;")
+    .replace("const reset =", &format!("{handlers}const reset ="))
+    .replace("reset:reset(s),", &format!("reset:reset(s),{exports}"))
+}
+
+/// What a view reads in its own space keeps the label of that space, and the
+/// field that receives it decides, as for a read in the other direction.
 #[tokio::test]
-async fn a_call_does_not_carry_data_stored_beside_the_view() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let called = spaces.verb("addSaved", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    // Everybody who can read the view's space includes the person, and only
+    // the person can read `kept`.
+    for (name, kept) in [("keepSaved", 5.0), ("keepIfSaved", 1.0), ("keepOther", 2.0)] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(refused(&called), None, "{name}: {called:?}");
+        spaces.kept(kept).await;
+    }
+    // The board gives `n` the label of its own space, which has less
+    // protection. That is so even if the called handler ignores the value.
+    for name in ["addSaved", "addIfSaved", "touchSaved"] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Policy),
+            "{name}: {called:?}"
+        );
+    }
+    spaces.count(0.0).await;
+
+    spaces.restart(Spaces::open_view).await;
+    for (name, n) in [("addSaved", 5.0), ("addIfSaved", 6.0), ("touchSaved", 7.0)] {
+        let called = spaces.verb(name, []).await;
+        assert_eq!(refused(&called), None, "{name}: {called:?}");
+        spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
+/// The board's only reader is also the only one who can read `kept`, so the
+/// two labels are equal.
+#[tokio::test]
+async fn a_call_returns_private_data_of_the_board_with_its_label() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    spaces.role(None).await;
+    for (name, expected) in [
+        ("addSame", None),
+        ("addKept", Some(ReasonClass::Policy)),
+        ("keepKept", None),
+    ] {
+        let event = spaces.exported(name, []);
+        let called = reply(&mut spaces.owner, event).await;
+        assert_eq!(refused(&called), expected, "{name}: {called:?}");
+    }
+    spaces
+        .board_shows("kept", Value::Number(1f64.to_bits()))
+        .await;
     spaces.count(0.0).await;
     spaces.stop().await;
+}
 
-    // Two buttons that send the same event, one from a constant.
-    let constant = SAVED_VIEW.replace("{by:s.saved}", "{by:5}");
-    let saved = Some(ReasonClass::Policy);
-    for (source, refusal, count) in [(constant.as_str(), None, 5.0), (SAVED_VIEW, saved, 0.0)] {
-        let mut spaces = Spaces::new(source).await;
-        let mut page = spaces.page(2).await;
-        let press = spaces.button(5.0);
-        let called = reply(&mut page, press).await;
-        assert_eq!(refused(&called), refusal, "{called:?}");
-        spaces.count(count).await;
-        spaces.stop().await;
+/// Neither an effect of the pattern nor a creation by the called handler
+/// depends on where the call comes from.
+#[tokio::test]
+async fn a_called_verb_can_have_effects_and_create_an_instance() {
+    let board = BOARD
+        .replace("{pattern,", "{pattern,fetchText,type InstanceRef,")
+        .replace(
+            "type State = {",
+            r#"interface Shown {}
+            type NoteState = {title:Default<string,"Note">};
+            export const Note = pattern<NoteState,Shown>((s:PatternState<NoteState>)=>({
+                [UI]:<p>{s.title}</p>
+            }));
+            type State = {path?:string;notes:Default<{note:InstanceRef<Shown>}[],[]>;"#,
+        )
+        .replace(
+            "s.n=s.n+by;",
+            r#"s.n=s.n+by;
+            const note: InstanceRef<Shown> = Note({title:"Added"});
+            s.notes.push({note});"#,
+        )
+        .replace(
+            "=>({\n    n:s.n,",
+            "=>{
+            const page = fetchText({url:s.path});
+            return {n:s.n,made:s.notes.length,page:page.result,",
+        )
+        .replace("[UI]:<p>{s.n}</p>\n}));", "[UI]:<p>{s.n}</p>};\n});");
+    assert!(board.contains("made:"), "{board}");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    for n in [1.0, 2.0] {
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(n).await;
+        spaces
+            .board_shows("made", Value::Number(f64::to_bits(n)))
+            .await;
+    }
+    spaces.stop().await;
+}
+
+/// The scope of a grant to the agent of person 2.
+fn scope(spaces: &[u8], verbs: Covered<([u8; 32], String)>, role: Ceiling) -> Scope {
+    let spaces = spaces.iter().map(|&n| key(n).did().clone()).collect();
+    Scope {
+        spaces: Covered::Only(spaces),
+        role,
+        verbs,
+        ..Scope::ALL
     }
 }
 
+/// A session of an agent that acts for person 2.
+async fn agent(spaces: &Spaces, scope: Scope) -> Socket {
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(2),
+        key(4).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let server = spaces.server.as_ref().unwrap();
+    let (socket, control) = server.open(4, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    socket
+}
+
 #[tokio::test]
-async fn a_call_does_not_show_that_the_person_wrote_its_values() {
+async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let all = || Covered::All;
+    let view = spaces.view_shape.lineage;
+    let only = Covered::Only(vec![(view, "addOne".into())]);
+    let scopes = [
+        (scope(&[10, 11], all(), Ceiling::Writer), true),
+        (scope(&[11], all(), Ceiling::Writer), false),
+        (scope(&[10, 11], only, Ceiling::Writer), false),
+    ];
+    let mut count = 0.0;
+    for (scope, permitted) in scopes {
+        let mut agent = agent(&spaces, scope.clone()).await;
+        let one = vec![Argument::Number(Number::new(1.0))];
+        let event = spaces.call(true, "add", one);
+        let direct = reply(&mut agent, event).await;
+        assert_eq!(
+            refused(&direct).is_none(),
+            permitted,
+            "{scope:?} {direct:?}"
+        );
+        let event = spaces.exported("addOne", []);
+        let called = reply(&mut agent, event).await;
+        assert_eq!(refused(&called), refused(&direct), "{scope:?} {called:?}");
+        count += if permitted { 2.0 } else { 0.0 };
+        spaces.count(count).await;
+    }
+    spaces.stop().await;
+}
+
+/// The grant ends with the session, and the server does not store it.
+#[tokio::test]
+async fn a_waiting_call_by_an_agent_is_refused_after_a_restart() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    let everything = || scope(&[10, 11], Covered::All, Ceiling::Writer);
+    spaces.tab = agent(&spaces, everything()).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    let repaired = |s: &Spaces| repair(&s.database(s.board));
+    spaces.restart(repaired).await;
+    let mut agent = agent(&spaces, everything()).await;
+    let called = reply(&mut agent, event).await;
+    assert_eq!(
+        refused(&called),
+        Some(ReasonClass::Unavailable),
+        "{called:?}"
+    );
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_without_evidence_does_not_name_an_author() {
     let board = BOARD
         .replace(
             "type Principal,",
@@ -840,8 +1084,7 @@ async fn a_call_does_not_show_that_the_person_wrote_its_values() {
         );
     let mut spaces = Spaces::with(&board, VIEW).await;
     let by = |n| Argument::Number(Number::new(n));
-    // The view could have chosen the value, so the board does not name the
-    // person as its author.
+    // A handler of the view chose the value, and no page shows who typed it.
     let called = spaces.verb("addTyped", [by(2.0)]).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(2.0).await;
@@ -854,7 +1097,7 @@ async fn a_call_does_not_show_that_the_person_wrote_its_values() {
 }
 
 #[tokio::test]
-async fn a_handler_that_calls_another_space_does_nothing_else() {
+async fn a_handler_cannot_yet_combine_a_call_with_other_changes() {
     let mut spaces = Spaces::new(VIEW).await;
     for name in ["addTwice", "addAndSave"] {
         let called = spaces.verb(name, []).await;
@@ -1014,24 +1257,20 @@ fn stuck(spaces: &Spaces, person: u8, destination: [u8; 32], calls: i64) {
 }
 
 #[tokio::test]
-async fn a_person_can_have_32_calls_to_a_space_without_an_outcome() {
+async fn a_person_can_make_a_call_while_many_others_wait() {
     let mut spaces = Spaces::new(VIEW).await;
     assert_eq!(refused(&spaces.verb("addOne", []).await), None);
-    let waiting = |s: &Spaces| {
-        stuck(s, 2, s.board.0, 32);
-        stuck(s, 2, id(90), 1);
+    spaces.restart(|s| stuck(s, 2, s.board.0, 100)).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    let removed = |s: &Spaces| {
+        let removed = "DELETE FROM outgoing_calls WHERE record=x''";
+        let removed = s.database(s.view).execute(removed, []);
+        assert_eq!(removed.unwrap(), 100);
     };
-    spaces.restart(waiting).await;
-    let called = spaces.verb("addOne", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
-    let answered = |s: &Spaces| {
-        let board = s.board.0;
-        let settled = "DELETE FROM outgoing_calls WHERE destination=?";
-        let settled = s.database(s.view).execute(settled, [board.as_slice()]);
-        assert_eq!(settled.unwrap(), 32);
-    };
-    spaces.restart(answered).await;
-    let called = spaces.verb("addOne", []).await;
+    spaces.restart(removed).await;
+    let called = reply(&mut spaces.tab, event).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(2.0).await;
     spaces.stop().await;

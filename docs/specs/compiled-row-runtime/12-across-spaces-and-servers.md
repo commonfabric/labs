@@ -360,39 +360,24 @@ over authenticated peer connections as follows:
   One person's calls from one space to another run in the order they were
   made. They do not wait for the calls of another person or to another space,
   except while a space that failed is opened again.
-- **XSPACE-68.** A call carries what the person did and nothing that is
-  stored beside the view. Its argument can hold constants, text the person
-  typed, their identity, the event's time, and values that the called
-  instance itself exports to the view through an optional reference. A call is
-  refused as `policy` if its argument, or a condition in its handler, can
-  depend on other data of the calling space. The runtime decides this from
-  the plan and from which inputs the instance was created with, so the
-  refusal does not depend on the data.
-  1. Whether a second reference is set, and which instance it names, is other
-     data of the calling space.
-  2. The person's act is a click, or an input, change, key or submit event of
-     a form or of a control that they type into or choose with: `input`,
-     `textarea`, `select`, `cf-input`, `cf-textarea`, `cf-checkbox`,
-     `cf-select`, `cf-submit-input` and `cf-message-input`. So are a change of
-     `cf-tabs` and the opening or closing of `cf-collapsible`. A handler that a
-     view binds to any other event cannot make these calls. A component can
-     raise such an event when the page opens or its content changes, and the
-     code of a guest can raise its events at any time. The text of a URL
-     parameter is not text the person typed, because a link can set it.
-  3. A handler can use session state under these conditions, which cover all
-     session state of the view together. Every handler that writes session
-     state is started only by such an act and stores only what a call can
-     carry. The view has no nested component and no presence. The instance was
-     created without a value for any session input.
-  4. A control's own visibility is not a condition of its handler. A press
-     therefore tells the called space which of the offered constants the
-     person chose, and a view that offers different ones by a stored condition
-     can disclose a few bits of it with each press.
+- **XSPACE-68.** Labels go with a call, and the rules of one space apply to
+  them in the other.
+  1. Data of the calling space goes with its label. Data that has none gets
+     the label of its space (SPACE-10). The label of a session's own input is
+     the one that its event gives it.
+  2. The field that receives a value decides whether it admits the label, as
+     for any other write. A field without declared confidentiality admits
+     public data. Data of a space that everyone can read is public.
+  3. What the calling handler read before it made the call labels the call,
+     and so labels everything that the called handler writes.
+  4. A value that the called instance exports comes back without the label of
+     the called space if the export has no label of its own.
+  5. The reference that names the called instance adds no label. Whether
+     another reference is set, and which instance it names, is data of the
+     calling space.
 
-  Confidentiality does not cross with a call, because the checks above have
-  admitted it. Integrity crosses with each field (XSPACE-42), with two
-  exceptions: a certificate that the caller's plan issued, and the evidence
-  that the person wrote the value, because the view can have chosen it.
+  A label loses a clause only through a declared release (XSPACE-42), never
+  because a call crosses. Integrity crosses too.
 - **XSPACE-69.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
@@ -405,16 +390,20 @@ over authenticated peer connections as follows:
   that arrives after the window, or after the called space was deleted, is
   refused as `expired`. The class then says that the outcome is not known,
   because an earlier delivery can have run.
-- **XSPACE-70.** These calls are refused with a class the person is shown: a
-  call from a rule, a response, a branch, a delegated session, or a replayed
-  event; an argument that holds a reference, a file, or reviewed text; a verb
-  that needs a reviewed gesture, or that calls another instance or reads its
-  exports; any verb of a pattern that declares an effect, of a system pattern,
-  or of an instance that an agent works on; and a space that this server does
-  not hold. A session with narrowed authority cannot make them. A call waits
-  without an outcome while the called space cannot run it, or if that space
-  leaves this server after the call is recorded. A person can have 32 calls
-  without an outcome from one space to another.
+- **XSPACE-70.** The called space checks a delegated or narrowed session as
+  it checks one that calls the verb directly: which spaces, role and verbs its
+  grant covers, and whether the grant still holds. The runtime does not store
+  the grant. If the session ends, or the server restarts, before the call
+  runs, the call is refused as `unavailable`.
+
+  The runtime does not support these calls yet, and refuses them with a class
+  the person is shown: one from a rule, a response, a branch or a replayed
+  event; one that is not its handler's only change; an argument that holds a
+  reference, a file, or reviewed text; a verb that needs a reviewed gesture,
+  or that calls another instance or reads its exports; and a space that this
+  server does not hold. A call waits without an outcome while the called space
+  cannot run it, or if that space leaves this server after the call is
+  recorded.
 
 ### Two commits
 
@@ -737,9 +726,10 @@ Label identifiers are local to a space
   write sent by a session in the target space would be refused. After a
   kill between the source's commit and delivery, the event is delivered
   once and has one outcome. The same holds for a call that a person's button
-  makes, and for a failure in either space at each step. A call whose
-  argument or condition can hold data stored beside the view is refused. A
-  cycle of rules between two spaces stops at the hop bound with an outcome.
+  makes, and for a failure in either space at each step. Data stored
+  beside the view crosses with its label, and a field that does not admit the
+  label refuses the call. A cycle of rules between two spaces stops at the hop
+  bound with an outcome.
 - **T-XSPACE-7. Leases.** A lease request by a server for a principal other
   than the grant's grantee, for an export the grant does not name, and with
   a ceiling wider than the grant's, are each refused, and the reading server

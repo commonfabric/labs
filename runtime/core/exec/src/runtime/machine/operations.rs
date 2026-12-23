@@ -526,7 +526,13 @@ impl Machine<'_, '_, '_> {
                     reference.as_ref().map(|d| d.value.as_ref()),
                 ) {
                     Ok(list) => {
-                        self.use_read_label(&list.label)?;
+                        match reference.as_ref().and_then(Datum::instance) {
+                            Some(instance) => {
+                                self.overlay.reads.read_member(instance, true);
+                                self.use_label(&list.label)?;
+                            }
+                            None => self.use_read_label(&list.label)?,
+                        }
                         if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
                         }
@@ -610,9 +616,14 @@ impl Machine<'_, '_, '_> {
                                     &mut remaining,
                                 );
                                 world.withheld.record(source.withheld_read());
-                                result
+                                result.map(|answer| {
+                                    self.overlay.reads.read_member(handle, answer.plain);
+                                    (answer.value, answer.bytes)
+                                })
                             } else {
                                 let slot = (handle, interface, Some(field));
+                                let plain = world.plain_members.contains(&slot);
+                                self.overlay.reads.read_member(handle, plain);
                                 let array = world
                                     .member_values
                                     .get(&slot)
@@ -622,7 +633,7 @@ impl Machine<'_, '_, '_> {
                                     if kind == LibraryOpId::MEMBER_WINDOW
                                         && let Some(reason) = world.member_unavailable.get(&slot)
                                     {
-                                        self.use_read_label(&reason.label)?;
+                                        self.use_label(&reason.label)?;
                                     }
                                     return Err(Failure::read_refused());
                                 };
@@ -639,7 +650,7 @@ impl Machine<'_, '_, '_> {
                             })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
-                            self.use_read_label(&value.label)?;
+                            self.use_label(&value.label)?;
                             self.whole(&value)?;
                             return self.select(&arguments[0], &value);
                         }
@@ -661,7 +672,9 @@ impl Machine<'_, '_, '_> {
                         if !matches!(*status.value, Value::Bool(_)) {
                             return Err(Failure::invalid_value());
                         }
-                        self.use_read_label(&status.label)?;
+                        let plain = world.plain_members.contains(&member);
+                        self.overlay.reads.read_member(handle, plain);
+                        self.use_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
                     let slot = (
@@ -670,14 +683,16 @@ impl Machine<'_, '_, '_> {
                         (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
                     );
                     world.withheld.read_member(&slot);
+                    let plain = world.plain_members.contains(&slot);
+                    self.overlay.reads.read_member(handle, plain);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
                         // VIEW-83. The refusal carries the label of the reason.
                         if let Some(reason) = world.member_unavailable.get(&slot) {
-                            self.use_read_label(&reason.label)?;
+                            self.use_label(&reason.label)?;
                         }
                         return Err(Failure::read_refused());
                     };
-                    self.use_read_label(&value.label)?;
+                    self.use_label(&value.label)?;
                     self.whole(&value)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
@@ -703,7 +718,7 @@ impl Machine<'_, '_, '_> {
                         .get(&(handle, interface, field))
                         .cloned()
                         .ok_or_else(Failure::invalid_value)?;
-                    self.use_read_label(&link.label)?;
+                    self.use_label(&link.label)?;
                     let mut args = arguments;
                     args[0] = link;
                     return self.text_operation(
@@ -1157,7 +1172,11 @@ impl Machine<'_, '_, '_> {
                         .get(value)
                         .ok_or_else(Failure::policy_unavailable)?
                         .clone();
-                    self.use_read_label(&datum.label)?;
+                    if *value == ContextValue::Owner {
+                        self.use_read_label(&datum.label)?;
+                    } else {
+                        self.use_label(&datum.label)?;
+                    }
                     (*datum.value).clone()
                 }
             }
