@@ -33,17 +33,33 @@ pub fn largest_response() -> usize {
     BatchLimits::default().max_bytes - (event - (1 << 16))
 }
 
+/// Finds the index that a dispatcher adds when it extends the queue.
+const EXTENDED: &str = "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'";
+
+/// Reports whether a request from `batch` is open or its response waits to be
+/// applied. Applying it reads that batch.
+pub(crate) fn needs_batch(db: &crate::binding::Database, batch: u64) -> Result<bool> {
+    Ok(!db.query(EXTENDED, [], |_| Ok(()))?.is_empty()
+        && !db
+            .query(
+                "SELECT 1 FROM outbox WHERE binding IS NOT NULL AND batch = ?
+                 AND state IN (0,1,2)
+                 UNION ALL
+                 SELECT 1 FROM outbox AS o
+                 JOIN outbox_responses AS r ON r.request_id = o.idempotency_key
+                 JOIN events AS e ON e.ingress = r.ingress
+                 WHERE o.binding IS NOT NULL AND o.batch = ?
+                 AND o.state IN (3,4,5,6) AND e.outcome IS NULL LIMIT 1",
+                [batch, batch],
+                |_| Ok(()),
+            )?
+            .is_empty())
+}
+
 /// Reports unfinished deliveries or responses without installing a dispatcher.
 pub fn has_pending(store: &Store) -> Result<bool> {
     let db = store.db();
-    if db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
+    if db.query(EXTENDED, [], |_| Ok(()))?.is_empty() {
         return Ok(false);
     }
     Ok(!db

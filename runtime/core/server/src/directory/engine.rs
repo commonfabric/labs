@@ -4074,8 +4074,15 @@ mod recovery {
                         &mut None,
                     )
                 })?;
-                let live = turn.slot.live.as_ref().unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
                 assert_eq!(batch(live)?, sent + u64::from(!refused));
+                // The reply reads the batch that sent its request, however long
+                // it waits. Afterwards nothing keeps that batch.
+                for _ in 0..=sent {
+                    live.core.retain_outcomes(i64::MAX, 0)?;
+                }
+                let floor = live.core.store().read(log::history_floor)?;
+                assert_eq!(floor > sent, !refused);
                 // The request is settled only when its receiver could run.
                 let path = super::super::sharded_path(&dir.path().join("data"), id);
                 let db = rusqlite::Connection::open(path.join("space.sqlite"))?;

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::space_instance::{PrivatePlan, SpaceInstance};
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
 use commonfabric_core_verify::{PlanSchema, StoredPlan};
 

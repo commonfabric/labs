@@ -600,7 +600,10 @@ impl Live {
         id: [u8; 32],
         branch: Option<u64>,
     ) -> Option<commonfabric_core_store::instances::Instance> {
-        let found = self.located(peer, id, branch)?;
+        let found = match self.located(peer, id, branch)? {
+            Ok(found) => found,
+            Err(row) => return Some(row),
+        };
         let plans = &self.application.plans;
         if plans.refusal(found.hash).is_none() {
             plans
@@ -636,7 +639,7 @@ impl Live {
             bytes,
             mut lock,
             branch: snapshot,
-        } = self.located(peer, id, branch)?;
+        } = self.located(peer, id, branch)?.ok()?;
         let plan = if let Some(asset) = asset(hash) {
             if hash != asset.verified().hash() || asset.bytes != bytes {
                 return None;
@@ -665,7 +668,16 @@ impl Live {
     }
 
     /// Finds the plan that an instance runs for `peer`, on main or on a branch.
-    fn located(&self, peer: &super::Peer, id: [u8; 32], branch: Option<u64>) -> Option<Located> {
+    /// Returns only the instance if this build does not decode a version that
+    /// was saved on the branch.
+    fn located(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<Result<Located, commonfabric_core_store::instances::Instance>> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_exec::space_instance::AdminError;
         let id = Id::from_bytes(id);
         let (row, existence) = if branch.is_some() {
             self.readable_instance(peer, id, branch)?
@@ -678,7 +690,11 @@ impl Live {
         let mut snapshot = None;
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
-            let image = super::branch::Image::load(self, view).ok()?;
+            let image = match super::branch::Image::load(self, view) {
+                Ok(image) => image,
+                Err(AdminError::Refused(ReasonClass::Unavailable)) => return Some(Err(row)),
+                Err(_) => return None,
+            };
             if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
             {
                 return None;
@@ -690,14 +706,14 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        Some(Located {
+        Some(Ok(Located {
             row,
             existence,
             hash,
             bytes,
             lock,
             branch: snapshot,
-        })
+        }))
     }
 
     pub(super) fn resolve(

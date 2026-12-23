@@ -253,26 +253,39 @@ source with the plan.
   plan never runs. The instances of its lineage are unavailable, and so are
   those of every plan that links it, directly or through another import. All
   other instances, saves and administration work as before. The rows and
-  installations of an unavailable instance stay as they are. A rule's event,
-  a rule that another space's change fires, and an effect's reply wait as
-  long as the lineage keeps that plan, and run when a build of the core runs
-  it. An upgrade of the lineage treats them as it treats those of any
-  instance. A rule on new members does not run for those who join while its
-  plan cannot run.
+  installations of an unavailable instance stay as they are. Bytes that do
+  not match the hash of their plan are damage to the store, and the space
+  does not open.
+
+  A rule's event, a rule that another space's change fires, and an effect's
+  reply wait as long as the lineage keeps that plan, and run when a build of
+  the core runs it. Of several changes of one other space, only the last one
+  waits. The space keeps its history from the batch that sent a request as
+  long as the request or its reply waits. An upgrade of the lineage treats
+  waiting work as it treats that of any instance: a reply to the replaced
+  plan is refused, and its result is not delivered. A rule on new members
+  does not run for those who join while its plan cannot run.
 
   An owner can save a new version of an unavailable instance, or of one that
-  is bound to it. The comparison (LIFE-10) needs the declarations of the
-  plan and its imports. When they do not decode or do not pass the checks,
-  the save is refused as `unavailable`. An undo, a merge or a recovery that
-  would write rows of a lineage is refused when the plan it runs does not
-  decode.
+  is bound to it. The comparison (LIFE-10) needs the replaced plan and its
+  imports to decode and to pass the checks for a stored plan. When they do
+  not, the save is refused as `unavailable`. A new check of the plan verifier
+  that a stored plan can fail therefore leaves stored plans out where the
+  comparison does not rely on it. When the plan at the other end of a binding
+  does not decode or pass, the binding counts as broken (LIFE-12). A follow
+  installs no release over a plan that does not decode or pass, and keeps no
+  refusal of that release.
+
+  An undo or a merge that would write rows of a lineage is refused when the
+  plan it runs does not decode. While such a lineage has rows, a recovery of
+  the space is refused as well. A branch is unavailable as a whole when a
+  version that was saved on it does not decode.
 
   The server's log names the plan by its hash and gives the refusal, once
   for each time the space is opened. A session that opens, describes or
   invokes an unavailable instance that it may see gets the reason
   `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
-  for an instance that does not exist. Bytes that do not match the hash of
-  their plan are damage to the store, and the space does not open.
+  for an instance that does not exist.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan

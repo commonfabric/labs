@@ -1301,7 +1301,8 @@ impl SpaceInstance {
                 if let Some((index, event)) =
                     branch_save(branch.events(), actor, request.client_event_id)
                 {
-                    return Ok(SaveResult::Saved(rehearsal(event, index)?.0));
+                    let (saved, _) = rehearsal(event, index).map_err(undecodable)?;
+                    return Ok(SaveResult::Saved(saved));
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
                 return Ok(SaveResult::Saved(saved));
@@ -1768,6 +1769,15 @@ pub fn decode_branch_installation(
     event: &BranchEvent,
     index: usize,
     revision: impl FnOnce(LineageId) -> u64,
+) -> Result<Option<BranchInstallation<'_>>> {
+    branch_installation(instance, event, index, revision).map_err(undecodable)
+}
+
+fn branch_installation(
+    instance: Id,
+    event: &BranchEvent,
+    index: usize,
+    revision: impl FnOnce(LineageId) -> u64,
 ) -> binding::Result<Option<BranchInstallation<'_>>> {
     if event.target == REHEARSAL {
         let (receipt, plan) = rehearsal_details(event, index)?;
@@ -1792,8 +1802,7 @@ pub fn decode_branch_installation(
     let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
-    let (plan, hash) =
-        commonfabric_core_ir::plan::decode_hashed_executable(&code.value).map_err(|_| INVALID)?;
+    let (plan, hash) = commonfabric_core_ir::plan::decode_hashed_executable(&code.value)?;
     if hash.0 != event.plan_hash {
         return Err(INVALID);
     }

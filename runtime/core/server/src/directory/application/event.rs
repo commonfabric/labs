@@ -4188,26 +4188,26 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
-        // A response to a plan that this build refuses stays pending.
-        let mut ready = Vec::with_capacity(replies.len());
-        for reply in replies {
-            if !matches!(reply.installation(&self, &registry)?, Delayed::Refused) {
-                ready.push(reply);
-            }
-        }
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        if ready.len() > 1
+        let single = replies.len() > 1
             && self
                 .application
                 .directory
                 .upgrade()
                 .map(|d| d.catalog.rule_wakes(space, true))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
-        {
-            ready.truncate(1);
-            self.application.pending = true;
+                .is_some_and(|ids| !ids.is_empty());
+        let mut ready = Vec::with_capacity(replies.len());
+        for reply in replies {
+            if single && !ready.is_empty() {
+                self.application.pending = true;
+                break;
+            }
+            // A response to a plan that this build refuses stays pending.
+            if !matches!(reply.installation(&self, &registry)?, Delayed::Refused) {
+                ready.push(reply);
+            }
         }
         self.apply_responses(settings, &registry, publications, ready)
     }

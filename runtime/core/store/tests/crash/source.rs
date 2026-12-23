@@ -804,6 +804,40 @@ fn source_history_refuses_a_valid_executable_under_the_wrong_key() -> crate::bin
     Ok(())
 }
 
+#[test]
+fn a_plan_that_does_not_decode_leaves_a_legacy_predecessor_unknown() -> crate::binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite");
+    let [(first, original), (second, successor), ..] = upgrades();
+    let mut store = Store::open(&path)?;
+    store.install_plan_with_source(&first, Some(&original))?;
+    store.park()?;
+
+    // The bytes match their hash, and this build does not know their form.
+    let mut bytes = encode_executable(&first)?;
+    bytes[0] ^= 1;
+    let db = Connection::open(&path)?;
+    db.execute_batch("DROP TABLE plan_history")?;
+    db.execute(
+        "INSERT INTO plans (hash, executable, bundle_hash) VALUES (?, ?, ?)",
+        rusqlite::params![
+            commonfabric_core_ir::bundle::content_hash(&bytes),
+            bytes,
+            original.bundle_hash
+        ],
+    )?;
+    drop(db);
+
+    store = Store::open(&path)?;
+    store.install_plan_with_source(&second, Some(&successor))?;
+    let saved = hash(&second);
+    assert_eq!(
+        store.source_history(saved)?,
+        [(saved, successor.bundle_hash)]
+    );
+    Ok(())
+}
+
 fn upgrades() -> [(ExecutablePlan, SourceBundleRecord); 4] {
     [1, 2, 3, 4].map(|version| {
         let mut next = plan();

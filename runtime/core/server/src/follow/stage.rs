@@ -258,16 +258,28 @@ struct Prior {
     imports: Vec<(PlanHash, ExecutablePlan)>,
 }
 
+/// This build cannot compare any release with the running plan. That says
+/// nothing about the release, which a later build can install.
+#[derive(Debug)]
+struct Predecessor(PlanHash, String);
+
+impl std::fmt::Display for Predecessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(hash, reason) = self;
+        write!(
+            f,
+            "Cannot compare with plan {} ({reason})",
+            crate::auth::hex(&hash.0)
+        )
+    }
+}
+
+impl std::error::Error for Predecessor {}
+
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
         commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
-            .map_err(|e| {
-                format!(
-                    "Invalid predecessor schema for {} ({e})",
-                    crate::auth::hex(&self.hash.0)
-                )
-                .into()
-            })
+            .map_err(|e| Predecessor(self.hash, e.to_string()).into())
     }
 }
 
@@ -278,17 +290,15 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
-    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)
+        .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?;
     if plan.header.lineage != lineage {
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
-        imports: core.schema_imports(saved, &plan).map_err(|e| {
-            format!(
-                "Could not load predecessor imports for {} ({e})",
-                crate::auth::hex(&saved.plan_hash.0)
-            )
-        })?,
+        imports: core
+            .schema_imports(saved, &plan)
+            .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?,
         plan,
         hash: saved.plan_hash,
     }))
@@ -726,6 +736,10 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
                     delay = delay.min(Duration::from_millis(25));
                     dest.reclaim(dir, LineageId(key.lineage))?;
                     continue;
+                }
+                Err(err) if err.is::<Predecessor>() => {
+                    v.state = State::Unavailable;
+                    v.refusal = Some(err.to_string());
                 }
                 Err(err) => refused(v, err.to_string()),
                 Ok(None) => {}

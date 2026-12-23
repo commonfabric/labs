@@ -532,8 +532,9 @@ impl<'a> VerifiedPlan<'a> {
     }
 }
 
-/// An owned plan whose declarations are checked and whose code is not. It has
-/// no way to run, so it can stand for a plan that this build refuses.
+/// An owned plan that passed the checks for a stored predecessor, which leave
+/// out some that a running plan must pass. It has no way to run, so it can
+/// stand for a plan that this build refuses.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct StoredPlan {
     plan: ExecutablePlan,

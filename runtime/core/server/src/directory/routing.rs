@@ -2825,6 +2825,15 @@ impl Shared {
         Ok(())
     }
 
+    /// Resumes the rules that wait for a plan which runs, after a change that
+    /// can have installed one.
+    fn resume_replaced(self: &Arc<Self>) -> HostResult<()> {
+        if self.waves.lock().unwrap().stalled.is_empty() {
+            return Ok(());
+        }
+        self.resume_stalled()
+    }
+
     /// Resumes the queued rules that no wave owns, after a space reopened.
     /// Rules that still wait for another fenced space stay in the queue.
     pub(super) fn resume_stalled(self: &Arc<Self>) -> HostResult<()> {
@@ -3139,7 +3148,17 @@ impl Shared {
                 // blocks.
                 let deferred = deferred.lock().unwrap();
                 for id in owned.into_iter().filter(|_| !failed) {
-                    let blocks = deferred.get(&id) == Some(&RuleRetry::Reopened)
+                    let refused = deferred.get(&id) == Some(&RuleRetry::Reopened);
+                    if refused {
+                        // Only the last change can still fire the rule. The
+                        // plan can stay refused for many changes.
+                        let older: Vec<_> = waves.stalled.range(..id).map(|(&id, _)| id).collect();
+                        match directory.catalog.supersede_rules(id, &older) {
+                            Ok(removed) => waves.stalled.retain(|id, _| !removed.contains(id)),
+                            Err(e) => crate::auth::log_error("Cannot drop superseded rules", e),
+                        }
+                    }
+                    let blocks = refused
                         || pending
                             .iter()
                             .find(|item| item.id == id)
@@ -5500,6 +5519,19 @@ impl Live {
             subscribers.extend(retained);
             self.subscribers = subscribers;
             self.clear_departed(before);
+        }
+        if changed
+            && branch.is_none()
+            && matches!(
+                publication,
+                Publication::Private
+                    | Publication::Space
+                    | Publication::Releases
+                    | Publication::Merge
+            )
+            && let Some(directory) = self.application.directory.upgrade()
+        {
+            directory.resume_replaced()?;
         }
         author_result
     }
@@ -14259,34 +14291,57 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
         )));
 
-        let (source, _) = create_seeded(&directory, &first, 5)?;
-        directory.park_idle(std::time::Duration::ZERO)?;
-        let path = super::super::sharded_path(&dir.path().join("data"), source);
-        let read = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))?;
-        let cut = RuleCut {
-            source,
-            generation: read.head().generation,
-            position: read.head().space_position,
-        };
+        let code = r#"
+import {pattern,handler,type PatternState,type PerSpace,type Default} from "@commonfabric/pattern-language";
+interface State {count:PerSpace<Default<number,0>>}
+const add=handler<void,State>((_,s)=>{s.count=s.count+1;});
+export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}));"#;
+        let source = RuleSpace::install(&directory, &first, code, |_| ()).await?;
+        let path = super::super::sharded_path(&dir.path().join("data"), source.id);
+        let path = path.join("space.sqlite");
         let writer = RuleWriter::new(first.session.principal, None);
         let targets = [space.id].into();
-        let position = (cut.generation, cut.position);
         let queue = &shared.catalog;
-        queue.queue_rules(source, position, &writer, &targets)?;
-
         let refused = &commonfabric_core_verify::REFUSED;
         refused.lock().unwrap().insert(PlanHash(space.hash));
-        shared.resume_cut(cut, None)?;
-        reservation_ends(shared, space.id).await;
-        assert_eq!(queue.pending_rules(Some(cut))?.len(), 1);
-        assert_eq!(shared.completed_rule_count(cut, space.id), 0);
+        // A later change of the same source replaces the one that waits.
+        let mut cuts = Vec::new();
+        for n in 1..=2 {
+            let mut turn = shared.turn(source.id).await?;
+            turn.slot.wake(shared, source.id)?;
+            source.submit(shared, &mut turn, n, &first, "add")?;
+            drop(turn);
+            directory.park_idle(std::time::Duration::ZERO)?;
+            let read = commonfabric_core_store::binding::ParkedRead::open(&path)?;
+            let position = (read.head().generation, read.head().space_position);
+            let cut = RuleCut {
+                source: source.id,
+                generation: position.0,
+                position: position.1,
+            };
+            assert!(!cuts.contains(&cut));
+            cuts.push(cut);
+            queue.queue_rules(source.id, position, &writer, &targets)?;
+            shared.resume_cut(cut, None)?;
+            reservation_ends(shared, space.id).await;
+            let waiting = queue.pending_rules(None)?;
+            assert_eq!(waiting.iter().map(|r| r.cut).collect::<Vec<_>>(), [cut]);
+        }
 
+        // A change that can have installed another plan takes up the rule.
         refused.lock().unwrap().remove(&PlanHash(space.hash));
         directory.park_idle(std::time::Duration::ZERO)?;
-        shared.resume_stalled()?;
+        let mut turn = shared.turn(space.id).await?;
+        turn.slot.wake(shared, space.id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        live.publication_changed(true)?;
+        drop(turn);
         reservation_ends(shared, space.id).await;
-        assert!(queue.pending_rules(Some(cut))?.is_empty());
-        assert_eq!(shared.completed_rule_count(cut, space.id), 1);
+        assert!(queue.pending_rules(None)?.is_empty());
+        let completed = cuts
+            .into_iter()
+            .map(|cut| shared.completed_rule_count(cut, space.id));
+        assert!(completed.eq([0, 1]));
         Ok(())
     }
 

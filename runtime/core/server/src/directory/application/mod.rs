@@ -1831,10 +1831,11 @@ impl Execution<'_> {
                     let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
                         continue;
                     };
-                    let root_plan =
-                        live.application
-                            .plans
-                            .declared(live.core.store(), root.plan, &bytes)?;
+                    let plans = &live.application.plans;
+                    let Some(root_plan) = plans.declared(live.core.store(), root.plan, &bytes)
+                    else {
+                        continue;
+                    };
                     if !live.core.live_instance(root.id)
                         || reader
                             .read(|s| s.instance_label(root.id))

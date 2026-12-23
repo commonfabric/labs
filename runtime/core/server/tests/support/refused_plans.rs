@@ -204,8 +204,8 @@ impl Desk {
         }
     }
 
-    /// Opens the page of an instance on a branch that starts at the last batch.
-    async fn on_new_branch(&mut self, app: &App) -> ServerMessage {
+    /// Makes a branch that starts at the last batch.
+    async fn branch(&mut self) -> u64 {
         let path = sharded_path(&self.dir.path().join("directory/data"), self.space.0);
         let head = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))
             .unwrap()
@@ -217,7 +217,11 @@ impl Desk {
         let Value::Bytes(branch) = result(&frame) else {
             panic!("{frame:?}")
         };
-        let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+        u64::from_le_bytes(branch.as_slice().try_into().unwrap())
+    }
+
+    /// Opens the page of an instance on a branch.
+    async fn on_branch(&mut self, app: &App, branch: u64) -> ServerMessage {
         read(&mut self.owner, app.address, app.page, vec![], Some(branch)).await
     }
 
@@ -323,8 +327,18 @@ async fn a_refused_import_withholds_only_the_plans_that_link_it() {
 /// Saves `source` as the second version of `app`. Returns the server's answer
 /// and the reason of a refusal.
 async fn replace(desk: &mut Desk, app: &App, source: &str) -> (SaveResult, Option<String>) {
+    replace_on(desk, app, source, None).await
+}
+
+async fn replace_on(
+    desk: &mut Desk,
+    app: &App,
+    source: &str,
+    branch: Option<u64>,
+) -> (SaveResult, Option<String>) {
     let lock = app.lock.to_json().unwrap().into_bytes();
-    let options = options(desk.next(), Condition::ExpectedRevision(1));
+    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    options.branch = branch;
     let (saved, options) = save(&mut desk.owner, desk.space, source, Some(lock), options).await;
     (saved, options.report.and_then(|report| report.refusal))
 }
@@ -457,7 +471,12 @@ async fn a_page_and_the_refused_instance_it_shows_can_both_be_replaced() {
 async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root f")).await;
     let old = desk.install(&PAGE.replace("NAME", "old f")).await;
-    let neighbor = desk.install(&PAGE.replace("NAME", "neighbor f")).await;
+    // The neighbor also asks the root for a value that it does not export.
+    let source = PAGE
+        .replace("type PerSession}", "type PerSession,type Wish}")
+        .replace("draft:", "alias?:Wish<string,\"space\",\"alias\">; draft:")
+        .replace("NAME", "neighbor f {s.alias}");
+    let neighbor = desk.install(&source).await;
     let parent = desk.install(&PARENT.replace("NAME", "parent f")).await;
     let import = linked(&desk, &parent);
     for app in [&root, &neighbor, &parent, &old] {
@@ -484,13 +503,12 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let outcome = desk.undo(before).await;
     assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
-    let page = desk.on_new_branch(&neighbor).await;
+    let branch = desk.branch().await;
+    let page = desk.on_branch(&neighbor, branch).await;
     assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
-    let page = desk.on_new_branch(&old).await;
-    assert!(
-        matches!(&page, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
-        "{page:?}"
-    );
+    let branch = desk.branch().await;
+    let page = desk.on_branch(&old, branch).await;
+    assert_shown_unavailable(&page);
     desk.works(&neighbor, 1).await;
 
     let decodes = |plan: &PlanHash| ![old.plan, root.plan, import].contains(plan);
@@ -498,6 +516,71 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     desk = desk.restart().await;
     desk.works(&old, 1).await;
     desk.works(&root, 1).await;
+    desk.server.stop().await;
+}
+
+fn assert_shown_unavailable(page: &ServerMessage) {
+    assert!(
+        matches!(page, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
+        "{page:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch() {
+    let source = PAGE.replace("NAME", "neighbor k");
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root k")).await;
+    let app = desk.install(&source).await;
+    let branch = desk.branch().await;
+    let source = source.replace("neighbor k", "neighbor k, corrected");
+    let saved = replace_on(&mut desk, &app, &source, Some(branch)).await;
+    let SaveResult::Accepted { plan_hash, .. } = saved.0 else {
+        panic!("{saved:?}")
+    };
+    let page = desk.on_branch(&app, branch).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+
+    UNREADABLE.lock().unwrap().insert(PlanHash(plan_hash));
+    desk = desk.restart().await;
+    for app in [&app, &root] {
+        desk.works(app, 0).await;
+        assert_shown_unavailable(&desk.on_branch(app, branch).await);
+    }
+    let saved = replace_on(&mut desk, &app, &source, Some(branch)).await;
+    assert_unavailable(&saved);
+    let remove = event(
+        desk.space,
+        desk.next(),
+        SpaceVerbId::Remove,
+        one(app.address.1),
+        None,
+    );
+    let merge = event(
+        desk.space,
+        desk.next(),
+        SpaceVerbId::Merge,
+        one(branch.to_le_bytes()),
+        None,
+    );
+    for request in [
+        remove.encode_scoped(Some(branch)).unwrap(),
+        merge.encode_scoped(None).unwrap(),
+    ] {
+        let reply = exchange(&mut desk.owner, request).await;
+        let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert!(
+            matches!(
+                &frame.outcomes[0].kind,
+                Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable
+            ),
+            "{frame:?}"
+        );
+    }
+
+    UNREADABLE.lock().unwrap().remove(&PlanHash(plan_hash));
+    desk = desk.restart().await;
+    let page = desk.on_branch(&app, branch).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
     desk.server.stop().await;
 }
 
