@@ -132,8 +132,9 @@ impl Demand {
         &self,
         plan: &ExecutablePlan,
         root: &image::Root,
-        reader: &Reader,
+        viewer: &columns::Viewer,
         policy: &BrowserPolicy,
+        labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.projected_editors.is_empty() || policy.inputs.is_empty() {
@@ -144,8 +145,14 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
-        if let Some(directory) = &reader.selection.directory {
+        let mut rows = world::rows(
+            root,
+            plan,
+            viewer.reader.clone(),
+            relations.iter().copied(),
+        )?;
+        viewer.user_defaults(plan, policy, labels, |r| relations.contains(&r), &mut rows)?;
+        if let Some(directory) = &viewer.reader.selection.directory {
             directory.bind(plan, policy, &mut rows)?;
         }
         rows.retain_mut(|entry| {
@@ -175,16 +182,16 @@ impl Demand {
         &self,
         release: Release,
         root: &image::Root,
-        reader: Reader,
+        viewer: &columns::Viewer,
         labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         let plan = release.plan.executable();
-        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        let mut confirmed = self.editor_rows(plan, root, viewer, release.policy, labels, image)?;
         if self.prediction.is_empty() {
             return Ok(confirmed);
         }
-        let (viewer, display) = checked(release.policy.session(
+        let (session, display) = checked(release.policy.session(
             release.session,
             0,
             labels.dictionary(),
@@ -202,14 +209,14 @@ impl Demand {
                     continue;
                 };
                 if row.partition == 0
-                    && reader.visible(plan, relation, &row)
+                    && viewer.reader.visible(plan, relation, &row)
                     && row.labels.declared == 0
                     && row.labels.integrity == 0
                     && row.labels.link == 0
                     && row.reference_labels.is_empty()
                     && row_classes(&row).all(|id| {
                         labels.class_shape(id).is_some_and(|shape| {
-                            viewer.clearance().allows(shape) && display.allows(shape)
+                            session.clearance().allows(shape) && display.allows(shape)
                         })
                     })
                     && !row.fields.is_empty()

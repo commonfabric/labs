@@ -398,6 +398,8 @@ enum SnapshotRows {
         reader: Reader,
         relations: BTreeSet<RelationId>,
         classes: BTreeMap<u32, usize>,
+        /// The reader's user state where the image holds no row of it.
+        defaults: Arc<[ConfirmedRow]>,
     },
 }
 
@@ -844,6 +846,7 @@ impl wish::Root for Snapshot {
                 root,
                 reader,
                 relations,
+                defaults,
                 ..
             } => {
                 let mut rows = world::rows(
@@ -853,6 +856,12 @@ impl wish::Root for Snapshot {
                     relations.iter().copied(),
                 )
                 .map_err(|_| Refusal::Refused)?;
+                let absent = defaults
+                    .iter()
+                    .filter(|row| rows.iter().all(|r| r.relation != row.relation))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                rows.extend(absent);
                 if let Some(directory) = &reader.selection.directory {
                     directory
                         .bind(&self.plan(), &policy, &mut rows)
@@ -1279,15 +1288,20 @@ impl BrowserBindings {
             if let Some(directory) = &self.installations[&policy.instance].selection.directory {
                 directory.bind(plan, &policy, &mut seeds)?;
             }
+            let reader = self.reader(principal, policy.instance);
+            let mut defaults = vec![];
+            self.user_defaults(plan, &policy, &reader, labels, |_| true, &mut defaults)?;
             let mut classes = table(labels, &policy, &seeds)?;
+            classes.extend(table(labels, &policy, &defaults)?);
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader: self.reader(principal, policy.instance),
+                reader,
                 relations: relations.clone(),
                 classes: counts,
+                defaults: defaults.into(),
             };
             let snapshot = Arc::new(Snapshot {
                 generation: image.positions().generation,

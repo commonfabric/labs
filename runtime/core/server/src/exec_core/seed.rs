@@ -29,6 +29,7 @@ impl BrowserBindings {
             }
         }
         let mut references = BTreeSet::new();
+        let mut unwritten = BTreeSet::new();
         for (relation, spec) in specs {
             let def = &plan.relations[&relation];
             if def.scope == Scope::PerSession {
@@ -133,12 +134,18 @@ impl BrowserBindings {
                     }
                 }
                 index_classes(&mut row, def, labels)?;
+                if per_user && spec.is_none() {
+                    unwritten.insert((k, id));
+                }
                 rows.insert((k, id), row);
             }
         }
         if references.iter().any(|k| !rows.contains_key(k)) {
             return Err("Unknown seed row reference".into());
         }
+        // User state reads as its defaults until the person writes it. Only a
+        // reference from another seed needs the row in the store.
+        rows.retain(|k, _| !unwritten.contains(k) || references.contains(k));
         Ok(rows)
     }
 }
@@ -174,22 +181,75 @@ fn defaults(
     Ok(())
 }
 
+impl BrowserBindings {
+    /// Supplies the user state of a configured root that its reader has not
+    /// written yet. A directory instance binds its own defaults.
+    pub(super) fn user_defaults(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &Reader,
+        labels: &LabelStore,
+        wanted: impl Fn(RelationId) -> bool,
+        rows: &mut Vec<ConfirmedRow>,
+    ) -> HostResult<()> {
+        if reader.selection.directory.is_some() {
+            return Ok(());
+        }
+        user_singletons(
+            self.identity.as_ref().ok_or("Missing identity")?,
+            plan,
+            policy,
+            reader.principal,
+            labels,
+            wanted,
+            rows,
+        )
+    }
+
+    /// Collects the rows a reader sees, with the defaults of absent user state.
+    pub(super) fn reader_rows(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        principal: PrincipalId,
+        labels: &LabelStore,
+        relations: &BTreeSet<RelationId>,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let reader = self.reader(principal, policy.instance);
+        let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        self.user_defaults(
+            plan,
+            policy,
+            &reader,
+            labels,
+            |r| relations.contains(&r),
+            &mut rows,
+        )?;
+        Ok(rows)
+    }
+}
+
 /// A principal admitted after installation has no initial singleton on disk.
 /// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
 /// wishes and user state. The first write persists the same row.
+///
+/// The caller passes the rows that the principal has in every `wanted` relation.
 pub(crate) fn user_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     actor: PrincipalId,
     labels: &LabelStore,
+    wanted: impl Fn(RelationId) -> bool,
     rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<()> {
     let users = policy
         .inputs
         .values()
         .map(|field| field.relation)
-        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
+        .filter(|relation| plan.relations[relation].scope == Scope::PerUser && wanted(*relation))
         .collect::<BTreeSet<_>>();
     for relation in users {
         if rows.iter().any(|r| r.relation == relation) {

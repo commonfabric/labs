@@ -1286,6 +1286,20 @@ impl Projection {
                 .ok_or("Invalid collection binding")?;
         } else {
             headers.extend(singletons.map(header));
+            // A row that is not loaded can still be stored. Only a loaded
+            // relation shows that the reader has none.
+            let stored = headers.len();
+            viewer.user_defaults(
+                plan,
+                policy,
+                labels,
+                |r| self.loaded.contains(&r),
+                &mut headers,
+            )?;
+            let defaults = headers.split_off(stored);
+            self.register(&defaults)?;
+            headers.extend(defaults.iter().map(header));
+            changed.extend(defaults);
             restore(&mut headers)?;
             self.update(plan, policy, labels, headers, false)?;
         }
@@ -1300,7 +1314,6 @@ impl Projection {
                 self.update(plan, policy, labels, rows, true)?;
             }
         }
-        let mut changed = changed;
         if reader.selection.directory.is_some() {
             changed.retain(|r| !inputs.contains(&r.relation));
         }

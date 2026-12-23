@@ -1359,6 +1359,7 @@ impl Execution<'_> {
                 &policy,
                 actor,
                 &store,
+                |_| true,
                 &mut rows,
             )
             .ok()?;

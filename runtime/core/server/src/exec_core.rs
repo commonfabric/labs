@@ -1795,7 +1795,7 @@ impl BrowserBindings {
                     &session,
                     self.identity.as_ref().unwrap(),
                     image.sequenced(),
-                    actor,
+                    self.viewer(actor, policy.instance, columns::Source::Store(store)),
                 )?
             {
                 relations.remove(relation);
@@ -1845,11 +1845,13 @@ impl BrowserBindings {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
-        let mut rows = world::rows(
+        let mut rows = self.reader_rows(
             image.sequenced(),
             plan,
-            self.reader(actor.principal, policy.instance),
-            demand.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &demand.relations,
         )?;
         rows.extend(demand.prediction_rows(
             Release {
@@ -1858,7 +1860,7 @@ impl BrowserBindings {
                 session: &session,
             },
             image.sequenced(),
-            self.reader(actor.principal, policy.instance),
+            &self.viewer(actor, policy.instance, columns::Source::Store(store)),
             read.labels,
             &projected,
         )?);
@@ -2253,7 +2255,7 @@ impl BrowserBindings {
                                 session: &peer.session,
                             },
                             root,
-                            self.reader(peer.actor.principal, instance),
+                            &self.viewer(peer.actor, instance, columns::Source::Store(store)),
                             labels,
                             &current,
                         )?
