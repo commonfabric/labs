@@ -442,8 +442,9 @@ impl Builder<'_, '_, '_> {
                 arms,
                 default,
             } => {
-                let arm = node.holes.get(selector).and_then(selector_arm);
-                let template = arm.and_then(|arm| arms.get(&arm).copied()).or(*default);
+                let value = node.holes.get(selector);
+                let arm = value.and_then(selector_arm);
+                let template = value.map_or(*default, |value| selected(value, arms, *default));
                 let child = template
                     .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
@@ -572,6 +573,17 @@ fn display_value(
         datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
     Ok(datum)
+}
+
+/// Returns the template that a region shows for its selector's value.
+pub(crate) fn selected(
+    value: &Datum,
+    arms: &PlanMap<u32, TemplateId>,
+    default: Option<TemplateId>,
+) -> Option<TemplateId> {
+    selector_arm(value)
+        .and_then(|arm| arms.get(&arm).copied())
+        .or(default)
 }
 
 fn selector_arm(value: &Datum) -> Option<u32> {

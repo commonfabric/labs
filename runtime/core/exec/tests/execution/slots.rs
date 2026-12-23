@@ -1571,6 +1571,15 @@ fn malformed_nested_mounts_are_refused() {
     }
 }
 
+#[test]
+fn a_child_in_an_arm_that_its_row_does_not_select_is_refused() {
+    let mut first = nested_delivery(Selection::RegionArms);
+    first.policy.mounts.as_mut().unwrap()[1].template = TemplateId(2);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(2000.).err(), Some(Refusal::Missing));
+}
+
 fn nested_expiry(selection: Selection) {
     check_nested_expiry(selection, nested_delivery(selection));
 }
