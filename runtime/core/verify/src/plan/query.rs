@@ -369,7 +369,7 @@ impl Schema<'_> {
 
     /// Whether rows can be grouped by this type. A field that is absent is a
     /// key of its own. `null` and other unions are not keys.
-    fn groups(&self, ty: TypeId) -> Check<bool> {
+    pub(super) fn groups(&self, ty: TypeId) -> Check<bool> {
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
             self.charge(1)?;

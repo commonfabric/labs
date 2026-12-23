@@ -39,6 +39,9 @@ impl<'a> Lower<'a, '_> {
 
     /// Lowers a declared default, which can be `null` where the type permits it.
     pub(super) fn default_value(&self, ty: TypeId, value: &Ty) -> Result<Literal> {
+        if self.is_null(ty) && matches!(value, Ty::Null) {
+            return Ok(Literal::Null);
+        }
         let Some(other) = self.nullable_payload(ty) else {
             return schema::default_literal(&self.plan.types[ty.0 as usize], value);
         };

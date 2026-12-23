@@ -336,8 +336,8 @@ pub fn language() -> Table {
         )]),
     );
     let bind = concat!(
-        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound> ",
-        "& StoredTypeCheck<NoInfer<Bound>>, ): PatternRef<Omit<Input, keyof Bound>, Output>;"
+        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
+        "): PatternRef<Omit<Input, keyof Bound>, Output>;"
     );
     members.insert(
         "PatternRef",

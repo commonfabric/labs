@@ -30,14 +30,11 @@ To test dialog handling, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
 
-The
-[presence and nullability requirements](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence)
-await compiler, codec and store support. The authoring declarations use
-`undefined` as the empty stored value. They reject nullable data types where
-TypeScript can see them, including in rows, inputs, outputs, event payloads, and
-query parameters. `null` remains a distinct JavaScript value inside functions
-and in decoded external data. Map it to `undefined` or another permitted value
-before passing it into stored state. Creation inputs may omit fields whose types
+A field whose type includes `null` can hold `null` in a row, an input, an
+output and an event payload. A field whose type includes `undefined` can be
+absent. The two are
+[different values](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence).
+A presence field cannot hold `null`. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
 
 An entry pattern can give a shared collection starting rows. For example,

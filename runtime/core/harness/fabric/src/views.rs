@@ -418,7 +418,8 @@ fn references(
         }
         Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
         Type::Union(_) if value.is_null() => {}
-        Type::Union(_) if let Some(case) = ty.beside_null() => {
+        Type::Union(_) if ty.beside_null().is_some() => {
+            let case = ty.beside_null().ok_or_else(invalid)?;
             references(&case.ty, value, path, held, generic)?;
         }
         Type::Record(fs) | Type::Union(fs) => {

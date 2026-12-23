@@ -830,7 +830,7 @@ export const response = test("null in a response", (t) => {
 fn a_field_can_have_null_as_its_default() {
     let main = r#"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
 interface Task { title: string; due: Default<string | null, null>; list: Default<string | null, "inbox"> }
-type State = { tasks: Default<Task[], []>; chosen: Default<string | null, null> };
+type State = { tasks: Default<Task[], []>; chosen: Default<string | null, null>; only: Default<null, null> };
 const add = handler<{ title: string }, State>(({ title }, s) => {
     s.tasks.push({ title });
 });
@@ -842,6 +842,7 @@ export const App = pattern((s: PatternState<State>) => ({
     choose: choose(s),
     tasks: s.tasks,
     chosen: s.chosen,
+    only: s.only,
     label: s.chosen === null ? "nothing chosen" : s.chosen,
 }));"#;
     let tests = r##"import {test} from "@commonfabric/pattern-language/test";
@@ -851,6 +852,7 @@ export const defaults = test("a missing value reads as null", (t) => {
     const app = App({});
     return [
         ada.sees(app.chosen, null),
+        ada.sees(app.only, null),
         ada.sees(app.label, "nothing chosen"),
         ada.sends(app.add, { title: "a" }),
         ada.sees(app.tasks, [{ title: "a", due: null, list: "inbox" }]),
@@ -923,6 +925,9 @@ export const stored = test("three values stay apart", (t) => {
             { title: "d", closed_at: null },
         ]),
         ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at === null).length === 2),
+        // The two guards leave a text in either order.
+        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at !== undefined && i.closed_at !== null && i.closed_at.length === 10).length === 1),
+        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at !== null && i.closed_at !== undefined && i.closed_at.length === 10).length === 1),
         ada.sees(app.joined, [
             { title: "a", day: "never" },
             { title: "b", day: "open" },

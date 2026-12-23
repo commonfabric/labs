@@ -1400,7 +1400,7 @@ fn a_function_computes_with_null() {
 }
 
 #[test]
-fn a_view_says_what_to_show_for_null() {
+fn a_view_shows_no_text_for_null_and_refuses_a_list_that_holds_it() {
     let source = |shown: &str| {
         request(&format!(
             r#"
@@ -1417,18 +1417,17 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> 
         "nothing(s.text) === null ? 'none' : 'absent'",
         "[known(s.text)].map((x) => x === null ? '' : x)",
         "s.text === '' ? null : <b>some</b>",
+        "known(s.text)",
+        "nothing(s.text)",
+        "null",
     ] {
         accepted(&source(shown));
     }
-    for (shown, message) in [
-        ("known(s.text)", "can be `null` yet"),
-        ("nothing(s.text)", "can be `null` yet"),
-        ("null", "can be `null` yet"),
-        ("[known(s.text)]", "a list that holds `null` yet"),
-    ] {
-        let error = refused(&source(shown), "Type error");
-        assert!(error.message.contains(message), "{shown}: {error:?}");
-    }
+    let error = refused(&source("[known(s.text)]"), "Type error");
+    assert!(
+        error.message.contains("a list that holds `null`"),
+        "{error:?}"
+    );
 }
 
 #[path = "fixtures/composites.rs"]
@@ -3292,13 +3291,10 @@ fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
             [UI]: <div>{s.ready ? "Ready" : null}</div>
         }));
     "#;
-    for source in [
-        source.to_string(),
-        source.replace(
-            "s.ready ? \"Ready\" : null",
-            "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
-        ),
-    ] {
+    let helper = "const text = (x: boolean): string | null => x ? \"Ready\" : null;";
+    let called = source.replace("s.ready ? \"Ready\" : null", "text(s.ready)");
+    let called = called.replace("export const App", &format!("{helper} export const App"));
+    for source in [source.to_string(), called] {
         accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");

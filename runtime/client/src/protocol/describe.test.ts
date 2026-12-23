@@ -8,6 +8,8 @@ import vectors from "../../../core/abi/vectors/messages.json" with {
   type: "json",
 };
 import {
+  admitsNull,
+  besideNull,
   decodeClientMessage,
   decodeDescription,
   decodeRows,
@@ -199,6 +201,33 @@ describe("row deliveries from the signed socket", () => {
     expect(() => deliver(type, "0b010000000100")).toThrow("declared type");
     expect(() => deliver(field(0, "null").type, "020700000000000000"))
       .toThrow("declared type");
+  });
+
+  it("finds `null` beside a value and behind absence", () => {
+    const scalar = (name: string) => ({ kind: "scalar", name }) as const;
+    const union = (...cases: [string, string][]): StructuralType => ({
+      kind: "union",
+      fields: cases.map(([name, type], id) => ({
+        id,
+        name,
+        optional: false,
+        label: "",
+        type: scalar(type),
+      })),
+    });
+    const optional = (element: StructuralType): StructuralType => ({
+      kind: "optional",
+      element,
+    });
+    const nullable = union(["0", "null"], ["1", "string"]);
+    expect(besideNull(nullable)?.id).toBe(1);
+    expect(admitsNull(optional(optional(nullable)))).toBe(true);
+    expect(admitsNull(optional(scalar("string")))).toBe(false);
+
+    // The name of the second case is its only value.
+    const named = union(["0", "null"], ["open", "unit"]);
+    expect(admitsNull(named)).toBe(true);
+    expect(besideNull(named)).toBeUndefined();
   });
 
   it("decodes only exported rows in a frame shared with a browser", () => {

@@ -21,7 +21,13 @@ impl Env {
         } else if matches!((logical, op.as_str()), ("&&", "!==") | ("||", "==="))
             && let (Expr::Slot(index), empty) | (empty, Expr::Slot(index)) = (&**x, &**y)
         {
-            let slot = &mut self.slots[*index].1;
+            let mut slot = &mut self.slots[*index].1;
+            // A value can be absent or `null`. Each guard removes its own case.
+            if matches!(empty, Expr::Null)
+                && let S::Optional(inner) = slot
+            {
+                slot = inner;
+            }
             match (empty, &*slot) {
                 (Expr::Undefined, S::Optional(inner)) => *slot = (**inner).clone(),
                 (Expr::Null, S::Union(cases)) => {
