@@ -379,6 +379,7 @@ impl State {
         for key in &hidden {
             world.rows.remove(key);
             world.row_order.remove(key);
+            world.omitted.insert(key.clone(), ());
         }
         if !hidden.is_empty() {
             let mut visible = world
