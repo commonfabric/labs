@@ -878,6 +878,7 @@ async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
         Delegation::issue(
             &key(3),
             key(4).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             scope,
             start,
