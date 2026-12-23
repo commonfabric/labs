@@ -51,21 +51,35 @@ pub fn has_pending(store: &Store) -> Result<bool> {
 
 /// Finds the oldest batch that sent a request whose answer is not applied.
 /// Applying the answer reads the request's origin from the log, so history
-/// keeps this batch for as long as the request waits.
-pub fn oldest_unanswered(snapshot: &Snapshot<'_>) -> Result<Option<u64>> {
+/// keeps this batch until the request expires. A batch below the history
+/// floor is gone already.
+pub fn oldest_unanswered(snapshot: &Snapshot<'_>, now_ms: i64) -> Result<Option<u64>> {
     let db = snapshot.db().read_only();
     if !installed(&db)? {
         return Ok(None);
     }
-    let batches = db.query(
-        "SELECT min(batch) FROM (
-            SELECT batch FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
-            UNION ALL SELECT batch FROM events WHERE outcome IS NULL
-                AND EXISTS (SELECT 1 FROM outbox_responses r WHERE r.ingress=events.ingress))",
-        [],
-        |row| row.get(0),
+    let floor = crate::log::history_floor(snapshot)?;
+    let first = |sql: &str| {
+        let batches = db.query(sql, params![floor, now_ms], |row| row.get::<_, u64>(0))?;
+        Ok::<_, Error>(batches.into_iter().next())
+    };
+    let mut oldest = first(
+        "SELECT e.batch FROM events e INDEXED BY waiting_batch
+            CROSS JOIN outbox_responses r ON r.ingress=e.ingress
+            CROSS JOIN outbox o ON o.idempotency_key=r.request_id
+         WHERE e.outcome IS NULL AND e.batch>=?1 AND o.expires_at_ms>?2
+         ORDER BY e.batch LIMIT 1",
     )?;
-    Ok(batches.into_iter().next().flatten())
+    for state in [State::Pending, State::Reserved, State::Sent] {
+        let batch = first(&format!(
+            "SELECT batch FROM outbox INDEXED BY outbox_ready
+             WHERE binding IS NOT NULL AND state={} AND batch>=?1 AND expires_at_ms>?2
+             ORDER BY batch LIMIT 1",
+            state as u8
+        ))?;
+        oldest = oldest.into_iter().chain(batch).min();
+    }
+    Ok(oldest)
 }
 
 fn installed(db: &ReadOnlyDb<'_>) -> Result<bool> {

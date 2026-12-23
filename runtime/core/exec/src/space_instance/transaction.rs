@@ -323,7 +323,8 @@ impl SpaceInstance {
 impl SpaceInstance {
     /// Advances a bounded amount of history on a writer turn. A branch pins
     /// its base, a request pins the batch that sent it until its answer is
-    /// applied, and clock skew extends the lifetime of every retry key.
+    /// applied or it expires, and clock skew extends the lifetime of every
+    /// retry key.
     pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<()> {
         use commonfabric_core_store::{binding::Retention, history::Branch, log, outbox};
         let window = AdmissionConfig::default()
@@ -351,7 +352,7 @@ impl SpaceInstance {
                 }
             }
         }
-        if let Some(batch) = self.store.read(outbox::oldest_unanswered)? {
+        if let Some(batch) = self.store.read(|s| outbox::oldest_unanswered(s, now_ms))? {
             keep_from = keep_from.min(batch);
         }
         for _ in 0..2 {

@@ -1617,17 +1617,44 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
     assert_eq!((rows.len(), answers.count()), (2 + applied, applied));
 }
 
+/// Runs retention at `at` with requests that expire at `expiry`.
+fn retain_until(store: Store, expiry: i64, at: i64) -> Store {
+    use commonfabric_core_exec::space_instance::SpaceInstance;
+    let path = store.path().to_owned();
+    store.park().unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let changed = db
+        .execute("UPDATE outbox SET expires_at_ms=?", [expiry])
+        .unwrap();
+    assert_eq!(changed, 2);
+    drop(db);
+    let mut space = SpaceInstance::open(Store::open(path).unwrap(), false).unwrap();
+    for _ in 0..4 {
+        space.retain_outcomes(at, 0).unwrap();
+    }
+    space.into_store().unwrap()
+}
+
+const YEAR_MS: i64 = 365 * 86_400_000;
+
+fn time() -> i64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_millis() as i64
+}
+
 #[tokio::test]
 async fn an_answer_runs_after_the_history_window_has_passed_its_request() {
-    use commonfabric_core_exec::space_instance::SpaceInstance;
-    let expire = |store| {
-        let mut space = SpaceInstance::open(store, false).unwrap();
-        for _ in 0..4 {
-            space.retain_outcomes(i64::MAX, 0).unwrap();
-        }
-        space.into_store().unwrap()
-    };
-    timeout(LIMIT * 4, answer_after(expire, 2)).await.unwrap();
+    let hold = |store| retain_until(store, time() + 2 * YEAR_MS, time() + YEAR_MS);
+    timeout(LIMIT * 4, answer_after(hold, 2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn history_keeps_the_batch_of_a_request_only_until_it_expires() {
+    // The newest batch always stays, so the second answer still runs.
+    let expire = |store| retain_until(store, time() + YEAR_MS, time() + YEAR_MS);
+    timeout(LIMIT * 4, answer_after(expire, 1)).await.unwrap();
 }
 
 #[tokio::test]
