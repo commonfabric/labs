@@ -142,6 +142,8 @@ export function projectionEdits(
     else if (mode === "review" && (tag === 0 || tag === 2)) {
       skipPredictionRow(r);
     } else if (mode === "review" && tag === 1) r.bytes(36);
+    // Only the browser core reads what an event left in this tab.
+    else if (mode === "review" && tag === 4) r.blob();
     else throw new TypeError("Expected a confirmed projection");
   });
   if (!windows && mode !== "review") {

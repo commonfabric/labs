@@ -45,7 +45,7 @@ fn predicts(plan: &ExecutablePlan, id: HandlerId) -> bool {
 
 /// Collects what `run` wrote to the session fields of `instance`. Returns
 /// nothing if the browser predicts the handler, if the handler cannot write a
-/// session field, or if a value has no form that can leave the server.
+/// session field, or if a value cannot leave the server and come back.
 pub fn session_values(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -73,9 +73,17 @@ pub fn session_values(
         }
         let ty = &relation.fields[field].ty;
         let mut packed = views::Field::pack(plan, ty, value, labels).ok()?;
-        // A browser holds the value from now on, and cannot vouch for it.
+        // The browser holds the value from now on, and cannot vouch for it. A
+        // later event carries it without its label, so a value is returned only
+        // if every read of the field adds the same confidentiality again.
+        let declared = world.field_labels.get(&(key.relation, *field))?;
+        let declared = labels.resolve(declared).ok()?;
         for label in &mut packed.labels {
             label.integrity.clear();
+            let mut clauses = label.confidentiality.iter();
+            if !clauses.all(|clause| declared.confidentiality().contains(clause)) {
+                return None;
+            }
         }
         let slot = FieldUse {
             relation: key.relation,

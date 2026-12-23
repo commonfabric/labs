@@ -99,12 +99,15 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
 }
 
-/// Writes the session values that one event left in its tab (CLIENT-54).
+/// Writes the session values that one event left in its tab (CLIENT-54). They
+/// are one blob, so a reader of the other edits can skip them.
 pub(super) fn write_session(
-    out: &mut Writer,
+    frame: &mut Writer,
     result: &SessionResult,
     expose: &dyn Fn(&Label) -> Label,
 ) -> Result<()> {
+    let mut body = Writer::payload();
+    let out = &mut body;
     server::identifier(out, &result.event)?;
     out.bytes(&result.plan.0)?;
     count(out, result.values.len())?;
@@ -122,10 +125,12 @@ pub(super) fn write_session(
             out.u32(relation.0)?;
         }
     }
-    Ok(())
+    blob_out(frame, &body.finish())
 }
 
-pub(super) fn read_session(input: &mut Reader) -> Result<SessionResult> {
+pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
+    let mut body = Reader::payload(payload::blob(frame)?);
+    let input = &mut body;
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
     let values = table(input, 9, |input| {
@@ -150,6 +155,7 @@ pub(super) fn read_session(input: &mut Reader) -> Result<SessionResult> {
         };
         Ok((slot, value))
     })?;
+    body.finish()?;
     Ok(SessionResult {
         event,
         plan,
@@ -304,4 +310,10 @@ fn a_session_result_keeps_its_values_and_labels() {
     assert_eq!(read_session(&mut input).unwrap(), result);
     input.finish().unwrap();
     assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
+    // The server allows the tab to name these rows from now on.
+    let mut delta = 1u32.to_le_bytes().to_vec();
+    delta.push(4);
+    delta.extend(&bytes);
+    let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
+    assert_eq!(named, [[9; 32]; 2]);
 }

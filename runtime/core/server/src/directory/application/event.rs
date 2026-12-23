@@ -1507,13 +1507,15 @@ impl Live {
                                     .install(&peer.columns, flags);
                                 session_changed = true;
                             }
-                            returned = ui.and_then(|ui| ui.returned.take()).map(|values| {
-                                commonfabric_core_exec::client::SessionResult {
+                            if let Some(values) = ui.and_then(|ui| ui.returned.take())
+                                && self.application.receipts.always_shown(&store, message)?
+                            {
+                                returned = Some(commonfabric_core_exec::client::SessionResult {
                                     event: message.client_event_id.clone(),
                                     plan: installed.hash,
                                     values,
-                                }
-                            });
+                                });
+                            }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
                                     || returned.is_some()

@@ -241,6 +241,8 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
+    /// Invocation sites whose outcomes have delivery requirements.
+    guarded_outcomes: BTreeSet<[u8; 32]>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -550,6 +552,7 @@ impl BrowserBindings {
             session_change: None,
             session_edits: Default::default(),
             session_results: Default::default(),
+            guarded_outcomes: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -3432,6 +3435,9 @@ impl BrowserBindings {
             };
             if matches!(stored.disposition, Disposition::Committed { .. })
                 && let Some(result) = session_results.remove(&ingress)
+                && always_shown(resources.sequencer.store(), &request.message, |target| {
+                    self.guarded_outcomes.contains(target)
+                })?
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
                 peer.give_back(request.target.instance, result);
@@ -4034,6 +4040,7 @@ impl ExecSpaceCore {
     /// Binds additional delivery requirements to an invocation site. The host
     /// supplies these with its installation, never from a client request.
     pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
+        self.bindings.guarded_outcomes.insert(target);
         self.receipts.policies.insert(target, policy);
     }
 
@@ -4895,6 +4902,11 @@ impl Receipts {
             .map(|_| ())
     }
 
+    /// Whether nothing can hide the outcome of `event` when it is delivered.
+    pub(crate) fn always_shown(&self, store: &Store, event: &EventMessage) -> HostResult<bool> {
+        always_shown(store, event, |target| self.policies.contains_key(target))
+    }
+
     pub(crate) fn deliver_in(
         &self,
         store: &Store,
@@ -5085,6 +5097,20 @@ impl RowAccess<'_> {
             && self.authority.is_none_or(|a| a.admits_label(&label)))
         .then_some(label)
     }
+}
+
+/// Whether nothing can hide the outcome of an event from its sender when it is
+/// delivered (CALL-16).
+fn always_shown(
+    store: &Store,
+    event: &EventMessage,
+    guarded: impl FnOnce(&[u8; 32]) -> bool,
+) -> HostResult<bool> {
+    let instance = Id::from_bytes(event.instance.as_slice().try_into()?);
+    Ok(event
+        .outcome_target()
+        .is_some_and(|target| !guarded(&target))
+        && store.read(|s| s.instance_label(instance))?.is_none())
 }
 
 /// Applies the current instance and row ceilings to the observations that

@@ -820,12 +820,13 @@ impl BrowserCore {
                         }
                     }
                     let replay = replay.map(|run| run.changes);
+                    let event = &self.pending[index];
                     if let Some(result) = returned
                         .get(&settlement.id)
-                        .filter(|result| result.plan == self.pending[index].plan)
+                        .filter(|result| result.plan == event.plan)
                     {
-                        let edits = replay.unwrap_or_else(|| self.pending[index].edits.clone());
-                        let edits = self.returned_session(index, result, edits)?;
+                        let mut edits = replay.unwrap_or_else(|| event.edits.clone());
+                        self.replace_session(index, result, &mut edits)?;
                         recovered.insert(settlement.id.clone(), edits);
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), edits);
@@ -1907,12 +1908,12 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    fn returned_session(
+    fn replace_session(
         &mut self,
         index: usize,
         result: &SessionResult,
-        mut edits: Vec<Staged>,
-    ) -> Result<Vec<Staged>, Refusal> {
+        edits: &mut Vec<Staged>,
+    ) -> Result<(), Refusal> {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
@@ -1928,7 +1929,7 @@ impl BrowserCore {
         };
         edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
         edits.extend(result.restore(&plan, owner, policy.partition, &mut self.labels)?);
-        Ok(edits)
+        Ok(())
     }
 
     // A finalized session owns current row state, independent of pending capacity.

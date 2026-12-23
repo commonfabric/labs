@@ -302,6 +302,24 @@ describe("row deliveries from the signed socket", () => {
     );
   });
 
+  it("keeps the labels of a review beside the values of a tab", () => {
+    const w = new FrameWriter("payload");
+    // The label of one window, then what an event left in its tab.
+    w.u32(2);
+    w.u8(3);
+    for (const word of [1, 7, 0, 1]) w.u32(word);
+    w.u8(3);
+    w.u32(0);
+    w.blob(Uint8Array.of(5));
+    w.u8(4);
+    w.blob(Uint8Array.of(1, 2, 3));
+    expect(projectionEdits(w.finish(), true, "review")).toEqual([{
+      view: 7,
+      template: 0,
+      edits: [{ kind: "existence", label: Uint8Array.of(5) }],
+    }]);
+  });
+
   it("reads the reason of a column that has no value", () => {
     const column = (state: readonly number[], labels: number) => {
       const w = new FrameWriter("payload");
