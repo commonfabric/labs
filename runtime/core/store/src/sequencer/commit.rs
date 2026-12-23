@@ -571,7 +571,7 @@ fn check_legacy_head(
     Ok(true)
 }
 
-pub(crate) fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {
+fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {
     db.execute(
         "INSERT INTO meta (k, v) VALUES (?, ?)
          ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE v <> excluded.v",

@@ -1787,25 +1787,25 @@ fn live_plane_changes_require_an_atomic_writer() {
 }
 
 #[test]
-fn rows_written_without_a_batch_are_counted_once_per_transaction() -> Result<()> {
+fn a_store_notes_the_rows_that_change_without_a_batch() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unlogged");
     let mut store = installed(&path);
-    let count = |store: &Store| store.reader()?.read(|s| s.unlogged_row_writes());
-    store.write(|w| {
-        w.upsert(RELATION, &row(1, 0, 1))?;
-        w.upsert(RELATION, &row(2, 0, 1))
-    })?;
-    assert_eq!(count(&store)?, 1);
+    let opened = store.unlogged_row_writes();
+    store.write(|w| w.upsert(RELATION, &row(1, 0, 1)))?;
+    let written = store.unlogged_row_writes();
+    assert_ne!(written, opened);
     let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
     let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(3, 0, 1)));
     seq.submit(vec![event(1)], &mut handler, BatchOptions::default())?;
-    assert_eq!(count(&store)?, 1);
     store.write(|w| w.delete(RELATION, &id(9)))?;
-    assert_eq!(count(&store)?, 1);
+    assert_eq!(store.unlogged_row_writes(), written);
     store.write(|w| w.delete(RELATION, &id(1)))?;
+    let deleted = store.unlogged_row_writes();
+    assert!(![opened, written].contains(&deleted));
     store.park()?;
-    assert_eq!(count(&Store::open(&path)?)?, 2);
+    let reopened = Store::open(&path)?.unlogged_row_writes();
+    assert!(![opened, written, deleted].contains(&reopened));
     Ok(())
 }
 

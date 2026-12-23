@@ -118,14 +118,12 @@ fn relations(
 
 impl Live {
     pub(super) fn cut(&self) -> HostResult<Cut> {
-        Ok(self.reader.borrow_mut().read(|s| {
-            let (generation, batch) = s.log_head()?;
-            Ok(Cut {
-                generation,
-                batch,
-                unlogged: s.unlogged_row_writes()?,
-            })
-        })?)
+        let (generation, batch) = self.reader.borrow_mut().read(|s| s.log_head())?;
+        Ok(Cut {
+            generation,
+            batch,
+            unlogged: self.core.store().unlogged_row_writes(),
+        })
     }
 
     /// Whether `rule` has nothing to do, because no batch since its last
