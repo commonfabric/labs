@@ -72,8 +72,20 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Resolves the existence label shared by present and absent observations.
+    /// Resolves the existence label shared by a present and an absent row.
+    pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
+        if self.environment.world.omitted.contains_key(key) {
+            return Err(Failure::read_refused());
+        }
+        crate::cfc::row_membership(self.environment.world, key, self.labels)
+            .map_err(|_| Failure::policy_unavailable())
+    }
+
+    /// Resolves the existence label of a read of the whole collection.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        if self.environment.world.withholds_any(relation) {
+            return Err(Failure::read_refused());
+        }
         crate::cfc::membership(self.environment.world, relation, self.labels)
             .map_err(|_| Failure::policy_unavailable())
     }
@@ -83,8 +95,8 @@ impl Machine<'_, '_, '_> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
         }
-        let relation = self.relation_existence(key.relation)?;
-        Self::join(self.labels, &relation, &link.label)
+        let row = self.row_existence(key)?;
+        Self::join(self.labels, &row, &link.label)
     }
 
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
@@ -450,15 +462,17 @@ impl Machine<'_, '_, '_> {
             for (field, check) in checks {
                 let row = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
                 let instance = self.read_field(Self::row_key(row)?, check.via, row)?;
-                let member = self
-                    .environment
-                    .world
+                let world = self.environment.world;
+                let member = (
+                    Self::handle(&instance)?,
+                    check.interface,
+                    Some(check.export),
+                );
+                world.withheld.read_member(&member);
+                let member = world
                     .member_values
-                    .get(&(
-                        Self::handle(&instance)?,
-                        check.interface,
-                        Some(check.export),
-                    ))
+                    .get(&member)
+                    .filter(|member| member.reason().is_none())
                     .ok_or_else(Failure::read_refused)?;
                 self.use_read_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;
@@ -1200,7 +1214,7 @@ impl Machine<'_, '_, '_> {
                     .field_labels
                     .get(&(key.relation, *field))
                     .ok_or_else(Failure::policy_unavailable)?;
-                let existence = self.relation_existence(key.relation)?;
+                let existence = self.row_existence(key)?;
                 let readable_at = Self::join(self.labels, declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));

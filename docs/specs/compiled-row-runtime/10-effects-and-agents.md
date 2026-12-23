@@ -48,6 +48,7 @@ A sink's declaration holds:
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
 | Budget class and deadline | What a request is charged to, and when it is abandoned |
+| Largest response | The number of bytes above which a response fails its request |
 
 - **EFFECT-1.** A plan declares each sink it uses by name and types. Which
   concrete sink a name is bound to in a space is a binding that the
@@ -58,7 +59,9 @@ A sink's declaration holds:
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
   it enters. A response that does not decode is a response of kind `error`.
-  No value of the declared type exists for it.
+  No value of the declared type exists for it. The same holds for a response
+  above the sink's largest one, and no sink allows more than what the event
+  of a response can carry.
 - **EFFECT-5.** A check at a sink that cannot parse what it checks refuses.
 - **EFFECT-6.** The only way a function reaches a sink is an effect node the
   plan declares. The compiler infers each function's effects through the
@@ -123,8 +126,9 @@ firings with no session-event ancestor).
   its reservation and its egress record are also in the restore journal
   ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)), so
   a file restored from a backup does not forget an attempt made after the
-  backup. A dispatcher that starts over the same database continues from
-  what the database and the journal say:
+  backup. The egress record holds the response, because a restored file whose
+  outbox row is not cleared delivers it. A dispatcher that starts over the
+  same database continues from what the database and the journal say:
 
   | Found at start | Action |
   | --- | --- |
@@ -279,9 +283,11 @@ leaves from a handler's commit.
   (DATA-77). It is removed with its owner and returns with it on an undo or a
   recovery, and nothing else removes one, so no retention makes a key send
   twice. A marker whose key names a user is in that user's partition. A firing
-  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70),
-  and carries the label of what triggered it (VIEW-68), so the verb's handler
-  writes only where that label may flow.
+  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70).
+  A firing past the hop limit is refused, and so is one that its refusal
+  causes, until no call has an event left to send. Each firing carries the
+  label of what triggered it (VIEW-68), so the verb's handler writes only where
+  that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
@@ -739,7 +745,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request that waits. With `PerUser` around the result type, Ana and Ben each
   get a run on their own harness when each first opens the view, each result
   is in its owner's partition and is shown to its owner alone, and Cy, who
-  never opens it, has none.
+  never opens it, has none. Dee, who has no grant to send to the harness,
+  reads the call as pending and then as an error with the refusal's reason,
+  and no request row is written for Dee.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

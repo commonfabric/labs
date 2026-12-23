@@ -223,25 +223,6 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// The directory supplies membership evidence and resolves destinations
-/// for a mounted plan in its own field namespace.
-pub(in crate::directory) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
-        || child
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::BlobSource
-                        | SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                )
-            })
-}
-
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn project_windows(
@@ -268,7 +249,7 @@ fn project_windows(
             continue;
         }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if needs_mounted_window(&child) {
+        if crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
     }
@@ -325,6 +306,17 @@ impl Live {
                 return None;
             }
             dependencies.insert(target.space);
+            let directory = self.application.directory.upgrade()?;
+            if directory.elsewhere(target.space) {
+                // The address cache keeps the cut that showed the target.
+                return self
+                    .application
+                    .observed
+                    .borrow()
+                    .contains_key(&target.space)
+                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .flatten();
+            }
             remote = self.source(target.space)?;
             (remote.slot.live.as_deref()?, *target.instance.as_bytes())
         } else {
@@ -739,7 +731,7 @@ pub(super) struct Destinations {
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
-    foreign: BTreeMap<[u8; 32], ([u8; 32], Weak<crate::exec_core::PublishedSpaceHead>)>,
+    foreign: BTreeMap<[u8; 32], ([u8; 32], crate::directory::remote::SourceCut)>,
     handles: BTreeSet<[u8; 32]>,
 }
 
@@ -938,7 +930,7 @@ impl Destinations {
                     if cached(id)
                         && let Some((space, old)) = self.foreign.get(id)
                         && let Some(head) = live.observe(*space)
-                        && old.ptr_eq(&Arc::downgrade(&head))
+                        && old.is_head(&head)
                     {
                         dependencies.insert(*space);
                         live.application
@@ -972,7 +964,7 @@ impl Destinations {
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
                             let observed = live.application.observed.borrow();
-                            foreign.insert(*id, (space, observed.get(&space)?.head.clone()));
+                            foreign.insert(*id, (space, observed.get(&space)?.cut.clone()));
                         }
                         next.0.insert(*id, address);
                     }
@@ -2189,6 +2181,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             };
             let control = views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(Value::number(n as f64)),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -2878,6 +2871,57 @@ export const Links=pattern((s:PatternState<State>)=>({
     }
 
     #[test]
+    fn a_failed_link_keeps_the_reason_it_has_no_address() {
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={pages:Default<{name:string}[],[]>};
+const address=(n:number):string=>{ if(n<0) throw new Error("negative"); return `https://example.org/${n}`; };
+export const Links=pattern((s:PatternState<State>)=>({
+ [UI]:<div><a href={address(s.pages.length-1)}>Last</a><a href={address(s.pages.length)}>Next</a></div>
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let world =
+            client::materialize(&policy, &plan, vec![], &mut labels, &Default::default()).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (viewer, display) = policy.session(&link_member(2), 0, &labels).unwrap();
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let view = ViewId(lock.views.active["entry#Links.[UI]"]);
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: policy.instance.to_vec(),
+            plan: verified.hash(),
+            view,
+            params: vec![],
+            window: Default::default(),
+        };
+        let mut image =
+            view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
+        views::release_links(&plan, Default::default(), &mut image, |_| None, outside_url);
+        let mut links: Vec<_> = plan
+            .templates
+            .values()
+            .filter(|t| t.view == view)
+            .flat_map(|t| t.holes.values())
+            .filter(|h| h.sink == SinkClass::OutsideLink)
+            .map(|h| &image[&(view, 0)].rows[0].fields[&h.field.0])
+            .map(|field| (field.reason, field.value.is_some()))
+            .collect();
+        links.sort_by_key(|(reason, _)| reason.is_none());
+        assert_eq!(
+            links,
+            [(Some(UnavailableReason::Error), false), (None, true)]
+        );
+    }
+
+    #[test]
     fn t_label_42_two_members_receive_only_readable_list_destinations() {
         let (mut plan, lock) = compile_links(&r#"
 import {pattern,UI,type PatternState,type Default,type PerUser,type Confidential} from '@commonfabric/pattern-language';
@@ -3145,6 +3189,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         );
         let packed = views::Field {
             wrapped: false,
+            reason: None,
             value: None,
             labels: vec![],
             references: Default::default(),

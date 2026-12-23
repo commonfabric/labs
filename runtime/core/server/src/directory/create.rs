@@ -19,12 +19,13 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
-use super::restore::{Restore, read_restore, record_bound};
+use super::remote::{Arrivals, NoRemoteView, RemoteView};
+use super::restore::{Restore, read_restore, record_bound, save};
 use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
     layout,
-    routing::Subscriber,
+    routing::{HeldBy, Subscriber},
 };
 use crate::{
     HostResult,
@@ -263,6 +264,8 @@ impl SpaceSlot {
         &mut self,
         apply: impl FnOnce(Live) -> HostResult<Live>,
     ) -> HostResult<()> {
+        #[cfg(any(test, debug_assertions))]
+        let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
@@ -856,8 +859,12 @@ pub(crate) struct Shared {
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
+    /// Answers for the spaces that other servers host.
+    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    /// Signals each new answer to the events that wait for one.
+    pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.
-    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
     /// gate admits it.
     recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
@@ -888,6 +895,8 @@ pub(crate) struct Shared {
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// The peer streams that read each space.
+    pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
@@ -1039,6 +1048,7 @@ impl Directory {
                 spaces: BTreeMap::new(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1054,7 +1064,22 @@ impl Directory {
             shared: Arc::default(),
             spaces: BTreeMap::new(),
         };
-        Self::open_with(path, policy, effects, gate)
+        Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
+    }
+
+    /// Opens a directory that reads the spaces `gate` has no view of from
+    /// `remote`.
+    pub fn with_remote_view(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        remote: Arc<dyn RemoteView>,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::default(),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), remote)
     }
 
     pub(crate) fn with_space_effects(
@@ -1073,6 +1098,7 @@ impl Directory {
                     .collect(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1081,6 +1107,7 @@ impl Directory {
         policy: CreationPolicy,
         effects: Registries,
         gate: Option<Arc<dyn InterconnectGate>>,
+        remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
@@ -1158,6 +1185,8 @@ impl Directory {
             departed_consumers: Default::default(),
             weak: weak.clone(),
             gate,
+            remote,
+            arrivals: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
@@ -1178,6 +1207,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
             effects,
@@ -1198,6 +1228,7 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        shared.remote.attach(Arrivals::new(shared.weak.clone()));
         let mut deadlines = Vec::new();
         let mut resume = Vec::new();
         let deferred = if shared.gate.is_some() {
@@ -1226,7 +1257,7 @@ impl Directory {
         };
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
-            shared.schedule_issue(id, ingress, deadline, Default::default());
+            shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
         }
         for id in resume {
             shared.deliver_once_admitted(id);
@@ -1368,13 +1399,13 @@ fn reconcile(
         }
         Registration::Deleted => (),
         Registration::Unknown if active.creating => {
-            remove_unpublished(root, id)?;
+            abandon_creation(root, id)?;
             catalog.release(id)?;
             return Ok(false);
         }
         _ => return Err("Missing or inconsistent active registration".into()),
     }
-    remove_data(root, id)?;
+    remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
     Ok(false)
 }
@@ -1404,7 +1435,7 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
             state.revocations.push(bytes);
         }
     }
-    replace(&path, &serde_json::to_vec(&state)?)
+    save(&path, &state)
 }
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
@@ -1420,6 +1451,32 @@ pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
         File::open(path.parent().unwrap())?.sync_all()?;
     }
     Ok(())
+}
+
+/// Removes every file of a space whose creation did not finish. Only the
+/// catalog's mark or the creation itself can tell that. A missing registration
+/// alone can also be a loss.
+fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    // Without the checkpoint, a flat journal can no longer be located.
+    let journal = layout::locate(&root.join("restore"), id)?;
+    remove_unpublished(root, id)?;
+    super::restore::remove_entries(&journal)
+}
+
+/// Removes the files of a space whose record says that it is deleted, after
+/// `keep` has taken the statements that outlive it. If they cannot be read, the
+/// data goes nevertheless. The journal stays, and the error keeps the space
+/// marked, so that the next start tries again.
+pub(super) fn remove_deleted(
+    root: &Path,
+    id: SpaceId,
+    keep: impl FnOnce(&[Vec<u8>]) -> HostResult<()>,
+) -> HostResult<()> {
+    let mut revocations = vec![];
+    let cleared = super::restore::clear(root, id, &mut revocations);
+    keep(&revocations)?;
+    remove_data(root, id)?;
+    cleared
 }
 
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
@@ -1739,6 +1796,10 @@ impl Shared {
     /// Whether this directory answers to `gate`.
     pub(crate) fn answers_to(&self, gate: &Arc<dyn InterconnectGate>) -> bool {
         self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    pub(crate) fn gate(&self) -> Option<Arc<dyn InterconnectGate>> {
+        self.gate.clone()
     }
 
     /// Admits a write to `id` that no routed stream carries. A directory
@@ -2098,7 +2159,9 @@ impl Shared {
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
-        remove_data(&root, id)?;
+        remove_deleted(&root, id, |revoked| {
+            self.catalog.recover_revocations(id, revoked)
+        })?;
         self.catalog.release(id)
     }
 
@@ -2174,8 +2237,10 @@ impl Shared {
             return Ok(Refused);
         };
         let root = self.space_root(id);
+        let journal = layout::locate(&root.join("restore"), id)?;
         if layout::locate(&root.join("data"), id)?.try_exists()?
-            || layout::locate(&root.join("restore"), id)?.try_exists()?
+            || journal.try_exists()?
+            || journal.with_extension("entries").try_exists()?
         {
             return Err("Unregistered space data".into());
         }
@@ -2191,7 +2256,7 @@ impl Shared {
         let (record, live, directory) = match initialize() {
             Ok(result) => result,
             Err(error) => {
-                remove_unpublished(&root, id)?;
+                abandon_creation(&root, id)?;
                 self.catalog.release(id)?;
                 slot.record = Registration::Unknown;
                 return Err(error);
@@ -2324,7 +2389,7 @@ impl Shared {
             let mut deadlines = vec![];
             reconcile(self, active, &mut deadlines)?;
             for (id, ingress, deadline) in deadlines {
-                self.schedule_issue(id, ingress, deadline, Default::default());
+                self.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         turn.slot.record = Registration::Unknown;
@@ -2359,7 +2424,7 @@ impl Shared {
         // Opening an ungated directory schedules these.
         if let Some(shared) = self.weak.upgrade() {
             for (id, ingress, deadline) in deadlines {
-                shared.schedule_issue(id, ingress, deadline, Default::default());
+                shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         let mut recovering = self.recovering.lock().unwrap();
@@ -2718,6 +2783,8 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                     }
                 }
                 assert!(store.text_maintenance_pending());
+                // Merge steps have the larger WAL limits of bulk commits.
+                store.fill_wal_for_test()?;
                 live.core = resume(store)?;
                 Ok(live)
             })

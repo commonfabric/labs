@@ -966,6 +966,45 @@ interface State"#)
 }
 
 #[tokio::test]
+async fn a_press_does_not_need_the_failed_value_beside_it() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Size = { width: number };
+type Order = { name: string; loaves: number; size: Size };
+type State = { orders: Default<Order[], []>; picked: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: -1, size: { width: 7 } }); });
+const pick = handler<{ size: Size }, State>(({ size }, s) => { s.picked = size.width; });
+export default pattern((s: PatternState<State>) => {
+  const choose = pick(s);
+  return { [UI]: <main style={{ width: `${priced(s.picked - 5)}px` }}>
+    <button onClick={add(s)}>Add</button>
+    <span>{s.picked}</span>
+    {s.orders.map((o) => <p><i>{priced(o.loaves)}</i>
+      {o.name !== "" ? <button onClick={() => choose({ size: o.size })}>Pick</button> : null}</p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    // Both the style of the page and the price in the row have failed.
+    for viewer in 0..2 {
+        assert!(!app.view(viewer).refused);
+        assert_eq!(app.view(viewer).one("i").text, "");
+        assert_eq!(app.view(viewer).one("span").text, "0");
+    }
+    let picked = app.fire(0, click("Pick")).await;
+    assert!(
+        matches!(picked.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        picked.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(app.view(viewer).one("span").text, "7");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
     for name in ["Add A", "Add B"] {
@@ -1762,6 +1801,69 @@ export default pattern((s: PatternState<Chat>) => {
         assert_eq!(app.view(0).one("p").text, status);
     }
     app.shutdown().await;
+}
+
+/// The server loads a page that waits for a generated answer without the rows
+/// that its viewer may not read. A total on that page still needs all of them.
+#[tokio::test]
+async fn a_total_beside_a_generated_answer_needs_every_row() {
+    let source = r#"
+import {generateText, handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Review { text: string }
+type State = {
+  draft: PerSession<Confidential<Default<string, "">, Own>>;
+  reviews: AllowListingSkip<Confidential<Default<Review[], []>, Own>>;
+  samples: Default<Review[], []>;
+};
+const edit = handler<{detail: {value: string}}, State>(({detail}, s) => {
+  s.draft = detail.value;
+});
+const add = handler<{text: Confidential<string, Own>}, State>(({text}, s) => {
+  s.reviews.push({text});
+});
+const sample = handler<void, State>((_, s) => {
+  s.samples.push({text: "Sample"});
+});
+export default pattern((s: PatternState<State>) => ({[UI]: <div>
+  <cf-input oncf-submit={edit(s)} />
+  <button onClick={() => add(s)({text: s.draft})}>Send</button>
+  <button onClick={sample(s)}>Sample</button>
+  <ul>{listWithSkip(s.reviews).map((r) => <li>{r.text} {r.text.length}</li>)}</ul>
+  <p>TOTAL</p>
+  <b>{generateText({prompt: ""}).result ?? "idle"}</b>
+</div>}));
+"#;
+    // What the page shows below the list, its text for the author of the review,
+    // and whether a viewer who may not read the review gets the page.
+    for (total, shown, admitted) in [
+        ("none", "none", true),
+        ("{s.reviews.length}", "1", false),
+        (
+            "{s.reviews.reduce((n, r) => n + r.text.length, 0)}",
+            "9",
+            false,
+        ),
+        ("{s.samples.length}", "1", true),
+    ] {
+        let source = source.replace("TOTAL", total);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.leave().await;
+        app.fire(0, publish("Too sweet")).await;
+        for button in ["Send", "Sample"] {
+            let delivery = app.fire(0, click(button)).await;
+            assert!(
+                matches!(delivery.outcome, Some(Outcome::Committed { .. })),
+                "{total}: {:?}",
+                delivery.outcome
+            );
+        }
+        assert_eq!(app.view(0).one("li").text, "Too sweet 9", "{total}");
+        assert_eq!(app.view(0).one("p").text, shown, "{total}");
+        assert_eq!(app.refusal(1).await, None, "{total}");
+        assert_eq!(app.refusal(2).await.is_none(), admitted, "{total}");
+        app.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -2654,11 +2756,11 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             let frame = state
                 .snapshot(&decl, &actor(viewer), 0, Default::default(), &mut labels)
                 .unwrap();
-            let result = frame.query(
+            let result = frame.read_view(
                 &decl,
                 &identity,
                 &mut labels,
-                plan.views[&decl.output("content").unwrap()].query,
+                decl.output("content").unwrap(),
                 &mut Default::default(),
             );
             assert_eq!(

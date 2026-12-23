@@ -1896,6 +1896,29 @@ fn live_plane_changes_require_an_atomic_writer() {
 }
 
 #[test]
+fn a_store_notes_the_rows_that_change_without_a_batch() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unlogged");
+    let mut store = installed(&path);
+    let opened = store.unlogged_row_writes();
+    store.write(|w| w.upsert(RELATION, &row(1, 0, 1)))?;
+    let written = store.unlogged_row_writes();
+    assert_ne!(written, opened);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(3, 0, 1)));
+    seq.submit(vec![event(1)], &mut handler, BatchOptions::default())?;
+    store.write(|w| w.delete(RELATION, &id(9)))?;
+    assert_eq!(store.unlogged_row_writes(), written);
+    store.write(|w| w.delete(RELATION, &id(1)))?;
+    let deleted = store.unlogged_row_writes();
+    assert!(![opened, written].contains(&deleted));
+    store.park()?;
+    let reopened = Store::open(&path)?.unlogged_row_writes();
+    assert!(![opened, written, deleted].contains(&reopened));
+    Ok(())
+}
+
+#[test]
 fn writer_epoch_is_checked_again_inside_the_write_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epoch");

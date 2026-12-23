@@ -77,6 +77,7 @@ impl LocalCollection {
         let capacity = match &*datum.value {
             Value::Array(items) | Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
+            Value::Reason(_) => 0,
             _ => unreachable!(),
         };
         Self {
@@ -267,6 +268,16 @@ impl Datum {
         }
     }
 
+    /// Record a projected occurrence without retaining provider sort fields.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
+        self.query_cursor = Some(Rc::new(QueryCursor {
+            id,
+            input_order: Rc::new(super::QueryOrder::Ordinal(position)),
+            fields: Default::default(),
+        }));
+    }
+
     /// Returns the saved order position of a row returned by a window query.
     /// The host labels an opaque cursor token with this datum's label.
     pub fn query_cursor(&self) -> Option<&QueryCursor> {
@@ -317,6 +328,43 @@ impl Datum {
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
+    }
+
+    /// Joins the labels of this value and of every value that it holds.
+    pub fn joined_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
+        let mut label = self.label.clone();
+        let mut parts: Vec<_> = self.children().collect();
+        while let Some(part) = parts.pop() {
+            label = labels.join_ids(&label, &part.label)?;
+            parts.extend(part.children());
+        }
+        Ok(label)
+    }
+
+    /// Whether this value is a failed computation, which a view goes on
+    /// without (VIEW-79). No other reason is a failure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    }
+
+    /// Whether this value or one that it holds is a failed computation.
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed() || self.children().any(Self::has_failure)
+    }
+
+    /// Gives the first-ranked reason that this value, or one that it holds, is
+    /// unavailable (VIEW-80).
+    pub fn reason(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason) => Some(reason),
+            _ => self
+                .children()
+                .filter_map(Self::reason)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority()),
+        }
     }
 }
 
@@ -553,6 +601,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -588,6 +637,7 @@ impl Value {
         let child = |value: &Datum| value.value.to_literal();
         Some(match self {
             Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {

@@ -11,7 +11,7 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
-mod probe;
+pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
     any(target_os = "macos", target_os = "linux")
@@ -48,7 +48,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use commonfabric_core_ir::plan::{
@@ -57,7 +60,7 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
-use crate::park::{lock, wal};
+use crate::park::{lock, synced, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout,
 };
@@ -95,6 +98,29 @@ pub const COMMIT_PAGES: i32 = 12_288;
 
 /// Recovery must accept the largest commit starting just below high water.
 pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+
+/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
+#[derive(Clone, Copy)]
+struct WalLimits {
+    /// A transaction that leaves this many frames asks for a passive checkpoint.
+    checkpoint: u32,
+    /// A transaction that finds this many pages waits for the WAL to drain.
+    high_water: u32,
+}
+
+impl WalLimits {
+    const ORDINARY: Self = Self {
+        checkpoint: CHECKPOINT_PAGES,
+        high_water: BACKPRESSURE_PAGES,
+    };
+    /// A single bulk event can cross the ordinary checkpoint threshold many
+    /// times. These limits leave room for a full commit while the
+    /// checkpointer drains the preceding frames on its own connection.
+    const BULK: Self = Self {
+        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
+        high_water: COMMIT_PAGES as u32,
+    };
+}
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -160,7 +186,7 @@ impl fmt::Display for Error {
                 formatter.write_str("Text search index retired during rebuild")
             }
             Self::CommitOutcomeIndeterminate => {
-                formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
+                formatter.write_str("The commit outcome is indeterminate until the store reopens")
             }
             Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
             Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
@@ -546,11 +572,19 @@ pub struct Store {
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
+    unlogged: u64,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
     projection: bool,
+}
+
+/// Numbers the openings of a store and the transactions that change rows
+/// outside the batch log. No number repeats within the process.
+fn next_unlogged() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn installation_key(lineage: LineageId) -> String {
@@ -619,7 +653,6 @@ impl Store {
     /// Opens a private deployment database shared only with its snapshot
     /// readers. SQLite keeps both the rollback journal and temp tables in RAM.
     pub fn open_in_memory() -> Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!("file:cf-space-{name}?mode=memory&cache=shared"));
@@ -642,6 +675,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
             wal_budget_rollbacks: 0,
+            unlogged: next_unlogged(),
             reference_publisher: None,
             lock: None,
             projection: false,
@@ -717,6 +751,7 @@ impl Store {
             let page_size = page_size(&db)?;
             (db, None, page_size, head)
         } else {
+            synced::prepare(&path)?;
             let db = Database::open(
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -755,6 +790,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges,
             wal_budget_rollbacks: 0,
+            unlogged: next_unlogged(),
             reference_publisher: None,
             lock: Some(lock),
             projection: false,
@@ -895,6 +931,7 @@ impl Store {
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
         if self.lock.is_some() && self.checkpointer.is_none() {
+            synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
             let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -1150,7 +1187,9 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        let result = self.transact_bounded(frames, |db, catalog| {
+        // A step at the ordinary limits would wait for the WAL of a
+        // preceding bulk commit to drain.
+        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1324,7 +1363,8 @@ impl Store {
         self.write_bounded(WAL_BATCH_FRAMES, write)
     }
 
-    /// Applies the sequencer's frame ceiling to a batch or its history trim.
+    /// Applies the sequencer's frame ceiling to a batch, its history trim, or a
+    /// request or response of the outbox, which can be as large as a batch.
     pub(crate) fn write_batch<T>(
         &mut self,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
@@ -1352,6 +1392,7 @@ impl Store {
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
+        let unlogged = Cell::new(false);
         let result = self.transact_bounded(frames, |db, catalog| {
             let writer = Writer {
                 db,
@@ -1362,6 +1403,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
@@ -1388,6 +1430,10 @@ impl Store {
         });
         if let Some(publication) = publication {
             publication.finish(&result);
+        }
+        // An error can follow the commit, so a failed transaction counts too.
+        if unlogged.get() {
+            self.unlogged = next_unlogged();
         }
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
@@ -1420,6 +1466,14 @@ impl Store {
             self.catalog = catalog;
         }
         Ok(value)
+    }
+
+    /// A number that moves with each transaction that changes rows outside the
+    /// batch log. A reader that follows the log misses those changes, so it
+    /// reads the rows again when the number differs. Two openings of a store
+    /// in one process never give the same number.
+    pub fn unlogged_row_writes(&self) -> u64 {
+        self.unlogged
     }
 
     /// Identifies this open writer across a handoff to another thread.
@@ -1657,6 +1711,31 @@ impl Store {
         self.checkpointer()?.truncate()
     }
 
+    /// Commits bulk transactions until the next one would drain the WAL.
+    #[cfg(feature = "test-support")]
+    pub fn fill_wal_for_test(&mut self) -> Result<()> {
+        let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+        // A snapshot keeps the WAL from restarting between the transactions.
+        // SQLite writes no page whose content stays the same.
+        self.reader()?.read(|snapshot| {
+            snapshot
+                .db
+                .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
+            for _ in 0..2 {
+                self.transact_bounded(COMMIT_PAGES, |db, _| {
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
+                        [bytes],
+                    )
+                })?;
+            }
+            Ok(())
+        })?;
+        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
+        assert!(self.wal_bytes()? >= full);
+        Ok(())
+    }
+
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
         self.transact_bounded(WAL_BATCH_FRAMES, f)
     }
@@ -1666,17 +1745,22 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        self.ensure_writable_connection()?;
-        // A single bulk event can cross the ordinary checkpoint threshold
-        // many times. Leave room for a full commit while the checkpointer
-        // drains the preceding frames on its own connection.
-        let bulk = frames == COMMIT_PAGES;
-        let (checkpoint, high_water) = if bulk {
-            (COMMIT_PAGES as u32 * 2 / 3, COMMIT_PAGES as u32)
+        let limits = if frames == COMMIT_PAGES {
+            WalLimits::BULK
         } else {
-            (CHECKPOINT_PAGES, BACKPRESSURE_PAGES)
+            WalLimits::ORDINARY
         };
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, high_water) {
+        self.transact_limited(frames, limits, f)
+    }
+
+    fn transact_limited<T>(
+        &mut self,
+        frames: i32,
+        limits: WalLimits,
+        f: impl FnOnce(&Database, &Catalog) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writable_connection()?;
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
@@ -1688,7 +1772,7 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= checkpoint {
+        if probe::take_wal_frames() >= limits.checkpoint {
             self.checkpointer
                 .as_mut()
                 .expect("writer connection")
@@ -1746,6 +1830,7 @@ impl Store {
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
                 wal_budget_rollbacks: 0,
+                unlogged: next_unlogged(),
                 reference_publisher: None,
                 lock: None,
                 projection: true,
@@ -1899,6 +1984,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Whether this transaction changed rows without a batch record.
+    unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
@@ -3031,6 +3118,56 @@ mod tests {
             );
             assert_eq!(store.take_work().transactions, 0, "{failure:?}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_13_commit_outcome_is_indeterminate_if_its_record_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unrecorded");
+        let mut store = Store::open_locked(&path, None, true).unwrap();
+        write_position(&mut store, 1).unwrap();
+        let error = probe::with_failed_fullfsync(probe::FullSyncFailure::SyncedRecord, || {
+            write_position(&mut store, 2)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::CommitOutcomeIndeterminate),
+            "{error:?}"
+        );
+        drop(store);
+        // The commit reached the disk before its record failed.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.reader().unwrap().read(read_position).unwrap(),
+            [2_u64.to_le_bytes()]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_13_a_checkpoint_syncs_the_record_and_a_commit_only_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recorded");
+        let mut store = Store::open(&path).unwrap();
+        write_position(&mut store, 1).unwrap();
+        store.take_work();
+        let record = lock::sidecar(&path, "-synced");
+        let before = std::fs::read(&record).unwrap();
+        write_position(&mut store, 2).unwrap();
+        assert_ne!(std::fs::read(&record).unwrap(), before);
+        assert_eq!(store.take_work().syncs, 1);
+        let syncs = |store: &Store| {
+            store.take_checkpoint_work().unwrap();
+            store.checkpointer().unwrap().backfill().unwrap();
+            store.take_checkpoint_work().unwrap().syncs
+        };
+        // The WAL, the record, and the database file.
+        assert_eq!(syncs(&store), 3);
+        assert_eq!(syncs(&store), 0);
+        std::fs::remove_file(record).unwrap();
+        write_position(&mut store, 3).unwrap();
+        assert_eq!(syncs(&store), 2);
     }
 
     #[test]

@@ -63,7 +63,7 @@ impl Access<'_> {
             .get(field)
             .ok_or(Refusal::InvalidInput)?
             .ty;
-        let mut observation = cfc::membership(self.world, row.relation, self.labels)?;
+        let mut observation = cfc::row_membership(self.world, row, self.labels)?;
         let data = match self.world.references.get(row) {
             Some(read) => Some(read.get(self.session).map_err(|reason| match reason {
                 commonfabric_core_ir::plan::UnavailableReason::Syncing => Refusal::Missing,
@@ -121,7 +121,7 @@ impl Access<'_> {
             {
                 return Err(Refusal::Refused);
             }
-            let membership = cfc::membership(self.world, source.relation, self.labels)?;
+            let membership = cfc::row_membership(self.world, source, self.labels)?;
             observation = cfc::join(self.labels, &observation, &membership)?;
             let text = self.world.rows.get(source).ok_or(Refusal::Refused)?;
             let source_value = text.fields.get(column).ok_or(Refusal::Refused)?;

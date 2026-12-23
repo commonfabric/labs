@@ -77,8 +77,8 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           });
           const shell = await page.goto(link.href);
           expect(shell?.status()).toBe(200);
-          expect(shell?.headers()["content-security-policy"]).toBe(
-            "frame-src 'none'",
+          expect(shell?.headers()["content-security-policy"]).toContain(
+            "script-src 'self' 'wasm-unsafe-eval';",
           );
           // The bundle awaits its hashing core first, so `load` can precede this.
           await page.locator("body[data-fragment-cleared]")
@@ -325,6 +325,20 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  it("forwards a child event with and without a note to the parent", async () => {
+    await exerciseInstance(
+      new URL("./child-verb.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Done" }).click();
+        await page.locator('p:text-is("s2 done ok")').waitFor();
+        await page.getByRole("button", { name: "Open" }).click();
+        const message = page.locator('p:text-is("s1 open none")');
+        await message.waitFor();
+        await page.reload();
+        await message.waitFor();
+      },
+    );
+  });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
@@ -341,6 +355,25 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await draft.inputValue()).toBe("");
         await save.click();
         await page.locator('p:text-is("No draft")').waitFor();
+      },
+    );
+  });
+  it("keeps a separate session count for repeated static tabs", async () => {
+    await exerciseInstance(
+      new URL("./static-tabs.fixture.tsx", import.meta.url),
+      async (page) => {
+        const tabs = page.getByRole("button", { name: /^Steps [0-2]$/ });
+        await tabs.nth(1).click();
+        const changed = page.getByRole("button", {
+          name: "Steps 1",
+          exact: true,
+        });
+        await changed.waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 1"]);
+        await changed.click();
+        await page.getByRole("button", { name: "Steps 2", exact: true })
+          .waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 2"]);
       },
     );
   });
