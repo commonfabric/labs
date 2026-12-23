@@ -672,7 +672,13 @@ error: this write to a field anyone in the space may read reveals whether
   the _destination_ the site selects, which is the reference, the key, or
   the row the write goes to, and of _whether the site runs_, which is the
   branch label at the site (LABEL-29, LABEL-30): the join over every
-  condition, lookup, loop bound, early return, and `throw` on a path to it.
+  condition, lookup, loop bound, `break`, `continue`, early return, and
+  `throw` on a path to it. A path to a site in a loop can go through earlier
+  passes of the loop, so the label includes what those passes read. Those
+  reads are in the record of the site, but they do not refuse a write when it
+  is compiled, because the first pass reaches the site without them. This is
+  sound because admission checks every write of an event against the branch
+  label at its end, which includes the reads of all passes.
 - **PLAN-77.** Each term of a derivation keeps its _influences_: the source
   location of the read that contributed the term, which of the three
   derivations it entered, and the chain of calls between the read and the
@@ -717,7 +723,11 @@ error: this write to a field anyone in the space may read reveals whether
   on others gets a notice naming a refused path. The analysis cannot tell
   whether that path can run. When a later observation makes the kernel
   refuse an earlier staged write at completion, a notice at that write
-  identifies the observation.
+  identifies the observation. A loop has a path without a pass, unless its
+  first pass always runs or its test is known. Where the number of passes is
+  not known, one path stands for each number of further passes. The kernel
+  can refuse a site on that path, but the path never shows that a site is
+  allowed.
 - **PLAN-81.** No annotation in source turns a flow diagnostic off. A flow
   is permitted only by a policy declaration to which the CFC specification
   gives that meaning, and such a declaration reaches the kernel like any
@@ -753,7 +763,8 @@ error: this write to a field anyone in the space may read reveals whether
   A check without diagnostics does not establish an allowance. The checker
   can skip path enumeration when no fixed read floor can force a refusal.
   The detailed report identifies bodies where syntax or precision limits
-  prevented a complete analysis.
+  prevented a complete analysis. In such a body a site is an error when the
+  kernel refuses it for the reads of all paths to it, taken together.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
   (PLAN-79). The native compiler checks patterns written in the
   compiled-row language (LANG-99).
@@ -868,7 +879,8 @@ know about a plan without reading its body.
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
   signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, and it is evaluated by the kernel.
+  principal over the plan's hash, which can name the bundle's hash beside it
+  (LABEL-126), and it is evaluated by the kernel.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.
@@ -1114,9 +1126,10 @@ the language and counts which ones compile to a plan that runs.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a
-  loop bound, an early return, and a `throw`. In each, the read is also
-  placed two calls down in a helper. Every error names the read's own line
-  and the chain of calls. Renaming the helpers changes no report.
+  loop bound, a `break`, a `continue`, an early return, and a `throw`. In
+  each, the read is also placed two calls down in a helper. Every error
+  names the read's own line and the chain of calls. Renaming the helpers
+  changes no report.
 - **T-PLAN-21. Static verdicts hold.** Over generated handlers and
   generated declarations, a site the compiler reports as refused is refused
   by the reference interpreter in every generated state that reaches it,

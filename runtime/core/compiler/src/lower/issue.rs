@@ -515,7 +515,7 @@ impl<'a> Lower<'a, '_> {
             value.trace,
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         sink.dynamic = true;
         sink.destination.insert(dest);
         dispatch.effect(Operation::Enqueue {

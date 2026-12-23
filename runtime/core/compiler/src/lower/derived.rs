@@ -263,6 +263,7 @@ impl Lower<'_, '_> {
             at: self.graph.error(file, span, "D18", "response"),
             value: Trace::from([self.influence(&receive, sink, span, None, true)]),
             branch: Trace::new(),
+            earlier: Trace::new(),
             destination: Trace::new(),
             ceiling: vec![],
             dynamic: true,
@@ -302,7 +303,7 @@ impl Lower<'_, '_> {
             payload.trace.clone(),
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         flow.name = format!("request to {sink}");
         flow.dynamic = true;
         flow.destination.insert(destination);

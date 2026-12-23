@@ -356,8 +356,29 @@ pub(crate) fn parse<'a>(
             )
         })
     };
+    let refused = |start: u32, message: &str| {
+        Err(Diagnostic::at(
+            file,
+            text,
+            start as usize,
+            "LANG-35",
+            message,
+        ))
+    };
     for node in nodes.iter() {
         match node.kind() {
+            AstKind::LabeledStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "a label is not supported, move the inner loop to a function and leave it with `return`",
+                );
+            }
+            AstKind::ForInStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "`for … in` is not supported, write `for (const key of Object.keys(record))`",
+                );
+            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =

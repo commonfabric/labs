@@ -289,7 +289,8 @@ function cargoChecks(built: Built): Check[] {
       ],
       [
         `${CORE}/**/Cargo.toml`,
-        "runtime/client/integration/native/",
+        "runtime/client/integration/native/Cargo.lock",
+        "runtime/client/integration/native/Cargo.toml",
         "runtime/client/src/trusted/native/Cargo.toml",
       ],
     ),
@@ -334,7 +335,7 @@ function cargoChecks(built: Built): Check[] {
  * Where a change reaches a build of some of the runtime's packages, given
  * its crates, or of every crate where it names none.
  */
-function builtFrom(crates: readonly CargoCrate[]): Built {
+export function builtFrom(crates: readonly CargoCrate[]): Built {
   const byPackage = new Map(crates.map((crate) => [crate.package, crate]));
   const byDirectory = new Map(crates.map((crate) => [crate.directory, crate]));
   return (...packages) => {

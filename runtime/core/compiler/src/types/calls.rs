@@ -905,11 +905,11 @@ impl<'a> Checker<'a, '_> {
             }
             ("principalOf", [], [value, kind]) => {
                 self.expr(value, None)?;
-                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "represents-principal"))
+                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "authored-for" | "represents-principal"))
                 {
                     return Err(self.error(
                         s,
-                        "principalOf expects the literal authored-by or represents-principal",
+                        "principalOf expects the literal authored-by, authored-for or represents-principal",
                     ));
                 }
                 T::Principal.optional()

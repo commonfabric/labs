@@ -256,8 +256,9 @@ const typeErrors = new Set([
 ]);
 // TypeScript consumes the @ts-expect-error directives of the controls and
 // patterns fixtures. The native checker stops at the first error in each: the
-// invalid tone, and the row without an issuer. The board survey and the
-// mutating collection probe also have specific native diagnostics.
+// invalid tone, and the row without an issuer. The board survey, the loop over
+// property names, the label and the mutating collection probe also have specific
+// native diagnostics.
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
@@ -276,6 +277,18 @@ const rejections = new Map([
     message: "the event sends no detail",
     line: 260,
     column: 23,
+  }],
+  ["syntax-48", {
+    rule: "LANG-35",
+    message: "`for … in` is not supported",
+    line: 1,
+    column: 41,
+  }],
+  ["syntax-50", {
+    rule: "LANG-35",
+    message: "a label is not supported",
+    line: 1,
+    column: 19,
   }],
   ["stdlib-bulk collection rewrites", {
     rule: "EFFECT-21",

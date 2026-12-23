@@ -86,13 +86,21 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
         } else {
             role.as_str()
         };
-        if !seen.insert(n) {
+        // Both wrappers declare the field's one authorship claim.
+        let slot = if n == "AuthoredForCurrentUser" {
+            "AuthoredByCurrentUser"
+        } else {
+            n
+        };
+        if !seen.insert(slot) {
             return Err(policy_error("duplicate field wrapper"));
         }
         match n {
             "Confidential" | "MaxConfidentiality" => d.policies.push(format!("{path}:{n}")),
             "WriteAuthorizedBy" => d.policies.push(format!("{path}:authorizedWriters")),
-            "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
+            "AuthoredByCurrentUser" | "AuthoredForCurrentUser" => {
+                d.policies.push(format!("{path}:authorship"))
+            }
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
@@ -357,6 +365,7 @@ pub(super) fn inventory(
                 matches!(
                     name.as_str(),
                     "AuthoredByCurrentUser"
+                        | "AuthoredForCurrentUser"
                         | "RepresentsCurrentUser"
                         | "RequiresIntegrity"
                         | "AddIntegrity"
@@ -933,12 +942,14 @@ impl Lower<'_, '_> {
         // Replacing another writer's evidence requires an explicit floor
         // for the acting principal on the new value.
         if alternatives.len() > 1
-            && f.attributes
-                .iter()
-                .any(|(n, _)| n == "AuthoredByCurrentUser")
+            && let Some(kind) = f.attributes.iter().find_map(|(n, _)| match n.as_str() {
+                "AuthoredByCurrentUser" => Some(atom_kind::AUTHORED_BY),
+                "AuthoredForCurrentUser" => Some(atom_kind::AUTHORED_FOR),
+                _ => None,
+            })
         {
             policy.integrity = IntegrityExpr::Atom {
-                atom: current_principal(atom_kind::AUTHORED_BY),
+                atom: current_principal(kind),
             };
         }
         policy.authorized_writers = Some(Confidentiality {
@@ -962,6 +973,11 @@ impl Lower<'_, '_> {
                 atom_kind::AUTHORED_BY,
             ),
             (
+                "AuthoredForCurrentUser",
+                "authorship",
+                atom_kind::AUTHORED_FOR,
+            ),
+            (
                 "RepresentsCurrentUser",
                 "representedPrincipal",
                 atom_kind::REPRESENTS_PRINCIPAL,
@@ -972,10 +988,10 @@ impl Lower<'_, '_> {
             }
             let mut policy = floor.map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
             let atom = current_principal(kind);
-            if kind == atom_kind::AUTHORED_BY {
-                policy.authorship = Some(atom)
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.represented_principal = Some(atom)
+            } else {
+                policy.authorship = Some(atom)
             }
             floor = Some(self.install_policy(path, role, policy));
         }
@@ -1028,6 +1044,7 @@ impl Lower<'_, '_> {
             let kind = match item.principal_claim().ok_or_else(fail)? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => return Err(fail()),
             };
             terms.push(IntegrityExpr::Atom {

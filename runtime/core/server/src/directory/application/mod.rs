@@ -124,6 +124,7 @@ pub(super) struct Worker {
     pub pending: bool,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     composition: super::CompositionPolicy,
+    record_delegate_authors: bool,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -142,6 +143,16 @@ impl Sequencing {
         let position = *self.positions.get(&(relation, owner))?;
         let held = self.state.as_ref()?.holds(store).unwrap_or(false);
         held.then_some(position)
+    }
+
+    /// The time of an event that is admitted now. It counts whole seconds, and
+    /// is never earlier than that of the last commit (SERVER-16).
+    fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match &self.state {
+            Some(state) if state.holds(store)? => state.coarse_time_ms(),
+            _ => store.read(commonfabric_core_store::log::last_time)?,
+        };
+        Ok(last.max((now() / 1000 * 1000) as i64))
     }
 }
 
@@ -427,6 +438,7 @@ impl Worker {
             pending: false,
             refresh_demand: Default::default(),
             composition: policy.composition,
+            record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,

@@ -6424,6 +6424,194 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
 }
 
 #[test]
+fn a_field_can_accept_what_a_delegate_writes_for_its_principal() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Principal,principalOf,type WriteAuthorizedBy,type AuthoredForCurrentUser,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    type State={text:WriteAuthorizedBy<AuthoredForCurrentUser<string>,typeof set>;other:RequiresIntegrity<string,readonly [{kind:"authored-for";subject:CurrentPrincipal}]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),by:principalOf(s.text,"authored-for")}));
+    "#;
+    let (_, plan) = accepted(&request(src));
+    verify_plan(&plan).unwrap();
+    let kinds = |atom: &PolicyAtom| atom.kind == atom_kind::AUTHORED_FOR;
+    assert!(
+        plan.policies
+            .values()
+            .any(|p| p.authorship.as_ref().is_some_and(kinds))
+    );
+    assert!(plan.policies.values().any(|p| {
+        p.authorship.is_none()
+            && matches!(&p.integrity, IntegrityExpr::Atom { atom } if kinds(atom))
+    }));
+    assert!(plan.functions.iter().any(|f| {
+        f.body.instructions.iter().any(|i| {
+            matches!(i.operation, Operation::PrincipalOf { kind, .. } if kind == atom_kind::AUTHORED_FOR)
+        })
+    }));
+    // A field declares one authorship claim.
+    let both = src
+        .replace(
+            "type AuthoredForCurrentUser",
+            "type AuthoredByCurrentUser,type AuthoredForCurrentUser",
+        )
+        .replace(
+            "<AuthoredForCurrentUser<string>",
+            "<AuthoredByCurrentUser<AuthoredForCurrentUser<string>>",
+        );
+    let CompileResponse::Rejected(ds) = parity(&request(&both)) else {
+        panic!("Two authorship claims were accepted")
+    };
+    assert!(!ds.is_empty());
+    let unknown = src.replace(r#"s.text,"authored-for""#, r#"s.text,"written-for""#);
+    let CompileResponse::Rejected(ds) = parity(&request(&unknown)) else {
+        panic!("An unknown claim was accepted")
+    };
+    assert!(
+        ds[0].message.contains("principalOf expects the literal"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_field_with_two_writers_requires_the_authorship_claim_it_declares() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type WriteAuthorizedBy,type CLAIM} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    const clear=handler<void,State>((_,s)=>{s.text="";});
+    type State={text:WriteAuthorizedBy<CLAIM<string>,readonly [typeof set,typeof clear]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),clear:clear(s)}));
+    "#;
+    for (claim, kind) in [
+        ("AuthoredByCurrentUser", atom_kind::AUTHORED_BY),
+        ("AuthoredForCurrentUser", atom_kind::AUTHORED_FOR),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("CLAIM", claim)));
+        let ceiling = plan
+            .relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .find_map(|f| f.write_ceiling)
+            .unwrap();
+        let policy = &plan.policies[&ceiling];
+        let writers = policy.authorized_writers.as_ref().unwrap();
+        assert_eq!(writers.clauses.first().unwrap().alternatives.len(), 2);
+        let IntegrityExpr::Atom { atom } = &policy.integrity else {
+            panic!("{claim}: {:?}", policy.integrity)
+        };
+        assert_eq!(atom.kind, kind);
+        assert_eq!(
+            atom.parameters,
+            [AtomParameter::Context {
+                value: ContextValue::Principal
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_nullable_field_can_default_to_null_or_to_its_other_type() {
+    use commonfabric_core_ir::plan::*;
+    let (_, plan) = accepted(&request(
+        r#"
+    import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={chosen:Default<string|null,null>;list:Default<string|null,"inbox">;only:Default<null,null>};
+    export const App=pattern((s:PatternState<State>)=>({chosen:s.chosen,list:s.list,only:s.only}));
+    "#,
+    ));
+    let defaults: Vec<_> = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .filter_map(|f| f.default)
+        .map(|id| match &plan.constants[id.0 as usize] {
+            Constant::Value { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let expected = [
+        union(0, Literal::Null),
+        union(
+            1,
+            Literal::String {
+                value: "inbox".into(),
+            },
+        ),
+        Literal::Null,
+    ];
+    assert_eq!(defaults.len(), expected.len(), "{defaults:?}");
+    for value in expected {
+        assert!(defaults.contains(&value), "{value:?}: {defaults:?}");
+    }
+}
+
+#[test]
+fn a_write_policy_names_one_owner_and_only_handlers() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,type WritePolicyAnyOf,type TrustedActionWrite} from '@commonfabric/pattern-language';
+    const other="set";
+    const set=handler<{text:string},{text:string}>(({text},s)=>{s.text=text;});
+    type State={text:POLICY};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));
+    "#;
+    // An owner can be one fixed principal, whoever is acting.
+    let owned = r#"Cfc<WriteAuthorizedBy<string,typeof set>,{ownerPrincipal:"did:key:alice"}>"#;
+    let (_, plan) = accepted(&request(&src.replace("POLICY", owned)));
+    let owner = plan
+        .policies
+        .values()
+        .find_map(|p| p.condition(atom_kind::OWNER_PRINCIPAL))
+        .unwrap();
+    assert_eq!(
+        owner.parameters,
+        [AtomParameter::Principal {
+            value: "did:key:alice".into()
+        }]
+    );
+    for (policy, message) in [
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,string]>",
+            "expected a declared handler",
+        ),
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,typeof other]>",
+            "expected a declared handler",
+        ),
+        (
+            "WritePolicyAnyOf<string,[]>",
+            "expected at least one write policy",
+        ),
+        (
+            "WritePolicyAnyOf<string,WriteAuthorizedBy<unknown,typeof set>>",
+            "expected a tuple of write policies",
+        ),
+        (
+            "WritePolicyAnyOf<string,[WriteAuthorizedBy<string,typeof set>]>",
+            "expected a single writer policy over unknown",
+        ),
+        (
+            "Cfc<string,{}>",
+            "Cfc requires a nonempty record of policy declarations",
+        ),
+        (
+            r#"TrustedActionWrite<{text:string}[],typeof set,string,"Surface">"#,
+            "expected literal action and surface names",
+        ),
+    ] {
+        let CompileResponse::Rejected(ds) = parity(&request(&src.replace("POLICY", policy))) else {
+            panic!("{policy} was accepted")
+        };
+        assert!(ds[0].message.contains(message), "{policy}: {ds:?}");
+    }
+}
+
+#[test]
 fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
     use commonfabric_core_ir::plan::*;
     let source = r#"import {pattern, handler, UI, type PatternState, type TrustedActionWrite} from "@commonfabric/pattern-language";
@@ -10264,25 +10452,41 @@ function run(xs: number[], secret: number): number {{ {body} }}"
 
 #[test]
 fn an_assignment_in_a_loop_keeps_the_labels_it_read() {
-    for body in [
-        "for (const n of [1, 2]) { s.open = s.secret + n; }",
-        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
-        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }",
-        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
-    ] {
-        let source = format!(
+    let source = |body: &str| {
+        format!(
             r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}];
 type State = {{ items: {{ n: number }}[]; open: number; secret: Confidential<number, Team> }};
 const go = handler<void, State>((_, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ open: s.open, go: go(s) }}));"#
-        );
+        )
+    };
+    for body in [
+        "for (const n of [1, 2]) { s.open = s.secret + n; }",
+        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
+        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
+    ] {
+        let source = source(body);
         let d = refused(&request(&source), "D18");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
         accepted(&request(
             &source.replace("Confidential<number, Team>", "number"),
         ));
     }
+    // The first pass writes before it reads the secret.
+    let body =
+        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }";
+    let (compiled, _) = accepted(&request(&source(body)));
+    let write = &compiled.flows[0];
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+    assert!(write.value.iter().any(|read| read.read == "secret"));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(notice.severity, Severity::Notice);
+    let refused = "refused at commit after a later observation";
+    assert!(notice.message.contains(refused), "{notice:?}");
 }
 
 /// Exports evaluate independently, so none can observe another's change.
@@ -13274,3 +13478,5 @@ export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{
     );
     assert_eq!(refusal.line, 4);
 }
+#[path = "lowering/loops.rs"]
+mod loops;

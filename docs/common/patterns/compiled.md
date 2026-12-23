@@ -95,6 +95,76 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Write a loop
+
+A handler or a function at module scope can use `for (const item of items)`,
+`for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
+leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { words: Default<number, 0> };
+
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text.slice(i, i + 1) === " ") {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) words++;
+    inWord = true;
+  }
+  return words;
+}
+
+const read = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  for (const line of lines) {
+    if (line === "END") break;
+    state.words += countWords(line);
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  words: state.words,
+  read: read(state),
+}));
+```
+
+A loop that does not end uses up the budget of its event. The event is refused
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
+
+Labels are not supported. To leave two loops at once, move the inner loops to a
+function and leave them with `return`. In place of `for ... in`, write
+`for (const key of Object.keys(record))`. Declare variables with `const` or
+`let`, not `var`.
+
+End a function that returns a value with `return`, also after a loop that only
+`return` leaves. Inside a `switch`, set a variable and return it afterwards.
+
+A `break`, `continue` or `return` that depends on a private value makes the
+rest of the loop, its later passes and the statements after the loop depend on
+that value too. A write there to a field with more readers is refused. A write
+before the jump is refused as well, because all writes of an event are checked
+together after its last statement.
+
 ## Create an instance in a handler
 
 Call a pattern in a handler to create an instance of it, and keep the reference
@@ -249,9 +319,12 @@ Use a verb to request a change.
 Bind the board's instance address when you
 [create or rebind the reader](../../development/cf.md). A reader follows
 changes to both the page and the board. Each viewer reads with their own
-access to the board. To display a fallback to a sender, check
-`myRole(state.board) === "sender"` before reading from it. A viewer with
-no role cannot read the role or the query.
+access to the board. To display a fallback to viewers who cannot read it, check
+`isRefused(myRole(state.board)) || myRole(state.board) === "sender"` before
+reading from it. A viewer with no role cannot read the query, and the role is
+then refused. A comparison with a refused value has no answer, so without
+`isRefused` the page shows nothing at that place. In the `filter` of a list, a
+comparison without an answer makes the whole view unavailable.
 
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the

@@ -20,6 +20,23 @@ const HEAD: &str = r#"
         for (const part of parts) sum += part.amount;
         return sum;
     }
+    function priced(parts: readonly Part[]): number {
+        let count = 0;
+        for (const part of parts) {
+            if (part.amount === 20) continue;
+            if (part.amount < 5) break;
+            count++;
+        }
+        return count;
+    }
+    function steps(n: number): number {
+        let count = 0;
+        do {
+            count++;
+            if (count > n) break;
+        } while (true);
+        return count;
+    }
     function add(list: number[], value: number): number {
         list.push(value);
         return list.length;
@@ -110,6 +127,7 @@ impl List {
             MemoPosition::default(),
         );
         let environment = reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,
@@ -282,6 +300,18 @@ fn cases() -> Vec<Case> {
             "let sum = total(s.parts);",
             "s.items.map(r => <li>{sum + r.n}</li>)",
             &["100", "101", "102", "103", "104", "105"],
+        ),
+        case(
+            "a loop that a jump ends",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + r.n}</li>)",
+            &["3", "4", "5", "6", "7", "8"],
+        ),
+        case(
+            "a loop of the row after a shared loop",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + steps(r.n)}</li>)",
+            &["4", "5", "6", "7", "8", "9"],
         ),
         case(
             "a condition in the row",

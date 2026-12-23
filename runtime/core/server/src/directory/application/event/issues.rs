@@ -392,14 +392,13 @@ impl Live {
         let actor = writer.actor;
         for target in targets {
             self = self.with_ingress()?;
-            let time = now() as i64;
-
+            let time = self.application.sequencing.event_time(self.core.store())?;
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                 actor,
                 target,
                 target.owning_row.map(|key| key.to_vec()),
-                time,
-                time,
+                now() as i64,
+                now() as i64,
             )?
             else {
                 return Err("Missing refusal ingress".into());
@@ -696,7 +695,7 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
                 let allowance = Allowance::at(&rule.budget, time);
@@ -798,8 +797,8 @@ impl Live {
                             actor,
                             target,
                             first.then(|| marker.to_vec()),
-                            time,
-                            time,
+                            now() as i64,
+                            now() as i64,
                         )? {
                             Some(Admission::New(entry)) => entry,
                             // The server stopped between the two passes.
@@ -1186,14 +1185,17 @@ impl Live {
             values.insert(slot as u32, text);
         }
         self = self.with_ingress()?;
-        let time = now() as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
         );
-        let Some(Admission::New(entry)) =
-            self.application
-                .reserved()?
-                .admit(actor, target, Some(retry.to_vec()), time, time)?
+        let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            actor,
+            target,
+            Some(retry.to_vec()),
+            now() as i64,
+            now() as i64,
+        )?
         else {
             return Ok(self);
         };
