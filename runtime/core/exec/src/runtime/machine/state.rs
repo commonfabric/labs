@@ -309,7 +309,10 @@ impl Machine<'_, '_, '_> {
             .session_inputs
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
         let instance = value.instance();
-        self.overlay.reads.instances.extend(instance);
+        if let Some(instance) = instance {
+            let place = (key.clone(), field);
+            self.overlay.reads.instances.insert(place, instance);
+        }
         // The host knows which space the named instance is in.
         if supplied || instance.is_some() {
             self.overlay.reads.stored = stored;

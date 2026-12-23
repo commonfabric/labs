@@ -783,6 +783,11 @@ confidentiality for people who can read it. Any other field refuses it, and the
 person sees `policy`. What the person typed, constants, and the board's own
 exports do not add this label.
 
+The server receives the value of a press, but not which button sent it. If one
+button passes saved data to `board.add`, the values of every button in the view
+that calls `board.add` get the label. Pass saved data and other values to
+different verbs, or through different handlers of the view.
+
 A handler that calls another space makes that one call and can change
 `PerSession` state, such as clearing a draft. It cannot write anything else
 yet.

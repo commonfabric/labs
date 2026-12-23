@@ -7,13 +7,16 @@
 
 use super::{
     SpaceId,
-    application::{Answer, Delivery},
+    application::{Answer, Delivered, Delivery},
     create::{Shared, Turn, Unavailable},
-    routing::{RuleCause, RuleWriter},
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{Busy, PrincipalId};
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// The calls by one person from one space to another. They run in the order
 /// they were made, and do not wait for the calls of anybody else.
@@ -110,6 +113,7 @@ impl Shared {
             destination,
             person,
         } = route;
+        let mut waited = false;
         loop {
             let next = move |shared: &Arc<Self>, turn: &mut Turn| {
                 let delivery = match turn.slot.live.as_ref() {
@@ -126,15 +130,26 @@ impl Shared {
                 return Ok(());
             };
             let receive = |shared: &Arc<Self>, turn: &mut Turn| {
-                let answer = shared.receive_call(turn, &delivery)?;
-                Ok((delivery, answer))
+                let delivered = shared.receive_call(turn, &delivery)?;
+                Ok((delivery, delivered))
             };
-            let (delivery, answer) = self.call_turn(route, destination, receive).await?;
-            let answer = match answer {
-                Some(answer) => answer,
-                None if self.open_home(route).await? => continue,
-                None => Answer::refused(ReasonClass::Unavailable),
+            let (delivery, delivered) = self.call_turn(route, destination, receive).await?;
+            let answer = match delivered {
+                Delivered::Answered(answer) => answer,
+                Delivered::Needs(space) if self.open_source(route, space).await? => continue,
+                Delivered::Needs(_) => Answer::refused(ReasonClass::Unavailable),
+                // A rate counts the events of one second.
+                Delivered::Full if !waited => {
+                    waited = true;
+                    let rest = Duration::from_millis(1000 - now() % 1000);
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(rest) => continue,
+                    }
+                }
+                Delivered::Full => Answer::refused(ReasonClass::Budget),
             };
+            waited = false;
             let settle = |shared: &Arc<Self>, turn: &mut Turn| {
                 if turn.slot.live.is_none() {
                     return Ok(());
@@ -149,10 +164,11 @@ impl Shared {
         }
     }
 
-    /// Opens the caller's Home when that space has a turn to give, so that the
-    /// next attempt finds it published. Returns whether this server holds it.
-    async fn open_home(self: &Arc<Self>, route: Route) -> HostResult<bool> {
-        let Some(turn) = self.turn_once_admitted(route.person.0).await else {
+    /// Waits until `space` has a turn to give, and publishes it if it is a
+    /// Home, so that the next attempt can read it. Returns whether this server
+    /// holds the space.
+    async fn open_source(self: &Arc<Self>, route: Route, space: SpaceId) -> HostResult<bool> {
+        let Some(turn) = self.turn_once_admitted(space).await else {
             return Ok(false);
         };
         let permit = self.deliveries.clone().acquire_owned().await?;
@@ -218,19 +234,18 @@ impl Shared {
         })
     }
 
-    /// Runs a call in the space that has the turn. Returns `None` while the
-    /// verb needs the caller's Home and that space has no turn to give.
+    /// Runs a call in the space that has the turn.
     fn receive_call(
         self: &Arc<Self>,
         turn: &mut Turn,
         delivery: &Delivery,
-    ) -> HostResult<Option<Answer>> {
+    ) -> HostResult<Delivered> {
         // An earlier delivery can have run before the space was deleted.
         let Some(live) = turn.slot.live.as_mut() else {
-            return Ok(Some(Answer::refused(ReasonClass::Expired)));
+            return Ok(Delivered::refused(ReasonClass::Expired));
         };
         if let Some(answer) = live.settled_call(delivery)? {
-            return Ok(Some(answer));
+            return Ok(Delivered::Answered(answer));
         }
         let id = turn.id;
         let person = delivery.principal().0;
@@ -239,7 +254,7 @@ impl Shared {
             && let Err(error) = self.load_home(person)
         {
             return if error.is::<Unavailable>() || error.is::<GateRefusal>() {
-                Ok(None)
+                Ok(Delivered::Needs(person))
             } else {
                 Err(error)
             };
@@ -249,22 +264,27 @@ impl Shared {
             let space = spaces.get_mut(&id).ok_or(Busy)?;
             space.charge(delivery.principal(), cap, now())
         };
-        let mut answer = None;
-        turn.slot.update(|live| {
+        // The session stays open until the rules that the call causes have
+        // its limits.
+        let session = delivery.session();
+        let home = turn.slot.home(id);
+        let mut delivered = None;
+        let updated = turn.slot.update(|live| {
             let before = live.application.changed.as_ref().map(|c| c.0);
             let (mut live, reply) = live.receive_call(delivery, &self.policy, charge)?;
             self.finish_sources(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
-                let writer = RuleWriter::new(delivery.principal(), None);
-                self.invalidate_from(id, Some(RuleCause::detached(writer)))?;
+                self.invalidate_from(id, Some(delivery.cause(session.as_ref())))?;
             }
-            answer = Some(reply);
+            delivered = Some(reply);
             Ok(live)
-        })?;
-        if turn.slot.home(id) {
+        });
+        // A Home that failed must not stay published.
+        if home {
             self.publish_home(id, &turn.slot)?;
         }
-        answer.map(Some).ok_or_else(|| "Missing call answer".into())
+        updated?;
+        delivered.ok_or_else(|| "Missing call answer".into())
     }
 }
 

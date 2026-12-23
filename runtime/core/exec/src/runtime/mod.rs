@@ -71,8 +71,8 @@ pub struct Observations {
     /// The instances whose exports the run read. The value says whether none
     /// of these exports had a confidentiality of its own where it is declared.
     pub members: PlanTable<Id, bool>,
-    /// The instances that a reference in a field named.
-    pub instances: PlanKeys<Id>,
+    /// The instances that references in fields named.
+    pub instances: PlanTable<(RowKey, FieldId), Id>,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,

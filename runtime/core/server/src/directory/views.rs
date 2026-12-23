@@ -451,7 +451,7 @@ impl Live {
     }
 
     /// Checks current authority and existence labels on a retained instance.
-    fn readable_instance(
+    pub(super) fn readable_instance(
         &self,
         peer: &super::Peer,
         id: Id,

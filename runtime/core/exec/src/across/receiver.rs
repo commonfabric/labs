@@ -15,15 +15,24 @@ pub enum Source {
     Field(FieldUse),
 }
 
+impl Source {
+    pub(super) fn is_event(&self) -> bool {
+        matches!(self, Self::Event(_))
+    }
+}
+
 /// Returns every place that `handler` can take the instance it calls from.
 /// The set is empty if the handler calls none.
 pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> {
-    let Some(def) = plan.handlers.get(&handler).filter(|def| {
+    let handler = plan.handlers.get(&handler).filter(|def| {
         let mut sends = def.effects.sends.iter();
         sends.any(|send| matches!(send, EventTarget::Member { .. }))
-    }) else {
-        return BTreeSet::new();
-    };
+    });
+    handler.map_or_else(BTreeSet::new, |def| references(plan, def))
+}
+
+/// The places that a handler can take an instance reference from.
+pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
     let reads = &def.effects.reads;
     let events = match plan.types.get(def.argument_row_type.0 as usize) {
         Some(TypeDef::Row { fields }) => Some(fields),
@@ -34,15 +43,15 @@ pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> 
         .flat_map(|fields| fields.iter())
         .filter(|(_, field)| is_instance(plan, field.ty))
         .map(|(&field, _)| Source::Event(field));
-    let inputs = def
-        .state
-        .values()
-        .chain(&reads.inputs)
-        .filter(|&input| {
+    let used = used_inputs(plan, def).unwrap_or_else(|| def.state.values().copied().collect());
+    let inputs = used
+        .into_iter()
+        .chain(reads.inputs.iter().copied())
+        .filter(|input| {
             let input = plan.inputs.get(input);
             input.is_some_and(|input| is_instance(plan, input.ty))
         })
-        .map(|&input| Source::Input(input));
+        .map(Source::Input);
     let columns = reads
         .through_parameters
         .iter()
@@ -67,7 +76,7 @@ pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> 
 }
 
 /// The relation behind an input that names a writable field.
-fn written_relation(plan: &ExecutablePlan, input: InputId) -> Option<&RelationDef> {
+pub(super) fn written_relation(plan: &ExecutablePlan, input: InputId) -> Option<&RelationDef> {
     let ty = plan.inputs.get(&input)?.ty;
     let TypeDef::Reference {
         kind: RefKind::Writable { row_type, .. },
@@ -109,4 +118,17 @@ fn is_instance(plan: &ExecutablePlan, ty: TypeId) -> bool {
         }
     }
     false
+}
+
+/// The state inputs whose values the handler's body uses.
+pub(super) fn used_inputs(plan: &ExecutablePlan, def: &HandlerDef) -> Option<Vec<InputId>> {
+    let function = plan.functions.get(def.function.0 as usize)?;
+    let used = function.body.used_values();
+    Some(
+        def.state
+            .iter()
+            .filter(|(parameter, _)| used.contains(&ValueId(parameter.0)))
+            .map(|(_, &input)| input)
+            .collect(),
+    )
 }

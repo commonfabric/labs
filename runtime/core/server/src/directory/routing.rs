@@ -1089,7 +1089,7 @@ impl RuleCause {
         Self { writer, peer: None }
     }
 
-    fn session(peer: &Arc<Peer>) -> Self {
+    pub(super) fn session(peer: &Arc<Peer>) -> Self {
         Self {
             writer: RuleWriter::new(peer.session.principal, Some(peer)),
             peer: Some(peer.clone()),

@@ -2994,7 +2994,7 @@ impl Execution<'_> {
             };
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.contains_key(place));
-            given.add(plan, input, &value, supplied);
+            given.add(plan, input, &value, place, supplied);
             args.push(value);
         }
         let (execution, observation) =
@@ -3087,6 +3087,7 @@ impl Execution<'_> {
         effects.call = self.outgoing(
             input,
             installed,
+            (instance, handler),
             &run,
             &given,
             &world,

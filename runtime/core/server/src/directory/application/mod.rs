@@ -11,7 +11,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
-pub(super) use event::calls::{Answer, Delivery};
+pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;

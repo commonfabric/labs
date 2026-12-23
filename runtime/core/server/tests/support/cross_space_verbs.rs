@@ -79,19 +79,19 @@ export const View = pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// The same button, with a value stored in the space of the view.
-const SAVED_VIEW: &str = r#"
-import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,UI}
+/// A view that has only the button which calls the board itself.
+const BUTTON_VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
     from "@commonfabric/pattern-language";
 type Board = InstanceRef<{n:number;add:Verb<{by:number}>}>;
-type State = {board?:Board; saved:Default<number,5>};
+type State = {board?:Board};
 const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
 export const View = pattern((s:PatternState<State>)=>{
     const {board}=s;
     return {
         connect:connect(s),
         [UI]:<div>
-            {board!==undefined && <button onClick={()=>board.add({by:s.saved})}>Direct</button>}
+            {board!==undefined && <button onClick={()=>board.add({by:1})}>Direct</button>}
         </div>
     };
 });
@@ -188,8 +188,8 @@ impl Spaces {
         inputs: &[(&str, Value)],
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        // Two spaces and the Home of person 1.
-        settings["creators"] = serde_json::json!({(did(&id(1))): 3});
+        // Up to three spaces and the Home of person 1.
+        settings["creators"] = serde_json::json!({(did(&id(1))): 4});
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (home, board, _) = installed(&server, 10, board, &[]).await;
@@ -373,9 +373,13 @@ impl Spaces {
         assert_value(&shown, Value::Number(value.to_bits()));
     }
 
-    /// Lets everybody read the stopped view's space.
     fn open_view(&self) {
-        let file = self.file(self.view);
+        self.open(self.view);
+    }
+
+    /// Lets everybody read a stopped space.
+    fn open(&self, space: Space) {
+        let file = self.file(space);
         let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
         store
             .set_member(Subject::Everyone, Some(Role::Reader))
@@ -620,17 +624,23 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     spaces.stop().await;
 }
 
-#[tokio::test]
-async fn a_call_counts_against_the_rate_of_a_sender() {
+/// A board whose `add` a sender may call, on a server with a rate for senders.
+async fn sending(rate: u32) -> Spaces {
     let board = BOARD
         .replace(
             "type RequiresOwner,",
             "type RequiresOwner,type AdmitsSender,",
         )
         .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,");
-    let settings = serde_json::json!({"sender_role": true, "sender_rate": 0});
+    let settings = serde_json::json!({"sender_role": true, "sender_rate": rate});
     let mut spaces = Spaces::configured(settings, &board, VIEW, &[]).await;
     spaces.role(Some(Role::Sender)).await;
+    spaces
+}
+
+#[tokio::test]
+async fn a_call_counts_against_the_rate_of_a_sender() {
+    let mut spaces = sending(0).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
     spaces.count(0.0).await;
@@ -638,6 +648,17 @@ async fn a_call_counts_against_the_rate_of_a_sender() {
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_over_the_rate_waits_for_the_next_second() {
+    let mut spaces = sending(1).await;
+    for n in [1.0, 2.0, 3.0] {
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(n).await;
+    }
     spaces.stop().await;
 }
 
@@ -683,14 +704,13 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
 
 #[tokio::test]
 async fn a_view_calls_a_board_that_the_persons_home_names() {
-    let view = SAVED_VIEW
-        .replace("type Default,", "type Default,type Wish,")
+    let view = BUTTON_VIEW
+        .replace("type Verb,UI", "type Verb,type Wish,UI")
         .replace(
             "board?:Board;",
             r#"board?:Board; wished?:Wish<Board,"home","board">;"#,
         )
         .replace("const {board}=s;", "const board=s.wished;")
-        .replace("{by:s.saved}", "{by:1}")
         .replace(
             "export const View",
             r#"const addOne = handler<void,State>((_,{wished})=>{
@@ -852,6 +872,12 @@ fn storing() -> String {
         ("keepIfSaved", "if (s.saved===5) s.board.keep({by:1});"),
         ("addKept", "s.board.add({by:s.board.kept});"),
         ("keepKept", "s.board.keep({by:s.board.kept+1});"),
+        ("addSecret", "s.board.add({by:s.board.n+s.secret});"),
+        (
+            "addOther",
+            r#"if (s.other===undefined) throw new Error("Not connected.");
+            s.board.add({by:s.other.n+1});"#,
+        ),
         (
             "keepOther",
             r#"if (s.other===undefined) throw new Error("Not connected.");
@@ -878,7 +904,16 @@ fn storing() -> String {
         "reset:Verb<{}>}>",
         "reset:Verb<{}>;kept:number;keep:Verb<{by:number}>;touch:Verb<{by:number}>}>",
     )
-    .replace("board?:Board;", "board?:Board; other?:Board;")
+    .replace(
+        "type Default,",
+        "type Default,type Confidential,type CurrentPrincipal,",
+    )
+    .replace(
+        "board?:Board;",
+        r#"board?:Board; other?:Board; secret:Confidential<Default<number,3>,readonly [
+            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+        ]>;"#,
+    )
     .replace("s.board=board;", "s.board=board; s.other=board;")
     .replace("const reset =", &format!("{handlers}const reset ="))
     .replace("reset:reset(s),", &format!("reset:reset(s),{exports}"))
@@ -937,6 +972,71 @@ async fn a_call_returns_private_data_of_the_board_with_its_label() {
         .await;
     spaces.count(0.0).await;
     spaces.stop().await;
+}
+
+/// Only one person can read the board, and only that person can read `secret`.
+/// The board's data loses the board's label, and `secret` keeps its own.
+#[tokio::test]
+async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    spaces.role(None).await;
+    spaces.restart(Spaces::open_view).await;
+    for (name, expected) in [("addSame", None), ("addSecret", Some(ReasonClass::Policy))] {
+        let event = spaces.exported(name, []);
+        let called = reply(&mut spaces.owner, event).await;
+        assert_eq!(refused(&called), expected, "{name}: {called:?}");
+    }
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_returns_data_of_the_board_that_another_reference_showed() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    for n in [1.0, 3.0] {
+        let called = spaces.verb("addOther", []).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
+/// The event of a button has the value alone. The view's own source shows that
+/// the value comes from stored data.
+#[tokio::test]
+async fn a_button_sends_stored_data_with_its_label() {
+    let direct = BUTTON_VIEW
+        .replace("type Verb,", "type Verb,type Default,")
+        .replace("board?:Board}", "board?:Board;saved:Default<number,5>}")
+        .replace("by:1", "by:s.saved");
+    let handled = VIEW.replace(
+        "onClick={addOne(s)}",
+        "onClick={()=>addTyped(s)({by:s.saved})}",
+    );
+    for (view, direct) in [(direct, true), (handled, false)] {
+        let mut spaces = Spaces::new(&view).await;
+        let press = |spaces: &mut Spaces| {
+            if direct {
+                return spaces.button(5.0);
+            }
+            let by = Argument::Number(Number::new(5.0));
+            let mut press = spaces.exported("addTyped", [by]);
+            press.handler = spaces.view_lock.handlers.active["entry#addTyped"];
+            press
+        };
+        let mut page = spaces.page(2).await;
+        let event = press(&mut spaces);
+        let called = reply(&mut page, event).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+        spaces.count(0.0).await;
+        spaces.restart(Spaces::open_view).await;
+        let mut page = spaces.page(2).await;
+        let event = press(&mut spaces);
+        let called = reply(&mut page, event).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(5.0).await;
+        spaces.stop().await;
+    }
 }
 
 /// Neither an effect of the pattern nor a creation by the called handler
@@ -1014,7 +1114,7 @@ async fn agent(spaces: &Spaces, scope: Scope) -> Socket {
 async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
     let mut spaces = Spaces::new(VIEW).await;
     let all = || Covered::All;
-    let view = spaces.view_shape.lineage;
+    let view = spaces.view_shape.lineage.0;
     let only = Covered::Only(vec![(view, "addOne".into())]);
     let scopes = [
         (scope(&[10, 11], all(), Ceiling::Writer), true),
@@ -1039,6 +1139,69 @@ async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
         spaces.count(count).await;
     }
     spaces.stop().await;
+}
+
+/// A rule in a third space runs as the person whose call changed what the rule
+/// reads. The grant of an agent that made the call limits the rule too.
+#[tokio::test]
+async fn a_rule_after_a_call_by_an_agent_has_the_limits_of_its_grant() {
+    use commonfabric_core_store::log::EventOutcome;
+    let watcher = r#"
+import {pattern,handler,once,type PatternState,type InstanceRef,type Default,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number}>;
+type State = {board?:Board;seen:Default<number,0>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const note = handler<{n:number},State>(({n},s)=>{s.seen=n;});
+export const Watcher = pattern((s:PatternState<State>)=>{
+    const {board}=s;
+    const sent = once(note(s), board!==undefined && board.n>0 ? {n:board.n} : undefined);
+    return {connect:connect(s),seen:s.seen,pending:sent.pending,[UI]:<p>{s.seen}</p>};
+});
+"#;
+    let mut spaces = Spaces::new(VIEW).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (_, watcher, _) = installed(server, 12, watcher, &[]).await;
+    let shape = described(&mut spaces.tab, watcher).await;
+    let connect = export(&shape, "connect");
+    let Some(Type::Record(fields)) = &connect.event else {
+        panic!("{connect:?}")
+    };
+    let arguments = BTreeMap::from([(fields[0].id, spaces.receiver())]);
+    let event = spaces.event(watcher, shape.plan_hash, connect.id, arguments);
+    let connected = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&connected), None, "{connected:?}");
+    // The watcher stores the count where more people can read it.
+    spaces.restart(|s| s.open(s.board)).await;
+
+    let limited = scope(&[10, 11], Covered::All, Ceiling::Writer);
+    let mut agent = agent(&spaces, limited).await;
+    let event = spaces.exported("addOne", []);
+    let called = reply(&mut agent, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+
+    let mut reader = spaces.server.as_ref().unwrap().connect(1).await;
+    let seen = export(&shape, "seen").id;
+    subscribe(&mut reader, watcher, seen).await;
+    while !contains_value(
+        &rows(&mut spaces.owner, watcher, seen, None).await,
+        Value::Number(2f64.to_bits()),
+    ) {
+        receive(&mut reader).await;
+    }
+    spaces.stop().await;
+    let database = spaces.database(watcher);
+    let mut outcomes = database
+        .prepare("SELECT outcome FROM events WHERE outcome IS NOT NULL")
+        .unwrap();
+    let outcomes = outcomes.query_map([], |row| row.get::<_, Vec<u8>>(0));
+    let refusals = outcomes.unwrap().filter(|outcome| {
+        let outcome = EventOutcome::decode(outcome.as_ref().unwrap());
+        matches!(outcome, Ok(EventOutcome::Refused(_)))
+    });
+    assert_eq!(refusals.count(), 1, "the rule after the agent's call");
 }
 
 /// The grant ends with the session, and the server does not store it.
