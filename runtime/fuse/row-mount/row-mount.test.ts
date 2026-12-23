@@ -104,8 +104,10 @@ function ids(sub: SubscribeMessage, more = false) {
   return w.finish();
 }
 
-/** A packet-scoped label class is defined once and reused by every column. */
-/** Encodes one title per row. A null title is one whose computation failed. */
+/**
+ * Encodes one title per row. A null title is one whose computation failed. A
+ * packet-scoped label class is defined once and reused by every column.
+ */
 function rows(
   values: (string | null)[],
   delta = false,

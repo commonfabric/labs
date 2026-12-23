@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
     eval::{EvalCounters, Evaluator, QueryBindings},
-    runtime::ExecutionOrigin,
     subs::{Subscription, compose},
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -691,17 +690,18 @@ impl Frame<'_> {
             }
             Binding::FieldRef { row: column, field } => {
                 let source = row.ok_or(Refusal::Missing)?.field(column)?;
-                let Value::Reference(Reference::Row(key)) = &*source.value else {
-                    return Err(Refusal::InvalidInput);
-                };
-                Datum::new(
-                    Value::Reference(Reference::Field {
-                        row: key.clone(),
-                        field,
-                        writable: true,
-                    }),
-                    source.label.clone(),
-                )
+                match &*source.value {
+                    Value::Reference(Reference::Row(key)) => Datum::new(
+                        Value::Reference(Reference::Field {
+                            row: key.clone(),
+                            field,
+                            writable: true,
+                        }),
+                        source.label.clone(),
+                    ),
+                    Value::Reason(_) => source.clone(),
+                    _ => return Err(Refusal::InvalidInput),
+                }
             }
             _ => self.snapshot.reference(request, row, binding)?,
         };
@@ -737,10 +737,8 @@ impl Evaluator<'_> {
                     })?,
             );
         }
-        // A failed field of the row matters only to an input that reads it.
-        let (run, _) = self
-            .as_view()
-            .function_in(function, args, &[], ExecutionOrigin::Pure, labels, fuel)
+        let run = self
+            .capture_function(function, args, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;

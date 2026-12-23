@@ -2,35 +2,6 @@
 
 use super::*;
 
-/// Reports whether the current instruction makes a row of the query's result:
-/// a record that every enclosing block returns, alone or in an array literal.
-fn builds_row(stack: &[Frame<'_>]) -> bool {
-    use Operation::*;
-    let returned = |frame: &Frame<'_>| {
-        let mut value = ValueId(frame.slots.len() as u32);
-        if let Some(next) = frame.block.instructions.get(frame.next)
-            && matches!(&next.operation, ArrayNew { elements } if elements.contains(&value))
-        {
-            value.0 += 1;
-        }
-        matches!(
-            frame.block.exit,
-            Exit::Return { value: Some(id) } | Exit::Yield { value: Some(id) } if id == value
-        )
-    };
-    stack.last().is_some_and(|frame| {
-        frame.next.checked_sub(1).is_some_and(|at| {
-            matches!(
-                frame.block.instructions.get(at),
-                Some(Instruction {
-                    operation: RecordNew { .. } | RecordWith { .. },
-                    ..
-                })
-            )
-        })
-    }) && stack.iter().all(returned)
-}
-
 impl Machine<'_, '_, '_> {
     /// Makes the failed instruction's result unavailable (VIEW-79), and with
     /// it every collection and variable that the instruction could have
@@ -39,24 +10,7 @@ impl Machine<'_, '_, '_> {
     /// where it has nothing to make unavailable, as a call of a function that
     /// only checks its arguments does. Such a failure ends at a result.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn isolate(
-        &mut self,
-        stack: &mut Vec<Frame<'_>>,
-        mut failure: Failure,
-        calls: usize,
-    ) -> Step<()> {
-        if matches!(*failure.0, FailureKind::Unavailable(_)) && builds_row(stack) {
-            let frame = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
-            let instruction = &frame.block.instructions[frame.next - 1];
-            self.operands = None;
-            self.row = true;
-            let record = self.operation(frame, instruction, calls + 1);
-            self.row = false;
-            match record {
-                Ok(record) => return self.publish(frame, record),
-                Err(next) => failure = next,
-            }
-        }
+    pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
         let Some(reason) = failure.reason() else {
             return Err(failure);
         };

@@ -683,6 +683,21 @@ impl<'a> Evaluator<'a> {
             .map(|(run, _)| run)
     }
 
+    /// Computes what a mounted row gives to an event or a child. A failed field
+    /// of the row matters only where the function reads it, and then the result
+    /// is unavailable.
+    pub(crate) fn capture_function(
+        &self,
+        function: FunctionId,
+        args: Vec<Datum>,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Run, Refusal> {
+        self.as_view()
+            .function_in(function, args, &[], ExecutionOrigin::Pure, labels, budget)
+            .map(|(run, _)| run)
+    }
+
     /// Accepts path projections from verified guards, including unavailable values.
     pub(crate) fn function_in(
         &self,

@@ -313,8 +313,6 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
-    /// The record under construction is a row, so its fields may hold reasons.
-    row: bool,
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
@@ -418,7 +416,6 @@ pub(crate) fn execute(
         display_reads: query.display_reads,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
-        row: false,
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -1047,7 +1044,7 @@ impl<'p> Machine<'p, '_, '_> {
             );
             match step {
                 Err(failure) if self.isolated && calls == self.environment.depth => {
-                    self.isolate(&mut stack, failure, calls)?;
+                    self.isolate(&mut stack, failure)?;
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         prefix = None;
@@ -1313,8 +1310,10 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
+        // A refused read and a source that is not there yet refuse the view.
         if self.isolated
             && let Some(reason) = counters.take_failure()
+            && matches!(*reason.value, Value::Reason(UnavailableReason::Error))
         {
             return Err(Failure::unavailable(reason));
         }

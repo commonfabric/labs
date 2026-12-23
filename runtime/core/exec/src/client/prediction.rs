@@ -158,7 +158,7 @@ pub(super) fn arguments(
                 } else {
                     vec![row.ok_or(Refusal::Missing)?.record.clone()]
                 };
-                let run = evaluator.function(*function, args, labels, BUDGET)?;
+                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
                 observed.extend_reads(run.observations);
                 run.result.map_err(|_| Refusal::Refused)?
@@ -222,8 +222,8 @@ pub(super) fn captured(
         }
         Binding::Constant { constant } => evaluator.constant(*constant, labels)?,
         Binding::Compute { function } => {
-            let run =
-                evaluator.function(*function, vec![mounted()?.record.clone()], labels, BUDGET)?;
+            let row = mounted()?.record.clone();
+            let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
             run.result.map_err(|_| Refusal::Refused)?
         }

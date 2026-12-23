@@ -172,13 +172,8 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            let value = self.datum(frame.slot(entry.value)?)?;
-            let value = if self.row {
-                value
-            } else {
-                self.available(value)?
-            };
-            fields.push((entry.field, value));
+            // A failed property leaves the others available (VIEW-79).
+            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))

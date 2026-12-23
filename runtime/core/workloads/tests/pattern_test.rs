@@ -666,6 +666,8 @@ export default pattern((s: PatternState<{ orders: Default<Order[], []> }>) => {
         <b role="status" aria-label={`Twice ${o.name}`}>{o.loaves * 2}</b>
       </li>; })}</ul>
       <ol>{shown.map((o) => <li><b role="status" aria-label={`Shown ${o.name}`}>{isUnavailable(o.twice) ? "?" : `${o.twice}`}</b></li>)}</ol>
+      <div role="group" aria-label="All">{s.orders.map((o) => { check(o.loaves); return <i>{o.name} {o.loaves * 2}, </i>; })}</div>
+      <div role="group" aria-label="Guards">{shown.map((o) => <i>{isUnavailable(o.twice) ? "?" : `${o.twice}`}</i>)}</div>
     </main>,
   };
 });"#,
@@ -678,6 +680,84 @@ export const local = test("a row", (t) => {
     a.sees(control("status", "Count").textContent, "3"),
     a.sees(control("status", "Twice Rye").textContent, "4"), a.sees(control("status", "Twice Bun").textContent, "6"),
     a.sees(control("status", "Shown Rye").textContent, "4"), a.sees(control("status", "Shown Bun").textContent, "6"),
+    a.sees(control("group", "All").textContent, "Rye 4,  , Bun 6, "), a.sees(control("group", "Guards").textContent, "4?6"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_value_in_a_conditional_leaves_the_values_beside_it() {
+    let report = list_test(
+        r#"import { type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { limit: number; name: string; orders: Default<Order[], []> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+export default pattern((s: PatternState<State>) => {
+  const both = { price: priced(s.limit), name: s.name };
+  return { [UI]: <main>
+    <div role="group" aria-label="One">{s.name !== "" ? <p>{`${s.name}!`}:{isUnavailable(priced(s.limit)) ? "?" : "ok"}:{priced(s.limit)}</p> : null}</div>
+    <div role="group" aria-label="Two">{s.name !== "" ? <p>{s.name.length}{s.name.length > 0 ? <b>{`${s.name}!`}{priced(s.limit)}</b> : null}</p> : null}</div>
+    <div role="group" aria-label="Guard">{s.name !== "" ? <p>{isUnavailable(priced(s.limit)) ? "?" : priced(s.limit)}</p> : null}</div>
+    <div role="group" aria-label="Rows">{s.orders.map((o) => <p>{o.name}{o.name !== "" ? <b>{o.name}{priced(o.loaves)}</b> : null}</p>)}</div>
+    <div role="group" aria-label="Object">{both.name}:{both.price}:{isUnavailable(both) ? "?" : "ok"}</div>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ limit: 2, name: "N", orders: [{ name: "a", loaves: 1 }, { name: "b", loaves: -1 }] });
+  return [
+    a.sees(control("group", "One").textContent, "N!:ok:4"), a.sees(control("group", "Two").textContent, "1N!4"),
+    a.sees(control("group", "Rows").textContent, "aa2bb"), a.sees(control("group", "Object").textContent, "N:4:ok"),
+    a.sees(control("group", "Guard").textContent, "4"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ limit: -2, name: "N", orders: [{ name: "a", loaves: 1 }, { name: "b", loaves: -1 }] });
+  return [
+    a.sees(control("group", "One").textContent, "N!:?:"), a.sees(control("group", "Two").textContent, "1N!"),
+    a.sees(control("group", "Rows").textContent, "aa2bb"), a.sees(control("group", "Object").textContent, "N::?"),
+    a.sees(control("group", "Guard").textContent, "?"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_style_address_or_picture_shows_nothing() {
+    let report = list_test(
+        r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { size: number };
+const checked = (n: number): number => { if (n < 0) throw new Error("negative"); return n; };
+export default pattern((s: PatternState<State>) => {
+  return { [UI]: <main>
+    <p role="status" aria-label="Styled" style={{ width: `${checked(s.size)}px` }}>text</p>
+    <p role="status" aria-label="Whole" style={`width: ${checked(s.size)}px`}>text</p>
+    <a href={`https://example.org/${checked(s.size)}`}>link</a>
+    <img alt="Loaf" src={`https://example.org/${checked(s.size)}.png`} />
+    <cf-avatar name="Ada" src={`https://example.org/${checked(s.size)}.png`} />
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const good = test("good", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: 3 });
+  return [
+    a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
+    a.sees(control("link", "link").textContent, "link"),
+  ];
+});
+export const bad = test("bad", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ size: -3 });
+  return [
+    a.sees(control("status", "Styled").textContent, "text"), a.sees(control("status", "Whole").textContent, "text"),
   ];
 });"#,
     );
