@@ -360,7 +360,7 @@ interface Item { title: string }
 type State = { items: PerSpace<Default<Item[],[]>> };
 const touch = handler<void,State>((_,s)=>{s.items.push({title:"x"});});
 export const List = pattern((s:PatternState<State>)=>({
-    touch:touch(s), count:s.items.length, items:s.items.map(i=>i.title), [UI]: <button onClick={touch(s)}>{s.items.length}</button>
+    touch:touch(s), count:s.items.length, items:s.items.map(i=>i.title), [UI]: <button onClick={touch(s)}>{`Items: ${s.items.length}`}</button>
 }));
 "#;
 
@@ -579,49 +579,61 @@ async fn an_engine_session_calls_an_export_after_another_session_saves_a_version
     server.stop().await;
 }
 
-/// Each call leaves the image at the durable head, so each commit in turn is
-/// the only one the next call must account for.
-async fn call_after_each_commit(viewed: bool) {
+/// The commits that leave an open view's engine attached. Each call leaves the
+/// image at the durable head, so each commit in turn is the only one the next
+/// call must account for.
+const OUTSIDE: [Outside; 4] = [
+    Outside::Root,
+    Outside::NewLineage,
+    Outside::RefusedVerb,
+    Outside::SourceOnlySave,
+];
+
+#[tokio::test]
+async fn an_engine_session_calls_an_export_after_commits_outside_the_row_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut counter = Counter::new(&server, dir.path()).await;
+    let (mut engine, _) = socket::open_engine(format!("ws://{}/ws", server.addr), 1).await;
+    let commits = OUTSIDE.into_iter().chain([Outside::Name]);
+    for (index, commit) in commits.enumerate() {
+        counter.commit(commit).await;
+        counter.touch(&mut engine).await;
+        assert_eq!(counter.items().await, index + 1, "{commit:?}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_open_view_receives_a_call_after_commits_outside_the_row_queue() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), None, 99).await;
     let mut counter = Counter::new(&server, dir.path()).await;
     let url = format!("ws://{}/ws", server.addr);
     let (mut engine, _) = socket::open_engine(url.clone(), 1).await;
-    let view = if viewed {
-        let lock: Json = serde_json::from_slice(&counter.lock).unwrap();
-        let view = lock["views"]["active"]["entry#List.[UI]"].as_u64().unwrap();
-        let (tab, _) = socket::open_engine(url, 1).await;
-        let instance = counter.instance().to_vec();
-        let space = space(&counter.app).unwrap().to_vec();
-        Some(socket::subscription(tab, space, instance, false, view as u32).await)
-    } else {
-        None
-    };
-    let commits = [
-        Outside::Root,
-        Outside::NewLineage,
-        Outside::RefusedVerb,
-        Outside::Name,
-        Outside::SourceOnlySave,
-    ];
-    for (index, commit) in commits.into_iter().enumerate() {
-        println!("{commit:?}");
+    let lock: Json = serde_json::from_slice(&counter.lock).unwrap();
+    let entry = lock["views"]["active"]["entry#List.[UI]"].as_u64().unwrap();
+    let (tab, _) = socket::open_engine(url, 1).await;
+    let instance = counter.instance().to_vec();
+    let space = space(&counter.app).unwrap().to_vec();
+    let (mut view, _) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    for (index, commit) in OUTSIDE.into_iter().enumerate() {
         counter.commit(commit).await;
         counter.touch(&mut engine).await;
-        assert_eq!(counter.items().await, index + 1);
+        let text = format!("Items: {}", index + 1);
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let shows = |delta: &[u8]| delta.windows(text.len()).any(|bytes| bytes == text);
+        loop {
+            let message = ServerMessage::decode(&receive(&mut view).await);
+            let Ok(ServerMessage::Frame(frame)) = &message else {
+                panic!("{commit:?} ended the view: {message:?}")
+            };
+            if frame.deltas.iter().any(|change| shows(&change.delta)) {
+                break;
+            }
+        }
     }
-    drop(view);
     server.stop().await;
-}
-
-#[tokio::test]
-async fn an_engine_session_calls_an_export_after_commits_outside_the_row_queue() {
-    call_after_each_commit(false).await;
-}
-
-#[tokio::test]
-async fn a_viewed_space_accepts_a_call_after_commits_outside_the_row_queue() {
-    call_after_each_commit(true).await;
 }
 
 #[tokio::test]

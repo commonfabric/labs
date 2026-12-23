@@ -1337,6 +1337,22 @@ fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
 }
 
 impl Shared {
+    /// Advances the image past an accepted administrative commit, then
+    /// finishes its permit. An attached engine can claim the writer epoch
+    /// again as it advances, and the gate allows no write after the permit.
+    /// Frames for open views wait until the gate confirms the commit.
+    fn finish_administrative(
+        &self,
+        slot: &mut SpaceSlot,
+        peer: &Arc<Peer>,
+        permit: &mut Option<WritePermit>,
+    ) -> HostResult<Result<(), crate::interconnect::GateRefusal>> {
+        let live = slot.live.as_ref().expect("live directory entry");
+        let stage = StageGuard::begin(live.core.space_id(), peer, live);
+        slot.update(|live| live.advance_image(&self.policy))?;
+        Ok(finish_permit(permit).map(|()| stage.flush()))
+    }
+
     /// A single task drains each FIFO. Dropping a socket's receiver cannot
     /// abandon a request already admitted on another socket.
     pub(crate) async fn enqueue(
@@ -2118,11 +2134,16 @@ impl Shared {
             live.application.writer = Weak::new();
         }
         // The next row write extends the image, so the image must hold an
-        // administrative commit, including a recorded refusal, even if
-        // nothing reads the space in between.
-        if administrative && slot.live.is_some() {
-            slot.update(|live| live.advance_image(&self.policy))?;
-        }
+        // administrative commit even if nothing reads the space in between.
+        // `finish_administrative` has advanced it past an accepted request.
+        // A recorded refusal takes a batch too, and keeps its permit. The
+        // commit is durable if this fails, so its consumers still wake.
+        let advanced = if administrative && slot.live.is_some() {
+            slot.update(|live| live.advance_image(&self.policy))
+        } else {
+            Ok(())
+        };
+        let result = result.and(advanced);
         if let Some(sub) = unsubscribe
             && !peer.subs.lock().unwrap().contains_key(&sub)
         {
@@ -3521,9 +3542,10 @@ impl Shared {
                     commonfabric_core_ir::identity::Id::from_bytes(target),
                 )?
             {
-                if let Err(refusal) = finish_permit(permit) {
+                if let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
                 }
+                let live = slot.live.as_mut().expect("live directory entry");
                 let reply = EventOutcome {
                     client_event_id: client_event_id.clone(),
                     kind: crate::protocol::Outcome::Committed {
@@ -3778,7 +3800,7 @@ impl Shared {
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
-                if changed && let Err(refusal) = finish_permit(permit) {
+                if changed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
                 }
                 if let Some(bytes) = reply {
@@ -3787,6 +3809,7 @@ impl Shared {
                     peer.refuse(&request);
                 }
                 if changed {
+                    let live = slot.live.as_mut().expect("live directory entry");
                     live.publish(peer, None, true, branch, Publication::Private)?;
                 }
                 return Ok(());
@@ -4128,9 +4151,12 @@ impl Shared {
                             self.following.changed(id);
                         }
                     }
-                    if committed && let Err(refusal) = finish_permit(permit) {
+                    if committed
+                        && let Err(refusal) = self.finish_administrative(slot, peer, permit)?
+                    {
                         return peer.refuse_permit(&request, refusal);
                     }
+                    let live = slot.live.as_mut().expect("live directory entry");
                     return live.publish(
                         peer,
                         Some(EventOutcome {
@@ -6402,6 +6428,184 @@ export const Work = pattern((s: PatternState<State>) => {
             "routed subscription must be undone on refusal"
         );
 
+        directory.shutdown().await;
+        Ok(())
+    }
+
+    /// A gate takes its final cut of a space once every permit has finished.
+    #[tokio::test]
+    async fn a_root_change_writes_nothing_after_its_permit_finishes() -> HostResult<()> {
+        use crate::interconnect::{
+            GateRefusal, GateTable, InterconnectGate, WriteGuard, WritePermit,
+        };
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use std::path::PathBuf;
+
+        const PLAN: &str = r#"
+import { pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled"> }>) => ({
+    [UI]: <p>{s.title}</p>,
+}));
+"#;
+
+        /// The file's identity and the last epoch a writer claimed in it.
+        type Version = ([u8; 32], u64);
+        fn version(file: &PathBuf) -> Version {
+            let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
+            read.writer_version().unwrap()
+        }
+
+        struct RecordingGuard {
+            _inner: WritePermit,
+            file: PathBuf,
+            finished: Arc<Mutex<Option<Version>>>,
+        }
+        impl WriteGuard for RecordingGuard {
+            fn finish(self: Box<Self>) -> Result<(), GateRefusal> {
+                *self.finished.lock().unwrap() = Some(version(&self.file));
+                Ok(())
+            }
+        }
+        struct RecordingGate {
+            table: GateTable,
+            file: PathBuf,
+            finished: Arc<Mutex<Option<Version>>>,
+        }
+        impl RecordingGate {
+            fn record(&self, inner: WritePermit) -> WritePermit {
+                WritePermit::with_guard(RecordingGuard {
+                    _inner: inner,
+                    file: self.file.clone(),
+                    finished: self.finished.clone(),
+                })
+            }
+        }
+        impl InterconnectGate for RecordingGate {
+            fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+                self.table.check(space, epoch)
+            }
+            fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+                Ok(self.record(self.table.admit_write(space, epoch)?))
+            }
+            fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+                Ok(self.record(self.table.admit_local(space)?))
+            }
+            fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+                self.table.changes(space)
+            }
+            fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+                self.table.drained(space)
+            }
+        }
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _out) = connect(&host);
+        let (_browser_lease, mut browser, mut view_out) = connect(&host);
+        Arc::get_mut(&mut browser).unwrap().engine = true;
+        let dir = tempfile::tempdir()?;
+        let space = SigningKey::from_seed(&[3; 32]).did().digest();
+        let gate = Arc::new(RecordingGate {
+            table: GateTable::default(),
+            file: super::super::sharded_path(&dir.path().join("data"), space).join("space.sqlite"),
+            finished: Default::default(),
+        });
+        gate.table.open(&crate::auth::did(&space), 1);
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let (id, _) = create_seeded(&directory, &owner, 3)?;
+        let shared = &directory.shared;
+        let (instance, view) = {
+            let mut turn = shared.turn(id).await?;
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            let request = CompileRequest {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), PLAN.into())].into(),
+                lock: None,
+                edits: Default::default(),
+                lock_mode: LockMode::Init,
+                limits: Default::default(),
+            };
+            let CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } = compile_in_process(&request)
+            else {
+                panic!("failed to compile PLAN");
+            };
+            let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+            let lineage = plan.header.lineage;
+            live.save_system(owner.session, lineage, request, compiled)?;
+            let instance = *live
+                .core
+                .instantiate_event(
+                    owner.session,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    crate::lifecycle::now() as i64,
+                    Some((&[42; 32], live.position + 1)),
+                )
+                .unwrap()
+                .instance_id
+                .as_bytes();
+            live.position += 1;
+            for peer in [&owner, &browser] {
+                peer.ids.lock().unwrap().sent(id, instance);
+            }
+            (instance, crate::http::root_view(&plan).unwrap().0)
+        };
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        let designate = ClientMessage::DesignateRoot {
+            client_event_id: vec![7; 32],
+            space: id.to_vec(),
+            instance: Some(instance.to_vec()),
+        };
+        for (peer, message) in [(&browser, subscribe), (&owner, designate)] {
+            gate.finished.lock().unwrap().take();
+            let turn = shared.turn(id).await?;
+            shared.dispatch(
+                Some(turn),
+                Admission::default(),
+                peer,
+                Request::View(message, Default::default()),
+                Options::default(),
+                super::super::source::Compilations::default(),
+            )?;
+        }
+        let first = ServerMessage::decode(&view_out.try_recv()?.0)?;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let finished = gate.finished.lock().unwrap().take();
+        assert_eq!(finished, Some(version(&gate.file)));
+
+        let turn = shared.turn(id).await?;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.engine.is_some());
+        let behind = live.with_space_engine(|image| image.external_report(live.core.store()))?;
+        assert!(behind.is_none(), "{behind:?}");
+        drop(turn);
         directory.shutdown().await;
         Ok(())
     }
