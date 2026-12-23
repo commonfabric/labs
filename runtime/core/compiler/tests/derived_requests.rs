@@ -415,6 +415,7 @@ fn t_lang_30() {
     for bad in [
         "once(send,{text:task.text},{key:s.tasks})",
         "once(send,{text:task.text},{at:task.text})",
+        "once(send,{text:task.text},{at:Temporal.PlainDate.from('2027-01-02')})",
         "once(send,{text:task.text},{after:task.version})",
         "once(task.text,{text:task.text})",
         "once(send,{text:s.stamp})",
@@ -438,6 +439,7 @@ fn t_lang_30() {
     for options in [
         "{at:task.version})",
         "{at:task.ready?task.version:undefined,key:task.version})",
+        "{at:Temporal.Instant.fromEpochMilliseconds(task.version),key:Temporal.Instant.from('2027-01-02T03:04Z')})",
     ] {
         let timed = decode_executable(&accepted(&timed(options)).plan_bytes).unwrap();
         assert!(timed.functions.iter().any(|f| {

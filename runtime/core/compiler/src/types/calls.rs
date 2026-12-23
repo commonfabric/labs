@@ -1041,7 +1041,12 @@ impl<'a> Checker<'a, '_> {
                     for (name, field) in ty.fields().into_iter().flatten() {
                         match name.as_str() {
                             "key" => (),
-                            "at" => self.require(&field.ty, &T::Number.optional(), s)?,
+                            "at" => {
+                                let instant = T::Temporal(Temporal::Instant).optional();
+                                if !self.assignable(&field.ty, &instant)? {
+                                    self.require(&field.ty, &T::Number.optional(), s)?
+                                }
+                            }
                             _ => return Err(self.error(s, "once takes the options key and at")),
                         }
                     }

@@ -618,7 +618,15 @@ interface DemandResult<T> {
   error?: string;
 }
 
-type IssuePart = string | number | boolean | Principal | RowRef;
+type IssuePart =
+  | string
+  | number
+  | boolean
+  | Principal
+  | RowRef
+  | Temporal.Instant
+  | Temporal.PlainDate
+  | Temporal.PlainDateTime;
 type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
 /** A length of time in whole hours and minutes, which are added. */
@@ -633,12 +641,12 @@ interface IssueOptions {
   key?: IssueKey;
 
   /**
-   * The earliest time at which the event is sent, in milliseconds since the
-   * start of 1970 in UTC. Nothing is sent while a call that states it has no
-   * time. What is sent is the event as it is at that time, and a later time
-   * replaces one that has not passed.
+   * The earliest time at which the event is sent. A number counts milliseconds
+   * since the start of 1970 in UTC. Nothing is sent while a call that states it
+   * has no time. What is sent is the event as it is at that time, and a later
+   * time replaces one that has not passed.
    */
-  at?: number | undefined;
+  at?: Temporal.Instant | number | undefined;
 }
 
 /**

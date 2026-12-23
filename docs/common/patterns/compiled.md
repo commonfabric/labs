@@ -1095,9 +1095,10 @@ Write the callback so that this does not stop the other rows:
 
 ## Send an event at a time
 
-`once(verb, event, { at })` sends the event when the time `at` has come, in
-milliseconds since the start of 1970. Nobody has to have the page open. An event
-whose time passed while no server ran is sent once, when one runs:
+`once(verb, event, { at })` sends the event when the time `at` has come. It is a
+`Temporal.Instant` or a number of milliseconds since the start of 1970. The
+`time` of a handler's context counts seconds. Nobody has to have the page open.
+An event whose time passed while no server ran is sent once, when one runs:
 
 ```tsx
 // Shown as a compiled pattern.
@@ -1111,7 +1112,7 @@ import {
 
 interface Task {
   title: string;
-  due?: number;
+  due?: Temporal.Instant;
 }
 
 interface State {

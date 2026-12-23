@@ -1339,19 +1339,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `once` in a handler, which sends a verb an event by calling it (LANG-41).
   The spelling is a placeholder.
 - **LANG-145.** `once(verb, event, { at })` sends the event no earlier than
-  the time `at`, in milliseconds since the start of 1970 in UTC. The time is
-  an expression, as the event is, and while it is `undefined` nothing is sent.
-  A time that has passed when the call first has it sends the event at once.
-  Until the event is sent, a change of `at` replaces the time, and what is
-  sent is the event the call has when it is sent. A call whose event, time, or
-  row is gone by then sends nothing. After the event is sent, another time
-  under the same key sends nothing, so an author who wants an event for each
-  new time makes the time the key as well. The call's value reads as pending
-  until the event is sent. Nobody has to be connected at that time, and the
-  space need not be loaded. An event whose time passed while no server ran is
-  sent once, when one runs. The event runs as an event of the call without a
-  time does: as the creator of the instance, or in the user scope as its user,
-  whoever set the time ([VIEW-90](07-queries-views-and-rules.md#rules)).
+  the time `at`, which is a `Temporal.Instant` (LANG-165) or a number of
+  milliseconds since the start of 1970 in UTC. The time is an expression, as
+  the event is, and while it is `undefined` nothing is sent. A time that has
+  passed when the call first has it sends the event at once. Until the event
+  is sent, a change of `at` replaces the time, and what is sent is the event
+  the call has when it is sent. A call whose event, time, or row is gone by
+  then sends nothing. After the event is sent, another time under the same key
+  sends nothing, so an author who wants an event for each new time makes the
+  time the key as well. A date counts as a scalar there. The call's value
+  reads as pending until the event is sent. Nobody has to be connected at that
+  time, and the space need not be loaded. An event whose time passed while no
+  server ran is sent once, when one runs. The event runs as an event of the
+  call without a time does: as the creator of the instance, or in the user
+  scope as its user, whoever set the time
+  ([VIEW-90](07-queries-views-and-rules.md#rules)).
 
   An invented example:
 
