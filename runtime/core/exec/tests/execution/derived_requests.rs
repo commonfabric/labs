@@ -2,7 +2,11 @@
 use super::*;
 use commonfabric_core_exec::{
     issues::{self, Event, Failure, Sent},
-    outbox::{DerivedRequestKey, derived::request_digest, native::Request},
+    outbox::{
+        DerivedRequestKey,
+        derived::request_digest,
+        native::{self, Request},
+    },
     requests::{Asked, Host},
 };
 use commonfabric_core_ir::identity::Id;
@@ -433,4 +437,95 @@ fn a_row_by_another_author_leaves_the_other_requests_unchanged() {
         responses.extend(host.0.take().iter().map(|asked| asked.response));
         assert_eq!(responses.len(), id as usize);
     }
+}
+
+/// A page of an installed plan that reads the response through an input. A
+/// compiler from before `Operation::Request` made the plan from this source:
+///
+/// ```tsx
+/// type State = { path: Default<string, "/api/example">; clicks: Default<number, 0> };
+/// const press = handler<{}, State>((_, s) => { s.clicks += 1; });
+/// export const Child = pattern((s: PatternState<State>) => {
+///   const page = fetchText({ url: s.path });
+///   return { clicks: s.clicks, press: press(s), [UI]: <section>
+///     <h2>child-heading</h2>
+///     <p>{s.path}</p>
+///     <button onClick={press(s)}>child-press</button>
+///     <p>{page.pending ? "child-waiting" : "child-done"}</p>
+///     <p>{page.error ?? "child-no-error"}</p>
+///     <footer>child-end</footer>
+///   </section> };
+/// });
+/// ```
+const RESPONSE_INPUT: &str = include_str!("../fixtures/response-input.hex");
+
+#[test]
+fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
+    let digits = RESPONSE_INPUT.split_whitespace().collect::<String>();
+    let bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let plan = decode_executable(&bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let page = plan.views[&ViewId(2_680_870_920)].query;
+    let state = RelationId(2_154_361_547);
+    let path = FieldId(3_756_349_250);
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let bobs = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut read = |bound: bool, label: &TimedLabel| {
+        let key = RowKey {
+            relation: state,
+            id: Id::from_bytes([1; 32]),
+        };
+        let mut world = World::default();
+        world.existence.insert(state, public.clone());
+        for &field in plan.relations[&state].fields.keys() {
+            world.field_labels.insert((state, field), public.clone());
+        }
+        let text = Datum::new(Value::Text("/api/example".into()), label.clone());
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [(path, text)].into(),
+            },
+        );
+        if bound {
+            for input in plan.queries[&page].parameters.iter() {
+                if let ParameterSource::Input { input } = input.source
+                    && !native::reads_response(&plan, input)
+                {
+                    world.inputs.insert(input, (key.clone(), path));
+                }
+            }
+        }
+        let (bindings, authority) = Default::default();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let alice = session(&labels, "alice", 1);
+        Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority)
+            .query(page, &[], &mut labels, 100_000, &mut Default::default())
+            .map(|output| output.rows[0].record.value.clone())
+    };
+
+    let shown = read(true, &public).unwrap();
+    let Value::Record(shown) = &*shown else {
+        panic!("{shown:?}")
+    };
+    let texts = shown.values().map(|field| (*field.value).clone());
+    let expected = ["/api/example", "child-waiting", "child-no-error"];
+    assert!(
+        texts.eq(expected.map(|text| Value::Text(text.into()))),
+        "{shown:?}"
+    );
+    // The value of another input is still required, and its label still counts.
+    assert_eq!(read(false, &public).err(), Some(Refusal::InvalidInput));
+    assert_eq!(read(true, &bobs).err(), Some(Refusal::Refused));
 }

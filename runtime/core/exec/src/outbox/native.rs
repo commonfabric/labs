@@ -113,6 +113,16 @@ pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
         })
 }
 
+/// Whether an installed plan reads the response to a request through `input`.
+/// The compiler now makes an [`Operation::Request`] instead, and the host gives
+/// such an input no value. It has the default of the plan until the pattern is
+/// compiled again. A dialog has an input too, which the host does bind.
+pub fn reads_response(plan: &ExecutablePlan, input: InputId) -> bool {
+    plan.rules.iter().any(|(&id, rule)| {
+        matches!(rule.trigger, RuleTrigger::Demand { .. }) && self::input(plan, id) == Some(input)
+    })
+}
+
 /// Includes the presence of every optional and every nested author value.
 pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
     let mut label = data.label.clone();

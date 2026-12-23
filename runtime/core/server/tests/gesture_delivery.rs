@@ -2407,6 +2407,35 @@ async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
     exercise_generation(&source).await;
 }
 
+/// Reads a page of an installed plan that a compiler from before
+/// `Operation::Request` made. `an_input_for_a_response_has_its_default_and_changes_no_other_read`
+/// in the engine shows its source.
+#[tokio::test]
+async fn a_plan_that_reads_a_response_through_an_input_still_shows_its_page() {
+    use commonfabric_core_ir::plan::{PlanHash, executable_hash};
+    let digits = include_str!("../../exec/tests/fixtures/response-input.hex");
+    let digits = digits.split_whitespace().collect::<String>();
+    let mut installed = compile(GENERATION);
+    installed.plan_bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect();
+    let plan = decode_executable(&installed.plan_bytes).unwrap();
+    let hash = PlanHash(executable_hash(&plan).unwrap().0);
+    installed.plan_hash = hash.0;
+    let dir = tempfile::tempdir().unwrap();
+    let connector = json!({"http":{"methods":["GET"]}});
+    let served = serve_requests(dir.path(), &installed, "http", connector).await;
+    let page = plan.templates.values().next().unwrap().view.0;
+    let (_browser, first) =
+        socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
+    for text in ["/api/example", "child-waiting", "child-no-error"] {
+        assert!(has_text(&first.rows, text), "{text}");
+    }
+    served.ready.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
+}
+
 async fn exercise_generation(source: &str) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
