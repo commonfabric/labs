@@ -95,6 +95,97 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Create an instance in a handler
+
+Call a pattern in a handler to create an instance of it, and keep the reference
+in a row. The instance, its rows and the other changes of the event are saved
+together. If the event is refused, none of them exist.
+
+An event can create one instance, and it must be an event that someone sends:
+from a control on the page, or by calling the verb. When `once` or the response
+to a web request runs the handler, the event is refused with `policy`, and none
+of its changes are saved.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  stars: Default<number, 5>;
+}
+type BakeryState = { name: string; reviews: Default<Review[], []> };
+
+export const Bakery = pattern((state: PatternState<BakeryState>) => ({
+  name: state.name,
+  total: state.reviews.length,
+  [UI]: <h2>{state.name}</h2>,
+}));
+
+type BakeryRef = InstanceRef<{ name: string; total: number }>;
+type State = { bakeries: Default<{ bakery: BakeryRef }[], []> };
+
+const open = handler<{ name: string; review: string }, State>(
+  ({ name, review }, state) => {
+    const bakery: BakeryRef = Bakery({ name, reviews: [{ text: review }] });
+    state.bakeries.push({ bakery });
+  },
+);
+
+export default pattern((state: PatternState<State>) => ({
+  open: open(state),
+  [UI]: (
+    <ul>
+      {state.bakeries.map((row) => (
+        <li>
+          {row.bakery.name}: {row.bakery.total} reviews
+        </li>
+      ))}
+    </ul>
+  ),
+}));
+```
+
+A list that you write out for a collection holds the first rows of the new
+instance. They belong to it, and its own handlers change them. As with `push`,
+you can leave out a column that has a default. The list can also come from a
+`const` in the handler, a conditional or a `map`. To copy rows of your own, name
+the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
+
+To share a collection instead, pass it by name, as in
+`Bakery({ name, reviews: state.reviews })`. Both instances then read the same
+rows, also the ones that you add later. Only the instance that owns the
+collection can change them. The server refuses a change from the new instance
+with `policy`. Neither pattern may give that collection a default, and both
+declare it as a list of the same `interface`. The creating pattern can have only
+one list of that `interface`.
+
+A new instance starts with public data only:
+
+- When an argument or a row contains a private value, or when a private value
+  decides whether the instance is created, the event is refused with `policy`.
+- A collection takes no first rows when it has a policy, or when each person has
+  their own rows in it, or when it is a list of statements. The same holds when
+  one of its columns has a policy, a scope, a reference, a file or collaborative
+  text. Leave the collection out, and add the rows through a verb of the new
+  instance in a later event.
+- A web address that a person typed opens as an outside link only from a row that
+  their event added with `push`. An address in an argument or a first row does
+  not open.
+- A `PatternRef` takes no rows, because its caller does not know the columns of
+  the pattern behind it.
+
+`cf test` shows the values of an instance that a handler created. It does not run
+the events of that instance, so a test cannot call its verbs, and its `once` and
+`agent` calls send nothing. Test the pattern on its own for those.
+
 ## Read another instance's rows
 
 Use the same array type for an ordered view and a single array value.
@@ -151,9 +242,12 @@ Use a verb to request a change.
 Bind the board's instance address when you
 [create or rebind the reader](../../development/cf.md). A reader follows
 changes to both the page and the board. Each viewer reads with their own
-access to the board. To display a fallback to a sender, check
-`myRole(state.board) === "sender"` before reading from it. A viewer with
-no role cannot read the role or the query.
+access to the board. To display a fallback to viewers who cannot read it, check
+`isRefused(myRole(state.board)) || myRole(state.board) === "sender"` before
+reading from it. A viewer with no role cannot read the query, and the role is
+then refused. A comparison with a refused value has no answer, so without
+`isRefused` the page shows nothing at that place. In the `filter` of a list, a
+comparison without an answer makes the whole view unavailable.
 
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the
@@ -254,6 +348,49 @@ one event for each.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Convert HTML to Markdown
+
+A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its
+visible content as Markdown, which is shorter to store, search and send to a
+model:
+
+```tsx
+import {
+  type Default,
+  handler,
+  htmlToMarkdown,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  address: string;
+  text: string;
+}
+
+type State = { pages: Default<Page[], []> };
+
+const save = handler<{ address: string; html: string }, State>(
+  ({ address, html }, s) => {
+    s.pages.push({ address, text: htmlToMarkdown(html) });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  pages: s.pages,
+  save: save(s),
+}));
+```
+
+The result holds the whole visible page, with its menus and footers. Choose the
+part you need afterwards, for example from the first heading on. Convert the
+text in the handler that receives it and store the result. The browser does not
+have the function, so a view cannot call it, and the result appears when the
+server has run the handler. Such a handler cannot change `PerSession` state,
+which only the browser has: clear a draft in another handler. One handler run
+can store about 450,000 bytes of Markdown, which is far more than an ordinary
+page has. LANG-144 lists what is kept.
 
 ## Read a response and its headers
 
@@ -394,6 +531,92 @@ menu while each tab keeps separate notes. Leave the notes out of the request.
 If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
+
+**Model requests for each row.** Call `generateText` or `generateObject` in a
+`map` over stored rows to ask one question for each row. To keep the answers,
+pass each one to `once`. The answers are then stored even when nobody has the
+pattern open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  generateText,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  topic?: string;
+}
+interface State {
+  reviews: Review[];
+}
+
+const setTopic = handler<{ review: Review; topic: string }, State>(
+  ({ review, topic }) => {
+    review.topic = topic;
+  },
+);
+
+export default pattern((s: PatternState<State>) => {
+  const save = setTopic(s);
+  return {
+    save,
+    waiting: s.reviews.map((review) => {
+      const answer = generateText({
+        system: "Name the topic of this review in one word.",
+        prompt: review.text,
+      });
+      const event = answer.result !== undefined
+        ? { review, topic: answer.result }
+        : undefined;
+      return once(save, event, review.text).pending;
+    }),
+    [UI]: (
+      <ul>
+        {s.reviews.map((review) => <li>{review.topic ?? "Waiting"}</li>)}
+      </ul>
+    ),
+  };
+});
+```
+
+- Adding a review sends one request. Rows with equal prompts share one
+  request and its answer if the same people can read them.
+- Editing the text sends a new request. The third argument of `once` lets the
+  new answer replace the stored topic. Without it, only the first answer is
+  stored. An answer to the old text that arrives later is not stored.
+- A failed request is sent again only when the text changes, when the time in
+  `freshness_interval_ms` has passed if you set it, or after the server has
+  removed the stored answer. Store `answer.error` in the same way to show it.
+- Each call site sends at most 64 requests per second for rows with the same
+  readers, or `maxRequests` if you set it. The rest follow in the next
+  seconds. Nothing limits the number of requests per day, so importing 5,000
+  reviews sends 5,000 requests.
+- Keep such a list to about 100 rows for now. The server goes through the whole
+  list again for each answer that it stores. Storing 100 answers took 3 seconds
+  of processor time, 250 took 12, and 1,000 took 105. The other events of the
+  space wait while it stores the answers that have arrived. One more review in
+  a list of 1,000 took 0.4 seconds.
+- Write the instruction in `system` and pass the stored text as `prompt`. The
+  rows of a long list share the work of one evaluation ("Send an event for each
+  row" below). With 1,000 reviews, a review of up to about 7,800 characters is
+  sent, and with 5,000 reviews one of up to about 1,400. A text that you build,
+  as in `` `Name the topic: ${review.text}` ``, costs four times as much. A
+  review that is too long sends nothing, and the server's log names the call.
+- Write the `map` directly over the stored list, or over its `filter`,
+  `toSorted` or `slice`. In a list that the pattern returns, as `waiting`
+  above, the callback cannot use a constant that is computed before the `map`.
+  Write that expression in the request.
+- In a test, each `mock("model", { ok: "price" })` supplies one reply. The rows
+  get the replies in the order of the list.
+- A pattern used as an element, such as `<Card text={review.text} />`, cannot
+  make a request. Make the request in the outer pattern and pass the answer to
+  the element.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,

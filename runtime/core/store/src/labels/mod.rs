@@ -132,7 +132,7 @@ pub type PolicyKey = (LineageId, PolicyId);
 
 /// A writer floor can gain requirements but cannot lose them (§8.12.4.1).
 /// Keep disjunctions intact. An alternative is not itself a requirement.
-fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
+pub(crate) fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
     fn conjuncts(expr: &IntegrityExpr) -> Vec<&IntegrityExpr> {
         let mut result = Vec::new();
         let mut pending = vec![expr];
@@ -146,9 +146,14 @@ fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
         result
     }
     let required = conjuncts(proposed);
-    conjuncts(current)
-        .iter()
-        .all(|term| required.contains(term))
+    conjuncts(current).iter().all(|term| {
+        required.iter().any(|next| match (next, term) {
+            (IntegrityExpr::Atom { atom: next }, IntegrityExpr::Atom { atom: term }) => {
+                next.implies(term)
+            }
+            _ => next == term,
+        })
+    })
 }
 
 /// Store declarations carry requirements separately from value evidence.
@@ -263,6 +268,10 @@ pub(crate) struct GrantCache {
     state: Arc<GrantState>,
 }
 
+/// The class of each committed label. A projection shares this table while the
+/// store that it came from can still add classes.
+pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
+
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
@@ -271,7 +280,7 @@ pub struct LabelStore {
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
-    shapes: HashMap<FactoredLabel, LabelClassId>,
+    shapes: Shapes,
     atoms: BTreeMap<StoredAtom, u32>,
     policies: PolicySet,
     grant_state: Arc<GrantState>,
@@ -472,6 +481,11 @@ impl LabelStore {
     /// Looks up a previously interned shape from an independent execution dictionary.
     pub fn find_class(&self, label: &FactoredLabel) -> Option<LabelClassId> {
         self.shapes.get(label).copied()
+    }
+
+    /// Returns the table that `find_class` reads.
+    pub fn shapes(&self) -> Shapes {
+        self.shapes.clone()
     }
 
     /// Returns the class shape with expiry slots, for comparing or transporting
@@ -694,7 +708,7 @@ impl LabelStore {
 
     fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
         self.class_ids.insert(handle.class_id(), id);
-        self.shapes.insert(class.label.clone(), id);
+        Arc::make_mut(&mut self.shapes).insert(class.label.clone(), id);
         self.classes.push(ClassEntry { handle, class });
     }
 

@@ -356,7 +356,7 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
-    fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
+    pub(super) fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
         assert!(!signers.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
@@ -572,10 +572,20 @@ impl Harness {
         signers: &[u8],
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
     ) -> Self {
-        let (addr, stop, task) = match policy {
+        let server = match policy {
             Some(policy) => installed::serve_with_policy(dir.path(), policy).await,
             None => installed::serve(dir.path()).await,
         };
+        Self::open(dir, plan, signers, server).await
+    }
+
+    /// Opens the viewers of a server that already runs on `dir`.
+    pub(super) async fn open(
+        dir: tempfile::TempDir,
+        plan: CompiledPlan,
+        signers: &[u8],
+        (addr, stop, task): (SocketAddr, oneshot::Sender<()>, JoinHandle<HostResult<()>>),
+    ) -> Self {
         let root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
         let hash = PlanHash(plan.plan_hash);
         let mut viewers = Vec::new();
@@ -602,6 +612,14 @@ impl Harness {
         let target = serde_json::from_slice::<Option<Value>>(&target).unwrap()?;
         viewer.reviews += 1;
         Some((target, viewer.positions, &mut viewer.socket))
+    }
+
+    /// Delivers frames to a viewer until its view passes `done`.
+    #[allow(dead_code)]
+    pub(super) async fn wait(&mut self, index: usize, done: impl Fn(&View) -> bool) {
+        while !done(&self.viewers[index].view) {
+            self.viewers[index].frame().await;
+        }
     }
 
     pub fn view(&self, index: usize) -> &View {
@@ -684,6 +702,14 @@ impl Harness {
         let viewer = &mut self.viewers[index];
         viewer.socket.close(None).await.unwrap();
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
+    }
+
+    /// Returns whether the page sends `text` to a new session of `signer`.
+    pub async fn receives(&self, signer: u8, text: &str) -> bool {
+        let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
+        let bytes = ServerMessage::First(first).encode().unwrap();
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.windows(text.len()).any(|part| part == text)
     }
 
     /// Closes the last viewer's connection.

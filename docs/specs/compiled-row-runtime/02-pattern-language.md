@@ -385,12 +385,12 @@ Policy is declared by types wrapped around a field's type, an input's type,
 or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
-`MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
-`AnyOf`, and the atom constructors. The compiled field declarations
-support a subset of the authoring types. For example, the compiler rejects
-`ExactCopy` and `Reclassified` on stored fields. This module adds no policy
-semantics. What a declaration decides is the CFC specification's, and how it
-is represented and enforced is in
+`MaxConfidentiality`, `AuthoredByCurrentUser`, `AuthoredForCurrentUser`,
+`RepresentsCurrentUser`, `AnyOf`, and the atom constructors. The compiled
+field declarations support a subset of the authoring types. For example, the
+compiler rejects `ExactCopy` and `Reclassified` on stored fields. This module
+adds no policy semantics. What a declaration decides is the CFC
+specification's, and how it is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation). The
 three types that say who writes a field, `WriteAuthorizedBy`,
 `TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
@@ -1089,10 +1089,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal
-  `"authored-by"` or `"represents-principal"`. The result is the
-  principal `p` for which the value carries the atom of that kind with
-  the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
-  principal and no second does. `value` is a field, a row, or a
+  `"authored-by"`, `"authored-for"` or `"represents-principal"`. The result
+  is the principal `p` for which the value carries the atom of that kind
+  with the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
+  principal and no second does. `"authored-for"` therefore also gives the
+  principal of an `authored-by` atom
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)),
+  and a view that compares the two kinds can tell what a person wrote from
+  what an agent wrote for them. `value` is a field, a row, or a
   reference, in this space or in another, and the label is the one the
   value has at the read (LABEL-92), so a row's label is over the fields
   that the reader's type names. A value that is unavailable gives a
@@ -1103,10 +1107,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `principalOf(profile, "represents-principal")` with `issuer`, or with a
   principal an event names, before it acts on the profile (LANG-34). The
   core writes these atoms, for the acting principal, on a field declared
-  `AuthoredByCurrentUser` or `RepresentsCurrentUser`, and no code of a
-  pattern supplies a subject. A statement's author is also its `issuer`
-  (LANG-15). The spelling is a placeholder, and this requirement is
-  proposed with LABEL-104.
+  `AuthoredByCurrentUser`, `AuthoredForCurrentUser` or
+  `RepresentsCurrentUser`, and no code of a pattern supplies a subject. A
+  statement's author is also its `issuer` (LANG-15). The spelling is a
+  placeholder, and this requirement is proposed with LABEL-104.
 - **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
   file's bytes, held outside the row. It is a field's type, an element
   of an array, an event's argument, and an output. `file.type` is its
@@ -1270,6 +1274,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. In a list that the
+  pattern returns, the callback does not use a value computed before the `map`
+  either; the request can hold that expression itself. The call stands in the
+  callback's own body, outside a helper, an inner loop, and an `if` statement.
+  A call in any other loop, helper, or `if` statement is a compile error that
+  says where to make the request. The value of a call can decide the event of
+  `once` (LANG-136). That is how a pattern stores each answer while nobody has
+  it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true
@@ -1753,6 +1772,51 @@ declarations. Compiling a pattern requires no TypeScript type check.
     700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
     each of 20 fields, about 350 items fit. The handler's base pays for decoding
     an `unknown` value that `decode` returned.
+- **LANG-144.** `htmlToMarkdown(html)` converts the visible content of an HTML
+  document or fragment to CommonMark text, with the tables and strikethrough
+  of GitHub's dialect. It accepts any string, however malformed, and has no
+  options.
+  - It reads the tags as the HTML standard's tokenizer does, and keeps text,
+    bold, italic, struck and code text, links, images, headings, paragraphs,
+    line breaks, rules, quotes, lists and preformatted text. Text that
+    Markdown would read as formatting is escaped. Markdown has no raised or
+    lowered text, so `10<sup>3</sup>` becomes `103`.
+  - It leaves out scripts, styles, comments, templates, `noscript`, form
+    fields, drawings, media and embedded frames, elements with the `hidden`
+    attribute, a `dialog` that is not `open`, and elements whose own `style`
+    hides them. It keeps the text of a button. It reads no style
+    sheet, so content that a page hides in another way is kept. It does not
+    find the main content of a page, and it is not a filter for text that
+    tries to mislead a reader or a model.
+  - A table becomes a Markdown table when its first cell is a `th`, and its
+    first row has several cells and none of them holds a heading, a list, a
+    quote, preformatted text or another table. The cells of another table are
+    paragraphs, because mail and older pages use tables for layout. A cell in
+    Markdown is one line, so these elements, paragraphs and rules become text
+    in the rows of such a table. Where a cell takes several columns or rows,
+    empty cells keep the others in their places, for the first 64 columns.
+  - A space is added beside bold, italic, struck or code text where Markdown
+    would otherwise not see the end of it. Code text that a reader of Markdown
+    could take for a link becomes ordinary text. A link around several blocks
+    stays on the first one.
+  - A link or image keeps its address if that is relative or has the scheme
+    `http`, `https`, `mailto`, `tel` or `cid`. Otherwise only its text is
+    kept. A relative address stays relative. An image at most one pixel wide
+    or high is left out.
+  - The work and the memory follow the length of the text. Elements nested
+    deeper than 256 levels keep their text and lose their formatting. An end
+    tag there can end an outer element of the same name. A line is indented by
+    at most 16 quotes and list items. A result longer than 1,048,576 UTF-16
+    code units is a fault.
+  - An event pays for reading the text that it carries (CORE-111). The fuel of
+    the handler's base pays for the result, once to write it and once to store
+    it, which is enough for about 450,000 bytes of Markdown.
+  - The browser build leaves the function out, because it would take about 58 KB
+    of the size limit (CORE-17). So only a handler can call it, and a call in a
+    view, a derived value or an event that a view sends is a compile error. The
+    server alone runs such a handler, and the browser shows the result when that
+    arrives. The server keeps no `PerSession` state, so it is also a compile
+    error if such a handler changes any.
 
 ### The standard library
 
@@ -1773,6 +1837,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 

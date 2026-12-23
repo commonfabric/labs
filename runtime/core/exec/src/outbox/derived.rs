@@ -191,9 +191,8 @@ impl Site {
         {
             return Err(invalid());
         }
-        let [node] = p.queries[&rule.query].nodes.as_slice() else {
-            return Err(invalid());
-        };
+        // The payload is computed after the scans of the lists that it reads.
+        let node = p.queries[&rule.query].nodes.last().ok_or_else(invalid)?;
         let Operator::ApplyWithArguments {
             site, arguments, ..
         } = &node.operator
@@ -464,6 +463,16 @@ impl DerivedRequests {
         self.inputs.remove(&demand);
     }
 
+    /// Releases the demands of `consumer` for every row outside `rows`. The
+    /// result says whether there was one. The next firing cancels a request
+    /// that nothing demands anymore.
+    pub fn retain(&mut self, consumer: Consumer, rows: &BTreeSet<[u8; 32]>) -> bool {
+        let demands = self.inputs.len();
+        self.inputs
+            .retain(|demand, _| demand.consumer != consumer || rows.contains(&demand.row));
+        self.inputs.len() < demands
+    }
+
     fn key(&self, input: &Input, now: u64) -> DerivedRequestKey {
         DerivedRequestKey {
             instance: self.site.instance,
@@ -553,7 +562,7 @@ impl DerivedRequests {
         &mut self,
         outbox: &mut Outbox,
         check: &OutboxCheck<'_>,
-        event: QueuedEvent,
+        mut event: QueuedEvent,
     ) -> Result<BatchReport> {
         if event.plan_hash != self.site.plan_hash || event.target != self.site.target().encode() {
             return Err(Error::Format("Invalid derived rule event"));
@@ -589,10 +598,7 @@ impl DerivedRequests {
         let sink = check.sinks.get(&binding.sink_id).filter(|s| {
             s.repeatable
                 && binding.allow_demand
-                && !s
-                    .integrity
-                    .iter()
-                    .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                && !s.integrity.iter().any(IntegrityAtom::is_authorship)
         });
         let dictionary = current_labels(outbox.store())?;
         let mut errors = BTreeMap::new();
@@ -635,11 +641,13 @@ impl DerivedRequests {
             partitions.insert(class, (partition, Some(issuer)));
         }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         let report = check.submit(
             &mut seq,
             vec![event],
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 partition_principals,
                 ..Default::default()
             },
@@ -797,6 +805,8 @@ impl DerivedRequests {
         let time = event.admitted_at_ms;
         let relation = self.site.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        event.admitted_at_ms = coarse_time_ms;
         seq.submit(
             vec![event],
             &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
@@ -838,7 +848,7 @@ impl DerivedRequests {
                 Ok(overlay)
             },
             BatchOptions {
-                coarse_time_ms: time,
+                coarse_time_ms,
                 ..Default::default()
             },
         )
