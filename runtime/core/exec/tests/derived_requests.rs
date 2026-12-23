@@ -263,6 +263,10 @@ impl Fixture {
     }
 
     fn settle(&mut self, id: RequestId, response: OutboxResponse, time: i64) {
+        self.answer(id, response, time, true);
+    }
+
+    fn answer(&mut self, id: RequestId, response: OutboxResponse, time: i64, receive: bool) {
         if self.outbox.request(id).unwrap().unwrap().state == State::Pending {
             self.reserve(id, time)
         }
@@ -279,10 +283,16 @@ impl Fixture {
             .unwrap();
         let request = self.outbox.request(id).unwrap().unwrap();
         self.outbox.settle(&request, response).unwrap();
-        self.receive(id, time);
+        if receive {
+            self.receive(id, time);
+        }
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
+        self.receive_as(id, time, false);
+    }
+
+    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -292,10 +302,11 @@ impl Fixture {
             owning_row: request.binding.owning_row,
         }
         .encode();
-        assert_eq!(
-            self.rule.receive(&mut self.outbox, event).unwrap().accepted,
-            1
-        );
+        let report = self
+            .rule
+            .receive_with_firings(&mut self.outbox, event, &[], lost)
+            .unwrap();
+        assert_eq!(report.accepted, 1);
     }
 }
 
@@ -423,6 +434,26 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
     assert!(
         matches!(f.read(1,0,4),Some(DerivedState::Ready{payload_bytes,..}) if payload_bytes==b"done")
     );
+}
+
+#[test]
+fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
+    let mut f = Fixture::new();
+    f.ask(1, 0, b"first", 1);
+    let id = f.fire(1).outbox[0].idempotency_key;
+    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+    f.receive_as(id, 3, true);
+    assert_eq!(
+        f.read(1, 0, 3),
+        Some(DerivedState::Failed {
+            failure: DerivedFailure::Sink(Failure::Expired),
+            received_at_ms: 3
+        })
+    );
+    // The row keeps its error for this request, and another payload asks again.
+    assert!(f.fire(4).outbox.is_empty());
+    f.ask(1, 0, b"second", 2000);
+    assert_eq!(f.fire(2000).outbox.len(), 1);
 }
 
 #[test]

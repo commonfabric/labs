@@ -3913,7 +3913,7 @@ impl Response {
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
-                // has this hash, so the answer is refused and settles alone.
+                // has this hash, so the answer does not run and settles alone.
                 None if request.batch < floor => [0; 32],
                 None => return Err("Missing effect batch".into()),
             };
@@ -3939,6 +3939,21 @@ impl Response {
             });
         }
         Ok(replies)
+    }
+
+    /// Finds the plan that settles the row of an answer whose own plan is
+    /// gone. The row then shows an error, and its view can ask again.
+    fn lose(&mut self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+        let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
+        let Some(instance) = live.reader.borrow_mut().read(|s| s.instance(id))? else {
+            return Ok(None);
+        };
+        let sent = std::mem::replace(&mut self.queued.plan_hash, instance.plan.0);
+        let installed = self.installation(live, registry)?;
+        if installed.is_none() {
+            self.queued.plan_hash = sent;
+        }
+        Ok(installed)
     }
 
     fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
@@ -4230,7 +4245,11 @@ impl Live {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
-            let installed = reply.installation(&self, registry)?;
+            let mut installed = reply.installation(&self, registry)?;
+            let lost = installed.is_none() && reply.target.owning_row.is_some();
+            if lost {
+                installed = reply.lose(&self, registry)?;
+            }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
@@ -4269,6 +4288,7 @@ impl Live {
                     &mut outbox,
                     reply.queued,
                     &overlay.rule_firings,
+                    lost,
                 )?;
                 let store = Self::install_batch(
                     &mut self.engine,
@@ -4290,7 +4310,7 @@ impl Live {
                 self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
-                    reply.finish_agent(&self, installed)
+                    reply.finish_agent(&self, installed, lost)
                 }
                 Some(installed) => self.execution().run(
                     Input::Response(&reply.result),
