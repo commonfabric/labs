@@ -106,6 +106,7 @@ impl<'a> Lower<'a, '_> {
             passes_source,
             live_length,
         } = options;
+        let array = self.present(f, array)?;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
@@ -1341,7 +1342,7 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("missing UTC result"));
         }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
-            let value = self.expr(f, args[0])?;
+            let value = self.method_operand(f, args[0])?;
             return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));
         }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
@@ -1410,7 +1411,7 @@ impl<'a> Lower<'a, '_> {
                 };
                 let values = args
                     .iter()
-                    .map(|e| self.expr(f, e))
+                    .map(|e| self.method_operand(f, e))
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
             }
@@ -1536,7 +1537,8 @@ impl<'a> Lower<'a, '_> {
                 trace,
             )
         } else {
-            self.expr(f, source)?
+            let value = self.expr(f, source)?;
+            self.present(f, value)?
         };
         let mut args = args.as_slice();
         let mut name = name.as_str();

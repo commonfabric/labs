@@ -12481,3 +12481,52 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         assert!(verify_plan(&altered).is_err());
     }
 }
+
+#[test]
+fn an_interface_whose_list_or_query_mixes_record_types_is_refused_with_its_name() {
+    const MIXED: &str = r#"{ kind: "text"; body: string } | { kind: "image"; width: number }"#;
+    let source = |board: &str, field: &str| {
+        format!(
+            r#"import {{ type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface Board {{ title: string; {board} }}
+type State = {{ size: number; {field} }};
+export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{s.size}}</p> }}));
+"#
+        )
+    };
+    let one = "board: InstanceRef<Board>";
+    for (board, field, member) in [
+        (format!("notes: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes?: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
+        (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
+        (
+            format!("find: (n: number) => ({MIXED})[]"),
+            "boards: InstanceRef<Board>[]",
+            "boards.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "rows: { board?: InstanceRef<Board> }[]",
+            "rows.board.notes",
+        ),
+    ] {
+        let refusal = refused(&request(&source(&board, field)), "PLAN-14");
+        assert_eq!((refusal.line, refusal.column), (4, 24), "{board}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "No instance can supply `{member}`, because it mixes record types. Declare one \
+                 record type with a field that names the kind and optional fields for the rest, \
+                 or one list or query for each record type."
+            )
+        );
+    }
+    for board in [
+        r#"notes: { kind: "text" | "image"; body?: string; width?: number }[]"#.to_owned(),
+        "texts: { body: string }[]; images: { width: number }[]".to_owned(),
+        format!("note: {MIXED}"),
+    ] {
+        accepted(&request(&source(&board, one)));
+    }
+}

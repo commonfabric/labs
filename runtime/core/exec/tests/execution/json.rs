@@ -661,3 +661,83 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
         }
     }
 }
+
+/// The checked type of `item.list` in a guard has no `undefined`, so every use
+/// of the value reads it as present.
+#[test]
+fn an_optional_field_that_a_check_found_present_is_used_as_its_value() {
+    for (used, expected) in [
+        ("item.list.slice(1).join()", "1,2"),
+        ("item.list.map((n) => n * 2).join()", "6,2,4"),
+        ("item.list.filter((n) => n > 1).length", "2"),
+        ("item.list.at(0)", "3"),
+        ("item.list.includes(2)", "true"),
+        ("item.list.reduce((all, n) => all + n, 0)", "6"),
+        ("[...item.list, 9].join()", "3,1,2,9"),
+        ("Array.from(item.list).length", "3"),
+        ("new Set(item.list).size", "3"),
+        ("total(item.list)", "6"),
+        ("item.names.toSorted().join()", "a,b"),
+        ("Math.floor(item.size)", "2"),
+        ("Math.max(1, item.size)", "2.5"),
+        ("Number(item.size)", "2.5"),
+        ("Number(item.code)", "7"),
+    ] {
+        let source = format!(
+            r#"
+            import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+            type Item = {{ list?: number[]; names?: string[]; size?: number; code?: string }};
+            type State = {{ out: Default<string, ""> }};
+            const total = (list: number[]): number => {{
+                let sum = 0;
+                for (const n of list) sum += n;
+                return sum;
+            }};
+            const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+                const item: Item = JSON.parse(text);
+                s.out = item.list && item.names && item.size !== undefined && item.code
+                    ? String({used})
+                    : "absent";
+            }});
+            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+        "#
+        );
+        let mut app = App::new(&source);
+        let item = r#"{"list":[3,1,2],"names":["b","a"],"size":2.5,"code":"7"}"#;
+        for (item, expected) in [(item, expected), ("{}", "absent")] {
+            let run = app.load(item);
+            assert!(run.result.is_ok(), "{used}: {:?}", run.result);
+            assert_eq!(app.written(&run, "out"), text(expected), "{used}");
+        }
+    }
+}
+
+#[test]
+fn a_loop_visits_an_optional_list_that_a_check_found_present() {
+    let mut app = App::new(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, "">; list?: number[] };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const item: { list?: number[]; more?: number[] } = JSON.parse(text);
+            const list = item.list;
+            if (!list) return;
+            let out = "";
+            for (const n of list) out += n;
+            if (item.more) for (const n of item.more) out += "+" + n;
+            s.list = list;
+            if (s.list) s.out = out + "=" + s.list.map((n) => n + 1).join();
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    for (item, expected) in [
+        (r#"{"list":[1,2]}"#, "12=2,3"),
+        (r#"{"list":[1,2],"more":[5]}"#, "12+5=2,3"),
+    ] {
+        let run = app.load(item);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(app.written(&run, "out"), text(expected));
+    }
+    assert!(app.load("{}").changes.is_empty());
+}

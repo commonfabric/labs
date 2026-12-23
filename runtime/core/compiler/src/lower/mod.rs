@@ -232,6 +232,22 @@ pub(crate) fn build(
     if patterns.is_empty() {
         return Ok(None);
     }
+    for pattern in patterns.values() {
+        for (name, field) in &pattern.state {
+            if let Some(member) = interface::unmatched(name, &field.ty) {
+                return Err(graph.error(
+                    &pattern.body_file,
+                    pattern.body.params.span,
+                    "PLAN-14",
+                    format!(
+                        "No instance can supply `{member}`, because it mixes record types. Declare \
+                         one record type with a field that names the kind and optional fields for \
+                         the rest, or one list or query for each record type."
+                    ),
+                ));
+            }
+        }
+    }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
         let root = &patterns[&selected];

@@ -112,6 +112,12 @@ fields, for example with `state.items.map(item => ({ title: item.title }))`.
 A raw stored row reference and a record containing its title have different
 types. Recompile the provider to publish names and keyed result shapes.
 
+A list or a query result in an interface has one record type. For notes with a
+text or an image, declare
+`{ kind: "text" | "image"; body?: string; width?: number }[]`, or one list for
+each type. The compiler refuses a list that mixes record types, because no
+instance could supply it.
+
 A direct prefix slice with a literal bound can run at the provider. A
 simple string equality before the slice can run there too, preserving
 the order of the two operations. This limits the data that crosses the
