@@ -189,10 +189,12 @@ bytes from outside keep the label they arrived with.
     scripts, styles and comments. It does not guess which part of a page is the
     main content. Tools differ in that, so it stays a choice of the author. Only
     a handler can call it.
-16. [ ] **Parse a mail message.** One built-in function splits a MIME message
-    into decoded headers, addresses, date, text, HTML and attachments, and
-    handles character sets and nested parts. A malformed message gives the parts
-    that could be read and a list of problems. _Needs_ step 12.
+16. [x] **Parse a mail message.** `parseMail` splits a MIME message into decoded
+    headers, addresses, date, text, HTML and attachments, and handles character
+    sets and nested parts
+    ([LANG-148](../specs/compiled-row-runtime/02-pattern-language.md)). A
+    malformed message gives the parts that could be read and a list of problems.
+    Only a handler can call it. _Needs_ step 12.
 
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with

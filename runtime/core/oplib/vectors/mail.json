@@ -1,0 +1,787 @@
+{
+  "format": 1,
+  "family": "mail",
+  "cases": [
+    {
+      "about": "a plain message",
+      "inputs": [
+        "From: Ann Example <ann@example.com>\r\nTo: bob@example.com\r\nSubject: Lunch\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <one@example.com>\r\n\r\nHello Bob,\r\nsee you at noon.\r\n"
+      ],
+      "output": {
+        "headers": [
+          [
+            "From",
+            "Ann Example <ann@example.com>"
+          ],
+          [
+            "To",
+            "bob@example.com"
+          ],
+          [
+            "Subject",
+            "Lunch"
+          ],
+          [
+            "Date",
+            "Tue, 1 Dec 2026 10:00:00 +0100"
+          ],
+          [
+            "Message-ID",
+            "<one@example.com>"
+          ]
+        ],
+        "from": [
+          {
+            "address": "ann@example.com",
+            "name": "Ann Example"
+          }
+        ],
+        "to": [
+          {
+            "address": "bob@example.com"
+          }
+        ],
+        "subject": "Lunch",
+        "date": 1796115600000,
+        "messageId": "one@example.com",
+        "text": "Hello Bob,\nsee you at noon.\n"
+      }
+    },
+    {
+      "about": "an empty message",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "text": ""
+      }
+    },
+    {
+      "about": "only a body",
+      "inputs": [
+        "\r\nHello"
+      ],
+      "output": {
+        "text": "Hello"
+      }
+    },
+    {
+      "about": "line feeds without carriage returns",
+      "inputs": [
+        "Subject: a\n\nb\nc\n"
+      ],
+      "output": {
+        "subject": "a",
+        "text": "b\nc\n"
+      }
+    },
+    {
+      "about": "a folded header and one that appears twice",
+      "inputs": [
+        "Subject: one\r\n two\r\n\tthree\r\nSubject: other\r\n\r\n"
+      ],
+      "output": {
+        "headers": [
+          [
+            "Subject",
+            "one two\tthree"
+          ],
+          [
+            "Subject",
+            "other"
+          ]
+        ],
+        "subject": "one two\tthree",
+        "text": ""
+      }
+    },
+    {
+      "about": "encoded words in both encodings",
+      "inputs": [
+        "Subject: =?utf-8?Q?Gr=C3=BC=C3=9Fe_aus?= =?UTF-8?B?IELDvGxhY2g=?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "Grüße aus Bülach",
+        "text": ""
+      }
+    },
+    {
+      "about": "a character split between two encoded words",
+      "inputs": [
+        "Subject: =?utf-8?B?4pw=?=\r\n =?utf-8?B?kw==?= done\r\n\r\n"
+      ],
+      "output": {
+        "subject": "✓ done",
+        "text": ""
+      }
+    },
+    {
+      "about": "an encoded word in Japanese",
+      "inputs": [
+        "Subject: =?ISO-2022-JP?B?GyRCJDMkcyRLJEEkTxsoQg==?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "こんにちは",
+        "text": ""
+      }
+    },
+    {
+      "about": "two encoded words in Japanese",
+      "inputs": [
+        "Subject: =?ISO-2022-JP?B?GyRCJDMkcyRLGyhC?=\r\n =?ISO-2022-JP?B?GyRCJEEkTxsoQg==?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "こんにちは",
+        "text": ""
+      }
+    },
+    {
+      "about": "an encoded word that is not one stays as written",
+      "inputs": [
+        "Subject: =?utf-8?X?a?= =?none?Q?b?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "=?utf-8?X?a?= =?none?Q?b?=",
+        "text": ""
+      }
+    },
+    {
+      "about": "a header in UTF-8 and one in Latin 1",
+      "inputs": [
+        "Subject: cafÃ©\r\nTo: René <rene@example.com>\r\n\r\n"
+      ],
+      "output": {
+        "subject": "café",
+        "to": [
+          {
+            "address": "rene@example.com",
+            "name": "René"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "addresses with quotes, comments and a group",
+      "inputs": [
+        "From: \"Example, Ann\" <ann@example.com>, bob@example.com (Bob)\r\nTo: Team: carol@example.com, Dan <dan@example.com>;, =?utf-8?Q?Zo=C3=AB?= <zoe@example.com>\r\nCc: undisclosed-recipients:;\r\nReply-To: <reply@example.com>\r\nBcc: hidden@example.com\r\n\r\n"
+      ],
+      "output": {
+        "from": [
+          {
+            "address": "ann@example.com",
+            "name": "Example, Ann"
+          },
+          {
+            "address": "bob@example.com"
+          }
+        ],
+        "to": [
+          {
+            "address": "carol@example.com"
+          },
+          {
+            "address": "dan@example.com",
+            "name": "Dan"
+          },
+          {
+            "address": "zoe@example.com",
+            "name": "Zoë"
+          }
+        ],
+        "replyTo": [
+          {
+            "address": "reply@example.com"
+          }
+        ],
+        "bcc": [
+          {
+            "address": "hidden@example.com"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "an address after a group, and a comment in a comment",
+      "inputs": [
+        "To: Team: carol@example.com;, bob@example.com (Bob (home))\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "carol@example.com"
+          },
+          {
+            "address": "bob@example.com"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "addresses with a quoted part and with the number of a computer",
+      "inputs": [
+        "To: \"a, b\"@example.com, Eve <eve@[192.0.2.1]>, fay@[IPv6:2001:db8::1]\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "\"a, b\"@example.com"
+          },
+          {
+            "address": "eve@[192.0.2.1]",
+            "name": "Eve"
+          },
+          {
+            "address": "fay@[IPv6:2001:db8::1]"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "an encoded name with a comma",
+      "inputs": [
+        "To: =?utf-8?Q?Example,_Zo=C3=AB?= <zoe@example.com>\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "zoe@example.com",
+            "name": "Example, Zoë"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "addresses in forms that are not allowed but common",
+      "inputs": [
+        "To: ann@example.com,, bob@example.com; Carol <carol@example.com> dan@example.com,\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "ann@example.com"
+          },
+          {
+            "address": "bob@example.com"
+          },
+          {
+            "address": "carol@example.com",
+            "name": "Carol"
+          },
+          {
+            "address": "dan@example.com"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "a list with one address that cannot be read",
+      "inputs": [
+        "To: ann@example.com, <broken, bob@example.com\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "ann@example.com"
+          },
+          {
+            "address": "bob@example.com"
+          }
+        ],
+        "text": "",
+        "problems": [
+          "Not every address in To could be read."
+        ]
+      }
+    },
+    {
+      "about": "a quote that nothing closes",
+      "inputs": [
+        "To: \"Ann <ann@example.com>, bob@example.com, nobody\r\n\r\n"
+      ],
+      "output": {
+        "to": [
+          {
+            "address": "ann@example.com",
+            "name": "\"Ann"
+          },
+          {
+            "address": "bob@example.com"
+          }
+        ],
+        "text": "",
+        "problems": [
+          "Not every address in To could be read."
+        ]
+      }
+    },
+    {
+      "about": "identifiers of the thread",
+      "inputs": [
+        "In-Reply-To: <two@example.com>\r\nReferences: <one@example.com>\r\n <two@example.com>\r\n\r\n"
+      ],
+      "output": {
+        "inReplyTo": [
+          "two@example.com"
+        ],
+        "references": [
+          "one@example.com",
+          "two@example.com"
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "an identifier without brackets",
+      "inputs": [
+        "Message-ID: one@example.com\r\n\r\n"
+      ],
+      "output": {
+        "messageId": "one@example.com",
+        "text": ""
+      }
+    },
+    {
+      "about": "an identifier that cannot be read",
+      "inputs": [
+        "Message-ID: made up\r\n\r\n"
+      ],
+      "output": {
+        "text": "",
+        "problems": [
+          "An identifier could not be read."
+        ]
+      }
+    },
+    {
+      "about": "a date with an obsolete form",
+      "inputs": [
+        "Date: Fri, 21 Nov 97 09:55:06 EST\r\n\r\n"
+      ],
+      "output": {
+        "date": 880124106000,
+        "text": ""
+      }
+    },
+    {
+      "about": "a date that is none",
+      "inputs": [
+        "Date: yesterday\r\n\r\nx"
+      ],
+      "output": {
+        "text": "x",
+        "problems": [
+          "The date could not be read."
+        ]
+      }
+    },
+    {
+      "about": "a line that is no header, and a continuation of nothing",
+      "inputs": [
+        " first\r\nSubject: a\r\nnonsense\r\n: b\r\nTo: c@example.com\r\n\r\nx"
+      ],
+      "output": {
+        "subject": "a",
+        "to": [
+          {
+            "address": "c@example.com"
+          }
+        ],
+        "text": "x",
+        "problems": [
+          "The first line continues a header that is missing.",
+          "A line among the headers is not a header."
+        ]
+      }
+    },
+    {
+      "about": "the first line of an mbox file",
+      "inputs": [
+        "From ann@example.com Tue Dec  1 10:00:00 2026\r\nSubject: a\r\n\r\nx"
+      ],
+      "output": {
+        "subject": "a",
+        "text": "x"
+      }
+    },
+    {
+      "about": "text and HTML of the same message",
+      "inputs": [
+        "Content-Type: multipart/alternative; boundary=\"b 1\"\r\n\r\nThis text is for readers that do not know MIME.\r\n--b 1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\ncafÃ©\r\n--b 1  \r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>cafÃ©</p>\r\n--b 1--\r\nThis is after the end.\r\n"
+      ],
+      "output": {
+        "text": "café",
+        "html": "<p>café</p>"
+      }
+    },
+    {
+      "about": "files, one of them in the HTML",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: multipart/related; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.com\">\r\n--inner\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <logo@example.com>\r\n\r\niVBO\r\nRw==\r\n--inner--\r\n--outer\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\nContent-Transfer-Encoding: BASE64\r\n\r\nJVBERg==\r\n--outer\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\nnotes\r\n--outer--\r\n"
+      ],
+      "output": {
+        "html": "<img src=\"cid:logo@example.com\">",
+        "attachments": [
+          {
+            "content": "89504e47",
+            "mimeType": "image/png",
+            "filename": "logo.png",
+            "contentId": "logo@example.com"
+          },
+          {
+            "content": "25504446",
+            "mimeType": "application/pdf",
+            "filename": "report.pdf"
+          },
+          {
+            "content": "6e6f746573",
+            "mimeType": "text/plain"
+          }
+        ]
+      }
+    },
+    {
+      "about": "file names of RFC 2231, encoded words and paths",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=utf-8''na%C3%AFve%20plan.txt\r\n\r\na\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*0*=iso-8859-1'fr'caf%E9; filename*1=\" menu.txt\"\r\n\r\nb\r\n--b\r\nContent-Type: application/octet-stream; name=\"=?utf-8?Q?=C3=BCber.txt?=\"\r\n\r\nc\r\n--b\r\nContent-Disposition: attachment; filename=\"../../etc/passwd\"\r\n\r\nd\r\n--b--\r\n"
+      ],
+      "output": {
+        "attachments": [
+          {
+            "content": "61",
+            "mimeType": "application/octet-stream",
+            "filename": "naïve plan.txt"
+          },
+          {
+            "content": "62",
+            "mimeType": "application/octet-stream",
+            "filename": "café menu.txt"
+          },
+          {
+            "content": "63",
+            "mimeType": "application/octet-stream",
+            "filename": "über.txt"
+          },
+          {
+            "content": "64",
+            "mimeType": "text/plain",
+            "filename": "../../etc/passwd"
+          }
+        ]
+      }
+    },
+    {
+      "about": "a file name in both forms, and one with quotes",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename=\"na_ve.txt\"; filename*=utf-8''na%C3%AFve.txt\r\n\r\na\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename=\"C:\\temp\\a \\\"b\\\".txt\"\r\n\r\nb\r\n--b--"
+      ],
+      "output": {
+        "attachments": [
+          {
+            "content": "61",
+            "mimeType": "a/b",
+            "filename": "naïve.txt"
+          },
+          {
+            "content": "62",
+            "mimeType": "a/b",
+            "filename": "C:\\temp\\a \"b\".txt"
+          }
+        ]
+      }
+    },
+    {
+      "about": "two texts are joined",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n"
+      ],
+      "output": {
+        "text": "one\ntwo"
+      }
+    },
+    {
+      "about": "a part without the empty line before its text",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nHello Bob\r\n--b--"
+      ],
+      "output": {
+        "text": "Hello Bob",
+        "problems": [
+          "A part has no empty line before its text."
+        ]
+      }
+    },
+    {
+      "about": "a message in a message is a file",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\n\r\nx\r\n--b--\r\n"
+      ],
+      "output": {
+        "attachments": [
+          {
+            "content": "5375626a6563743a20696e6e65720d0a0d0a78",
+            "mimeType": "message/rfc822"
+          }
+        ]
+      }
+    },
+    {
+      "about": "the parts of a digest are messages",
+      "inputs": [
+        "Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\nSubject: one\r\n\r\nx\r\n--b--\r\n"
+      ],
+      "output": {
+        "attachments": [
+          {
+            "content": "5375626a6563743a206f6e650d0a0d0a78",
+            "mimeType": "message/rfc822"
+          }
+        ]
+      }
+    },
+    {
+      "about": "quoted-printable text",
+      "inputs": [
+        "Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =3D 1=\r\n2 \r\nend"
+      ],
+      "output": {
+        "text": "café = 12\nend"
+      }
+    },
+    {
+      "about": "quoted-printable text with characters that are not encoded",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncafÃ© =3D=20\r\n"
+      ],
+      "output": {
+        "text": "café = \n"
+      }
+    },
+    {
+      "about": "quoted-printable text with a mistake",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n50=% =ZZ"
+      ],
+      "output": {
+        "text": "50=% =ZZ",
+        "problems": [
+          "The encoded content of a part is damaged."
+        ]
+      }
+    },
+    {
+      "about": "Latin 1 is read as Windows-1252, as browsers do",
+      "inputs": [
+        "Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nquoted "
+      ],
+      "output": {
+        "text": "“quoted” €"
+      }
+    },
+    {
+      "about": "text without a character set",
+      "inputs": [
+        "\r\ncafÃ©"
+      ],
+      "output": {
+        "text": "café"
+      }
+    },
+    {
+      "about": "text in UTF-8 that says it is ASCII",
+      "inputs": [
+        "Content-Type: text/plain; charset=us-ascii (plain)\r\n\r\ncafÃ©"
+      ],
+      "output": {
+        "text": "café"
+      }
+    },
+    {
+      "about": "a content type that says nothing",
+      "inputs": [
+        "Content-Type: text\r\n\r\ncafÃ©"
+      ],
+      "output": {
+        "text": "café",
+        "problems": [
+          "A part does not say what it contains, so it was read as text."
+        ]
+      }
+    },
+    {
+      "about": "a content type without its semicolon",
+      "inputs": [
+        "Content-Type: text/html charset=iso-8859-1\r\n\r\né"
+      ],
+      "output": {
+        "html": "é"
+      }
+    },
+    {
+      "about": "text in Cyrillic",
+      "inputs": [
+        "Content-Type: text/plain; charset=koi8-r\r\nContent-Transfer-Encoding: 8bit\r\n\r\nðÒÉ×ÅÔ"
+      ],
+      "output": {
+        "text": "Привет"
+      }
+    },
+    {
+      "about": "text in Japanese",
+      "inputs": [
+        "Content-Type: text/plain; charset=shift_jis\r\nContent-Transfer-Encoding: 8bit\r\n\r\n±ñ"
+      ],
+      "output": {
+        "text": "こん"
+      }
+    },
+    {
+      "about": "text in Chinese",
+      "inputs": [
+        "Content-Type: text/plain; charset=gb2312\r\nContent-Transfer-Encoding: 8bit\r\n\r\nÄãºÃ"
+      ],
+      "output": {
+        "text": "你好"
+      }
+    },
+    {
+      "about": "text in Korean",
+      "inputs": [
+        "Content-Type: text/plain; charset=euc-kr\r\nContent-Transfer-Encoding: 8bit\r\n\r\n¾È³ç"
+      ],
+      "output": {
+        "text": "안녕"
+      }
+    },
+    {
+      "about": "text in UTF-16",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\nRwByAPwA3wBlAA=="
+      ],
+      "output": {
+        "text": "Grüße"
+      }
+    },
+    {
+      "about": "text in UTF-16 with its high bytes first",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-16\r\nContent-Transfer-Encoding: base64\r\n\r\n/v8ARwBy"
+      ],
+      "output": {
+        "text": "Gr"
+      }
+    },
+    {
+      "about": "bytes that are not of the character set",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\naÿb"
+      ],
+      "output": {
+        "text": "a�b",
+        "problems": [
+          "Some characters of a part are not in its character set."
+        ]
+      }
+    },
+    {
+      "about": "an unknown character set",
+      "inputs": [
+        "Content-Type: text/plain; charset=made-up\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncafé"
+      ],
+      "output": {
+        "text": "café",
+        "problems": [
+          "A part has an unknown character set."
+        ]
+      }
+    },
+    {
+      "about": "an unknown transfer encoding",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: rot13\r\n\r\nabc"
+      ],
+      "output": {
+        "text": "abc",
+        "problems": [
+          "A part has an unknown transfer encoding and was not decoded."
+        ]
+      }
+    },
+    {
+      "about": "base64 with other characters",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVs*bG8="
+      ],
+      "output": {
+        "text": "Hello",
+        "problems": [
+          "The encoded content of a part is damaged."
+        ]
+      }
+    },
+    {
+      "about": "base64 that ends early",
+      "inputs": [
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gY"
+      ],
+      "output": {
+        "text": "Hello ",
+        "problems": [
+          "The encoded content of a part is damaged."
+        ]
+      }
+    },
+    {
+      "about": "a multipart without its end",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\none\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>two"
+      ],
+      "output": {
+        "text": "one",
+        "html": "<p>two",
+        "problems": [
+          "The message ends before its last part does."
+        ]
+      }
+    },
+    {
+      "about": "a multipart without a boundary",
+      "inputs": [
+        "Content-Type: multipart/mixed\r\n\r\n--b\r\n\r\none\r\n--b--\r\n"
+      ],
+      "output": {
+        "text": "--b\n\none\n--b--\n",
+        "problems": [
+          "The parts of the message could not be told apart, so they were read as one text."
+        ]
+      }
+    },
+    {
+      "about": "a multipart whose boundary does not occur",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\none"
+      ],
+      "output": {
+        "text": "one",
+        "problems": [
+          "The parts of the message could not be told apart, so they were read as one text."
+        ]
+      }
+    },
+    {
+      "about": "a boundary that starts with the outer one",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=bb\r\n\r\n--bb\r\n\r\none\r\n--bb--\r\n--b\r\nContent-Type: text/html\r\n\r\ntwo\r\n--b--\r\n"
+      ],
+      "output": {
+        "text": "one",
+        "html": "two"
+      }
+    }
+  ]
+}

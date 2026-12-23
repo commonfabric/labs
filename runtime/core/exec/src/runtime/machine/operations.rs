@@ -7,13 +7,14 @@ use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
-/// Operations of the library that convert the text in their first argument. An
-/// event pays for that text if it carries it (CORE-111).
-const CONVERTS_TEXT: [u32; 4] = [
+/// Operations of the library that convert the text or the bytes in their first
+/// argument. An event pays for that argument if it carries it (CORE-111).
+const CONVERTS: [u32; 5] = [
     BootstrapLibraryOp::BytesFromBase64 as u32,
     BootstrapLibraryOp::BytesFromHex as u32,
     BootstrapLibraryOp::BytesFromText as u32,
     BootstrapLibraryOp::HtmlToMarkdown as u32,
+    BootstrapLibraryOp::ParseMail as u32,
 ];
 
 // The compiled member loop pairs each handle with its exported fields.
@@ -198,8 +199,8 @@ impl Machine<'_, '_, '_> {
         self.branch_on()?;
         let unspent = match (op, arguments.first()) {
             (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, Some(text)) => self.parses(text),
-            (_, Some(text)) if CONVERTS_TEXT.contains(&op.0) => {
-                self.parses(text);
+            (_, Some(source)) if CONVERTS.contains(&op.0) => {
+                self.parses(source);
                 0
             }
             _ => 0,

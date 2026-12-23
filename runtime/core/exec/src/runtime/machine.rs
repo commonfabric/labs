@@ -289,14 +289,15 @@ impl InputFuel {
         paid
     }
 
-    /// The work of reading a text: the walk before the operation, and one unit
-    /// for each UTF-16 code unit.
+    /// The work of reading a text or bytes: the walk before the operation, and
+    /// one unit for each UTF-16 code unit or byte.
     fn reading(value: &Value) -> u64 {
         let (bytes, units) = match value {
             Value::Text(text) => (
                 text.index_key().len(),
                 text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
             ),
+            Value::Bytes(bytes) => (bytes.0.len(), bytes.0.len()),
             Value::Opaque(item) => (
                 item.0.len(),
                 std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),

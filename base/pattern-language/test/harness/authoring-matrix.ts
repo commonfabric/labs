@@ -244,6 +244,18 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
     `),
   },
   {
+    exports: "parseMail Mail MailAddress MailAttachment",
+    test: typed(`
+      import { type Mail, type MailAddress, type MailAttachment, parseMail } from "@commonfabric/pattern-language";
+      export function probe(raw: Uint8Array): number {
+        const mail: Mail = parseMail(raw);
+        const senders: MailAddress[] = mail.from;
+        const files: MailAttachment[] = mail.attachments;
+        return senders.length + files.length;
+      }
+    `),
+  },
+  {
     exports: "htmlToMarkdown",
     test: typed(`
       import { htmlToMarkdown } from "@commonfabric/pattern-language";

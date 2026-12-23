@@ -545,6 +545,74 @@ export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s
 }
 
 #[test]
+fn only_the_server_runs_a_handler_that_reads_mail() {
+    let source = r#"
+import {handler,parseMail,pattern,UI,type Mail,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { raw?: Uint8Array; subject: Default<string, "">; count: Default<number, 0> };
+const read = (raw: Uint8Array): Mail => parseMail(raw);
+const add = handler<void, State>((_, s) => { s.count = s.count + 1; });
+const load = handler<void, State>((_, s) => {
+    BODY
+});
+export default pattern((s: PatternState<State>) => ({
+    subject: SHOWN,
+    load: load(s),
+    [UI]: <div><button onClick={add(s)}>Add</button><button onClick={load(s)}>Load</button></div>,
+}));"#;
+    let filled =
+        |body: &str, shown: &str| request(&source.replace("BODY", body).replace("SHOWN", shown));
+    let confirmed = |body: &str| {
+        let (_, plan) = accepted(&filled(body, "s.subject"));
+        let found = predictions(&plan);
+        assert_eq!(found.len(), 2);
+        found
+            .iter()
+            .filter(|one| **one == Prediction::ConfirmedOnly)
+            .count()
+    };
+    let raw = "if (s.raw === undefined) return;";
+    let read = "s.subject = read(s.raw).subject ?? '';";
+    assert_eq!(confirmed("s.count = s.count + 2;"), 0);
+    assert_eq!(confirmed(&format!("{raw} {read}")), 1);
+    for (shown, message) in [
+        (
+            "parseMail(Uint8Array.fromHex('')).subject ?? ''",
+            "parseMail runs only on the server. Call it in a handler, and store what the view shows.",
+        ),
+        (
+            "read(Uint8Array.fromHex('')).subject ?? ''",
+            "cannot call a function that uses htmlToMarkdown or parseMail, which run only on the server",
+        ),
+    ] {
+        refused_with(&filled(raw, shown), message, shown);
+    }
+    let session = source
+        .replace("type Default}", "type Default,type PerSession}")
+        .replace("raw?:", "draft: PerSession<Default<string, \"\">>; raw?:")
+        .replace("SHOWN", "s.subject");
+    let draft = read.replace("s.subject", "s.draft");
+    refused_with(
+        &request(&session.replace("BODY", &format!("{raw} {draft}"))),
+        "the server does not keep changes to `PerSession` state",
+        &draft,
+    );
+    let sent = "read(Uint8Array.fromHex('')).subject ?? ''";
+    let source = format!(
+        r#"
+import {{handler,parseMail,pattern,UI,type Mail,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ subject: Default<string, ""> }};
+const read = (raw: Uint8Array): Mail => parseMail(raw);
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ s.subject = text; }});
+export default pattern((s: PatternState<State>) => {{
+    const send = load(s);
+    return {{ [UI]: <button onClick={{() => send({{ text: {sent} }})}}>Load</button> }};
+}});"#
+    );
+    let message = "The browser computes what this event sends";
+    refused_with(&request(&source), message, sent);
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';

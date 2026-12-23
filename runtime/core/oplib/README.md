@@ -44,10 +44,13 @@ The default feature set replays these suites directly in the Rust library tests.
 | Bytes                      | Conversion to and from base64 and hexadecimal text and UTF-8, with malformed input from a fixed seed                                     |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
 | HTML                       | Conversion to Markdown: inline marks, blocks, lists, tables, preformatted text, links, hidden content and escaped text                   |
+| Mail                       | Headers, addresses, dates, character sets, transfer encodings, nested parts, file names and malformed messages                           |
 | Search                     | Shared tokenizer and UTF-16 offsets, text scores and spans, vector conversion, cosine and Euclidean distance                             |
 
-JavaScript has no function that converts HTML, so `html.json` is written by hand
-and `generate-vectors.ts` leaves it alone.
+JavaScript has no function that converts HTML or reads a mail message, so
+`html.json` and `mail.json` are written by hand and `generate-vectors.ts` leaves
+them alone. Each character of an input in `mail.json` is one byte. The features
+`html` and `mail` hold the two functions, and the browser build leaves them out.
 
 String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also

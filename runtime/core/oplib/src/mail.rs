@@ -1,13 +1,14 @@
 //! Reads one mail message, however malformed, in time linear in its length.
 //!
-//! `mailparse` reads addresses and header parameters. Its decoding of encoded
-//! words takes time quadratic in the length of a line, and it gives a date for
-//! text that holds none, so this module does the rest itself.
+//! Senders choose every byte. So each function here looks at a byte a fixed
+//! number of times: a search that finds nothing is not repeated, and one that
+//! finds something continues after it. The tests compare the results with those
+//! of `mailparse`, which takes time or memory quadratic in the length of a line
+//! for header parameters, addresses and encoded words.
 
 use std::borrow::Cow;
 
-use encoding_rs::{Encoding, WINDOWS_1252};
-use mailparse::{MailAddr, ParsedContentType};
+use encoding_rs::{Encoding, ISO_2022_JP, WINDOWS_1252};
 
 use crate::{
     Fuel,
@@ -24,6 +25,8 @@ const DEPTH: usize = 32;
 const BYTES_PER_UNIT: usize = 4;
 /// The most problems that are listed.
 const PROBLEMS: usize = 32;
+const NO_PARTS: &str = "The parts of the message could not be told apart, so they were read as one \
+                        text.";
 
 #[derive(Default)]
 struct Mail {
@@ -150,7 +153,7 @@ impl Reader<'_> {
         let mut units: Vec<_> = text.encode_utf16().take(MAX_STRING_UNITS + 1).collect();
         if units.len() > MAX_STRING_UNITS {
             units.truncate(MAX_STRING_UNITS);
-            self.problem("The text is longer than 1,048,576 characters and was cut there.");
+            self.problem("The text or the HTML is longer than 1,048,576 characters and was cut.");
         }
         Data::Scalar(ScalarValue::String(units))
     }
@@ -182,18 +185,15 @@ impl Reader<'_> {
                 }
                 continue;
             }
-            let colon = line.iter().position(|&byte| byte == b':');
-            let name = &line[..colon.unwrap_or(0)];
-            let name = name.trim_ascii_end();
-            if name.is_empty() || name.iter().any(|byte| !byte.is_ascii_graphic()) {
-                self.problem("A line among the headers is not a header.");
-            } else if headers.len() == ITEMS {
-                self.problem(format!("Only the first {ITEMS} headers were read."));
-            } else {
-                headers.push(Header {
+            match header_line(line) {
+                None => self.problem("A line among the headers is not a header."),
+                Some(_) if headers.len() == ITEMS => {
+                    self.problem(format!("Only the first {ITEMS} headers were read."));
+                }
+                Some((name, value)) => headers.push(Header {
                     name: String::from_utf8_lossy(name),
-                    value: plain(&line[colon.unwrap_or(0) + 1..]).into_owned(),
-                });
+                    value: plain(value).into_owned(),
+                }),
             }
         }
         Ok((headers, rest))
@@ -212,13 +212,17 @@ impl Reader<'_> {
                     self.problem("The date could not be read.");
                 }
             } else if is("message-id") && self.mail.message_id.is_none() {
-                self.mail.message_id = message_ids(&header.value).next();
-            } else if is("in-reply-to") {
-                self.mail.in_reply_to.extend(message_ids(&header.value));
-                self.mail.in_reply_to.truncate(ITEMS);
-            } else if is("references") {
-                self.mail.references.extend(message_ids(&header.value));
-                self.mail.references.truncate(ITEMS);
+                self.mail.message_id = self.identifier(&header.value);
+            } else if let Some(list) = match () {
+                () if is("in-reply-to") => Some(&mut self.mail.in_reply_to),
+                () if is("references") => Some(&mut self.mail.references),
+                () => None,
+            } {
+                let mut ids = message_ids(&header.value);
+                list.extend(ids.by_ref().take(ITEMS - list.len()));
+                if ids.next().is_some() {
+                    self.problem(format!("Only the first {ITEMS} identifiers were read."));
+                }
             } else if let Some(list) = match () {
                 () if is("from") => Some(&mut self.mail.from),
                 () if is("reply-to") => Some(&mut self.mail.reply_to),
@@ -239,6 +243,18 @@ impl Reader<'_> {
         }
     }
 
+    /// The first identifier of a header. One without angle brackets counts too.
+    fn identifier(&mut self, value: &str) -> Option<String> {
+        let bare = Some(value.trim());
+        let bare = bare.filter(|id| !id.is_empty() && !id.contains(char::is_whitespace));
+        let id = message_ids(value).next();
+        let id = id.or_else(|| bare.map(str::to_owned));
+        if id.is_none() {
+            self.problem("An identifier could not be read.");
+        }
+        id
+    }
+
     fn part(&mut self, headers: &[Header], body: &[u8], depth: usize, default: &str) -> Result<()> {
         let value = |name: &str| {
             let header = headers
@@ -246,13 +262,17 @@ impl Reader<'_> {
                 .find(|header| header.name.eq_ignore_ascii_case(name));
             header.map(|header| header.value.trim())
         };
-        let content = mailparse::parse_content_type(value("content-type").unwrap_or(default));
-        let kind = content.mimetype.to_ascii_lowercase();
+        let content = Content::read(value("content-type").unwrap_or(default));
+        let mut kind = content.value.to_ascii_lowercase();
+        if !kind
+            .split_once('/')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        {
+            self.problem("A part does not say what it contains, so it was read as text.");
+            kind = "text/plain".into();
+        }
         if let Some(subtype) = kind.strip_prefix("multipart/") {
-            let boundary = content
-                .params
-                .get("boundary")
-                .filter(|text| !text.is_empty());
+            let boundary = content.get("boundary").filter(|text| !text.is_empty());
             match boundary {
                 Some(_) if depth == DEPTH => {
                     self.problem(format!(
@@ -268,34 +288,28 @@ impl Reader<'_> {
                     };
                     return self.multipart(body, boundary.as_bytes(), depth, default);
                 }
-                None => self.problem("A multipart has no boundary, so it was read as text."),
+                None => self.problem(NO_PARTS),
             }
         }
-        let disposition = value("content-disposition").map(mailparse::parse_content_disposition);
-        let name = disposition
-            .as_ref()
-            .and_then(|disposition| disposition.params.get("filename"))
-            .or_else(|| content.params.get("name"))
-            .map(|name| decode_words(name));
-        let attached = name.is_some()
-            || disposition
-                .is_some_and(|it| matches!(it.disposition, mailparse::DispositionType::Attachment));
+        let disposition = Content::read(value("content-disposition").unwrap_or(""));
+        let name = disposition.get("filename").or_else(|| content.get("name"));
+        let name = name.map(|name| decode_words(&name));
+        let attached = name.is_some() || disposition.value.eq_ignore_ascii_case("attachment");
         self.charge(body.len())?;
         let encoding = value("content-transfer-encoding")
             .unwrap_or("")
             .to_ascii_lowercase();
         let bytes = match encoding.as_str() {
-            "base64" => {
-                let (bytes, complete) = decode_base64(body);
+            "base64" | "quoted-printable" => {
+                let (bytes, complete) = match encoding.as_str() {
+                    "base64" => decode_base64(body),
+                    _ => decode_quoted(body),
+                };
                 if !complete {
-                    self.problem("Base64 text holds other characters or ends early.");
+                    self.problem("The encoded content of a part is damaged.");
                 }
                 Cow::Owned(bytes)
             }
-            "quoted-printable" => Cow::Owned(
-                quoted_printable::decode(body, quoted_printable::ParseMode::Robust)
-                    .unwrap_or_default(),
-            ),
             "" | "7bit" | "8bit" | "binary" => Cow::Borrowed(body),
             _ => {
                 self.problem("A part has an unknown transfer encoding and was not decoded.");
@@ -308,7 +322,7 @@ impl Reader<'_> {
                 &mut self.mail.text
             }
             _ => {
-                let content_id = value("content-id").and_then(|value| message_ids(value).next());
+                let content_id = value("content-id").and_then(|value| self.identifier(value));
                 let content_type = kind;
                 let bytes = bytes.into_owned();
                 self.mail.attachments.push(Attachment {
@@ -320,7 +334,7 @@ impl Reader<'_> {
                 return Ok(());
             }
         };
-        let (text, known) = decode_body(&bytes, &content);
+        let (text, problem) = decode_body(&bytes, content.get("charset").as_deref());
         let text = text.replace("\r\n", "\n");
         match place {
             Some(before) => {
@@ -329,8 +343,8 @@ impl Reader<'_> {
             }
             None => *place = Some(text),
         }
-        if !known {
-            self.problem("A part has an unknown character set.");
+        if let Some(problem) = problem {
+            self.problem(problem);
         }
         Ok(())
     }
@@ -366,11 +380,11 @@ impl Reader<'_> {
         match start {
             Some(_) if closed => {}
             Some(start) => {
-                self.problem("The end of a multipart is missing.");
+                self.problem("The message ends before its last part does.");
                 self.child(&body[start..], depth, default)?;
             }
             None => {
-                self.problem("A multipart does not contain its boundary, so it was read as text.");
+                self.problem(NO_PARTS);
                 self.part(&[], body, depth, "text/plain")?;
             }
         }
@@ -383,7 +397,15 @@ impl Reader<'_> {
             return Ok(());
         }
         self.parts += 1;
-        let (headers, body) = self.headers(raw)?;
+        // A part can have no headers, and some senders leave out the empty line
+        // that has to stand in their place.
+        let first = trim_break(&raw[..line_end(raw)]);
+        let (headers, body) = if first.is_empty() || header_line(first).is_some() {
+            self.headers(raw)?
+        } else {
+            self.problem("A part has no empty line before its text.");
+            (Vec::new(), raw)
+        };
         self.part(&headers, body, depth + 1, default)
     }
 }
@@ -412,6 +434,14 @@ fn line_end(raw: &[u8]) -> usize {
         .map_or(raw.len(), |at| at + 1)
 }
 
+/// The name of a header and what follows its colon.
+fn header_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|&byte| byte == b':')?;
+    let name = line[..colon].trim_ascii_end();
+    let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+    valid.then_some((name, &line[colon + 1..]))
+}
+
 fn trim_break(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
@@ -425,18 +455,163 @@ fn plain(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// The text of a body, and whether its character set is known.
-fn decode_body<'a>(bytes: &'a [u8], content: &ParsedContentType) -> (Cow<'a, str>, bool) {
-    // `mailparse` reports `us-ascii` where none is declared.
-    match Encoding::for_label_no_replacement(content.charset.as_bytes()) {
-        Some(encoding) if encoding == WINDOWS_1252 => (plain(bytes), true),
-        Some(encoding) => (encoding.decode_with_bom_removal(bytes).0, true),
-        None => (plain(bytes), false),
+/// The text of a body, and what was wrong with it.
+fn decode_body<'a>(bytes: &'a [u8], charset: Option<&str>) -> (Cow<'a, str>, Option<&'static str>) {
+    let label = charset.and_then(|charset| charset.split_whitespace().next());
+    // Text in UTF-8 often says that it is ASCII.
+    let Some(label) = label.filter(|label| !label.eq_ignore_ascii_case("us-ascii")) else {
+        return (plain(bytes), None);
+    };
+    let Some(encoding) = Encoding::for_label_no_replacement(label.as_bytes()) else {
+        return (plain(bytes), Some("A part has an unknown character set."));
+    };
+    let (text, _, damaged) = encoding.decode(bytes);
+    let problem = "Some characters of a part are not in its character set.";
+    (text, damaged.then_some(problem))
+}
+
+/// A header such as `Content-Type` with its parameters (RFC 2045).
+struct Content<'a> {
+    value: &'a str,
+    parameters: Vec<(&'a str, Cow<'a, str>)>,
+}
+
+impl<'a> Content<'a> {
+    fn read(header: &'a str) -> Self {
+        let separates = |c: char| c == ';' || c.is_whitespace();
+        let end = header.find(|c: char| separates(c) || c == '(');
+        let (value, mut rest) = header.split_at(end.unwrap_or(header.len()));
+        let mut parameters = Vec::new();
+        loop {
+            rest = rest.trim_start_matches(separates);
+            let Some(end) = rest.find(['=', ';']) else {
+                break;
+            };
+            let name = rest[..end].trim_end();
+            let Some(after) = rest[end..].strip_prefix('=') else {
+                rest = &rest[end..];
+                continue;
+            };
+            let after = after.trim_start();
+            let text;
+            (text, rest) = match after.strip_prefix('"') {
+                // Some senders write a path here and do not escape its
+                // backslashes.
+                Some(from) => {
+                    let (text, after) = quoted(from).unwrap_or((from, ""));
+                    (unescaped(text, |c| matches!(c, '"' | '\\')), after)
+                }
+                None => {
+                    let (text, after) = after.split_at(after.find(';').unwrap_or(after.len()));
+                    (text.trim_end().into(), after)
+                }
+            };
+            parameters.push((name, text));
+        }
+        Self { value, parameters }
+    }
+
+    /// The text of a parameter. RFC 2231 splits a long one into `name*0`,
+    /// `name*1` and so on, and marks one with encoded characters by a further
+    /// `*`. That form counts more than a plain one beside it.
+    fn get(&self, wanted: &str) -> Option<String> {
+        let mut plain_text = None;
+        let mut pieces = Vec::new();
+        for (name, text) in &self.parameters {
+            let mut name = name.split('*');
+            if !name
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case(wanted))
+            {
+                continue;
+            }
+            let (number, encoded) = match (name.next(), name.next()) {
+                (None, _) => {
+                    plain_text.get_or_insert(text);
+                    continue;
+                }
+                (Some(""), None) => (Ok(0), true),
+                (Some(number), end) => (number.parse::<usize>(), end.is_some()),
+            };
+            if let Ok(number) = number {
+                pieces.push((number, encoded, text));
+            }
+        }
+        pieces.sort_by_key(|&(number, ..)| number);
+        pieces.dedup_by_key(|&mut (number, ..)| number);
+        if pieces.first().is_none_or(|&(number, ..)| number != 0) {
+            return plain_text.map(|text| text.to_string());
+        }
+        let mut out = String::new();
+        let mut encoding = None;
+        let mut bytes = Vec::new();
+        let decode =
+            |encoding: Option<&'static Encoding>, bytes: &mut Vec<u8>, out: &mut String| {
+                out.push_str(&match encoding {
+                    Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
+                    None => plain(bytes),
+                });
+                bytes.clear();
+            };
+        for (at, (number, encoded, text)) in pieces.into_iter().enumerate() {
+            if number != at {
+                break;
+            }
+            let mut text: &str = text;
+            if !encoded {
+                decode(encoding, &mut bytes, &mut out);
+                out.push_str(text);
+                continue;
+            }
+            // The first piece starts with a character set and a language.
+            let mut fields = text.splitn(3, '\'');
+            if at == 0
+                && let (Some(label), Some(_), Some(after)) =
+                    (fields.next(), fields.next(), fields.next())
+            {
+                encoding = Encoding::for_label_no_replacement(label.as_bytes());
+                text = after;
+            }
+            // A character can continue in the next piece.
+            unescape(text.as_bytes(), b'%', &mut bytes);
+        }
+        decode(encoding, &mut bytes, &mut out);
+        Some(out)
     }
 }
 
-/// Decodes the encoded words of a header (RFC 2047). The characters of one
-/// word may continue in the next, so the bytes of neighbors are joined first.
+/// Splits a text whose opening quote was read from what follows it.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes
+    })?;
+    Some((&text[..end], &text[end + 1..]))
+}
+
+/// Removes the backslashes before the characters that `escapes` accepts.
+fn unescaped(text: &str, escapes: fn(char) -> bool) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = if c == '\\' {
+            chars.next_if(|&c| escapes(c))
+        } else {
+            None
+        };
+        out.push(next.unwrap_or(c));
+    }
+    out.into()
+}
+
+/// Decodes the encoded words of a header (RFC 2047). Some senders split a
+/// character between two words, so the bytes of neighbors are joined first.
+/// Each word in ISO-2022-JP starts and ends in ASCII, and is decoded alone.
 fn decode_words(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut open: Option<(&'static Encoding, Vec<u8>)> = None;
@@ -452,7 +627,11 @@ fn decode_words(value: &str) -> String {
         };
         match &mut open {
             // White space between two encoded words is not part of the text.
-            Some((same, all)) if before.trim().is_empty() && *same == encoding => all.extend(bytes),
+            Some((same, all))
+                if before.trim().is_empty() && *same == encoding && encoding != ISO_2022_JP =>
+            {
+                all.extend(bytes)
+            }
             _ => {
                 let adjacent = open.is_some() && before.trim().is_empty();
                 flush(&mut out, &mut open);
@@ -486,28 +665,59 @@ fn encoded_word(from: &str) -> Option<(&'static Encoding, Vec<u8>, &str)> {
     let encoding = Encoding::for_label_no_replacement(charset.as_bytes())?;
     let bytes = match kind {
         "B" | "b" => decode_base64(text.as_bytes()).0,
-        "Q" | "q" => decode_q(text.as_bytes()),
+        "Q" | "q" => {
+            let mut bytes = Vec::with_capacity(text.len());
+            unescape(text.replace('_', " ").as_bytes(), b'=', &mut bytes);
+            bytes
+        }
         _ => return None,
     };
     Some((encoding, bytes, after))
 }
 
-fn decode_q(text: &[u8]) -> Vec<u8> {
+/// Adds `text` to `out`, with each `mark` and its two digits as one byte.
+/// Returns whether two digits followed each.
+fn unescape(text: &[u8], mark: u8, out: &mut Vec<u8>) -> bool {
     let digit = |at: usize| text.get(at).and_then(|&byte| (byte as char).to_digit(16));
-    let mut out = Vec::with_capacity(text.len());
+    let mut clean = true;
     let mut at = 0;
     while at < text.len() {
-        match (text[at], digit(at + 1), digit(at + 2)) {
-            (b'=', Some(high), Some(low)) => {
+        let marked = text[at] == mark;
+        match (digit(at + 1), digit(at + 2)) {
+            (Some(high), Some(low)) if marked => {
                 out.push((high * 16 + low) as u8);
-                at += 2;
+                at += 3;
             }
-            (b'_', ..) => out.push(b' '),
-            (byte, ..) => out.push(byte),
+            _ => {
+                clean &= !marked;
+                out.push(text[at]);
+                at += 1;
+            }
         }
-        at += 1;
     }
-    out
+    clean
+}
+
+/// Decodes quoted-printable text (RFC 2045). Also returns whether each `=`
+/// stood before two digits or the end of its line.
+fn decode_quoted(text: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(text.len());
+    let mut clean = true;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, after) = rest.split_at(line_end(rest));
+        rest = after;
+        let content = trim_break(line);
+        let ending = &line[content.len()..];
+        // Spaces at the end of a line are not part of the text.
+        let content = content.trim_ascii_end();
+        let continued = content.strip_suffix(b"=");
+        clean &= unescape(continued.unwrap_or(content), b'=', &mut out);
+        if continued.is_none() {
+            out.extend(ending);
+        }
+    }
+    (out, clean)
 }
 
 /// Decodes base64 and skips other characters. Also returns whether the text
@@ -550,54 +760,120 @@ fn message_ids(value: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// Adds the addresses of a header to `list`. Returns whether all were read.
+/// Adds the addresses of a header (RFC 5322) to `list`. Returns whether all
+/// were read. The name of a group and comments are left out.
 fn addresses(value: &str, list: &mut Vec<Address>) -> bool {
-    let value = value.trim();
-    if let Ok(all) = mailparse::addrparse(value) {
-        return add_all(all.into_inner(), list);
+    let mut complete = true;
+    // What was read since the last address, as it is written and as a name.
+    let (mut text, mut name) = (String::new(), String::new());
+    // A quote or a parenthesis that nothing closes is an ordinary character,
+    // and so are all that follow it.
+    let (mut quotes, mut comments) = (true, true);
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = match c {
+            '"' if quotes => match quoted(after) {
+                Some((inner, after)) => {
+                    text.extend(["\"", inner, "\""]);
+                    name.push_str(&unescaped(inner, |_| true));
+                    after
+                }
+                None => {
+                    quotes = false;
+                    continue;
+                }
+            },
+            '(' if comments => match after_comment(after) {
+                Some(after) => after,
+                None => {
+                    comments = false;
+                    continue;
+                }
+            },
+            '<' => {
+                let end = after.find(['>', '<', ',']).unwrap_or(after.len());
+                let (address, after) = after.split_at(end);
+                let closed = after.strip_prefix('>');
+                complete &= closed.is_some() && add_address(list, &name, address);
+                text.clear();
+                name.clear();
+                closed.unwrap_or(after)
+            }
+            // The end of an address or of a group.
+            ',' | ';' => {
+                complete &= text.trim().is_empty() || add_address(list, "", &text);
+                text.clear();
+                name.clear();
+                after
+            }
+            // The name of a group ends here.
+            ':' => {
+                text.clear();
+                name.clear();
+                after
+            }
+            // An address can end in the number of a computer, with its colons.
+            '[' if text.ends_with('@') => {
+                let end = after.find([']', '<', ',']).unwrap_or(after.len());
+                text.extend(["[", &after[..end]]);
+                &after[end..]
+            }
+            // An encoded word can hold a comma or a quote.
+            _ => {
+                let word = rest.strip_prefix("=?").and_then(encoded_word);
+                let after = word.map_or(after, |(.., after)| after);
+                let read = &rest[..rest.len() - after.len()];
+                text.push_str(read);
+                name.push_str(read);
+                after
+            }
+        };
     }
-    // One malformed address refuses the whole list, so each is read alone.
-    let mut complete = false;
-    for item in split_list(value) {
-        if let Ok(all) = mailparse::addrparse(item) {
-            complete = add_all(all.into_inner(), list) && complete;
-        }
-    }
+    complete &= text.trim().is_empty() || add_address(list, "", &text);
     complete
 }
 
-fn add_all(all: Vec<MailAddr>, list: &mut Vec<Address>) -> bool {
-    let singles = all.into_iter().flat_map(|address| match address {
-        MailAddr::Single(single) => vec![single],
-        MailAddr::Group(group) => group.addrs,
+/// Adds one address. Returns whether it is one and `list` had room.
+fn add_address(list: &mut Vec<Address>, name: &str, address: &str) -> bool {
+    let address = address.trim();
+    let plain = |part: &str| {
+        let refused = |c: char| c.is_whitespace() || c.is_control() || "<>()\"@".contains(c);
+        !part.is_empty() && !part.contains(refused)
+    };
+    let valid = address.rsplit_once('@').is_some_and(|(user, host)| {
+        let inner = user
+            .strip_prefix('"')
+            .and_then(|user| user.strip_suffix('"'));
+        (inner.is_some() || plain(user)) && plain(host)
     });
-    for single in singles {
-        if list.len() == ITEMS {
-            return false;
-        }
-        let name = single.display_name.map(|name| decode_words(&name));
-        let name = name.filter(|name| !name.is_empty());
-        list.push(Address {
-            name,
-            address: single.addr,
-        });
+    if !valid || list.len() == ITEMS {
+        return false;
     }
+    let name = decode_words(name.trim());
+    list.push(Address {
+        name: Some(name).filter(|name| !name.is_empty()),
+        address: address.into(),
+    });
     true
 }
 
-/// Splits at the commas outside quotes.
-fn split_list(value: &str) -> impl Iterator<Item = &str> {
-    let (mut quoted, mut escaped) = (false, false);
-    value.split(move |c| {
-        let plain = !std::mem::take(&mut escaped);
-        match c {
-            '"' if plain => quoted = !quoted,
-            '\\' if plain && quoted => escaped = true,
-            ',' => return !quoted,
-            _ => {}
+/// What follows a comment whose opening parenthesis was read. One comment can
+/// contain another.
+fn after_comment(text: &str) -> Option<&str> {
+    let (mut depth, mut escaped) = (1_usize, false);
+    let end = text.find(|c| {
+        if !std::mem::take(&mut escaped) {
+            match c {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
         }
-        false
-    })
+        depth == 0
+    })?;
+    Some(&text[end + 1..])
 }
 
 /// Reads the date of RFC 5322 with its older forms, in milliseconds since 1970.
@@ -683,7 +959,790 @@ fn number(word: &str, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use base64::Engine;
+    use mailparse::{MailAddr, MailHeaderMap, ParsedMail};
+    use serde_json::{Map, Value, json};
+
     use super::*;
+
+    const MAIL: [&str; 15] = [
+        "attachments",
+        "bcc",
+        "cc",
+        "date",
+        "from",
+        "headers",
+        "html",
+        "inReplyTo",
+        "messageId",
+        "problems",
+        "references",
+        "replyTo",
+        "subject",
+        "text",
+        "to",
+    ];
+    const ATTACHMENT: [&str; 4] = ["content", "contentId", "filename", "mimeType"];
+
+    fn read(raw: &[u8]) -> Value {
+        let (mail, _) = read_with_fuel(raw);
+        mail
+    }
+
+    /// Reads a message, and gives the fuel that this used.
+    fn read_with_fuel(raw: &[u8]) -> (Value, u64) {
+        let mut fuel = Fuel::new(1 << 40);
+        let mail = parse(vec![Data::Bytes(raw.to_vec())], &mut fuel).unwrap();
+        (value(&mail, &MAIL), (1 << 40) - fuel.remaining())
+    }
+
+    /// The JSON of a result, with the names that the plan gives its fields.
+    fn value(data: &Data, names: &[&str]) -> Value {
+        match data {
+            Data::Scalar(ScalarValue::String(units)) => json!(String::from_utf16(units).unwrap()),
+            Data::Scalar(ScalarValue::Number(number)) => json!(f64::from_bits(*number) as i64),
+            Data::Bytes(bytes) => {
+                let digits = bytes.iter().map(|byte| format!("{byte:02x}"));
+                json!(digits.collect::<String>())
+            }
+            Data::Array(items) => items.iter().map(|item| value(item, names)).collect(),
+            Data::Record(fields) => {
+                let mut object = Map::new();
+                for (id, field) in fields {
+                    let id: usize = String::from_utf16(id).unwrap().parse().unwrap();
+                    let name = names[id];
+                    let names: &[&str] = match name {
+                        "attachments" => &ATTACHMENT,
+                        "headers" => &["name", "value"],
+                        _ => &["address", "name"],
+                    };
+                    object.insert(name.into(), value(field, names));
+                }
+                Value::Object(object)
+            }
+            _ => panic!("a value that a mail does not have: {data:?}"),
+        }
+    }
+
+    /// Each character of an input is one byte. An output leaves out empty lists,
+    /// and most leave out the headers.
+    #[test]
+    fn a_message_gives_the_parts_of_the_vectors() {
+        let vectors: Value = serde_json::from_str(include_str!("../vectors/mail.json")).unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let raw = case["inputs"][0].as_str().unwrap();
+            let raw: Vec<u8> = raw.chars().map(|c| u8::try_from(c).unwrap()).collect();
+            let mut mail = read(&raw);
+            let fields = mail.as_object_mut().unwrap();
+            fields.retain(|_, field| field.as_array().is_none_or(|list| !list.is_empty()));
+            let headers = fields.remove("headers");
+            let mut expected = case["output"].clone();
+            if let Some(listed) = expected.as_object_mut().unwrap().remove("headers") {
+                let pair = |header: &Value| json!([header["name"], header["value"]]);
+                let headers = headers.unwrap();
+                let headers: Vec<_> = headers.as_array().unwrap().iter().map(pair).collect();
+                assert_eq!(json!(headers), listed, "{}", case["about"]);
+            }
+            assert_eq!(mail, expected, "{}", case["about"]);
+        }
+    }
+
+    /// Repeated to 1 MB, each piece would take minutes if the work for a byte
+    /// grew with the length.
+    #[test]
+    fn a_hostile_message_takes_linear_work_and_space() {
+        const SIZE: usize = 1 << 20;
+        let bounded = |about: &str, raw: String| {
+            let mut fuel = Fuel::new(1 << 40);
+            let start = std::time::Instant::now();
+            let mail = parse(vec![Data::Bytes(raw.clone().into_bytes())], &mut fuel).unwrap();
+            // Linear work takes well below a second.
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "{about}: {:?}",
+                start.elapsed()
+            );
+            let used = (1 << 40) - fuel.remaining();
+            assert!(
+                used <= (raw.len() * 10 + 1000) as u64,
+                "{about}: {used} units"
+            );
+            let size = weight(&mail);
+            assert!(size <= raw.len() * 4 + 100_000, "{about}: {size} bytes");
+        };
+        let filled = |piece: &str| piece.repeat(SIZE / piece.len());
+        for piece in [
+            " =?x?=y",
+            " =?",
+            " =?a?=x",
+            " =?utf-8?Q?a?=",
+            " =?utf-8?B?YQ?= x",
+            "\"",
+            "<",
+            "<a",
+            "<a>",
+            "a:",
+            "a:;",
+            ",a@b",
+            ",",
+            "(",
+            "\\\"\"",
+            "\u{e9}",
+            "a@b,\"",
+            "\r\n x",
+            "=?utf-8?q?\"?=,<a@b>",
+        ] {
+            let list = filled(piece);
+            bounded(
+                piece,
+                format!("To: {list}\r\nReferences: {list}\r\nDate: {list}\r\n\r\nx"),
+            );
+        }
+        for piece in [
+            "; a=b",
+            ";a*0*=x''%41",
+            ";",
+            "; a=\"",
+            ";a*=x'",
+            "; b*0=x; b*1=y",
+            "=",
+        ] {
+            let list = filled(piece);
+            bounded(piece, format!("Content-Type: text/plain{list}\r\n\r\nx"));
+        }
+        for piece in [
+            "--b\r\n\r\nx\r\n",
+            "--b\n",
+            "--b\nContent-Type: a/b\n\nx\n",
+            "-",
+            "--b",
+            "--b\nContent-Type: multipart/mixed; boundary=b\n\n",
+        ] {
+            let parts = filled(piece);
+            bounded(
+                piece,
+                format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{parts}"),
+            );
+        }
+        // Each piece differs from the others.
+        let numbered = |piece: fn(usize) -> String| -> String {
+            (0..SIZE / piece(100_000).len()).map(piece).collect()
+        };
+        let long = "a".repeat(SIZE / 2);
+        for (about, value) in [
+            (
+                "pieces of one parameter",
+                numbered(|id| format!(";name*{id}*=a")),
+            ),
+            (
+                "pieces that start with 1",
+                numbered(|id| format!(";name*{}=a", id + 1)),
+            ),
+            ("first pieces", numbered(|id| format!(";a{id}*0*=a"))),
+            (
+                "pieces beside a long one",
+                format!(
+                    ";name*0*=x''{long}{}",
+                    numbered(|id| format!(";name*a{id}*="))
+                ),
+            ),
+        ] {
+            bounded(about, format!("Content-Type: text/plain{value}\r\n\r\nx"));
+        }
+        for mark in [":", "(", "\"", "<", "[", "@", "\\", "=?", ";"] {
+            let marks = mark.repeat(SIZE / 2 / mark.len());
+            bounded(
+                mark,
+                format!("To: {long}@{marks}\r\nCc: {marks}{long}\r\n\r\nx"),
+            );
+        }
+        for piece in ["A: b\n", "nonsense\n", "\n", " x\n"] {
+            bounded(piece, filled(piece));
+        }
+        for (encoding, piece) in [
+            ("quoted-printable", "="),
+            ("base64", "=Q"),
+            ("8bit", "\u{e9}"),
+        ] {
+            let body = filled(piece);
+            bounded(
+                encoding,
+                format!(
+                    "Content-Type: text/plain; charset=shift_jis\nContent-Transfer-Encoding: \
+                     {encoding}\n\n{body}"
+                ),
+            );
+        }
+        for depth in [DEPTH, DEPTH + 1, 20_000] {
+            let mut raw: String = (0..depth)
+                .map(|id| format!("Content-Type: multipart/mixed; boundary=b{id}\n\n--b{id}\n"))
+                .collect();
+            raw.push_str(&"text\n".repeat(SIZE / 5));
+            bounded("nested", raw);
+        }
+    }
+
+    /// The bytes of the texts in a result, and 48 for each value around them.
+    fn weight(data: &Data) -> usize {
+        48 + match data {
+            Data::Scalar(ScalarValue::String(units)) => units.len(),
+            Data::Bytes(bytes) => bytes.len(),
+            Data::Array(items) => items.iter().map(weight).sum(),
+            Data::Record(fields) => fields.iter().map(|(_, field)| weight(field)).sum(),
+            _ => 0,
+        }
+    }
+
+    /// The parts beyond a limit are left out, and a problem says so.
+    #[test]
+    fn a_limit_is_named_among_the_problems() {
+        let multipart = "Content-Type: multipart/mixed; boundary=b\n\n";
+        for (raw, problem) in [
+            (
+                "A: b\n".repeat(ITEMS + 1),
+                "Only the first 4096 headers were read.",
+            ),
+            (
+                format!("{multipart}{}", "--b\n\nx\n".repeat(ITEMS + 1)),
+                "Only the first 4096 parts were read.",
+            ),
+            (
+                format!("\n{}", "x".repeat(MAX_STRING_UNITS + 1)),
+                "The text or the HTML is longer than 1,048,576 characters and was cut.",
+            ),
+            (
+                (0..=DEPTH)
+                    .map(|id| format!("Content-Type: multipart/mixed; boundary=b{id}\n\n--b{id}\n"))
+                    .collect(),
+                "Parts nested deeper than 32 levels were left out.",
+            ),
+            (
+                format!("To: {}\n\n", "a@b,".repeat(ITEMS + 1)),
+                "Not every address in To could be read.",
+            ),
+            (
+                format!("References: {}\n\n", "<a>".repeat(ITEMS + 1)),
+                "Only the first 4096 identifiers were read.",
+            ),
+        ] {
+            let mail = read(raw.as_bytes());
+            let problems = mail["problems"].as_array().unwrap();
+            assert!(
+                problems.contains(&json!(problem)),
+                "{problem}: {problems:?}"
+            );
+        }
+    }
+
+    /// Numbers that repeat in each run of the test.
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        fn text(&mut self) -> String {
+            let words = [
+                "one",
+                " ",
+                "=",
+                "caf\u{e9}",
+                "\r\n",
+                "--",
+                ".",
+                "\u{44f}",
+                "?=",
+            ];
+            let text: String = (0..self.below(12)).map(|_| words[self.below(9)]).collect();
+            text.trim().into()
+        }
+
+        /// Folds a header in some places and mostly damages it in one or two.
+        fn damaged(&mut self, header: String) -> String {
+            let mut characters: Vec<char> = header.chars().collect();
+            for _ in 0..self.below(3) {
+                let at = self.below(characters.len());
+                match self.below(3) {
+                    0 => drop(characters.remove(at)),
+                    1 => characters.insert(at, characters[at]),
+                    _ => {
+                        let marks = [
+                            '"', ',', '<', '>', '(', ')', ':', ';', '@', '\\', '=', '?', ' ',
+                        ];
+                        characters.insert(at, marks[self.below(marks.len())]);
+                    }
+                }
+            }
+            let mut out = String::new();
+            for c in characters {
+                if c == ' ' && self.below(6) == 0 {
+                    out.push_str("\r\n");
+                }
+                out.push(c);
+            }
+            out
+        }
+
+        /// One word of a subject, which can be encoded.
+        fn word(&mut self) -> String {
+            let words = [
+                "Re:",
+                "caf\u{e9}",
+                "=?utf-8?q?Gr=C3=BC=C3=9Fe_aus?=",
+                "=?UTF-8?B?w6nDqQ==?=",
+                "=?iso-8859-1?Q?=E9t=E9?=",
+                "=?koi8-r?B?8NLJ18XU?=",
+                "=?utf-8?B?4pw=?=",
+                "=?utf-8?B?kw==?=",
+                "a=b?",
+            ];
+            words[self.below(words.len())].into()
+        }
+
+        /// One address, with or without a name.
+        fn address(&mut self) -> String {
+            let user = ["ann", "b.c+d", "x_y", "\u{e9}"][self.below(4)];
+            let address = format!("{user}{}@example.com", self.below(100));
+            let names = [
+                "Ann",
+                "Ann B. Example",
+                "\"Example, Ann\"",
+                "\"a; \\\"b\\\" <c@d>: (e)\"",
+                "=?utf-8?q?Zo=C3=AB?=",
+                "\u{44f}",
+            ];
+            match self.below(4) {
+                0 => address,
+                1 => format!("<{address}>"),
+                2 => format!("{} <{address}> (a comment, and more)", names[self.below(6)]),
+                _ => format!("{} <{address}>", names[self.below(6)]),
+            }
+        }
+
+        /// One parameter of a header in one of the forms that it can have.
+        fn parameter(&mut self, name: &str) -> String {
+            let words = ["a", "b c", "caf\u{e9}", "1.pdf", "x=y", "\u{44f}"];
+            let mut word = || words[self.below(6)];
+            let (first, second) = (word(), word());
+            let quoted = format!("; {name}=\"{first}; {second}\"");
+            let coded = |text: &str| -> String {
+                let bytes = text.bytes();
+                bytes.map(|byte| format!("%{byte:02X}")).collect()
+            };
+            match self.below(7) {
+                0 => String::new(),
+                1 => format!(";{name}={first}"),
+                2 => format!(" ; {name}= {first} "),
+                3 => quoted,
+                4 => format!("; {name}*=utf-8'en'{}", coded(first)),
+                5 => format!("; {name}*0=\"{first}\"; {name}*1=\"{second}\""),
+                _ => format!(
+                    "; {name}*1*={}; {name}*2=\"{first}\"; {name}*0*=utf-8''{}",
+                    coded(second),
+                    coded(first)
+                ),
+            }
+        }
+
+        /// A part with its headers.
+        fn part(&mut self, depth: usize) -> Vec<u8> {
+            if depth < 4 && self.below(3) == 0 {
+                let boundary = format!("b{depth}-{}", self.below(100));
+                let mut out =
+                    format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n")
+                        .into_bytes();
+                for _ in 0..1 + self.below(3) {
+                    out.extend(format!("--{boundary}\r\n").bytes());
+                    out.extend(self.part(depth + 1));
+                    out.extend(b"\r\n");
+                }
+                out.extend(format!("--{boundary}--\r\n").bytes());
+                return out;
+            }
+            let kind = ["text/plain", "text/html", "application/pdf"][self.below(3)];
+            let charset = ["utf-8", "windows-1251", "koi8-r", "utf-16le"][self.below(4)];
+            let text = self.text();
+            let bytes = if charset == "utf-16le" {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else {
+                let encoding = Encoding::for_label(charset.as_bytes()).unwrap();
+                encoding.encode(&text).0.into_owned()
+            };
+            let (encoding, body) = match self.below(2) {
+                0 => {
+                    let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    let lines = text.as_bytes().chunks(20).map(<[u8]>::to_vec);
+                    ("base64", lines.collect::<Vec<_>>().join(&b"\r\n"[..]))
+                }
+                _ => {
+                    let options = quoted_printable::Options::default();
+                    let options = options.input_mode(quoted_printable::InputMode::Binary);
+                    let text = quoted_printable::encode_with_options(bytes, options);
+                    ("quoted-printable", text.into_bytes())
+                }
+            };
+            let mut out = format!(
+                "Content-Type: {kind}; charset={charset}\r\nContent-Transfer-Encoding: \
+                 {encoding}\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend(body);
+            out
+        }
+    }
+
+    /// `mailparse` reads whole messages too. On well-formed ones both agree.
+    #[test]
+    fn well_formed_messages_give_what_mailparse_reads() {
+        fn collect(part: &ParsedMail, found: &mut BTreeMap<&str, Vec<String>>) {
+            if !part.subparts.is_empty() {
+                return part.subparts.iter().for_each(|part| collect(part, found));
+            }
+            let (place, body) = match part.ctype.mimetype.as_str() {
+                "text/plain" => ("text", part.get_body().unwrap()),
+                "text/html" => ("html", part.get_body().unwrap()),
+                _ => ("attachments", {
+                    let bytes = part.get_body_raw().unwrap();
+                    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+                }),
+            };
+            found
+                .entry(place)
+                .or_default()
+                .push(body.replace("\r\n", "\n"));
+        }
+        let mut random = Random(0x9e37_79b9);
+        let mut parts = 0;
+        for _ in 0..3000 {
+            let subject = random.text().replace("\r\n", " ");
+            let mut raw = format!("Subject: {subject}\r\n").into_bytes();
+            raw.extend(random.part(0));
+            let shown = String::from_utf8_lossy(&raw);
+            let expected = mailparse::parse_mail(&raw).unwrap();
+            let mail = read(&raw);
+            assert_eq!(mail["problems"], json!([]), "{shown}");
+            assert_eq!(
+                mail["subject"].as_str(),
+                expected.get_headers().get_first_value("Subject").as_deref(),
+                "{shown}"
+            );
+            let mut found = BTreeMap::new();
+            collect(&expected, &mut found);
+            for place in ["text", "html"] {
+                let expected = found.get(place).map(|texts| texts.join("\n"));
+                assert_eq!(mail[place].as_str(), expected.as_deref(), "{shown}");
+            }
+            let attachments = mail["attachments"].as_array().unwrap().iter();
+            let attachments: Vec<_> = attachments
+                .map(|one| one["content"].as_str().unwrap().to_owned())
+                .collect();
+            let expected = found.remove("attachments").unwrap_or_default();
+            assert_eq!(attachments, expected, "{shown}");
+            parts += attachments.len();
+        }
+        assert!(parts > 1000, "{parts} attachments");
+    }
+
+    /// `mailparse` reads well-formed headers in the same way.
+    #[test]
+    fn well_formed_headers_give_what_mailparse_reads() {
+        let mut random = Random(7);
+        let mut named = 0;
+        for _ in 0..20_000 {
+            let count = 1 + random.below(4);
+            let mut items: Vec<String> = (0..count).map(|_| random.address()).collect();
+            if random.below(3) == 0 {
+                let team = format!("Team: {}, {};", random.address(), random.address());
+                items.push(team);
+            }
+            let written = items.join([",", ", ", " ,\t"][random.below(3)]);
+            let mut found = Vec::new();
+            assert!(addresses(&written, &mut found), "{written}");
+            let expected = mailparse::addrparse(&written).unwrap().into_inner();
+            let expected = expected.into_iter().flat_map(|address| match address {
+                MailAddr::Single(single) => vec![single],
+                MailAddr::Group(group) => group.addrs,
+            });
+            let expected: Vec<_> = expected
+                .map(|one| (one.display_name.map(|name| decode_words(&name)), one.addr))
+                .collect();
+            let found: Vec<_> = found
+                .into_iter()
+                .map(|one| (one.name, one.address))
+                .collect();
+            assert_eq!(found, expected, "{written}");
+
+            let mut written = String::from("Text/Plain");
+            for name in ["charset", "name", "FileName", "boundary"] {
+                written.push_str(&random.parameter(name));
+            }
+            let found = Content::read(&written);
+            let expected = mailparse::parse_content_type(&written);
+            assert_eq!(found.value.to_ascii_lowercase(), expected.mimetype);
+            for name in ["charset", "name", "filename", "boundary"] {
+                let text = found.get(name);
+                named += usize::from(text.is_some());
+                assert_eq!(
+                    text.as_ref(),
+                    expected.params.get(name),
+                    "{name} in {written}"
+                );
+            }
+        }
+        assert!(named > 40_000, "{named} parameters");
+    }
+
+    /// Why a list of addresses is not the one that `mailparse` reads. It takes
+    /// all up to the next `>` or comma as an address, and the comma after an
+    /// empty entry as part of the next name.
+    fn other_addresses(found: &Value, expected: &Value) -> Option<&'static str> {
+        let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        let (mut merged, mut kept) = (false, Vec::new());
+        for mut one in list(expected) {
+            if let Some(name) = one["name"].as_str().filter(|name| name.starts_with(',')) {
+                let name = name.trim_start_matches([',', ' ']).to_owned();
+                if name.is_empty() {
+                    one.as_object_mut().unwrap().remove("name");
+                } else {
+                    one["name"] = json!(name);
+                }
+            }
+            let address = one["address"].as_str().unwrap();
+            merged |= address.contains([',', '<', ';', '(']);
+            let address = address.trim().trim_start_matches('<');
+            let mut read = Vec::new();
+            if add_address(&mut read, "", address) && !address.contains([',', ';']) {
+                let address = json!(address);
+                one["address"] = address;
+                kept.push(one);
+            }
+        }
+        let found = list(found);
+        if found == kept {
+            Some("mailparse keeps what is not an address")
+        } else if merged && kept.iter().all(|one| found.contains(one)) {
+            Some("mailparse reads two entries as one")
+        } else {
+            None
+        }
+    }
+
+    /// Why the words of a subject are not those that `mailparse` reads.
+    fn other_words(written: &str, expected: &Value) -> Option<&'static str> {
+        let reason = written.split_whitespace().find_map(|word| {
+            let (before, inner) = word.split_once("=?")?;
+            let Some(inner) = inner.strip_suffix("?=").filter(|_| before.is_empty()) else {
+                return Some("an encoded word can stand inside other text");
+            };
+            let fields: Vec<_> = inner.split('?').collect();
+            let [label, form, text] = fields[..] else {
+                return Some("a question mark ends the encoded text");
+            };
+            if Encoding::for_label(label.as_bytes()).is_none() {
+                return Some("the space before a word in an unknown encoding stays");
+            }
+            if form.eq_ignore_ascii_case("b") {
+                let strict = base64::engine::general_purpose::STANDARD.decode(text);
+                return strict
+                    .is_err()
+                    .then_some("damaged base64 gives the characters that can be read");
+            }
+            let mut escapes = text.split('=').skip(1);
+            escapes
+                .any(|rest| {
+                    let digits = rest.bytes().take(2);
+                    digits.filter(u8::is_ascii_hexdigit).count() < 2
+                })
+                .then_some("only the equals sign of a damaged escape stays")
+        });
+        reason.or_else(|| {
+            let broken = expected
+                .as_str()
+                .is_some_and(|text| text.contains('\u{fffd}'));
+            broken.then_some("a character can be divided between two words")
+        })
+    }
+
+    /// Why the parameters of a header are not those that `mailparse` reads.
+    fn other_parameters(written: &str) -> Option<&'static str> {
+        let mut rest = written;
+        while let Some((before, after)) = rest.split_once('"') {
+            let closed = after.split_once('"');
+            let ends = |after: &str| matches!(after.trim_start().chars().next(), None | Some(';'));
+            match closed {
+                Some((_, after)) if before.trim_end().ends_with('=') && ends(after) => rest = after,
+                _ => return Some("a quoted text ends at the next quote"),
+            }
+        }
+        let names: Vec<_> = written
+            .split(';')
+            .filter_map(|parameter| parameter.split_once('=')?.0.trim().split_once('*'))
+            .collect();
+        written.split(';').find_map(|parameter| {
+            let (name, text) = parameter.split_once('=')?;
+            let (name, form) = name.trim().split_once('*')?;
+            if form == "0" && names.contains(&(name, "1*")) {
+                return Some("an encoded piece can follow a plain one");
+            }
+            let known = text
+                .split_once('\'')
+                .is_some_and(|(label, _)| Encoding::for_label(label.trim().as_bytes()).is_some());
+            match form.trim_end() {
+                "" | "0*" if !known => Some("a text in an unknown encoding is read as UTF-8"),
+                "" | "0" | "0*" | "1" | "1*" | "2" => None,
+                _ => Some("a damaged number leaves out one piece"),
+            }
+        })
+    }
+
+    /// Headers with folded lines, encoded words and long parameters, of which
+    /// most are damaged in one or two places.
+    #[test]
+    fn broken_headers_differ_from_mailparse_only_as_intended() {
+        let mut random = Random(11);
+        let mut same = BTreeMap::<&str, usize>::new();
+        let mut reasons = BTreeMap::<&str, usize>::new();
+        let mut others = Vec::new();
+        for round in 0..60_000 {
+            let name = ["To", "Subject", "Content-Type"][round % 3];
+            let value = match name {
+                "To" => {
+                    let count = 1 + random.below(4);
+                    let list: Vec<_> = (0..count).map(|_| random.address()).collect();
+                    list.join(", ")
+                }
+                "Subject" => {
+                    let count = 1 + random.below(5);
+                    let words: Vec<_> = (0..count).map(|_| random.word()).collect();
+                    words.join(" ")
+                }
+                _ => {
+                    let names = ["charset", "name", "filename", "boundary"].iter();
+                    let parameters = names.map(|name| random.parameter(name));
+                    format!("text/plain{}", parameters.collect::<String>())
+                }
+            };
+            let value = random.damaged(value);
+            let raw = format!("{name}: {value}\r\n\r\n");
+            let expected = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            let header = &expected.headers[0];
+            let (found, expected) = match name {
+                "To" => {
+                    let Ok(expected) = mailparse::addrparse_header(header) else {
+                        *reasons.entry("mailparse reads no address").or_default() += 1;
+                        continue;
+                    };
+                    let expected = expected.into_inner().into_iter();
+                    let expected = expected.flat_map(|address| match address {
+                        MailAddr::Single(single) => vec![single],
+                        MailAddr::Group(group) => group.addrs,
+                    });
+                    let expected = expected.map(|one| match one.display_name {
+                        Some(name) => json!({"address": one.addr, "name": name}),
+                        None => json!({"address": one.addr}),
+                    });
+                    (read(raw.as_bytes())["to"].clone(), expected.collect())
+                }
+                "Subject" => (
+                    read(raw.as_bytes())["subject"].clone(),
+                    json!(header.get_value()),
+                ),
+                _ => {
+                    let value = value.replace("\r\n", "");
+                    let found = Content::read(&value);
+                    let names = ["charset", "name", "filename", "boundary"];
+                    let found: Vec<_> = names.iter().map(|name| found.get(name)).collect();
+                    let expected = mailparse::parse_content_type(&value).params;
+                    let expected: Vec<_> = names.iter().map(|name| expected.get(*name)).collect();
+                    (json!(found), json!(expected))
+                }
+            };
+            if found == expected {
+                *same.entry(name).or_default() += 1;
+            } else if let Some(reason) = match name {
+                "To" => other_addresses(&found, &expected),
+                "Subject" => other_words(&value.replace("\r\n", ""), &expected),
+                _ => other_parameters(&value.replace("\r\n", "")),
+            } {
+                *reasons.entry(reason).or_default() += 1;
+            } else {
+                others.push(format!("{name} {value:?}\n  {found}\n  {expected}"));
+            }
+        }
+        println!("{same:?} the same, {reasons:?}, {} others", others.len());
+        assert!(
+            others.is_empty(),
+            "{}",
+            others[..others.len().min(90)].join("\n")
+        );
+    }
+
+    /// Pieces in any order always give a result.
+    #[test]
+    fn random_pieces_give_a_result() {
+        let pieces: [&[u8]; 44] = [
+            b"From: ",
+            b"To: ",
+            b"Subject: ",
+            b"Date: ",
+            b"Content-Type: ",
+            b"multipart/mixed; boundary=b",
+            b"multipart/alternative; boundary=\"c\"",
+            b"text/html",
+            b"; charset=utf-16",
+            b"; charset=iso-2022-jp",
+            b"\n",
+            b"\r\n",
+            b"\n\n",
+            b"--b\n",
+            b"--c\n",
+            b"--b--\n",
+            b"--c--\n",
+            b" ",
+            b"\t",
+            b"=?utf-8?q?",
+            b"?=",
+            b"=C3",
+            b"\"",
+            b"<a@b>",
+            b"a@b",
+            b",",
+            b":",
+            b";",
+            b"(",
+            b")",
+            b"\\",
+            b"\xff",
+            b"\xc3\xa9",
+            b"name*0*=utf-8''%c3",
+            b"; name*1=x",
+            b"filename=",
+            b"Content-Disposition: ",
+            b"attachment",
+            b"Content-Transfer-Encoding: ",
+            b"base64",
+            b"quoted-printable",
+            b"QUJD",
+            b"1 Jan 2020 10:00 +0000",
+            b"\0",
+        ];
+        let mut random = Random(1);
+        let mut attached = 0;
+        for _ in 0..20_000 {
+            let raw: Vec<u8> = (0..random.below(40))
+                .flat_map(|_| pieces[random.below(pieces.len())].to_vec())
+                .collect();
+            let (mail, used) = read_with_fuel(&raw);
+            assert!(used <= (raw.len() * 10 + 400) as u64, "{used}: {raw:?}");
+            attached += mail["attachments"].as_array().unwrap().len();
+        }
+        assert!(attached > 100, "{attached}");
+    }
 
     #[test]
     fn dates() {
@@ -724,6 +1783,7 @@ mod tests {
             ("=?utf-8?q?a?b?=", "=?utf-8?q?a?b?="),
             ("=?=?utf-8?q?a?=", "=?a"),
             ("a =? =?utf-8?q?b?= =? c", "a =? b =? c"),
+            ("=?utf-8?q?=C3?= =?utf-8?q?=A9=4?=", "\u{e9}=4"),
         ] {
             assert_eq!(decode_words(text), expected, "{text}");
         }

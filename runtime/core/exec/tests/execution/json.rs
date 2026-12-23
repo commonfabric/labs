@@ -982,6 +982,52 @@ fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
 }
 
 #[test]
+fn a_handler_reads_a_mail_message_with_a_large_file() {
+    use base64::Engine;
+    let app = |argument: &str, raw: &str| {
+        App::new(&format!(
+            r#"
+        import {{handler, parseMail, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+        type State = {{ out: Default<string, ""> }};
+        const load = handler<{{raw: {argument}}}, State>(({{raw}}, s) => {{
+            const mail = parseMail({raw});
+            s.out = `${{mail.subject}} ${{mail.text}} ${{mail.attachments[0]?.content.length}}`;
+        }});
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+    "#
+        ))
+    };
+    let mail = |size: usize| {
+        let file = "QUJD".repeat(size / 4);
+        format!(
+            "Subject: Report\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: \
+             multipart/alternative; boundary=c\n\n--c\n\nHello\n--c\nContent-Type: \
+             text/html\n\n<p>Hello\n--c--\n--b\nContent-Type: a/b\n\
+             Content-Transfer-Encoding: base64\n\n{file}\n--b--\n"
+        )
+    };
+    let shown = |size: usize| text(&format!("Report Hello {}", size / 4 * 3));
+    // An event pays for reading the bytes that it carries.
+    let mut bytes = app("Uint8Array", "raw");
+    let mut load = |size: usize| {
+        let raw = Value::Bytes(Bytes(mail(size).into_bytes()));
+        let raw = Datum::new(raw, bytes.labels.public());
+        let (run, _) = bytes.send("load", Value::Record([(0, raw)].into()), "alice");
+        run.result.is_ok().then(|| bytes.written(&run, "out"))
+    };
+    assert_eq!(load(1_200_000), Some(shown(1_200_000)));
+    // It pays for decoding base64. The handler pays for the rest.
+    let mut encoded = app("string", "Uint8Array.fromBase64(raw)");
+    let mut load = |size: usize| {
+        let raw = base64::engine::general_purpose::STANDARD.encode(mail(size));
+        let run = encoded.load(&raw);
+        run.result.is_ok().then(|| encoded.written(&run, "out"))
+    };
+    assert_eq!(load(500_000), Some(shown(500_000)));
+    assert_eq!(load(700_000), None);
+}
+
+#[test]
 fn markdown_keeps_the_label_of_the_html() {
     let mut app = App::new(
         r#"

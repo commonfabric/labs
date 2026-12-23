@@ -28,4 +28,5 @@ commonfabric-core-reference = { path = "../reference" }
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+base64 = "0.22"
 commonfabric-core-compiler = { path = "../compiler" }

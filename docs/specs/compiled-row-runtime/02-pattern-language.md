@@ -1828,6 +1828,41 @@ declarations. Compiling a pattern requires no TypeScript type check.
     server alone runs such a handler, and the browser shows the result when that
     arrives. The server keeps no `PerSession` state, so it is also a compile
     error if such a handler changes any.
+- **LANG-148.** `parseMail(raw)` reads the bytes of one mail message, as
+  RFC 5322 and MIME define it, and gives a `Mail`: its headers, addresses, date,
+  subject, identifiers, text, HTML and attachments. It accepts any bytes and has
+  no options.
+  - `headers` lists each header in the order of the message, with its lines
+    joined and its encoded words decoded. `subject`, `date` and `messageId` come
+    from the first header of that name that can be read. The address lists and
+    the lists of identifiers collect every header of their name.
+  - An address list holds the members of each group without the group's name.
+    Its addresses are written as in the message, and comments are left out.
+  - `date` is the number of milliseconds since 1970. An unknown name of a time
+    zone counts as UTC.
+  - `text` and `html` join the parts of their type that are neither attached nor
+    named, in their order. Their lines end in a line feed, and a paragraph that
+    the sender split over several lines stays split. Every other part is
+    in `attachments` with its bytes. That includes a message inside the message,
+    which another `parseMail` can read.
+  - The character sets are those of the Encoding Standard. Text that declares
+    none or `us-ascii` is UTF-8, or Windows-1252 if it is not valid UTF-8.
+  - `filename` is what the message says and can hold a path. The sender of a
+    message controls everything in it, also the address in `from`.
+  - What cannot be read is left out or kept as it is written, and `problems`
+    says so in a sentence for a person. The sentences are not an interface.
+  - Multiparts are followed 32 levels deep. At most 4096 headers, parts,
+    addresses of one list and identifiers are read, and a text is cut at
+    1,048,576 UTF-16 code units. The work and the memory follow the length of
+    the message.
+  - An event pays for reading the bytes that it carries (CORE-111). Bytes that
+    the handler decodes from text, or reads from a field, come out of its own
+    fuel, which is enough for a message of about 550,000 bytes with a file. A
+    larger one ends the event with a fault.
+  - The browser build leaves the function out because of its tables of character
+    sets (CORE-17). So the last rule of LANG-144 holds for it too: only a handler
+    can call it, the server alone runs that handler, and the handler cannot
+    change `PerSession` state.
 
 ### The standard library
 
@@ -1850,6 +1885,7 @@ not in this table is a compile error that names the method.
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
+| Mail | `parseMail` (LANG-148), in a handler | A message as it is written, and options that select parts |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
