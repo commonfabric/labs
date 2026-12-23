@@ -54,6 +54,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _handle: Id,
         _interface: InterfaceId,
         _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Whether the result only reaches viewers. A handler gets a remote
+        // reference without its values.
+        _display: bool,
     ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
         Ok(None)
     }
@@ -1412,6 +1415,9 @@ impl BrowserBindings {
             let mut counters = Default::default();
             let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
                 Ok(output) => output,
+                Err(_) if world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
                 Err(error) => {
                     self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
                     return decline(ReasonClass::Policy);
@@ -1436,11 +1442,18 @@ impl BrowserBindings {
             }
             match evaluator.input(input, dictionary) {
                 Ok(value) => args.push(value),
+                Err(_) if world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
                 Err(_) => return decline(ReasonClass::NotFound),
             }
         }
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
+        // The handler ran without a value it asked for.
+        if world.withheld.read().is_some() {
+            return decline(ReasonClass::Unavailable);
+        }
         let (mut run, mut disposition) = match execution {
             Ok(execution) => execution,
             Err(disposition) => {
