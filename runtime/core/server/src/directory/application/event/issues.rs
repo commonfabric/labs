@@ -365,8 +365,7 @@ impl Live {
         let actor = writer.actor;
         for target in targets {
             self = self.with_ingress()?;
-            let time = now() as i64;
-
+            let time = self.application.sequencing.event_time(self.core.store())?;
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                 actor,
                 target,
@@ -669,7 +668,7 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
                 let allowance = Allowance::at(&rule.budget, time);
@@ -1159,7 +1158,7 @@ impl Live {
             values.insert(slot as u32, text);
         }
         self = self.with_ingress()?;
-        let time = now() as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
         );

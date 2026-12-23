@@ -490,7 +490,7 @@ impl Live {
         let mut overlays = Vec::new();
         let mut prefix = Prefix::new();
         let mut bytes = 0usize;
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         for &(peer, m) in calls {
             let actor = peer.session.principal;
             let stamp = now();
@@ -554,7 +554,7 @@ impl Live {
                 target,
                 retry_key.clone(),
                 m.created_at_ms as i64,
-                time,
+                now() as i64,
             )?
             else {
                 break;
@@ -832,7 +832,7 @@ impl Live {
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
             return Ok((self, Some(outcome), None));
         }
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
@@ -994,7 +994,7 @@ impl Live {
                 edit_target,
                 Some(edit.client_event_id.clone()),
                 edit.created_at_ms as i64,
-                time,
+                now() as i64,
             )? {
                 Some(Admission::New(entry)) => {
                     queued.ingress = entry.ingress();
@@ -1013,7 +1013,7 @@ impl Live {
             target,
             branch.is_none().then(|| message.client_event_id.clone()),
             message.created_at_ms as i64,
-            time,
+            now() as i64,
         )?
         else {
             return Err("Missing ingress reservation".into());
@@ -3785,8 +3785,12 @@ struct Response {
 impl Response {
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
+    fn pending(
+        dispatcher: &OutboxDispatcher,
+        sequencing: &super::Sequencing,
+    ) -> HostResult<Vec<Self>> {
         let outbox = dispatcher.outbox();
+        let time = sequencing.event_time(outbox.store())?;
         let mut reader = outbox.store().reader()?;
         let mut replies = Vec::new();
         for pending in reader.read(pending_internal)? {
@@ -3834,7 +3838,7 @@ impl Response {
                 plan_hash: source.plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
-                admitted_at_ms: (now() / 1000 * 1000) as i64,
+                admitted_at_ms: time,
                 random_seed,
             };
             replies.push(Self {
@@ -3953,7 +3957,7 @@ impl Live {
                     owning_row: None,
                 };
                 self = self.with_ingress()?;
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                     actor,
                     target,
@@ -4045,7 +4049,7 @@ impl Live {
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher)?;
+        let mut replies = Response::pending(&dispatcher, &self.application.sequencing)?;
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
         let more = replies.len() > 1
@@ -4758,7 +4762,7 @@ impl super::Worker {
         {
             return Err(ReasonClass::Policy.into());
         }
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.sequencing.event_time(store)?;
         let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
