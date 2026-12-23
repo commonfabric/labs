@@ -99,6 +99,22 @@ export default pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+const NOTES: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {note:InstanceRef<{title?:string}>};
+type State = {notes:Default<Entry[],[]>};
+const add = handler<Entry,State>(({note},s)=>{s.notes.push({note});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), titles:s.notes.map(row=>row.note.title ?? "untitled")
+}));
+"#;
+const NOTE: &str = r#"
+import {pattern, handler, type PatternState} from "@commonfabric/pattern-language";
+type State = {title?:string};
+const write = handler<{text:string},State>(({text},s)=>{s.title=text;});
+export default pattern((s:PatternState<State>)=>({write:write(s), title:s.title}));
+"#;
 const COVER: &str = r#"
 import {pattern, handler, type BlobRef, type PatternState} from "@commonfabric/pattern-language";
 type State = {picture?:BlobRef};
@@ -1164,6 +1180,28 @@ fn a_pass_knows_the_files_that_its_images_name() {
         ..file
     };
     assert!(!pass.names(&other));
+}
+
+#[tokio::test]
+async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResult<()> {
+    let mut host = Host::with(NOTES, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let notes = host.open(&client, 4, NOTE).await?;
+    let note = std::mem::replace(&mut host.place, notes);
+    let link = host.link("add", note.home, note.people, 1);
+    committed(host.settle(&mut client, link).await?);
+    let titles = host.subscribe(&mut host.connect(), "titles").await?;
+    assert_eq!(titles, ["untitled"]);
+
+    let notes = std::mem::replace(&mut host.place, note);
+    let write = host.event("write", Argument::Text("Ada".into()), 2);
+    committed(host.settle(&mut client, write).await?);
+    let note = std::mem::replace(&mut host.place, notes);
+    let titles = host.subscribe(&mut host.connect(), "titles").await?;
+    assert_eq!(titles, ["Ada"]);
+    let link = host.link("add", note.home, note.people, 3);
+    committed(host.settle(&mut client, link).await?);
+    Ok(())
 }
 
 #[tokio::test]
