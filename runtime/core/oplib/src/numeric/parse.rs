@@ -414,7 +414,7 @@ fn decimal_rounding_matches_binary64_across_the_exponent_range() {
     }
 }
 
-/// Every build gives the value of the ECMAScript grammar.
+/// A text whose zeros cancel a large exponent keeps its value.
 #[test]
 fn a_large_exponent_that_zeros_cancel_keeps_the_value() {
     let zeros = "0".repeat(655_360);
