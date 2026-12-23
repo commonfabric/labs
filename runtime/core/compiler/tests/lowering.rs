@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
     ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
-    QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts,
-    decode_hashed_executable,
+    Prediction, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
+    WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -105,6 +105,138 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
     // Only the case with the same fields is the wider record.
     let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
     refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn an_unknown_value_is_only_decoded_or_written_as_json() {
+    let source = |fields: &str, event: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ text: Default<string, "">; {fields} }};
+type Page = {{ items: unknown[]; next?: unknown }};
+const read = (item: unknown): string => {{
+    const order = decode<{{ id: string }}>(item);
+    return order.status === "fulfilled" ? order.value.id : order.reason;
+}};
+const load = handler<{{ text: string; {event} }}, State>((event, s) => {{
+    const page: Page = JSON.parse(event.text);
+    const item = page.items.at(0);
+    if (item === undefined) throw new Error("There is no item.");
+    {body}
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    for body in [
+        "s.text = page.items.map((entry) => read(entry)).join(' ');",
+        "for (const entry of page.items) s.text += read(entry);",
+        "s.text = page.next === undefined ? 'last' : read(page.next);",
+        "s.text = JSON.stringify([page.next, item]) + JSON.stringify({ item, page });",
+        "const last = page.items.at(-1); s.text = last === undefined ? 'none' : read(last);",
+        "const found = page.items.find((entry) => read(entry) === 'a'); if (found !== undefined) s.text = read(found);",
+        "const whole: unknown = JSON.parse(event.text); s.text = read(whole);",
+    ] {
+        let compiled = parity(&source("", "", body));
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{body}: {compiled:?}"
+        );
+    }
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    let made = "Only a value from parsed JSON can have the type `unknown`";
+    for body in [
+        "if (item === page.next) s.text = 'same';",
+        "if (item === 'a') s.text = 'a';",
+        "if (page.items.includes(item)) s.text = 'in';",
+        "if (item) s.text = 'some';",
+        "if (page.next) s.text = 'some';",
+        "s.text = `${item}`;",
+        "s.text = String(item);",
+        "s.text = item;",
+        "s.text = page.items.join(' ');",
+    ] {
+        refused_with(&source("", "", body), check, body);
+    }
+    for (body, message) in [
+        ("const made: unknown = 1; s.text = read(made);", made),
+        ("s.text = read('a');", made),
+        ("s.text = read(page.next);", "can be absent"),
+        (
+            "s.text = JSON.stringify([item, page]);",
+            "`unknown` covers every value",
+        ),
+        (
+            "const seen = new Set<unknown>(); s.text = String(seen.size);",
+            "Map and Set require a scalar key",
+        ),
+    ] {
+        refused_with(&source("", "", body), message, body);
+    }
+    for (fields, event) in [
+        ("raw?: unknown", ""),
+        ("raw: unknown[]", ""),
+        ("", "raw: unknown"),
+    ] {
+        let stored = "`unknown` in raw cannot be stored, sent or shown";
+        refused_with(&source(fields, event, ""), stored, fields);
+    }
+}
+
+#[test]
+fn an_unknown_value_is_not_shown_exported_or_requested() {
+    let source = |types: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,fetchJson,pattern,type PatternState,UI}} from '@commonfabric/pattern-language';
+type State = {{ text: string }};
+{types}
+export default pattern((s: PatternState<State>) => {{
+    const page: Page = JSON.parse(s.text);
+    return {{ {body} }};
+}});"#
+        ))
+    };
+    let page = "type Page = { items: unknown[]; first: unknown; table: unknown[][] };";
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    for body in [
+        "[UI]: <p>{page.first}</p>",
+        "[UI]: <p>{page.items}</p>",
+        "[UI]: <p>{page.items.at(0)}</p>",
+        "[UI]: <p>{page.table}</p>",
+        "[UI]: <p title={page.first}>a</p>",
+        "[UI]: <ul>{page.items.map((item) => <li>{item}</li>)}</ul>",
+        "first: page.first",
+        "items: page.items",
+        "answer: fetchJson<unknown>({ url: '/a' }).error ?? ''",
+        "answer: fetchJson<{ items: unknown[] }>({ url: '/a' }).error ?? ''",
+    ] {
+        refused_with(&source(page, body), check, body);
+    }
+    let shown = "[UI]: <p>{page.items.map((item) => {
+        const read = decode<{ id: string }>(item);
+        return read.status === 'fulfilled' ? read.value.id : read.reason;
+    }).join(', ')}</p>";
+    let compiled = parity(&source(page, shown));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // An interface declares a row, whose fields are stored.
+    let row = page.replace("type Page =", "interface Page");
+    refused_with(
+        &source(&row, "count: page.items.length"),
+        "with `type`",
+        "interface",
+    );
+}
+
+#[track_caller]
+fn refused_with(request: &CompileRequest, message: &str, case: &str) {
+    let CompileResponse::Rejected(errors) = parity(request) else {
+        panic!("accepted {case}")
+    };
+    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
 }
 
 #[test]
@@ -333,6 +465,135 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     };
     assert_eq!(export(*strict), Ok(()));
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
+}
+
+/// How the browser predicts each event of the plan's templates.
+fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
+    fn visit(node: &TemplateNode, out: &mut Vec<Prediction>) {
+        match node {
+            TemplateNode::Element {
+                events, children, ..
+            } => {
+                out.extend(events.values().map(|event| event.prediction.clone()));
+                children.iter().for_each(|child| visit(child, out));
+            }
+            TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| visit(child, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for template in plan.templates.values() {
+        visit(&template.root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn only_the_server_runs_a_handler_that_converts_html() {
+    let source = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { html: Default<string, "">; text: Default<string, ""> };
+const short = (html: string): string => { let out = ""; out += htmlToMarkdown(html); return out; };
+const add = handler<void, State>((_, s) => { s.html = s.html + "a"; });
+const load = handler<void, State>((_, s) => { s.text = LOADED; });
+export default pattern((s: PatternState<State>) => ({
+    text: SHOWN,
+    load: load(s),
+    [UI]: <div><button onClick={add(s)}>Add</button><button onClick={load(s)}>Load</button></div>,
+}));"#;
+    let filled = |loaded: &str, shown: &str| {
+        request(&source.replace("LOADED", loaded).replace("SHOWN", shown))
+    };
+    let confirmed = |loaded: &str| {
+        let (_, plan) = accepted(&filled(loaded, "s.text"));
+        let found = predictions(&plan);
+        assert_eq!(found.len(), 2);
+        found
+            .iter()
+            .filter(|one| **one == Prediction::ConfirmedOnly)
+            .count()
+    };
+    for (loaded, count) in [
+        ("s.html", 0),
+        ("htmlToMarkdown(s.html)", 1),
+        ("short(s.html)", 1),
+        ("[s.html].map((html) => short(html)).join('')", 1),
+        ("[s.html].map(short).join('')", 1),
+        (
+            "[s.html].toSorted((a, b) => short(a) < short(b) ? -1 : 1).join('')",
+            1,
+        ),
+    ] {
+        assert_eq!(confirmed(loaded), count, "{loaded}");
+    }
+    // The server discards the changes of session state that such a handler makes.
+    let session = |body: &str| {
+        let source = source
+            .replace("type Default}", "type Default,type PerSession}")
+            .replace(
+                "html: Default<string, \"\">;",
+                "html: Default<string, \"\">; draft: PerSession<Default<string, \"\">>; \
+                 drafts: PerSession<Default<{ text: string }[], []>>;",
+            )
+            .replace("s.text = LOADED;", body)
+            .replace("SHOWN", "s.text");
+        request(&source)
+    };
+    let discarded = "the server does not keep changes to `PerSession` state";
+    accepted(&session("s.text = htmlToMarkdown(s.html);"));
+    accepted(&session("s.text = s.html; s.draft = \"\";"));
+    for body in [
+        "s.draft = htmlToMarkdown(s.html);",
+        "s.text = htmlToMarkdown(s.html); s.draft = \"\";",
+        "s.drafts.push({ text: short(s.html) });",
+        "s.text = short(s.html); const draft = s.drafts.at(0); if (draft !== undefined) s.drafts.remove(draft);",
+    ] {
+        refused_with(&session(body), discarded, body);
+    }
+    // A child pattern writes the field that its parent gives it.
+    let child = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+type Inner = { html: string; draft: PerSession<Default<string, "">> };
+const load = handler<void, Inner>((_, s) => { s.draft = htmlToMarkdown(s.html); });
+const Child = pattern((s: PatternState<Inner>) => ({ [UI]: <button onClick={load(s)}>{s.draft}</button> }));
+type State = { html: Default<string, "">; draft: PerSession<Default<string, "">> };
+export default pattern((s: PatternState<State>) => ({
+    [UI]: <div><Child html={s.html} draft={s.draft} /></div>,
+}));"#;
+    refused_with(&request(child), discarded, "child");
+    // The browser computes the data that an inline function sends.
+    for sent in ["htmlToMarkdown(s.html)", "short(s.html)"] {
+        for tag in ["button", "cf-button"] {
+            let source = format!(
+                r#"
+import {{handler,htmlToMarkdown,pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ html: Default<string, "">; text: Default<string, ""> }};
+const short = (html: string): string => htmlToMarkdown(html);
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ s.text = text; }});
+export default pattern((s: PatternState<State>) => {{
+    const send = load(s);
+    return {{ [UI]: <{tag} onClick={{() => send({{ text: {sent} }})}}>Load</{tag}> }};
+}});"#
+            );
+            accepted(&request(&source.replace(sent, "s.html")));
+            let message = "The browser computes what this event sends";
+            refused_with(&request(&source), message, sent);
+        }
+    }
+    let helper = "cannot call a function that uses htmlToMarkdown";
+    for (shown, message) in [
+        (
+            "htmlToMarkdown(s.html)",
+            "htmlToMarkdown runs only on the server. Call it in a handler, and store what the \
+             view shows.",
+        ),
+        ("short(s.html)", helper),
+        ("[s.html].map(short).join('')", helper),
+    ] {
+        refused_with(&filled("s.html", shown), message, shown);
+    }
 }
 
 #[test]
@@ -10208,7 +10469,11 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     let stored = source(add, "", "sizes: s.rows.map((r) => add(r.tags))")
         .replace("n: number }[]", "n: number; tags: number[] }[]");
     let d = refused(&request(&stored), "PLAN-61");
-    assert!(d.message.contains("local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
     refused(
         &request(&source(
@@ -10259,7 +10524,11 @@ export default pattern((s: PatternState<State>) => {{
     assert!(d.message.contains("writes state"), "{d:?}");
     let stored = "function f(xs: string[]): number { xs.push(\"a\"); return 1; }";
     let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
-    assert!(d.message.contains("`push` on a local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
 }
 
 /// The helper writes the row through its own name for it, which ends the
@@ -11513,7 +11782,12 @@ const add = handler<{ mode: string; pick: boolean }, State>((draft, s) => {
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     let error = refused(&request(source), "PLAN-61");
-    assert!(error.message.contains("local array"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("changes an array that this function made"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -11926,7 +12200,12 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"const titles = (s.titles.length ? s.titles : undefined) ?? ["local"]; titles.push("x");"#,
     ] {
         let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
-        assert!(error.message.contains("local array"), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("changes an array that this function made"),
+            "{error:?}"
+        );
     }
 }
 

@@ -80,11 +80,14 @@ agent's work
   in flight whose session is refused a restore (RUN-5) fails with the class
   `interrupted`, and the failure names what differs. A provider that cannot be
   reached is no difference: the run stays in flight, and the next request that
-  names the session tries the restore again. A `run` that states no prompt
-  reports the terminal state of the run that was in flight when the command
-  opened the store, even where that run ends at once, or, where another process
-  serves the home, when that process returned the session's state. With none in
-  flight then, the command fails.
+  names the session tries the restore again. A `run` given the session's
+  identifier tries it too, in the process that serves the home where there is
+  one, and where the run still cannot be resumed, the command is refused with
+  the reason. A `run` that states no prompt reports the terminal state of the
+  run that was in flight when the harness received the command's request, even
+  where that run ends at once. With none in flight then, the command fails. A
+  child's run is resumed by its parent alone, so a `run` given a child's
+  identifier is refused.
 
 ### The control protocol
 
