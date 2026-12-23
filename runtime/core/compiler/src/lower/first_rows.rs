@@ -21,13 +21,13 @@ pub(super) struct FirstRows {
 
 /// Whether a value of this type can hold a reference to a stored row. The
 /// creating pattern may have no collection of that row type, and the lowered
-/// type of the column then no longer shows the reference.
+/// type of the column then no longer shows the reference. A column cannot be a
+/// `Map` or a `Set`.
 fn names_row(ty: &Ty) -> bool {
     match ty {
         Ty::Row(..) | Ty::Ref(_) => true,
         Ty::Record(fields) => fields.values().any(|field| names_row(&field.ty)),
-        Ty::Array(ty, _) | Ty::Set(ty) | Ty::Optional(ty) | Ty::Nullable(ty) => names_row(ty),
-        Ty::Map(key, value) => names_row(key) || names_row(value),
+        Ty::Array(ty, _) | Ty::Optional(ty) | Ty::Nullable(ty) => names_row(ty),
         Ty::Tuple(items) | Ty::Union(items) | Ty::AnyOf(items) => items.iter().any(names_row),
         _ => false,
     }

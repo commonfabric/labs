@@ -12440,16 +12440,11 @@ fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
         unreachable!()
     };
     let row = element.0 as usize;
-    let TypeDef::Record { fields } = &plan.types[row] else {
-        panic!("expected a record row")
-    };
-    assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [column]);
+    assert!(matches!(&plan.types[row], TypeDef::Record { fields } if fields.keys().eq([&column])));
 
     // The verifier compares the argument with the installed collection.
-    let [link] = compiled.links.as_slice() else {
-        panic!("expected one child")
-    };
-    let (child, _) = decode_hashed_executable(&link.plan_bytes).unwrap();
+    assert_eq!(compiled.links.len(), 1);
+    let (child, _) = decode_hashed_executable(&compiled.links[0].plan_bytes).unwrap();
     let check = |plan: &ExecutablePlan, child: &ExecutablePlan| {
         let hash = verify_plan(child).unwrap().hash();
         let child = InstalledPlan::from_executable(child.clone(), hash).unwrap();
@@ -12593,11 +12588,9 @@ fn a_creation_takes_each_form_of_a_list() {
                 function.body.instructions.get(step)?.result
             })
             .collect::<Vec<_>>();
-        let [argument] = types.as_slice() else {
-            panic!("{reviews}: {types:?}")
-        };
+        assert_eq!(types.len(), 1, "{reviews}: {types:?}");
         let record =
-            argument.is_some_and(|ty| matches!(plan.types[ty.0 as usize], TypeDef::Record { .. }));
+            types[0].is_some_and(|ty| matches!(plan.types[ty.0 as usize], TypeDef::Record { .. }));
         assert_eq!(record, written, "{list} {reviews}");
     }
 }
