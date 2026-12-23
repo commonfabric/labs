@@ -247,7 +247,7 @@ code it tests.
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-37` | 37 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23). No milestone holds T-CLIENT-33 to T-CLIENT-35 yet, and T-CLIENT-33 needs no engine. T-CLIENT-36 and T-CLIENT-37 run with the shell's browser tests |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-22` | 22 | M9, H.13 for a canceled harness request (T-EFFECT-22), and H.16 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-19` | 19 | M3 for the first server host, M6, and M7 for compiling |
-| [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-18` | 18 | M6 on one server, M10 across servers |
+| [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-19` | 19 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-25` | 25 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-24 at C.20 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-20` | 20 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings, and the large-store lane (T-SEARCH-18, T-SEARCH-19, T-SEARCH-20) |
