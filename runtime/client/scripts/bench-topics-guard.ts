@@ -274,7 +274,7 @@ export async function commitsSince(
   );
   return log.split("\n").filter(Boolean).map((line) => {
     const [sha, author, title] = line.split("\0");
-    return { sha, author, title: title.slice(0, 200) };
+    return { sha, author, title };
   });
 }
 
