@@ -58,7 +58,9 @@ A sink's declaration holds:
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
   it enters. A response that does not decode is a response of kind `error`.
-  No value of the declared type exists for it.
+  No value of the declared type exists for it. The same holds for a response
+  above the sink's limit, and no sink has a limit above what the event of a
+  response can carry.
 - **EFFECT-5.** A check at a sink that cannot parse what it checks refuses.
 - **EFFECT-6.** The only way a function reaches a sink is an effect node the
   plan declares. The compiler infers each function's effects through the
