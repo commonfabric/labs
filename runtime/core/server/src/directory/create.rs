@@ -2577,8 +2577,9 @@ impl Shared {
     /// Keeps `id`'s files under `root`, an existing directory and not a
     /// symlink, from now on, creating its `records`, `data` and `restore`
     /// trees if they are missing. Mounting a space at the root it has reads
-    /// the revocations in its files again and changes nothing else; at
-    /// another, it is an error, as is mounting a space that is open.
+    /// the revocations in its files again, ends the sessions whose delegation
+    /// they revoke and changes nothing else; at another, it is an error, as is
+    /// mounting a space that is open.
     pub(crate) async fn mount(self: &Arc<Self>, id: SpaceId, root: &Path) -> HostResult<()> {
         if !root.symlink_metadata()?.is_dir() {
             return Err("A space root must be a directory, not a symlink".into());
