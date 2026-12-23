@@ -17,7 +17,8 @@ use commonfabric_core_compiler::{
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, Prediction, TemplateNode, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, Prediction, RelationId, TemplateNode, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_server::directory::system::HOME_ROOT;
 use commonfabric_core_server::protocol::*;
@@ -502,12 +503,36 @@ impl<'a> RootSpace<'a> {
     }
 
     fn restart(self, cli: &'a Path) -> Self {
+        self.restart_after(cli, |_, _| ()).0
+    }
+
+    /// Restarts the server. `read` sees the space's store and lock between.
+    fn restart_after<T>(
+        self,
+        cli: &'a Path,
+        read: impl FnOnce(&Store, &PlanLock) -> T,
+    ) -> (Self, T) {
         let Self { server, root, .. } = self;
         drop(server);
-        Self {
-            server: Server::start(root, cli),
-            ..self
-        }
+        let lock = fs::read_to_string(root.join("profile.lock")).unwrap();
+        let mut db = Store::open(database(root, &self.path)).unwrap();
+        let value = read(&db, &PlanLock::parse(&lock).unwrap());
+        db.park().unwrap();
+        let server = Server::start(root, cli);
+        (Self { server, ..self }, value)
+    }
+
+    /// Installs `CONSUMER` in another space. Returns the path of its message.
+    fn page(&self) -> String {
+        fs::write(self.root.join("consumer.tsx"), CONSUMER).unwrap();
+        let app = self.server.call(1, &["create"]);
+        let app = app["address"].as_str().unwrap();
+        let saved = self
+            .server
+            .call(1, &["save", app, "consumer.tsx", "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap();
+        let page = self.server.call(1, &["instantiate", app, lineage]);
+        format!("{}/message", page["instance"].as_str().unwrap())
     }
 
     fn save(&mut self, source: &str) -> serde_json::Value {
@@ -800,11 +825,33 @@ fn a_followed_release_adds_a_list_to_a_home() {
     let source = personal();
     let mut home = RootSpace::home(root, &cli, &source);
     home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let page = home.page();
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
     let released = listed(&source);
     home.follow_release(&released);
     home.assert_reads("title", "Ada");
+    // No row holds the added field yet, and a wish still reads the title.
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
     home.append("first");
-    let mut home = home.restart(&cli);
+    let (mut home, (instance, rows)) = home.restart_after(&cli, |db, lock| {
+        let (&relation, _) = lock
+            .fields
+            .iter()
+            .find(|(_, fields)| fields.active.contains_key("last"))
+            .unwrap();
+        db.read(|s| {
+            let root = s.root_instance()?.unwrap();
+            let relation = RelationKey {
+                lineage: root.lineage,
+                relation: RelationId(relation),
+            };
+            Ok((*root.id.as_bytes(), s.scan_relation(relation)?))
+        })
+        .unwrap()
+    });
+    // The state belongs to the home, as the rows that setup stores do.
+    let owners: Vec<_> = rows.iter().map(|row| row.owner).collect();
+    assert_eq!(owners, [instance]);
     home.assert_reads("notes", 1.0);
 
     // Adds a list and removes it again, which returns to the released plan.
@@ -826,6 +873,58 @@ fn a_followed_release_adds_a_list_to_a_home() {
     let home = home.restart(&cli);
     home.assert_reads("title", "Ada");
     home.assert_reads("notes", 1.0);
+}
+
+/// A branch holds what the space held when it was made. A field that only the
+/// space has written since then has its default there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    let saved = home.save(&listed(&source));
+    let position = saved["receipt"]["position"].to_string();
+    home.append("first");
+    let (home, (instance, view)) = home.restart_after(&cli, |db, lock| {
+        let instance = db.read(|s| s.root_instance()).unwrap().unwrap();
+        (
+            instance.id.as_bytes().to_vec(),
+            lock.views.active["entry#Profile.[UI]"],
+        )
+    });
+    let base = home.server.address(&home.path);
+    let branch = home.server.call(1, &["branch", &base, &position]);
+    let branch = branch["branch"].as_u64().unwrap();
+    for scope in [None, Some(branch)] {
+        let request = SubscribeMessage {
+            sub_id: 3,
+            request_id: 1,
+            space: SigningKey::from_seed(&[1; 32]).did().digest().to_vec(),
+            instance: instance.clone(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let bytes = request.encode_scoped(&ReadOptions::default(), scope);
+        let mut socket = socket::authenticate_url(format!("{}/ws", home.server.origin), 1).await;
+        socket
+            .send(Message::Binary(bytes.unwrap().into()))
+            .await
+            .unwrap();
+        let reply = socket::receive(&mut socket).await;
+        assert!(
+            matches!(reply, ServerMessage::First(_)),
+            "{scope:?} {reply:?}"
+        );
+    }
 }
 
 #[test]

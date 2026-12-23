@@ -397,6 +397,8 @@ enum SnapshotRows {
         root: Arc<image::Root>,
         reader: Reader,
         relations: BTreeSet<RelationId>,
+        // The plan's defaults for singletons that have no row yet.
+        defaults: Vec<ConfirmedRow>,
         classes: BTreeMap<u32, usize>,
     },
 }
@@ -844,6 +846,7 @@ impl wish::Root for Snapshot {
                 root,
                 reader,
                 relations,
+                defaults,
                 ..
             } => {
                 let mut rows = world::rows(
@@ -853,6 +856,7 @@ impl wish::Root for Snapshot {
                     relations.iter().copied(),
                 )
                 .map_err(|_| Refusal::Refused)?;
+                rows.extend(defaults.iter().cloned());
                 if let Some(directory) = &reader.selection.directory {
                     directory
                         .bind(&self.plan(), &policy, &mut rows)
@@ -1247,6 +1251,7 @@ impl BrowserBindings {
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
         let externals = snapshot_externals_from_image(store, plan, image)?;
+        let identity = store.space_identity()?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1276,8 +1281,16 @@ impl BrowserBindings {
                 &relations,
             )?;
             let mut seeds = vec![];
+            let mut defaults = vec![];
             if let Some(directory) = &self.installations[&policy.instance].selection.directory {
                 directory.bind(plan, &policy, &mut seeds)?;
+            } else {
+                defaults =
+                    missing_singletons(&identity, plan, &policy, principal, labels, |key, id| {
+                        let source = image.relation(key).ok_or("Unloaded relation")?;
+                        Ok(source.slot(id).is_some())
+                    })?;
+                seeds.clone_from(&defaults);
             }
             let mut classes = table(labels, &policy, &seeds)?;
             for &id in counts.keys() {
@@ -1287,6 +1300,7 @@ impl BrowserBindings {
                 root: root.clone(),
                 reader: self.reader(principal, policy.instance),
                 relations: relations.clone(),
+                defaults,
                 classes: counts,
             };
             let snapshot = Arc::new(Snapshot {

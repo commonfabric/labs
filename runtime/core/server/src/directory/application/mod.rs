@@ -910,6 +910,7 @@ impl Execution<'_> {
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
+        let mut branch_keys = None;
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -964,6 +965,7 @@ impl Execution<'_> {
                     id,
                 ))
             }));
+            branch_keys = Some(keys.clone());
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
@@ -1310,23 +1312,34 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            let stored = |key: RelationKey, id: &[u8; 32]| {
+            let held = |key: RelationKey, id: &[u8; 32]| {
+                // A viewer reads their own row, so only a shared row can be
+                // held and absent from `rows`.
+                if rows.iter().any(|row| row.relation == key.relation) {
+                    return Ok(true);
+                }
+                if plan.relations[&key.relation].scope == Scope::PerUser {
+                    return Ok(false);
+                }
+                if let Some(keys) = &branch_keys {
+                    return Ok(keys.contains(&(key, *id)));
+                }
                 if let Some(render) = &historical {
                     let rows = render.state.rows.get(&key);
                     return Ok(rows.is_some_and(|rows| rows.contains_key(id)));
                 }
                 Ok(reader.read(|s| Ok(s.get(key, id)?.is_some()))?)
             };
-            crate::exec_core::missing_singletons(
+            let missing = crate::exec_core::missing_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
                 actor,
                 &store,
-                stored,
-                &mut rows,
+                held,
             )
             .ok()?;
+            rows.extend(missing);
         }
         let external_fields = references
             .keys()

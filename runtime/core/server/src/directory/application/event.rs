@@ -3362,6 +3362,8 @@ impl Execution<'_> {
             && run.changes.iter().all(|entry| matches!(&entry.change,
                 Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
+        let singletons: std::collections::BTreeSet<_> =
+            policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3381,7 +3383,9 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            let owner = if configured {
+            // A row of a configured collection carries its author. The state
+            // belongs to the instance, as the row that setup seeds does.
+            let owner = if configured && !singletons.contains(&k.relation) {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)

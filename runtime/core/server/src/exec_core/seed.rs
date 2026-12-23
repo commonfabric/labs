@@ -174,28 +174,28 @@ fn defaults(
     Ok(())
 }
 
-/// Supplies the plan's defaults for a root's singletons that have no row yet.
+/// Makes the plan's defaults for a root's singletons that have no row yet.
 /// A principal admitted after installation has no initial singleton on disk.
 /// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
 /// wishes and user state. A shared singleton has none when the installed plan
 /// is the first to declare it. The first write persists the same row.
 ///
-/// `rows` also lacks a shared row that the viewer cannot read, and a default
-/// must not stand for that one. `stored` says whether the space holds it.
+/// `held` says whether a singleton has a row. It has to report a row that the
+/// viewer cannot read, because a default must not stand for that one.
 pub(crate) fn missing_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     actor: PrincipalId,
     labels: &LabelStore,
-    mut stored: impl FnMut(RelationKey, &[u8; 32]) -> HostResult<bool>,
-    rows: &mut Vec<ConfirmedRow>,
-) -> HostResult<()> {
+    mut held: impl FnMut(RelationKey, &[u8; 32]) -> HostResult<bool>,
+) -> HostResult<Vec<ConfirmedRow>> {
     let relations = policy
         .inputs
         .values()
         .map(|field| field.relation)
         .collect::<BTreeSet<_>>();
+    let mut rows = Vec::new();
     for relation in relations {
         let def = &plan.relations[&relation];
         let user = match def.scope {
@@ -203,9 +203,6 @@ pub(crate) fn missing_singletons(
             Scope::PerUser => Some(actor),
             Scope::PerSession => continue,
         };
-        if rows.iter().any(|r| r.relation == relation) {
-            continue;
-        }
         let id = state_id(
             identity,
             plan.header.lineage,
@@ -213,7 +210,7 @@ pub(crate) fn missing_singletons(
             relation,
             user,
         );
-        if user.is_none() && stored(key(plan, relation), &id)? {
+        if held(key(plan, relation), &id)? {
             continue;
         }
         let owner = user.map_or(policy.instance, |p| p.0);
@@ -224,7 +221,7 @@ pub(crate) fn missing_singletons(
             row: row.into(),
         });
     }
-    Ok(())
+    Ok(rows)
 }
 
 // The writer can attest that a new user partition has no selected

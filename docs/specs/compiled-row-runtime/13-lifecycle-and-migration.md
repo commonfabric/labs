@@ -736,7 +736,10 @@ an outcome, a retry key, and a place in the batch log
   removes them, and the server restarts after each save. Every read and
   event of the root is answered, and its earlier rows are kept. The same
   holds where a release added the list, and where the server stopped
-  between the save's commit and its first read (LIFE-11).
+  between the save's commit and its first read (LIFE-11). Another space's
+  wish for a value of the root is answered before anything writes the new
+  field. A branch made before that write shows the field's default
+  (LIFE-21).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
