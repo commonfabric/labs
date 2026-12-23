@@ -1381,6 +1381,17 @@ fn private_map_aggregation_only_affects_its_consumers() {
     );
 }
 
+#[path = "fixtures/bytes.rs"]
+mod bytes;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_handler_converts_between_bytes_and_text() {
+    for (body, ..) in bytes::CONVERSIONS {
+        accepted(&request(&bytes::handler(body)));
+    }
+}
+
 #[path = "fixtures/composites.rs"]
 mod composites;
 
