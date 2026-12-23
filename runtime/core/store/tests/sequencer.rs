@@ -1076,6 +1076,50 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
 }
 
 #[test]
+fn a_batch_header_gives_the_time_of_its_batch_and_refuses_the_record_of_another() -> Result<()> {
+    use commonfabric_core_store::log::batch_header;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("headers");
+    let mut store = installed(&path);
+    for batch in 1..=2 {
+        Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event(batch)],
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(event.ingress, 0, 1))),
+            BatchOptions {
+                coarse_time_ms: batch as i64 * 1000,
+                ..Default::default()
+            },
+        )?;
+    }
+    let header = |batch| {
+        store
+            .reader()?
+            .read(|snapshot| batch_header(snapshot, batch))
+    };
+    for batch in 1..=2 {
+        let header = header(batch)?;
+        assert_eq!(
+            (header.batch, header.space_position, header.coarse_time_ms),
+            (batch, batch, batch as i64 * 1000)
+        );
+    }
+
+    Connection::open(&path)?.execute(
+        "UPDATE batch_log SET record = (SELECT record FROM batch_log WHERE batch = 1)
+         WHERE batch = 2",
+        [],
+    )?;
+    assert!(matches!(
+        header(2),
+        Err(Error::Format(
+            "Batch record number differs from its table key"
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
 fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opaque");

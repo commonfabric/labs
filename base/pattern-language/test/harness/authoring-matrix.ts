@@ -237,6 +237,15 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "sha256",
+    test: typed(`
+      import { sha256 } from "@commonfabric/pattern-language";
+      export function probe(file: { content: Uint8Array }): Uint8Array {
+        return sha256(file.content);
+      }
+    `),
+  },
+  {
     exports: "htmlToMarkdown",
     test: typed(`
       import { htmlToMarkdown } from "@commonfabric/pattern-language";
