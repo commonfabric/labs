@@ -6123,7 +6123,7 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
         )
     };
     let start = follow(&s, space, source, lineage);
-    s.call(1, &["wake-followers", source, lineage]);
+    s.wake(source, lineage, &serde_json::json!({"staged":1}));
     let branch = |s: &Server<'_>, space: &str, start: &serde_json::Value| {
         let id =
             s.call(1, &["branch", space, &start["position"].to_string()])["branch"].to_string();
@@ -6228,7 +6228,11 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
 
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.call(1, &["wake-followers", &s.address(&source), consumer]);
+    s.wake(
+        &s.address(&source),
+        consumer,
+        &serde_json::json!({"staged":1}),
+    );
     s.call(
         1,
         &["apply", &space, consumer, "1", "--branch", &apply_branch],

@@ -319,10 +319,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   `open_space`, or an entry point that implies it, and never opens a space's
   database itself.
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
-  and no turn in progress, and has been idle for the configured time. Under
-  memory pressure the server first asks the core to drop relations nobody
-  reads, then parks the least recently used spaces that have no
-  subscription.
+  no turn in progress, and no upgrade under a follow in progress
+  ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
+  been idle for the configured time. Under memory pressure the server first
+  asks the core to drop relations nobody reads, then parks the least
+  recently used spaces that have no subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are

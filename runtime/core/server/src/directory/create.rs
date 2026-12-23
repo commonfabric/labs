@@ -427,7 +427,8 @@ struct Resident {
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
-/// The last lease drops after its guard, even on cancellation.
+/// The last lease drops after its guard, even on cancellation. A space with
+/// a lease does not park, so work of several turns holds one between them.
 pub(super) struct Lease {
     maintenance: bool,
     id: SpaceId,

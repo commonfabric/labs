@@ -417,7 +417,7 @@ impl Prepared<'_> {
             now_ms: now(),
         };
         if at.now_ms >= self.source.expires || current != self.revision {
-            return Err(migration::Restage.into());
+            return Err(migration::Restage { newer: false }.into());
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
@@ -577,6 +577,13 @@ pub(super) struct Again {
     pub(super) delay: Duration,
     /// The gate's next change for each space it refused.
     pub(super) gated: Vec<BoxFuture<'static, ()>>,
+    /// Keeps each space loaded whose upgrades the next refresh continues.
+    /// Only an installed release or a newer statement adds a space, so a
+    /// source that cannot be read does not keep one loaded.
+    pub(super) open: Leases,
+    /// The spaces whose follow this refresh brought to no state of
+    /// FOLLOW-51.
+    pub(super) unfinished: BTreeMap<SpaceId, Unfinished>,
 }
 
 /// The space's turn, or `None` if the gate refused it, whose next change
@@ -597,10 +604,14 @@ fn admitted_turn(
     }
 }
 
-pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
+/// Looks for a release for each space of `mirror`, and installs it where the
+/// follow says so. A space of `opened` stays loaded until its look is done.
+pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) -> HostResult<Again> {
     let key = mirror.key;
     let mut ids = mirror.spaces.lock().unwrap().clone();
     let mut gated = vec![];
+    let mut open = Leases::new();
+    let mut unfinished: BTreeMap<_, _> = ids.iter().map(|&id| (id, Unfinished::Stopped)).collect();
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
     for id in ids.clone() {
@@ -624,6 +635,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         Duration::MAX
     };
     for id in ids {
+        let lease = opened.remove(&id).unwrap_or_else(|| dir.lease(id));
         let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
             continue;
         };
@@ -688,7 +700,10 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
             continue;
         };
-        let mut dest = Destination::Automatic(Some(turn));
+        let mut dest = Destination::Automatic {
+            turn: Some(turn),
+            lease,
+        };
         let Ok(live) = dest.live() else {
             continue;
         };
@@ -719,12 +734,18 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
                         .read(|s| Ok(s.image_positions()?.space_position + 1))?;
                     v.observed_digest = Some(p.release.digest);
                     v.number = None;
-                    mirror.changed.notify_one();
                 }
                 Ok(Some(_)) => refused(v, "guard".into()),
                 Err(err) if err.is::<migration::Restage>() => {
+                    let newer = err
+                        .downcast_ref::<migration::Restage>()
+                        .is_some_and(|restage| restage.newer);
                     delay = delay.min(Duration::from_millis(25));
                     dest.reclaim(dir, LineageId(key.lineage))?;
+                    unfinished.insert(id, Unfinished::Continues);
+                    if newer {
+                        open.extend(dest.into_lease().map(|lease| (id, lease)));
+                    }
                     continue;
                 }
                 Err(err) => refused(v, err.to_string()),
@@ -768,12 +789,25 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         if changed || installed {
             live.publication_changed(installed)?;
         }
-        if installed && matches!(&dest, Destination::Automatic(Some(_))) {
+        if installed {
             dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
+        // The next refresh looks for a release that follows this one.
+        if installed {
+            unfinished.insert(id, Unfinished::Continues);
+            open.extend(dest.into_lease().map(|lease| (id, lease)));
+            mirror.changed.notify_one();
+        } else {
+            unfinished.remove(&id);
+        }
     }
-    Ok(Again { delay, gated })
+    Ok(Again {
+        delay,
+        gated,
+        open,
+        unfinished,
+    })
 }
 
 #[cfg(test)]
@@ -807,12 +841,13 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
         spaces: Mutex::new([sealed, open].into()),
         changed: Notify::new(),
         requested: Default::default(),
-        completed: watch::channel(0).0,
+        completed: Default::default(),
+        opened: mpsc::unbounded_channel().0,
     });
     let refresh = || {
         let (shared, mirror) = (shared.clone(), mirror.clone());
         async move {
-            tokio::task::spawn_blocking(move || refresh(&shared, &mirror).unwrap())
+            tokio::task::spawn_blocking(move || refresh(&shared, &mirror, Leases::new()).unwrap())
                 .await
                 .unwrap()
         }

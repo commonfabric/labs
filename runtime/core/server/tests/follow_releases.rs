@@ -28,6 +28,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
 use futures_util::SinkExt;
 use release_cli::{Server, database, did, setup};
+use serde_json::json;
 use std::{fs, path::Path};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -764,7 +765,15 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
                 "0",
             ],
         );
-        s.call(1, &["wake-followers", source, lineage]);
+        s.wake(
+            source,
+            lineage,
+            &if mode == "review" {
+                json!({"current":1,"staged":1})
+            } else {
+                json!({"current":1})
+            },
+        );
         if mode == "review" {
             s.call(2, &["apply", &space, lineage, "1"]);
         }
@@ -808,7 +817,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     // before asserting which plan it installed (FOLLOW-18).
     open(&auto.1);
     open(&review.1);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current":1,"staged":1}));
     assert_eq!(open(&auto.1), next["plan_hash"]);
     assert_eq!(open(&review.1), first["plan_hash"]);
     let reviewed = s.address(&review.0);

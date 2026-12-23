@@ -102,6 +102,19 @@ impl<'a> Server<'a> {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
+
+    /// Wakes the followers of a publication, and checks how many end in each
+    /// state. The command succeeds only if all of them are current.
+    pub fn wake(&self, source: &str, lineage: &str, states: &Value) {
+        let output = self
+            .command(1, &["wake-followers", source, lineage])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(&reply["states"], states, "{reply}");
+        let current = states.as_object().unwrap().keys().all(|s| s == "current");
+        assert_eq!(output.status.success(), current, "{reply}");
+    }
 }
 
 pub fn database(root: &Path, space: &str) -> PathBuf {
