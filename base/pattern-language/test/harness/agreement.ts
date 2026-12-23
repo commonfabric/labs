@@ -166,6 +166,7 @@ for (
     "survey/topics/ui.tsx",
     "test/authoring-types.tsx",
     "test/authoring-controls.tsx",
+    "test/authoring-patterns.tsx",
   ]
 ) {
   cases.set(file, {
@@ -240,8 +241,9 @@ const typeErrors = new Set([
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
 ]);
-// TypeScript consumes the controls fixture's @ts-expect-error directives.
-// The native checker reports the invalid tone. The board survey and the
+// TypeScript consumes the @ts-expect-error directives of the controls and
+// patterns fixtures. The native checker stops at the first error in each: the
+// invalid tone, and the row without an issuer. The board survey and the
 // mutating collection probe also have specific native diagnostics.
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
@@ -249,6 +251,12 @@ const rejections = new Map([
     message: "String is not assignable to Optional",
     line: 58,
     column: 16,
+  }],
+  ["test/authoring-patterns.tsx", {
+    rule: "Type error",
+    message: "missing required row field `issuer`",
+    line: 25,
+    column: 15,
   }],
   ["mixed-board", {
     rule: "Type error",
