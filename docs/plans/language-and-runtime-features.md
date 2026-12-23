@@ -32,14 +32,16 @@ the same pull request.
 1. [ ] **Record a rule whose query fails.** The operator's log names a rule of
    `once` or `agent` whose query failed, with the cause
    ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). A
-   commit that changes nothing the query reads does not evaluate it again, unless
-   a wish, a response or another instance can decide its events. A person who may
-   not read the log learns of the failure only where
-   [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md) allows,
-   because whether a query reaches a limit can depend on rows that person may
-   not read. Anything more waits for the ruling in step 10. A write to a
-   collection still evaluates the rules over it for every row. Evaluate such a
-   rule from the rows a commit changed instead of reading the whole collection.
+   commit that changes nothing the query reads usually does not evaluate it
+   again. The server still does so after a restart, once a row has expired,
+   while an event waits, and where a wish, a response or another instance can
+   decide the events. A person who may not read the log learns of the failure
+   only where [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md)
+   allows, because whether a query reaches a limit can depend on rows that
+   person may not read. Anything more waits for the ruling in step 10. A write
+   to a collection still evaluates the rules over it for every row. Evaluate
+   such a rule from the rows a commit changed instead of reading the whole
+   collection.
    _Done when_ a test drives a rule past its limit and reads the record as the
    operator, an unrelated write loads no rows for the rule, and a write to one
    row reads only that row.
