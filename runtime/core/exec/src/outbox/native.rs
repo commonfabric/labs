@@ -1,6 +1,8 @@
 //! Wire encoding and typed left join shared by the server and offline tests.
 //! The host supplies the sink binding. Only data crosses the connector boundary.
 
+use std::collections::BTreeMap;
+
 use super::{
     DerivedRequestKey, SinkId,
     derived::{Site, request_digest},
@@ -70,7 +72,13 @@ pub struct Request {
 enum Reply {
     Text,
     Object(Json),
-    Http(Option<Json>),
+    /// The body of a successful response, as text.
+    HttpText,
+    /// The body of a successful response, as JSON of this schema.
+    HttpJson(Json),
+    /// Any response, as a record of this schema with the status, the
+    /// requested headers and the body.
+    HttpResponse(Json),
 }
 
 pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
@@ -141,6 +149,17 @@ fn present(data: &Datum) -> &Value {
         Value::Some(inner) => &inner.value,
         other => other,
     }
+}
+
+/// The requested headers of a response schema, by their lowercase names.
+fn header_names(response: &Json) -> Option<BTreeMap<String, String>> {
+    let fields = response["properties"]["headers"]["properties"].as_object()?;
+    Some(
+        fields
+            .keys()
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect(),
+    )
 }
 
 impl Request {
@@ -225,17 +244,26 @@ impl Request {
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
                     return None;
                 }
-                let mut bytes = json!({"method":text(1)?,"path":path})
-                    .to_string()
-                    .into_bytes();
+                let mut head = json!({"method":text(1)?,"path":path});
+                let reply = if fields.len() == 4 {
+                    let mut expects: Json = serde_json::from_str(&text(3)?).ok()?;
+                    match expects.get_mut("response") {
+                        Some(response) => {
+                            let names = header_names(response)?;
+                            if !names.is_empty() {
+                                head["responseHeaders"] = names.into_keys().collect();
+                            }
+                            Reply::HttpResponse(response.take())
+                        }
+                        None => Reply::HttpJson(expects),
+                    }
+                } else {
+                    Reply::HttpText
+                };
+                let mut bytes = head.to_string().into_bytes();
                 bytes.push(b'\n');
                 bytes.extend(text(2)?.as_bytes());
-                let schema = if fields.len() == 4 {
-                    Some(serde_json::from_str(&text(3)?).ok()?)
-                } else {
-                    None
-                };
-                (bytes, Reply::Http(schema))
+                (bytes, reply)
             }
             5 | 7 => {
                 let mut obj = if fields.len() == 7 {
@@ -293,15 +321,28 @@ impl Request {
             return None;
         }
         Some(match &self.reply {
-            Reply::Http(schema) => {
+            Reply::HttpText | Reply::HttpJson(_) | Reply::HttpResponse(_) => {
                 let (head, body) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
-                let status = response_json(head.as_bytes())?["status"].as_u64()?;
-                if !(200..300).contains(&status) {
-                    return None;
-                }
-                match schema {
-                    Some(schema) => decode_value(schema, &response_json(body.as_bytes())?, label)?,
-                    None => Value::Text(body.into()),
+                let mut head = response_json(head.as_bytes())?;
+                let status = head["status"].as_u64()?;
+                let ok = (200..300).contains(&status);
+                match &self.reply {
+                    Reply::HttpResponse(schema) => {
+                        let headers: Json = header_names(schema)?
+                            .into_iter()
+                            .filter_map(|(lower, name)| {
+                                Some((name, head["headers"].get_mut(lower)?.take()))
+                            })
+                            .collect();
+                        let response =
+                            json!({"headers": headers, "ok": ok, "status": status, "text": body});
+                        decode_value(schema, &response, label)?
+                    }
+                    _ if !ok => return None,
+                    Reply::HttpJson(schema) => {
+                        decode_value(schema, &response_json(body.as_bytes())?, label)?
+                    }
+                    _ => Value::Text(body.into()),
                 }
             }
             Reply::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
@@ -425,8 +466,9 @@ impl Slot<'_> {
     }
 }
 
-// Follow schema order even when optional members are absent. No reference,
-// event binding, null, or other capability can be made by a response.
+// Follow schema order even when optional members are absent. A response makes
+// only plain data, `null` where its type allows it, and no reference, event
+// binding or other capability.
 pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     bounded(v)?;
     decode_value(schema, v, label)
@@ -497,8 +539,14 @@ fn bounded(root: &Json) -> Option<()> {
 fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     if let Some(cases) = schema.get("anyOf") {
         let cases = cases.as_array()?;
+        let nullable = cases.first()?["type"] == "null";
         for (tag, case) in cases.iter().enumerate() {
-            if let Some(data) = primitive(case, v) {
+            let data = if nullable {
+                decode_value(case, v, label)
+            } else {
+                primitive(case, v)
+            };
+            if let Some(data) = data {
                 return Some(if cases.len() == 1 {
                     data
                 } else {
@@ -522,7 +570,7 @@ fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
                     .position(|item| item == v)? as u32,
             )
         }
-        "number" | "string" | "boolean" => primitive(schema, v)?,
+        "number" | "string" | "boolean" | "null" => primitive(schema, v)?,
         "array" => Value::Array(
             v.as_array()?
                 .iter()
@@ -564,6 +612,7 @@ fn primitive(schema: &Json, v: &Json) -> Option<Value> {
         "number" => Value::Number(Number::new(v.as_f64()?)),
         "string" => Value::Text(v.as_str()?.into()),
         "boolean" => Value::Bool(v.as_bool()?),
+        "null" if v.is_null() => Value::Null,
         _ => return None,
     })
 }
@@ -574,6 +623,7 @@ pub fn encode_data(schema: &Json, data: &Datum) -> Option<Json> {
         Value::Number(n) => Json::Number(serde_json::Number::from_f64(f64::from_bits(n.bits()))?),
         Value::Text(s) => json!(String::from_utf16(&s.to_utf16()).ok()?),
         Value::Bool(b) => json!(b),
+        Value::Null => Json::Null,
         Value::Enum(n) => schema.get("enum")?.get(*n as usize)?.clone(),
         Value::Union { tag, payload } => {
             encode_data(schema.get("anyOf")?.get(*tag as usize)?, payload)?
