@@ -29,11 +29,6 @@ impl Server {
         Self::start_with(dir, addr, deployment, Default::default(), false).await
     }
 
-    /// Starts a server that records who wrote a delegate's events.
-    pub(super) async fn recording(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
-        Self::start_with(dir, addr, deployment, Default::default(), true).await
-    }
-
     /// Like [`Server::start`], except that the sessions take `config`, and
     /// the server records who wrote a delegate's events when `delegates` is
     /// set.

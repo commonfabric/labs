@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::hex,
+    auth::{did, hex},
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
 };

@@ -989,10 +989,12 @@ mod tests {
                 label: None,
             },
             held: None,
+            fetches: Vec::new(),
         });
         let event = Type::Record(event);
-        let check =
-            |mut args: Value| references(&event, &mut args, "", &held, false).map(|()| args);
+        let check = |mut args: Value| {
+            references(&event, &mut args, "", &held, false, &mut Vec::new()).map(|()| args)
+        };
         let address = json!({"relation":7,"address":"held"});
         assert_eq!(
             check(json!({"date":"2026-01-02","row":"a","rows":[null,"b"]})).unwrap(),

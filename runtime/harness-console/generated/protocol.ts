@@ -545,7 +545,11 @@ export type ToolDescribed = {
   "sink_changed"?: boolean;
 };
 
-export type ChildStarted = { "child": ChildRecord };
+export type ChildStarted = {
+  "child": ChildRecord;
+  "exceeding"?: Exceeding | null;
+  "listed"?: Array<Atom>;
+};
 
 export type ChildCompleted = { "child": ChildRecord };
 
@@ -768,6 +772,11 @@ export type ChildRecord = {
   "run": RunId;
   "session": SessionId;
   "state"?: TerminalState | null;
+};
+
+export type Exceeding = { "for": "release"; "person": string } | {
+  "for": "run";
+  "person": string;
 };
 
 export type Check = "gate" | "ceiling" | "destination";

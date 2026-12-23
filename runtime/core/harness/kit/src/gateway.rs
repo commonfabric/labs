@@ -1076,7 +1076,7 @@ mod tests {
         let read = |output: &str, change: &dyn Fn(&mut Capture)| {
             let mut wanted = Capture {
                 name: "id".into(),
-                output_of: 0,
+                output_of: Some(0),
                 pointer: None,
                 after: None,
                 until: None,
@@ -1109,7 +1109,7 @@ mod tests {
         let refused: [(&str, Change<'_>, &str); 6] = [
             (
                 output,
-                &|wanted| wanted.output_of = 1,
+                &|wanted| wanted.output_of = Some(1),
                 "the request holds no output of call 1",
             ),
             (
