@@ -120,7 +120,7 @@ pub fn trigger(
             _ => failure,
         }
     };
-    let (query, fuel) = (definition.query, definition.budget.fuel);
+    let (query, budget) = (definition.query, &definition.budget);
     let mut sent = Sent {
         events: Vec::new(),
         failed: Vec::new(),
@@ -128,16 +128,19 @@ pub fn trigger(
     // Moves the events found so far to `sent`, under the label of what was read
     // to find them.
     let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
-        for (marker, (owner, mut value)) in candidates.events.take() {
+        let events = candidates.events.take().into_iter();
+        let events = events.map(|(marker, (owner, mut value))| {
             value.label = crate::outbox::native::disclosure(&value, labels)
                 .and_then(|label| labels.join_ids(read, &label).ok())
                 .ok_or(Failure::Refused(Refusal::Refused))?;
-            sent.events.push(Event {
+            Ok(Event {
                 marker,
                 owner,
                 value,
-            });
-        }
+            })
+        });
+        let events = events.collect::<Result<Vec<_>, _>>()?;
+        sent.events.extend(events);
         Ok(())
     };
     let result = if let Some(steps) = RowSteps::new(plan, rule) {
@@ -152,11 +155,18 @@ pub fn trigger(
             }
         };
         evaluator
-            .each_row(query, &steps, labels, fuel, &mut counts, done)
+            .each_row(
+                query,
+                &steps,
+                labels,
+                (budget.fuel, budget.effects.into()),
+                &mut counts,
+                done,
+            )
             .map_err(|refusal| failure(refusal, &counts, labels))
     } else {
         evaluator
-            .query(query, &[], labels, fuel, &mut counts)
+            .query(query, &[], labels, budget.fuel, &mut counts)
             .map_err(|refusal| failure(refusal, &counts, labels))
             .and_then(|output| take(&mut sent, &output.existence, labels))
     };

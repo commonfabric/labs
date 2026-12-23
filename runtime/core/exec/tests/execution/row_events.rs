@@ -131,13 +131,17 @@ fn each_row_has_the_fuel_of_the_whole_rule() {
         tasks.insert(id, PUBLIC, "a", None);
     }
     tasks.insert(101, private(), &"long ".repeat(200), None);
-    let limit = 300;
-    let rule = tasks.plan.rules.values_mut().next().unwrap();
-    rule.budget.fuel = limit;
-    let sent = send(&mut tasks).unwrap();
-    assert_eq!(public_events(&mut tasks, &sent).0.len(), 100);
-    let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, limit);
-    assert_eq!(failures(&sent), [(101, bound)]);
+    let rule = *tasks.plan.rules.keys().next().unwrap();
+    // The rows of a list with more rows than the rule can send events in one
+    // interval share the fuel of that many rows.
+    for (effects, fuel) in [(101, 300), (1000, 300), (64, 64 * 300 / 101)] {
+        let budget = &mut tasks.plan.rules.get_mut(&rule).unwrap().budget;
+        (budget.fuel, budget.effects) = (300, effects);
+        let sent = send(&mut tasks).unwrap();
+        assert_eq!(public_events(&mut tasks, &sent).0.len(), 100);
+        let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, fuel);
+        assert_eq!(failures(&sent), [(101, bound)]);
+    }
 }
 
 /// The label inside an optional event is part of the event's label.
@@ -150,9 +154,9 @@ fn an_event_has_the_label_of_the_value_inside_an_option() {
     assert_eq!((shown.len(), hidden), (3, 1));
 }
 
-/// The row that `skip` leaves out is no failure.
+/// Leaving out a row needs a record, and a rule makes none.
 #[test]
-fn a_rule_over_a_list_that_skips_withheld_rows_reports_none() {
+fn a_withheld_row_fails_also_in_a_list_that_would_leave_it_out() {
     let mut tasks = Tasks::new(EACH);
     tasks.insert(1, PUBLIC, "a", None);
     tasks.insert(2, PUBLIC, "b", None);
@@ -161,17 +165,14 @@ fn a_rule_over_a_list_that_skips_withheld_rows_reports_none() {
     let hidden = hidden.unwrap().clone();
     tasks.world.rows.get_mut(&hidden).unwrap().existence = bob;
     let query = tasks.plan.rules.values().next().unwrap().query;
-    for (mode, expected) in [
-        (RowSetMode::Strict, vec![(2, Failure::Clearance)]),
-        (RowSetMode::Skip, vec![]),
-    ] {
+    for mode in [RowSetMode::Strict, RowSetMode::Skip] {
         let relation = hidden.relation;
         let skip = mode == RowSetMode::Skip;
         tasks.plan.relations.get_mut(&relation).unwrap().allow_skip = skip;
         tasks.plan.queries.get_mut(&query).unwrap().row_set_mode = mode;
         let sent = send(&mut tasks).unwrap();
         assert_eq!(sent.events.len(), 1);
-        assert_eq!(failures(&sent), expected);
+        assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
     }
 }
 
@@ -227,6 +228,30 @@ fn a_step_that_replaces_the_rows_makes_them_dependent() {
         function,
         sub_key: None,
     };
+    assert!(RowSteps::new(&plan, rule).is_none());
+}
+
+/// A function that the callback calls has no row to give to the call.
+#[test]
+fn a_call_in_another_function_makes_the_rows_dependent() {
+    let mut plan = Tasks::new(EACH).plan;
+    let rule = *plan.rules.keys().next().unwrap();
+    let issues = |op: &_| matches!(op, Operation::Issue { .. });
+    let sender = (plan.functions.iter()).position(|function| function.body.contains_op(issues));
+    let sender = sender.unwrap();
+    assert!(RowSteps::new(&plan, rule).is_some());
+    let mut helper = plan.functions[sender].clone();
+    let helper_id = FunctionId(plan.functions.len() as u32);
+    plan.functions[sender].calls.insert(helper_id);
+    helper
+        .body
+        .instructions
+        .retain(|step| !issues(&step.operation));
+    plan.functions.push(helper.clone());
+    assert!(RowSteps::new(&plan, rule).is_some());
+    helper = plan.functions[sender].clone();
+    helper.calls = Default::default();
+    *plan.functions.last_mut().unwrap() = helper;
     assert!(RowSteps::new(&plan, rule).is_none());
 }
 

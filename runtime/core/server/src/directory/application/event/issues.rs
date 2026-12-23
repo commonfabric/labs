@@ -21,8 +21,6 @@ struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
-    /// The rows of the deferred events.
-    rows: BTreeMap<Vec<u8>, [u8; 32]>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
 }
@@ -167,7 +165,6 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
-                rows: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -212,7 +209,6 @@ impl Live {
                             writer,
                             deadline,
                             targets: scan.deferred,
-                            rows: scan.rows,
                             failed: scan.failed,
                         },
                     )?;
@@ -411,6 +407,7 @@ impl Live {
         rule: RuleId,
         (actor, full): (PrincipalId, bool),
         cause: impl std::fmt::Display,
+        some_rows: bool,
     ) {
         // An author names the modules of the site.
         const SITE: usize = 200;
@@ -431,8 +428,13 @@ impl Live {
             .unwrap_or_else(|| format!("rule {}", rule.0));
         let site = site.chars().take(SITE).collect::<String>();
         let space = crate::auth::redacted_space(&self.core.space_id());
+        let outcome = if some_rows {
+            "Rule left out rows of its list"
+        } else {
+            "Rule did not run"
+        };
         crate::auth::log_error(
-            &format!("Rule did not run for a writer in {space}"),
+            &format!("{outcome} for a writer in {space}"),
             format!(
                 "The trigger query of {site} in plan {} failed: {}",
                 crate::auth::hex(&installed.hash.0),
@@ -475,8 +477,6 @@ impl Live {
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
-        // The rows that failed, for each handler.
-        let mut skipped: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let writer = RuleWriter::new(actor, peer);
         // Some inputs load only for a session that acts as the writer alone.
         let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
@@ -506,7 +506,7 @@ impl Live {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
                 };
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, (actor, full), cause);
+                    live.report_trigger(instance, installed, id, (actor, full), cause, false);
                     if let Some(scan) = local.as_mut() {
                         scan.failed.insert(id.0);
                     }
@@ -573,23 +573,16 @@ impl Live {
                 // What a row costs stays the same until its rows change.
                 let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
                 // A row that failed says nothing about the events of the others.
-                let causes = rows.iter().map(|(_, failure)| *failure);
-                let causes: BTreeSet<_> = causes
-                    .filter(|failure| *failure != Failure::Waiting)
-                    .map(|failure| failure.to_string())
-                    .collect();
+                let causes = rows.iter().map(|(_, failure)| failure.to_string());
+                let causes = BTreeSet::from_iter(causes);
                 if causes.is_empty() {
                     self.application
                         .failed_triggers
                         .remove(&(instance, id, actor, full));
                 } else {
-                    let causes = Vec::from_iter(causes).join(", and in others ");
-                    let cause = format!("in some rows of its list, {causes}");
-                    self.report_trigger(instance, installed, id, (actor, full), cause);
-                }
-                if checking_withdrawal && !rows.is_empty() {
-                    let rows = rows.iter().map(|(row, _)| *row.as_bytes());
-                    skipped.entry(rule.handler).or_default().extend(rows);
+                    let causes = Vec::from_iter(causes).join(", and for others ");
+                    let cause = format!("for some rows, {causes}");
+                    self.report_trigger(instance, installed, id, (actor, full), cause, true);
                 }
                 // A retry considers only the events it was kept for, so it
                 // does not make up for a query that failed in the first run.
@@ -692,8 +685,6 @@ impl Live {
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
-                            let row = row_owner.map(|row| (target.encode(), *row.as_bytes()));
-                            scan.rows.extend(row);
                         }
                         retry = retry.into_iter().chain([allowance.renews_at()]).min();
                         continue;
@@ -891,29 +882,22 @@ impl Live {
         if let Some(scan) = local
             && !scan.unseen.is_empty()
         {
-            let rows = scan.retained.as_ref().map(|scan| &scan.rows);
-            let complete = incomplete.into_iter().filter(|(_, count)| *count == 0);
-            let complete: Vec<_> = complete
+            let complete: Vec<_> = incomplete
+                .into_iter()
+                .filter(|(_, count)| *count == 0)
                 .map(|(handler, _)| {
-                    let target = EventTarget {
+                    EventTarget {
                         instance,
                         handler: handler.0,
                         owning_row: None,
-                    };
-                    (target.encode(), skipped.remove(&handler))
+                    }
+                    .encode()
                 })
                 .collect();
-            // A row that failed can still have the event.
-            scan.unseen.retain(|key| {
-                let mut complete = complete.iter();
-                let handler = complete.find(|(prefix, _)| key.starts_with(prefix));
-                handler.is_some_and(|(_, skipped)| match skipped {
-                    None => true,
-                    Some(skipped) => rows
-                        .and_then(|rows| rows.get(key))
-                        .is_some_and(|row| !skipped.contains(row)),
-                })
-            });
+            // A row that failed is released too. The commit that mends it
+            // sends its event, as after a failure in the first scan.
+            scan.unseen
+                .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
         }
         Ok((self, changed, retry))
     }

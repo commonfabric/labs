@@ -450,7 +450,8 @@ the callback so that this does not stop the other rows:
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
   its own. An order that the person may not read, or whose text cannot be
-  computed, sends no event, and every other order does.
+  computed, sends no event, and every other order does. Once the order can be
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** `s.orders.length`, the row's index,
   or a list such as `s.cakes` inside the callback joins all rows. One row that
   the person may not read then stops every event, and each event has the

@@ -785,20 +785,28 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   collection is evaluated one row at a time, where the event of one row cannot
   depend on another row. This holds where the call is in the callback of a
   `map` or a `filter` over the collection or over a `filter` of it, where these
-  callbacks read only their own row, the rows it refers to, and single values,
-  and where the call belongs to the row, so that no two rows can send under one
-  key (LANG-136). A row that the writer may not read, that faults, that waits
-  for an input, or that reaches a bound sends nothing. Every other row sends
-  its event all the same, in a first run, after a change of a single value, and
-  in a retry. Each row has the whole fuel of the rule's budget, because a fuel
-  budget that rows share would let the cost of a private row decide whether a
-  public one sends its event. An event that is held (VIEW-69) is withdrawn only
-  where its own row was evaluated and no longer sends it.
+  callbacks read only their own row, single rows found from it, and single
+  values, and where the call belongs to the row, so that no two rows can send
+  under one key (LANG-136). A row that the writer may not read, that faults, or
+  that reaches a bound sends nothing. This is the same where the page leaves out
+  such a row (LABEL-40). Every other row sends its event all the same, in a
+  first run, after a change of a single value, and in a retry.
+  A row has the whole fuel of the rule's budget. Where the collection has more
+  rows than the budget admits events in an interval, its rows divide the fuel of
+  that many rows equally. The share of a row depends on the number of rows,
+  which its label covers through the membership of the collection. It does not
+  depend on what another row costs, because the cost of a private row would then
+  decide whether a public one sends its event.
+  A retry (VIEW-69) that evaluates a row and gets no event for it no longer
+  holds the row's event, whether the row failed or has no event to send. The
+  next commit after which the row has an event sends it, as after a failure in a
+  first run. An event held for a change in another space is refused instead.
   In every other case the query is evaluated as a whole: after a sort, a
-  window, or a `flatMap`, where a callback reads its row's index, the array, or
-  another list, and where an exported list uses a constant that is computed
-  before the `map`. One failure then stops the events of all rows, and each
-  event carries the label of everything the query read.
+  window, or a `flatMap`, where a callback reads its row's index, the array,
+  another list, or a value of another instance, and where
+  an exported list uses a constant that is computed before the `map`. One
+  failure then stops the events of all rows, and each event carries the label of
+  everything the query read.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
@@ -1098,13 +1106,14 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the person it ran for. Each writer's rows send their events in a first run,
   after another person's change of one value in a row, and in a retry after the
   rate limit held some of them. A row that the writer may not read, one that
-  faults, and one that uses up the rule's fuel each send nothing, and the
-  events of the other rows and their labels are the same as without it. The
-  failure is reported once. A held event whose row no longer sends it is
-  withdrawn beside a row that fails, and one whose own row fails is kept. A
-  list that is sorted and shortened, or whose callback reads the index, the
-  array or another list, sends all of its events or none, each with the label
-  of the whole list.
+  faults, and one that uses up its fuel each send nothing, and the events of the
+  other rows and their labels are the same as without it. The failure is
+  reported once. In a list with more rows than the rule may send events in an
+  interval, each row has an equal share of the fuel. A held event whose row
+  fails or no longer sends it is not held after the retry, and the commit that
+  mends the row sends it. A list that is sorted and shortened, or whose callback
+  reads the index, the array or another list, sends all of its events or none,
+  each with the label of the whole list.
 
 ## Interfaces to other modules
 
