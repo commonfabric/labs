@@ -697,10 +697,8 @@ then evaluated as something else.
   therefore holds a leading mark that puts the rows with no value in a
   range of their own, which a window reads last in either direction.
   A nullable expression needs an explicit order key. Narrow it first
-  or map `null` to an orderable value. A key of a query operator or an
-  index cannot be `null`. A pattern that groups by such a field, or takes
-  its distinct values, does so in a function, which distinguishes `null`
-  from absence (DATA-7).
+  or map `null` to an orderable value. Grouping and distinct keys can
+  carry `null` directly and distinguish it from absence (DATA-7).
 - **CORE-105.** The function representation distinguishes absence, a
   present `null` and a call that returns no payload (`Unit`). Only
   `null` can occupy a field as an empty value. A decoder preserves

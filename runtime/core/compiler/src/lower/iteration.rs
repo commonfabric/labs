@@ -16,6 +16,7 @@ enum Lookup {
 fn reads_held_values(instructions: &[Instruction]) -> bool {
     instructions.iter().all(|i| match &i.operation {
         Operation::Constant { .. }
+        | Operation::Null
         | Operation::LocalGet { .. }
         | Operation::RecordGet { .. }
         | Operation::RowGet { .. }
@@ -46,7 +47,6 @@ const SCAN_FORM: &str = "An index serves only a test written as one expression o
 const SCAN_TESTS: &str =
     "An index serves only fields compared by `===` with a value from outside the row.";
 const SCAN_OTHERS: &str = "An index serves only fields compared by `===` with a value from outside the row. Give those tests a `filter` of their own, and apply the others to its result.";
-const SCAN_NULL: &str = "An index does not serve a field whose type allows `null`.";
 const SCAN_KEY: &str = "Assign the value that a field is compared with to a `const` before the call, so that an index can serve it.";
 const SCAN_TYPES: &str = "An index serves only values of the field's own type.";
 const SCAN_OPTIONAL: &str = "Assign the compared value to a `const` and compare it with `undefined` before the call, so that an index can serve it.";
@@ -762,7 +762,7 @@ impl<'a> Lower<'a, '_> {
         };
         let row_type = rel.row_type;
         let refs = &self.graph.sources[f.file.as_str()].refs;
-        let named = |expr: &Expression| {
+        let column = |expr: &Expression| {
             let name = match expr.get_inner_expression() {
                 Expression::Identifier(id) => names.get(refs.get(&id.span.start)?)?.clone(),
                 Expression::StaticMemberExpression(m) => {
@@ -775,14 +775,12 @@ impl<'a> Lower<'a, '_> {
                 _ => return None,
             };
             let field = FieldId(*self.lock.fields[&relation.0].active.get(&name)?);
-            Some((name, field, &rel.fields[&field]))
-        };
-        let column = |expr: &Expression| {
-            let (name, field, def) = named(expr)?;
+            let def = &rel.fields[&field];
+            let ty = self.nullable_payload(def.ty.ty).unwrap_or(def.ty.ty);
             (def.ty.requires_integrity.is_none()
                 && def.nested_path.is_none()
                 && matches!(
-                    self.plan.types[def.ty.ty.0 as usize],
+                    self.plan.types[ty.0 as usize],
                     TypeDef::Bool
                         | TypeDef::Number
                         | TypeDef::Int
@@ -806,7 +804,6 @@ impl<'a> Lower<'a, '_> {
         let mut pairs = vec![];
         let mut fields = Set::new();
         let mut others = false;
-        let mut nulls = false;
         let mut trace: Trace = [self.influence(
             f,
             source,
@@ -834,11 +831,6 @@ impl<'a> Lower<'a, '_> {
                 equal.filter(|((_, id, _), value)| !reads_row(value) && fields.insert(*id))
             else {
                 others = true;
-                if let Expression::BinaryExpression(eq) = test.get_inner_expression() {
-                    nulls |= [&eq.left, &eq.right].into_iter().any(|side| {
-                        named(side).is_some_and(|(_, _, def)| self.admits_null(def.ty.ty))
-                    });
-                }
                 continue;
             };
             let value = value.get_inner_expression();
@@ -851,6 +843,7 @@ impl<'a> Lower<'a, '_> {
                 Expression::StringLiteral(_)
                     | Expression::NumericLiteral(_)
                     | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral(_)
             );
             if !literal && !matches!(root, Expression::Identifier(_)) {
                 return Ok(Lookup::Scan(SCAN_KEY));
@@ -865,12 +858,10 @@ impl<'a> Lower<'a, '_> {
             pairs.push((field, value, def.ty.ty));
         }
         if others {
-            return Ok(Lookup::Scan(if !pairs.is_empty() {
-                SCAN_OTHERS
-            } else if nulls {
-                SCAN_NULL
-            } else {
+            return Ok(Lookup::Scan(if pairs.is_empty() {
                 SCAN_TESTS
+            } else {
+                SCAN_OTHERS
             }));
         }
         let mut keys = vec![];
@@ -895,7 +886,14 @@ impl<'a> Lower<'a, '_> {
             let read = self.expr(&mut candidate, value)?;
             let mut bound = self.present(&mut candidate, read)?;
             let held = reads_held_values(&candidate.block.instructions[start..]);
-            if bound.ty != ty && self.names_cases(ty, &checked) {
+            // The key of a field that can be `null` has the field's type.
+            let (column, value) = match (self.nullable_payload(ty), &checked) {
+                (Some(payload), Ty::Nullable(value)) => (payload, &**value),
+                (Some(payload), value) => (payload, value),
+                (None, value) => (ty, value),
+            };
+            let null = column != ty && self.is_null(bound.ty);
+            if bound.ty != ty && (bound.ty == column || null || self.names_cases(column, value)) {
                 bound = self.convert_checked_value(&mut candidate, bound, ty, Some(&checked))?;
             }
             if bound.ty != ty {

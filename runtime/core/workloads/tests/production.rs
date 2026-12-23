@@ -554,6 +554,65 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
 }
 
 #[tokio::test]
+async fn groups_keep_absent_null_and_a_value_apart_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.tsx");
+    let source = r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+interface Issue { closed_at?: string | null }
+type State = { issues: Issue[]; seen: Default<string, ""> };
+const receive = handler<{ text: string }, State>(({ text }, s) => {
+  const issues: { closed_at?: string | null }[] = JSON.parse(text);
+  for (const issue of issues) s.issues.push(issue);
+});
+const count = handler<void, State>((_, s) => {
+  const dates = [...new Set(s.issues.map((i) => i.closed_at))];
+  const groups = new Map<string, number>();
+  for (const date of dates) {
+    const name = date === undefined ? "(absent)" : date === null ? "(null)" : date;
+    groups.set(name, s.issues.filter((i) => i.closed_at === date).length);
+  }
+  const absent = s.issues.filter((i) => i.closed_at === undefined).length;
+  const empty = s.issues.filter((i) => i.closed_at === null).length;
+  const word = s.issues.filter((i) => i.closed_at === "null").length;
+  const named = [...groups].map(([name, n]) => `${name}=${n}`).toSorted().join(" ");
+  s.seen = `${named}; ${dates.length} ${absent} ${empty} ${word}`;
+});
+export default pattern((s: PatternState<State>) => ({ receive: receive(s), count: count(s) }));
+"#;
+    std::fs::write(&path, source).unwrap();
+    let module = Module::compile(path.to_str().unwrap());
+    let service = module.start().await;
+    let mut socket = service.socket(1).await;
+    let day = r#"{"closed_at":"2026-01-02"}"#;
+    let issues = format!(r#"[{{}},{{"closed_at":null}},{day},{{"closed_at":null}},{day},{day}]"#);
+    socket
+        .commit(module.event(1, "receive", [text(&issues)]))
+        .await;
+    socket.commit(module.event(2, "count", [])).await;
+    drop(socket);
+    service.stop().await;
+    let seen = || {
+        let field = module.field("/PerSpace", "seen");
+        let rows = module.rows("/PerSpace");
+        rows[0].fields[&field].clone()
+    };
+    let expected = "(absent)=1 (null)=2 2026-01-02=3; 3 1 2 0";
+    assert_eq!(seen(), Stored::text(&expected.into()));
+
+    let service = module.start().await;
+    let mut socket = service.socket(1).await;
+    let more = r#"[{"closed_at":null},{"closed_at":"null"},{}]"#;
+    socket
+        .commit(module.event(3, "receive", [text(more)]))
+        .await;
+    socket.commit(module.event(4, "count", [])).await;
+    drop(socket);
+    service.stop().await;
+    let expected = "(absent)=2 (null)=3 2026-01-02=3 null=1; 4 2 3 1";
+    assert_eq!(seen(), Stored::text(&expected.into()));
+}
+
+#[tokio::test]
 async fn deliveries_skip_an_unaffected_view_on_the_same_connection() {
     let module = Module::compile("lunch-poll/main.tsx");
     let service = module.start().await;

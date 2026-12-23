@@ -2363,6 +2363,52 @@ fn a_record_that_groups_rows_has_no_nullable_field() {
 }
 
 #[test]
+fn an_index_key_can_be_null_and_an_order_cannot() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::Null);
+    let union = |cases: &[(u32, TypeId)]| TypeDef::Union {
+        cases: cases.iter().copied().collect(),
+    };
+    let record = ty(TypeDef::Record {
+        fields: [(0, field(INT))].into(),
+    });
+    let nullable = ty(union(&[(0, null), (1, INT)]));
+    let types = [
+        (INT, true, true),
+        (nullable, true, false),
+        (null, false, false),
+        (ty(union(&[(0, null), (1, record)])), false, false),
+        (ty(union(&[(0, null), (1, nullable)])), false, false),
+        (ty(union(&[(0, null), (1, INT), (2, INT)])), false, false),
+        (ty(union(&[(0, INT), (1, null)])), false, false),
+        (ty(union(&[(0, INT), (1, INT)])), false, false),
+    ];
+    for (key, indexed, ordered) in types {
+        let mut plan = plan.clone();
+        let row = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Row {
+            fields: [(FieldId(0), field(key))].into(),
+        });
+        let budget = schema::Budget::default();
+        let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
+        let keys = [
+            OrderColumn::Field { field: FieldId(0) },
+            OrderColumn::RowIdentity,
+        ]
+        .map(|column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        });
+        let checks = [schema.index_key(row, &keys), schema.order(row, &keys)];
+        assert_eq!(checks.map(|c| c.is_ok()), [indexed, ordered], "{key:?}");
+    }
+}
+
+#[test]
 fn presence_rejects_relation_writer_authority() {
     let plan = presence_fixture();
     mutation(&plan, InvalidPolicy, |plan| {

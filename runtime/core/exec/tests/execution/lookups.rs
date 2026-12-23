@@ -10,6 +10,8 @@ interface Person { name: string; status: "open" }
 interface Task {
   name: string; number: number; status: "open" | "done";
   owner: Person; by: Principal; parent?: Task; due?: number;
+  closed?: string | null; note?: string | null; size?: number | null;
+  level: "low" | "high" | null; back: Person | null;
 }
 interface State { tasks: Task[]; people: Person[]; wanted: string }
 const OPEN = "open";
@@ -83,7 +85,23 @@ impl Lookup {
                     }),
                 ),
             ];
+            let null = |yes: bool, value: Value| {
+                let (tag, value) = if yes { (0, Value::Null) } else { (1, value) };
+                let payload = Datum::new(value, lookup.labels.public());
+                Value::Union {
+                    tag,
+                    payload: Box::new(payload),
+                }
+            };
+            let other = id != FOUND;
+            fields.push(("level", null(other, Value::Enum(0))));
+            fields.push(("back", null(other, lookup.reference("people", id / 2))));
             if id > 1 {
+                // The task to find has `null` in one field and `-0` in another.
+                let size = if other { id.into() } else { -0.0 };
+                fields.push(("closed", null(!other, text("c", id))));
+                fields.push(("note", null(other, text("t", id))));
+                fields.push(("size", null(false, Value::Number(Number::new(size)))));
                 fields.push(("parent", lookup.reference("tasks", id / 2)));
                 fields.push(("due", number));
             }
@@ -381,6 +399,41 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "Task",
             "({ key }, s) => s.tasks.filter((t) => t.parent === key).length",
             "task",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.closed === null).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.closed === null && t.name === key).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.note === key).length",
+            "name",
+        ),
+        (
+            "Task",
+            "({ key }, s) => s.tasks.filter((t) => t.level === key.level).length",
+            "task",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.size === 0).length",
+            "name",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.level === \"high\").length",
+            "name",
+        ),
+        (
+            "Person",
+            "({ key }, s) => s.tasks.filter((t) => t.back === key).length",
+            "person",
         ),
     ]
 }

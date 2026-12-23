@@ -295,9 +295,10 @@ impl Schema<'_> {
     }
 
     /// Checks the key of a declared index. A lookup compares its fields for
-    /// equality, so it also accepts values that have no order.
+    /// equality, so it also accepts values that have no order, and `null`.
     pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
         self.key_columns(row, keys, &|ty| {
+            let ty = self.beside_null(ty)?;
             let row = matches!(
                 self.ty(ty)?,
                 TypeDef::Reference {
@@ -305,6 +306,22 @@ impl Schema<'_> {
                 }
             );
             Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    /// Returns the type `T` of a value of type `T | null`, which is a union of
+    /// `null` and `T`. Returns any other type unchanged.
+    fn beside_null(&self, ty: TypeId) -> Check<TypeId> {
+        let TypeDef::Union { cases } = self.ty(ty)? else {
+            return Ok(ty);
+        };
+        let (Some(&null), Some(&value), 2) = (cases.get(&0), cases.get(&1), cases.len()) else {
+            return Ok(ty);
+        };
+        Ok(if *self.ty(null)? == TypeDef::Null {
+            value
+        } else {
+            ty
         })
     }
 
