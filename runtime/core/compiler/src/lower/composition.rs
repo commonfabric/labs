@@ -1030,10 +1030,13 @@ pub(super) fn storage(
 /// policy or from an earlier compiler. The output keeps that name, because a
 /// lock never gives a name to another ID (LIFE-2).
 ///
-/// If an output has the shorter name beside a public field, and the field then
-/// becomes private, the field takes the name with the output's ID. The lock is
-/// the same as after an output beside a private field became private, so the
-/// compiler cannot tell the two apart. The output gets a new ID.
+/// One case is an exception to LIFE-2. A lock from an earlier compiler can hold
+/// the shorter name for an output beside a public field. If the field then
+/// becomes private, it takes the name with the output's ID, and the output gets
+/// a new ID. The lock does not say which of the two has the name, and it would
+/// be the same if the field had been private and the output public. This
+/// compiler gives an output beside a field of the same name its own name, so
+/// new locks do not reach the case.
 pub(super) fn output_policies(
     graph: &Graph,
     patterns: &Map<String, Pattern>,

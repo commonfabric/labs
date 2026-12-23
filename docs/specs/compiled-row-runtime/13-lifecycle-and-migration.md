@@ -47,11 +47,11 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-4.** A site, which is an allocation, an application of a
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
-  Moving or reformatting code does not change a site's identifier. Changing
-  an identifier's spelling in the source does not either, unless the
-  recorded name contains it, as the name of a request contains the constant
-  that holds the request (PLAN-12). The compiler then asks for the decision
-  of LIFE-3, and a rename keeps the site's identifier.
+  Moving or reformatting code does not change a site's identifier, and
+  neither does another spelling of an identifier in the source. The exception
+  is a change to what the recorded name contains, as the name of a request
+  contains the constant that holds the request (PLAN-12). The compiler then
+  asks for the decision of LIFE-3, and a rename keeps the site's identifier.
 - **LIFE-5.** A compiler change never renumbers an unchanged pattern. A
   repository check compiles every pattern and compares against its
   lock.

@@ -211,7 +211,10 @@ fn a_dialog_keeps_its_transcript_and_handlers_when_another_goes() {
 fn requests_that_share_a_name_need_constants() {
     let shown = r#"{once(speak, {text: "one"}).pending}{once(speak, {text: "two"}).pending}"#;
     let message = refused(compile(&notes(&[], shown), None, LockMode::Init), "PLAN-12");
-    assert!(message.contains("constant of its own"), "{message}");
+    assert!(
+        message.contains("a constant with its own name"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -292,4 +295,82 @@ fn the_only_request_continues_the_only_number() {
     // A dialog has another kind of number, so it does not continue one of `once`.
     let dialog = requests(&[r#"const tax = llmDialog({system: "tax"});"#]);
     refused(compile(&dialog, Some(&old), LockMode::Update), "PLAN-11");
+}
+
+const LISTS: &str = r#"import {handler, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Task {text: string}
+interface Visit {text: string}
+type State = {tasks: Default<Task[], []>; visits: Default<Visit[], []>; log: Default<string, "">};
+const say = handler<{text: string}, State>(({text}, s) => { s.log = text; });
+export default pattern((s: PatternState<State>) => {
+  const speak = say(s);
+  return {speak, RESULT};
+});"#;
+
+#[test]
+fn a_name_has_the_list_and_the_properties_around_a_request() {
+    let list = |name: &str, rows: &str| {
+        format!(
+            "{name}: s.{rows}.map((row) => ({{text: row.text, waiting: once(speak, {{text: row.text}}, row.text).pending}}))"
+        )
+    };
+    let source = |lists: &[String]| LISTS.replace("RESULT", &lists.join(", "));
+    let [tasks, visits] = [list("all", "tasks"), list("all", "visits")];
+    let base = first(&source(std::slice::from_ref(&tasks))).updated_lock;
+    let site = "/key:all/map:tasks/key:waiting/once:say";
+    assert!(!numbers(&base, site).is_empty(), "{base:?}");
+
+    // Another list is another request, also in a property of the same name.
+    let response = compile(&source(&[visits]), Some(&base), LockMode::Update);
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("map:visits"), "{message}");
+
+    // One list can have a request in two properties.
+    let next = update(&source(&[tasks, list("again", "tasks")]), &base);
+    assert_eq!(numbers(&next, site), numbers(&base, site));
+}
+
+#[test]
+fn a_reference_from_a_destructuring_has_its_own_name() {
+    let apply = |tag: &str| notes(&["const {left: Left, right: Right} = s;"], tag);
+    let base = first(&apply("<Left/>")).updated_lock;
+    assert_eq!(numbers(&base, "/key:[UI]/slot:Left").len(), 1, "{base:?}");
+    let response = compile(&apply("<Right/>"), Some(&base), LockMode::Update);
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("slot:Right"), "{message}");
+}
+
+#[test]
+fn a_lock_with_other_named_requests_gives_no_number_to_a_new_one() {
+    let base = first(&requests(&[FIRST, SECOND])).updated_lock;
+    let old = numbered(&base, &[(FIRST_SITE, "/request/0")]);
+    let response = compile(&requests(&[THIRD]), Some(&old), LockMode::Update);
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("/request/0"), "{message}");
+}
+
+#[test]
+fn a_directory_named_like_a_site_does_not_hide_a_number() {
+    let path = "lib/request/form.tsx";
+    let form = requests(&[FIRST]).replace("export default pattern", "export const Form = pattern");
+    let entry = r#"import {pattern, UI, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+import {Form} from "./lib/request/form.tsx";
+type Editor = PatternRef<{}, {title: string}>;
+export default pattern((s: PatternState<{left: Editor; right: Editor; log: string}>) => ({
+  [UI]: <Form left={s.left} right={s.right} log={s.log}/>,
+}));"#;
+    let plan = compiled(compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), entry.into()), (path.into(), form)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Limits::default(),
+    }));
+    let named = plan.updated_lock;
+    assert!(!named.numbers_sites());
+    let mut old = numbered(&named, &[(FIRST_SITE, "/request/0")]);
+    assert!(old.numbers_sites());
+    old.take_site_names(&named, &BTreeMap::new());
+    assert_eq!(old, named);
 }

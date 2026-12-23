@@ -12,14 +12,15 @@ pub(super) struct Site {
     /// Separates the kind of the site from its number in a lock that numbers
     /// sites by position.
     pub prefix: &'static str,
+
     pub number: usize,
 
     /// What the site calls or applies, which is the end of its name.
     pub target: String,
 }
 
-/// Which request a lock describes. A request of one kind does not continue one
-/// of another kind.
+/// What a lock shows about a request. A request does not continue one of
+/// another group. The lock does not show which operation of `Other` it is.
 #[derive(PartialEq, Eq)]
 enum Request {
     Agent,
@@ -48,9 +49,10 @@ impl Request {
     }
 }
 
-/// The name that an expression is about. With `follow` this is the handler that
-/// a constant such as `save(s)` binds. Otherwise it is the collection at the
-/// start of a chain such as `s.tasks.filter(open)`.
+/// The name that an expression is about, without the variable it starts from.
+/// With `follow` this is the handler that a constant such as `save(s)` binds.
+/// Otherwise it is the collection at the start of a chain such as
+/// `s.tasks.filter(open)`.
 fn last_name<'a>(
     graph: &Graph<'a, '_>,
     file: &str,
@@ -71,7 +73,14 @@ fn last_name<'a>(
                 init
             }
             Expression::StaticMemberExpression(member) => {
-                return Some(member.property.name.to_string());
+                let mut names = vec![member.property.name.as_str()];
+                let mut object = member.object.get_inner_expression();
+                while let Expression::StaticMemberExpression(member) = object {
+                    names.push(member.property.name.as_str());
+                    object = member.object.get_inner_expression();
+                }
+                names.reverse();
+                return Some(names.join("."));
             }
             Expression::CallExpression(call) => match call.callee.get_inner_expression() {
                 Expression::StaticMemberExpression(member) if !follow => {
@@ -114,12 +123,14 @@ pub(super) fn reference_target(graph: &Graph, file: &str, start: u32) -> String 
     let slot = graph.facts.slots.get(&(file.into(), start));
     let name = match slot {
         Some((_, Some(member))) => Some(member.clone()),
-        Some(((module, symbol), None)) => match graph.sources[module.as_str()].decls.get(symbol) {
-            Some(AstKind::VariableDeclarator(v)) => {
-                v.id.get_binding_identifier().map(|id| id.name.to_string())
-            }
-            _ => None,
-        },
+        // The tag is the name of a variable.
+        Some((_, None)) => {
+            let text = graph.sources[file].program.source_text;
+            text.get(start as usize + 1..).map(|text| {
+                let end = text.find(|c: char| c.is_whitespace() || c == '/' || c == '>');
+                text[..end.unwrap_or(text.len())].to_owned()
+            })
+        }
         None => calls
             .find(|(_, (_, ty, _))| matches!(ty, Ty::Pattern(..)))
             .and_then(|(_, (call, _, _))| last_name(graph, file, &call.callee, false)),
@@ -155,12 +166,14 @@ fn holder(node: &AstKind, start: u32) -> Option<String> {
     }
 }
 
-/// Where a site is in the pattern body: the lists whose `map` callback contains
-/// it, and the innermost constant or property that holds it.
+/// Where a site is in the pattern body, from the outside to the inside: the
+/// lists whose `map` callback contains it, the nearest constant that holds it,
+/// and the properties inside that constant. A list without a name leaves the
+/// name out.
 fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String> {
-    let mut place = String::new();
+    let mut parts = Vec::new();
     let mut work = 0;
-    for ((_, _, end), (call, operation, _)) in graph
+    for ((_, from, end), (call, operation, _)) in graph
         .facts
         .calls
         .range((file.into(), body.start, 0)..(file.into(), start, 0))
@@ -170,32 +183,51 @@ fn place(graph: &mut Graph, file: &str, body: Span, start: u32) -> Result<String
             && matches!(operation, Ty::Method(_, name) if name == "map")
             && let Some(member) = call.callee.as_member_expression()
             && start >= member.span().end
-            && let Some(name) = last_name(graph, file, member.object(), false)
         {
-            place.push_str(&format!("/map:{name}"));
+            let name = last_name(graph, file, member.object(), false);
+            parts.push((*from, format!("/map:{}", name.unwrap_or_default())));
         }
     }
     let holders = &graph.sources[file].holders;
-    for (_, node) in holders.range(body.start..=start).rev() {
+    for (&from, node) in holders.range(body.start..=start).rev() {
         work += 1;
         if node.span().end > start
             && let Some(name) = holder(node, start)
         {
-            place.push_str(&name);
-            break;
+            parts.push((from, name));
+            if matches!(node, AstKind::VariableDeclarator(_)) {
+                break;
+            }
         }
     }
     graph.budget.charge(file, work)?;
-    Ok(place)
+    parts.sort_by_key(|(from, _)| *from);
+    Ok(parts.into_iter().map(|(_, name)| name).collect())
 }
 
-/// Returns the path of each site in the lock. A path names the constant or the
-/// property that holds the site and what the site calls, so no other site
-/// changes it.
+/// Returns true if the lock names a site of this kind in the pattern. The lock
+/// was then made from a source whose sites have names.
+fn names_some(lock: &crate::PlanLock, root: &str, prefix: &str) -> bool {
+    let kind = prefix.trim_start_matches('/');
+    let start = format!("{root}/");
+    let mut paths = lock.derived_sites.active.keys();
+    paths.any(|path| {
+        path.starts_with(&start)
+            && !crate::lock::is_numbered(path)
+            && if prefix == REQUEST {
+                lock.relations.active.contains_key(path)
+            } else {
+                path.rsplit('/').next().is_some_and(|n| n.starts_with(kind))
+            }
+    })
+}
+
+/// Returns the path of each site in the lock. A path has the place of the site
+/// and what the site calls, so no other site changes it.
 ///
 /// A lock can also number the sites by their order. Only the source that the
 /// lock was made from shows which site has which number. Without it, one site
-/// continues the only number of its kind, and the author decides about several.
+/// continues the only entry of its kind, and the author decides about several.
 pub(super) fn paths(
     graph: &mut Graph,
     root: &str,
@@ -243,23 +275,24 @@ pub(super) fn paths(
             }
             LockMode::Check | LockMode::Update if of_kind == 1 && numbered.len() == 1 => {
                 numbered.first().cloned().filter(|path| {
-                    site.prefix != REQUEST
-                        || request.lock.as_ref().is_some_and(|lock| {
-                            Request::locked(lock, path) == Request::of(&site.target)
-                        })
+                    request.lock.as_ref().is_some_and(|lock| {
+                        let same = Request::locked(lock, path) == Request::of(&site.target);
+                        (site.prefix != REQUEST || same) && !names_some(lock, root, site.prefix)
+                    })
                 })
             }
             _ => None,
         };
         let named = |lock: &crate::PlanLock| lock.derived_sites.active.contains_key(name);
         let old = old.filter(|_| !request.lock.as_ref().is_some_and(named));
-        if uses[name] > 1 && old.is_none() {
+        let unclear = uses[name] > 1 || name.ends_with(':');
+        if unclear && old.is_none() {
             return Err(graph.error(
                 file,
                 Span::new(site.start, site.start),
                 "PLAN-12",
                 "The compiler cannot tell this request or child from another one here. Give each \
-                 one a constant of its own.",
+                 one a constant with its own name.",
             ));
         }
         let Some(old) = old else {

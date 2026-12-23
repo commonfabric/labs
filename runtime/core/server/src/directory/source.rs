@@ -25,6 +25,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
+    identity::Id,
     plan::{LineageId, PlanHash, decode_plan, executable_hash},
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
@@ -461,7 +462,7 @@ type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileErro
 pub(crate) struct Compilations {
     pub save: Option<Compilation>,
     pub branch_len: Option<usize>,
-    replays: std::collections::BTreeMap<[u8; 32], Compilation>,
+    pub(super) replays: std::collections::BTreeMap<[u8; 32], Compilation>,
 }
 
 pub(crate) enum Work {
@@ -490,7 +491,7 @@ impl Save {
         let lineage = request
             .lock
             .as_ref()
-            .filter(|lock| lock.numbers_sites())
+            .filter(|lock| request.lock_mode != LockMode::Init && lock.numbers_sites())
             .and_then(|lock| decode_hex(&lock.lineage))
             .map(LineageId);
         // Without an earlier source the author decides.
@@ -498,9 +499,7 @@ impl Save {
         Ok(Self { request, stored })
     }
 
-    /// Returns the source and the lock that a save of `lineage` replaces. A
-    /// branch keeps only the lock of a version that it has saved itself, so
-    /// this finds nothing there.
+    /// Returns the source and the lock that a save of `lineage` replaces.
     fn stored(
         live: &Live,
         peer: &Peer,
@@ -508,13 +507,30 @@ impl Save {
         branch: Option<u64>,
     ) -> Option<CompileRequest> {
         let actor = peer.session.principal;
-        let (_, source) = live.core.source(actor, lineage).ok()?;
-        if let Some(branch) = branch {
-            let image = super::branch::Image::load(live, live.branch(peer, branch)?).ok()?;
-            if image.version(lineage)?.bundle != Some(source.bundle_hash) {
-                return None;
+        let Some(branch) = branch else {
+            let (_, source) = live.core.source(actor, lineage).ok()?;
+            return crate::source::stored_request(&source).ok();
+        };
+        let view = live.branch(peer, branch)?;
+        let image = super::branch::Image::load(live, view).ok()?;
+        let version = image.version(lineage)?;
+        let id = version.bundle?;
+        let (_, events) = live.core.branch_image(view.created_by, branch).ok()?;
+        for (index, event) in events.iter().enumerate().rev() {
+            let instance = Id::from_bytes(live.instance);
+            let installed = core::decode_branch_installation(instance, event, index, |_| 0);
+            if installed
+                .ok()?
+                .is_some_and(|i| i.saved.bundle_id == Some(id))
+            {
+                let bundle = &event.arguments.get(1)?.value;
+                let bundle = commonfabric_core_ir::bundle::SourceBundle::decode(bundle).ok()?;
+                return stored_request(bundle).ok();
             }
         }
+        // The branch still has the version that it was forked with.
+        let plan = PlanHash(version.hash);
+        let source = live.core.saved_source(plan, id).ok()??;
         crate::source::stored_request(&source).ok()
     }
 
@@ -525,30 +541,61 @@ impl Save {
             mut request,
             stored,
         } = self;
-        if let Some(mut stored) = stored
-            && let Some(lock) = &mut request.lock
-        {
-            let same = stored.lock.as_ref() == Some(&*lock)
-                && stored.entry == request.entry
-                && stored.modules == request.modules;
-            if request.lock_mode == LockMode::Check && same {
-                request.lock_mode = LockMode::Stored;
-            } else if request.lock_mode == LockMode::Update {
-                stored.lock_mode = LockMode::NameSites;
-                let (_, response) = wait(submit(pool, peer, &stored)).await?;
-                // An old source can fail with this compiler. The author then
-                // decides which site continues which number.
-                if let CompileResponse::Analyzed {
+        let Some((mut stored, mut lock)) = stored.zip(request.lock.clone()) else {
+            return wait(submit(pool, peer, &request)).await;
+        };
+        let same = stored.lock.as_ref() == Some(&lock)
+            && stored.entry == request.entry
+            && stored.modules == request.modules;
+        if request.lock_mode == LockMode::Check && same {
+            request.lock_mode = LockMode::Stored;
+            return wait(submit(pool, peer, &request)).await;
+        }
+        stored.lock_mode = LockMode::NameSites;
+        match wait(submit(pool, peer, &stored)).await {
+            Ok((
+                _,
+                CompileResponse::Analyzed {
                     executable: Some(plan),
                     ..
-                } = response
-                {
-                    lock.take_site_names(&plan.updated_lock, &request.edits);
-                }
+                },
+            )) => lock.take_site_names(&plan.updated_lock, &request.edits),
+            // An old source can fail with this compiler or exceed a new limit.
+            // The author then decides which site continues which number.
+            Ok(_) | Err(CompileError::SizeLimit | CompileError::MemoryLimit) => {
+                return wait(submit(pool, peer, &request)).await;
             }
+            Err(error) => return Err(error),
+        }
+        if request.lock_mode == LockMode::Check {
+            // The lock stays as it is, so its names only show whether each
+            // request continues its own entry.
+            let mut named = request.clone();
+            named.lock = Some(lock);
+            let checked = wait(submit(pool, peer, &named)).await?;
+            if matches!(checked.1, CompileResponse::Rejected(_)) {
+                return Ok(checked);
+            }
+        } else {
+            request.lock = Some(lock);
         }
         wait(submit(pool, peer, &request)).await
     }
+}
+
+/// The request that compiles a source from a branch with the lock that the
+/// branch stored beside it.
+fn stored_request(
+    bundle: commonfabric_core_ir::bundle::SourceBundle,
+) -> Result<CompileRequest, CompileError> {
+    let source = wire::SourceBundle {
+        entry: bundle.entry,
+        modules: bundle.modules,
+        lock: bundle.lock,
+    };
+    let mut request = request(&source, wire::LockMode::Check, &[])?;
+    request.lock_mode = LockMode::Stored;
+    Ok(request)
 }
 
 async fn wait(submitted: Submitted) -> Compilation {
@@ -576,17 +623,8 @@ impl Work {
                     if results.replays.contains_key(&hash.0) {
                         continue;
                     }
-                    let source = wire::SourceBundle {
-                        entry: bundle.entry,
-                        modules: bundle.modules,
-                        lock: bundle.lock,
-                    };
-                    let result = match request(&source, wire::LockMode::Check, &[]) {
-                        Ok(mut request) => {
-                            // The branch stored this lock with this source.
-                            request.lock_mode = LockMode::Stored;
-                            wait(submit(pool, peer, &request)).await
-                        }
+                    let result = match stored_request(bundle) {
+                        Ok(request) => wait(submit(pool, peer, &request)).await,
                         Err(error) => Err(error),
                     };
                     results.replays.insert(hash.0, result);

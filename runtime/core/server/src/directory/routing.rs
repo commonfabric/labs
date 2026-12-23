@@ -12249,40 +12249,14 @@ export default pattern((s: PatternState<State>) => {{
 }});"#
             )
         };
-        let both = source(
-            &format!("{FIRST}{SECOND}"),
-            "first.pending || second.pending",
-        );
         let modules = |source: &str| [("main.tsx".to_owned(), source.to_owned())].into();
-        let initial = compiler::CompileRequest {
-            entry: "main.tsx".into(),
-            modules: modules(&both),
-            lock: None,
-            edits: Default::default(),
-            lock_mode: compiler::LockMode::Init,
-            limits: Default::default(),
-        };
-        let compiler::CompileResponse::Analyzed {
-            executable: Some(mut compiled),
-            ..
-        } = compiler::compile_in_process(&initial)
-        else {
-            panic!("the fixture compiles")
-        };
-        let named = compiled.updated_lock.to_json().unwrap();
-        let json = named
-            .replace("/const:first/once:say", "/request/0")
-            .replace("/const:second/once:say", "/request/1");
-        let numbered = PlanLock::parse(&json).unwrap();
-        assert!(numbered.numbers_sites());
-
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(2),
+                default: Some(3),
                 ..Default::default()
             },
         )?;
@@ -12291,37 +12265,65 @@ export default pattern((s: PatternState<State>) => {{
             mode: crate::compile::CompileMode::InProcess,
             ..Default::default()
         })?;
-        let (id, _) = create_space(&directory, &peer)?;
-        let mut turn = shared.available(id).unwrap();
-        turn.slot.wake(shared, id)?;
-        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)
-            .unwrap()
-            .header
-            .lineage;
-        compiled.updated_lock = numbered.clone();
-        let live = turn.slot.live.as_mut().unwrap();
-        live.save_system(peer.session, lineage, initial, compiled)?;
-        drop(turn);
+        // Installs the source in a new space with a lock that has numbers.
+        let install = |source: &str| -> HostResult<(SpaceId, PlanLock)> {
+            let initial = compiler::CompileRequest {
+                entry: "main.tsx".into(),
+                modules: modules(source),
+                lock: None,
+                edits: Default::default(),
+                lock_mode: compiler::LockMode::Init,
+                limits: Default::default(),
+            };
+            let compiler::CompileResponse::Analyzed {
+                executable: Some(mut compiled),
+                ..
+            } = compiler::compile_in_process(&initial)
+            else {
+                panic!("the fixture compiles")
+            };
+            let named = compiled.updated_lock.to_json()?;
+            let numbered = PlanLock::parse(
+                &named
+                    .replace("/const:first/once:say", "/request/0")
+                    .replace("/const:second/once:say", "/request/1"),
+            )?;
+            assert!(numbered.numbers_sites());
+            compiled.updated_lock = numbered.clone();
+            let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+            let (id, _) = create_space(&directory, &peer)?;
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.save_system(peer.session, plan.header.lineage, initial, compiled)?;
+            Ok((id, numbered))
+        };
 
-        let save = async |id: SpaceId, source: &str, lock_mode, check| -> HostResult<_> {
+        let save = async |(id, lock): &(SpaceId, PlanLock),
+                          branch,
+                          source: &str,
+                          lock_mode,
+                          check|
+               -> HostResult<_> {
             let request = Request::Source(SourceMessage::SavePattern {
                 request_id: 1,
                 space: id.to_vec(),
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
                     modules: modules(source),
-                    lock: Some(json.clone().into_bytes()),
+                    lock: Some(lock.to_json()?.into_bytes()),
                 },
                 lock_mode,
                 expected_plan_hash: None,
             });
             let options = Options {
                 condition: Some(Condition::Any),
+                branch,
                 check,
                 ..Default::default()
             };
-            let mut turn = shared.available(id).unwrap();
-            turn.slot.wake(shared, id)?;
+            let mut turn = shared.available(*id).unwrap();
+            turn.slot.wake(shared, *id)?;
             let work = shared
                 .prepare_source(turn, &peer, &request, &options)?
                 .expect("a save to compile");
@@ -12329,7 +12331,7 @@ export default pattern((s: PatternState<State>) => {{
             let Request::Source(message) = &request else {
                 unreachable!()
             };
-            let mut turn = shared.available(id).unwrap();
+            let mut turn = shared.available(*id).unwrap();
             let live = turn.slot.live.as_mut().unwrap();
             let (reply, _) = live.source_request(&peer, message, &options, compiled.save)?;
             let Some(SourceMessage::SavePatternResult { result, .. }) =
@@ -12352,27 +12354,91 @@ export default pattern((s: PatternState<State>) => {{
             assert_eq!(diagnostics[0].rule, "PLAN-11");
         };
 
-        // The same source keeps the lock as it is.
-        let same = save(id, &both, LockMode::Check, true).await?;
-        assert_eq!(lock(same), numbered);
+        let both = source(
+            &format!("{FIRST}{SECOND}"),
+            "first.pending || second.pending",
+        );
         let swapped = source(
             &format!("{SECOND}{FIRST}"),
             "first.pending || second.pending",
         );
-        refused(save(id, &swapped, LockMode::Check, true).await?);
+        let second = source(SECOND, "second.pending");
+        let space = install(&both)?;
+        let numbered = &space.1;
+        let mut turn = shared.available(space.0).unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        let image = super::super::branch::Image::fork(live, peer.session.principal).unwrap();
+        let image = crate::persistence::encode(&image)?;
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let now = crate::lifecycle::now() as i64;
+        let branch = live.core.fork(peer.session, base, image, now).unwrap();
+        drop(turn);
+
+        // The same source keeps the lock as it is.
+        let same = save(&space, None, &both, LockMode::Check, true).await?;
+        assert_eq!(&lock(same), numbered);
+        refused(save(&space, None, &swapped, LockMode::Check, true).await?);
         // Another space does not have the source of this lock.
         let (other, _) = create_space(&directory, &peer)?;
-        refused(save(other, &both, LockMode::Update, true).await?);
+        let other = (other, numbered.clone());
+        refused(save(&other, None, &both, LockMode::Update, true).await?);
 
-        let second = source(SECOND, "second.pending");
-        let updated = lock(save(id, &second, LockMode::Update, false).await?);
-        let old = &numbered.relations.active;
-        let new = &updated.relations.active;
-        let name = "entry#default/const:second/once:say";
-        assert_eq!(new[name], old["entry#default/request/1"]);
-        let removed = old["entry#default/request/0"];
-        assert!(updated.relations.retired.contains(&removed));
-        assert!(!updated.numbers_sites());
+        // The only request of a source does not continue another one that the
+        // stored source has, also if the save leaves the lock as it is.
+        let single = install(&source(FIRST, "first.pending"))?;
+        for lock_mode in [LockMode::Check, LockMode::Update] {
+            refused(save(&single, None, &second, lock_mode, true).await?);
+        }
+        let moved = source(FIRST, "!first.pending");
+        let same = save(&single, None, &moved, LockMode::Check, true).await?;
+        assert_eq!(lock(same), single.1);
+
+        let named = |updated: &PlanLock| {
+            let old = &numbered.relations.active;
+            let new = &updated.relations.active;
+            let name = "entry#default/const:second/once:say";
+            assert_eq!(new[name], old["entry#default/request/1"]);
+            let removed = old["entry#default/request/0"];
+            assert!(updated.relations.retired.contains(&removed));
+            assert!(!updated.numbers_sites());
+        };
+        named(&lock(
+            save(&space, None, &second, LockMode::Update, false).await?,
+        ));
+
+        // A lock from before that save takes the names from the source that is
+        // stored now, so the removed request does not come back by its number.
+        named(&lock(
+            save(&space, None, &second, LockMode::Update, true).await?,
+        ));
+        refused(save(&space, None, &both, LockMode::Update, true).await?);
+
+        // A merge compiles a source that a branch saved with such a lock.
+        let bundle = commonfabric_core_ir::bundle::SourceBundle {
+            entry: "main.tsx".into(),
+            modules: modules(&both),
+            lock: Some(numbered.to_json()?.into_bytes()),
+            debug_hash: None,
+        };
+        let merge = super::super::source::Work::Merge(1, vec![bundle]);
+        let mut replays = merge.finish(&pool, &peer).await.replays;
+        let (_, replay) = replays.pop_first().unwrap();
+        let Ok((_, compiler::CompileResponse::Analyzed { executable, .. })) = replay else {
+            panic!("the source of a branch compiles")
+        };
+        assert_eq!(&executable.unwrap().updated_lock, numbered);
+
+        // The branch still has the source that it was forked with, and then its
+        // own.
+        let same = save(&space, Some(branch), &both, LockMode::Check, true).await?;
+        assert_eq!(&lock(same), numbered);
+        let moved = source(&format!("{FIRST}{SECOND}"), "second.pending");
+        let same = save(&space, Some(branch), &moved, LockMode::Check, true).await?;
+        assert_eq!(&lock(same), numbered);
+        named(&lock(
+            save(&space, Some(branch), &second, LockMode::Update, false).await?,
+        ));
+        refused(save(&space, Some(branch), &both, LockMode::Update, true).await?);
         Ok(())
     }
 
@@ -14161,7 +14227,8 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         let [line] = &lines[..] else {
             panic!("{lines:?}")
         };
-        let (site, plan) = ("Tasks/map:tasks/key:pending/once:save", crate::auth::hex(&space.hash));
+        let site = "Tasks/key:tasks/map:tasks/key:pending/once:save";
+        let plan = crate::auth::hex(&space.hash);
         assert!(line.contains(site) && line.contains(&plan), "{line}");
         assert!(line.ends_with("it passed the fuel bound of 2048"), "{line}");
 

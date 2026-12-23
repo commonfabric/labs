@@ -418,10 +418,12 @@ fn renamed(name: &str, from: &str, to: &str) -> Option<String> {
 
 /// Returns true if a path gives a site a number for its order, such as
 /// `entry#List/request/0` and the names of what that site declares.
-fn is_numbered(name: &str) -> bool {
+pub(crate) fn is_numbered(name: &str) -> bool {
+    // The part before `#` is the path of a module.
+    let path = name.split_once('#').map_or(name, |(_, path)| path);
     ["/request/", "/call:", "/slot:"].iter().any(|kind| {
-        name.split_once(kind).is_some_and(|(_, rest)| {
-            let number = rest.split(['/', ':']).next();
+        path.match_indices(kind).any(|(start, _)| {
+            let number = path[start + kind.len()..].split(['/', ':']).next();
             number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
     })
@@ -463,9 +465,11 @@ impl PlanLock {
             is_numbered(name) && !decided.iter().any(|d| renamed(name, d, d).is_some())
         };
         for ((_, scope), (_, names)) in self.sections().into_iter().zip(named.sections()) {
+            let active = scope.active.iter().filter(|(old, _)| numbered(old));
+            let numbers: BTreeMap<u32, String> =
+                active.map(|(old, id)| (*id, old.clone())).collect();
             let own = names.active.iter().filter_map(|(name, id)| {
-                let mut active = scope.active.iter();
-                let (old, _) = active.find(|(old, number)| *number == id && numbered(old))?;
+                let old = numbers.get(id)?;
                 (!scope.active.contains_key(name)).then(|| (old.clone(), name.clone(), *id))
             });
             for (old, name, id) in own.collect::<Vec<_>>() {

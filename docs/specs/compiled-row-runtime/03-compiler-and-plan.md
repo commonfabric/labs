@@ -171,14 +171,22 @@ with it.
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
   A request, and a child that is applied through a reference, are named by
-  the pattern, by the lists whose `map` contains them, by the innermost
-  constant or property whose value contains them, and by what they call. Two
-  with the same name are refused, and a constant for each one gives them
-  names. A lock can also number these sites by their order. Such a lock says
+  the pattern, by the lists whose `map` contains them, by the nearest
+  constant whose value contains them, by the properties inside that constant,
+  and by what they call. A constant that takes several fields out of a value
+  is named by all of them. Two sites with the same name are refused, and a
+  constant for each one gives them names.
+
+  A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
   from. A server has that source and gives the entries their names when it
-  saves the next one. Without it, only a single request of a kind continues
-  the single entry of that kind, and the author decides about several.
+  saves the next one. A save that may not change the lock compares the names
+  in the same way and fails if a site would continue the entry of another.
+  Without the source, a site continues an entry only if it is the single site
+  of its kind and the lock has a single entry of that kind. The author
+  decides in every other case. Such a lock shows three kinds of requests:
+  those to an agent, those of a dialog, and all others. It does not show
+  which operation one of the others is.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).

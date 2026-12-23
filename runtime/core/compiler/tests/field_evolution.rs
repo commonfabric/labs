@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, RelationId, TemplateNode, atom_kind,
-    decode_executable, executable_hash,
+    ExecutablePlan, FieldId, LabelExpr, PolicyClause, PolicyId, RelationId, TemplateNode,
+    atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -317,7 +317,8 @@ fn a_recompiled_request_keeps_its_locked_site_and_fixed_response_layout() {
     let edits = [("relations".into(), renames)].into();
     let renamed = version_with(&source, LockMode::Update, Some(&before.lock), edits);
     let report = upgrade(&before, &renamed);
-    assert!(report.changes.is_empty());
+    let changes: Vec<_> = report.changes.into_iter().map(|c| c.change).collect();
+    assert_eq!(changes, [Change::Renamed]);
     assert!(report.added_sites.is_empty() && report.retired_sites.is_empty());
 }
 
@@ -811,6 +812,8 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     assert_eq!(replayed.plan, current.plan);
 }
 
+/// A known exception to LIFE-2 and not the wanted result. Only a lock from an
+/// earlier compiler holds the shorter name for the output.
 #[test]
 fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_output() {
     let private = HEADING
@@ -829,11 +832,15 @@ fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_outpu
     lock.policies.active.insert(short.into(), id);
     let v1 = version(&public, LockMode::Check, Some(&lock));
     let v2 = version(&private, LockMode::Update, Some(&lock));
+    let moved = v2.lock.policies.active[own];
     assert_eq!(v2.lock.policies.active[short], id);
-    assert_ne!(v2.lock.policies.active[own], id);
-    // Both still have the readers that the source declares for them.
+    assert_ne!(moved, id);
+    // Both still have the readers that the source declares for them, the
+    // output under its new number.
+    let clauses = |v: &Version, id| v.plan.policies[&PolicyId(id)].confidentiality.clauses.len();
     assert_eq!(reader_clauses(&v1, "title"), (None, 2));
     assert_eq!(reader_clauses(&v2, "title"), (Some(1), 2));
+    assert_eq!([clauses(&v2, id), clauses(&v2, moved)], [1, 2]);
     // The check compares the readers and not the numbers, so it reports only
     // that the field became private.
     let changes = upgrade(&v1, &v2).changes;
