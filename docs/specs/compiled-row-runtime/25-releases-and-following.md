@@ -8,6 +8,8 @@ brings with it, and what carries from a plan to its successor or to a
 pattern that replaces it. Review it with knowledge of pattern updates, of
 capability delegation, and of the Contextual Flow Control specification's
 rules on the acting principal and on trust in code.
+[Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
+says how this differs from an update of the runtime.
 
 ## Scope
 
@@ -185,9 +187,11 @@ following space has none in the publisher's.
   owner's `follow` replaces it. A hand-over suspends every follow of the
   publication, so no space follows a principal its owner did not name.
 - **FOLLOW-13.** While a lineage has a follow that is not withdrawn, a
-  `save` to it and a recompilation of it (LIFE-61) are refused with class
-  `guard`, naming the follow. A `save` with `check` (LIFE-67) is not. The
-  plan of a followed lineage therefore changes only by a release. An owner
+  `save` to it and a recompilation that an owner asks for (LIFE-61) are
+  refused with class `guard`, naming the follow. A `save` with `check`
+  (LIFE-67) is not. The source of a followed lineage therefore changes only
+  by a release. A recompilation of that same source for a runtime update
+  (LIFE-90) is not refused and needs no release. An owner
   who wants to change the source withdraws the follow, or saves a copy
   (LIFE-57), which starts a lineage that follows nothing.
 - **FOLLOW-14.** A follow may be recorded for a lineage the space does not
@@ -718,7 +722,8 @@ claim that a follower is safe from a publisher it chose to follow.
   and changes the issuer.
   `unfollow` from a second owner commits with no evidence, and the same
   follow does not hold after a recovery to a position before it. A `save`
-  and a recompilation of a followed lineage are refused with class `guard`
+  and an owner's recompilation of a followed lineage are refused with
+  class `guard`
   and a `check` is not. A follow of a lineage the space lacks installs it
   with the first release. A source that shows another statement for the
   installed number, or none, gives `conflict` and installs nothing, also
@@ -948,11 +953,13 @@ LABEL-97 is ruled, so that no deployment decides it a second time.
   whether the reviewed actions of
   [SPACE-18](21-spaces-and-membership.md#the-space-instance) then take
   it in place of a gesture, is not designed.
-- **Releases for more than one execution profile.** A statement names one
-  set of plans. A publisher that serves followers on two formats or
-  profiles (PLAN-13) publishes two releases in turn, and a follower that
-  cannot run one is refused (LIFE-12) until the next. Whether a statement
-  should name a set of plans for each profile is not decided.
+- **A release whose plans the follower cannot run.** A statement names one
+  set of plans, compiled for one format and profile (PLAN-13), and it also
+  names the bundle and the lock they came from. A follower on another
+  profile could compile that bundle itself under LIFE-90. A publication
+  that offers no source leaves the follower waiting for another release
+  (LIFE-12), and whether it should have to offer source to servers is not
+  decided.
 - **Waking followers on another server.** FOLLOW-54 reaches the spaces of
   one server. A publisher whose fix has to reach spaces on other servers
   has no way to ask for it, since no source knows its followers
