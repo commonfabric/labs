@@ -7,7 +7,7 @@ use super::{
 };
 use commonfabric_core_exec::{
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
-    issues::{self, Event, Failure},
+    issues::{self, Event, Failure, Sent},
     outbox::OutboxResponse,
 };
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write};
@@ -44,6 +44,8 @@ struct Held {
     actor: usize,
     /// The view whose read caused the event, where no commit did.
     view: Option<ViewId>,
+    /// The row that the call belongs to, where it is inside a `map`.
+    owner: Option<commonfabric_core_ir::identity::Id>,
     due: i64,
 }
 
@@ -377,7 +379,7 @@ impl Runner<'_> {
         let definition = &plan.rules[&rule];
         let handler = definition.handler;
         let name = call(&plan, rule);
-        let mut events = match issues::trigger(
+        let Sent { mut events, failed } = match issues::trigger(
             &plan,
             &mut snap.world,
             &snap.session,
@@ -385,7 +387,7 @@ impl Runner<'_> {
             rule,
             &mut self.labels,
         ) {
-            Ok(events) => events,
+            Ok(sent) => sent,
             Err(Failure::Waiting) => return Ok(()),
             // Another member's commit can still send this event.
             Err(failure @ Failure::Clearance) => {
@@ -395,10 +397,28 @@ impl Runner<'_> {
             }
             Err(failure) => return Err(format!("{name} could not run because {failure}")),
         };
+        for (_, failure) in &failed {
+            match failure {
+                Failure::Waiting => {}
+                Failure::Clearance => self.rules.note(format!(
+                    "{name} sent no event for a row of its list because {failure}"
+                )),
+                _ => {
+                    return Err(format!(
+                        "{name} could not run for a row of its list because {failure}"
+                    ));
+                }
+            }
+        }
         if let Some(due) = held {
             let found: BTreeSet<Id> = events.iter().map(|e| *e.marker.as_bytes()).collect();
             self.rules.held.retain(|(at, marker), held| {
-                *at != index || held.rule != rule || !due.contains(marker) || found.contains(marker)
+                let failed = failed.iter().any(|(row, _)| held.owner == Some(*row));
+                *at != index
+                    || held.rule != rule
+                    || !due.contains(marker)
+                    || found.contains(marker)
+                    || failed
             });
         }
         // Replies to `agent` runs are given in the order of their requests, so
@@ -451,6 +471,7 @@ impl Runner<'_> {
                     depth,
                     actor,
                     view,
+                    owner: firing.event.owner,
                     due,
                 });
                 held.due = due;

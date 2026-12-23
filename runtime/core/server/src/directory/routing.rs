@@ -12719,6 +12719,16 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::ExhaustFuel).await
     }
 
+    #[tokio::test]
+    async fn a_failed_row_keeps_its_own_deferred_key_pinned() -> HostResult<()> {
+        check_local_retry(LocalRetry::FailHeld).await
+    }
+
+    #[tokio::test]
+    async fn a_deferred_key_is_withdrawn_beside_a_row_that_fails() -> HostResult<()> {
+        check_local_retry(LocalRetry::FailBesideWithdrawn).await
+    }
+
     /// A sink's grant names one writer, and the commit checks it.
     #[tokio::test]
     async fn an_agent_request_refused_at_commit_reads_as_an_error() -> HostResult<()> {
@@ -13314,6 +13324,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     enum LocalRetry {
         Ended,
         ExhaustFuel,
+        FailBesideWithdrawn,
+        FailHeld,
         Refused,
         Revoke,
         Live,
@@ -13510,8 +13522,9 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
  return {add:add(s),send,
  offered:once(send,{text:s.offer}).pending,
  marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending})),
- tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+ tasks:s.tasks.map((task,index)=>({pending:once(send,{text:index<0?"":task.text}).pending}))};
 });"#;
+        // A callback that reads the index is evaluated with the whole list.
         const QUERY_FUEL: u64 = 256;
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             for rule in plan.rules.values_mut() {
@@ -13582,6 +13595,60 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
     }
 
     #[tokio::test]
+    async fn a_failed_row_is_reported_once_and_the_other_rows_still_fire() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const addFailing=handler<void,State>((_,s)=>{s.tasks.push({text:"fails"});});
+const mend=handler<void,State>((_,s)=>{for(const task of s.tasks) task.text="task";});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),addFailing:addFailing(s),mend:mend(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text==="fails"?"x".repeat(-1):task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        for (n, (name, sent, reports)) in [
+            ("add", 1, 0),
+            ("addFailing", 1, 1),
+            ("add", 2, 0),
+            // The change of one row sends the event that it lacked.
+            ("mend", 3, 0),
+            ("addFailing", 3, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+            space.submit(shared, &mut turn, n as u8 + 1, &first, name)?;
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let markers = core.store().read(|s| s.scan_relation(marker))?;
+            assert_eq!(markers.len(), sent, "{n} {name}");
+            let mut lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            lines.retain(|line| line.starts_with("Rule did not run"));
+            assert_eq!(lines.len(), reports, "{n} {name} {lines:?}");
+            assert!(
+                (lines.iter()).all(|line| line.contains("failed: in some rows of its list, it")),
+                "{lines:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_scan_that_waits_for_its_budget_remembers_a_failed_rule() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
@@ -13601,8 +13668,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),send,
  marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending})),
- tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+ tasks:s.tasks.map((task,index)=>({pending:once(send,{text:index<0?"":task.text}).pending}))};
 });"#;
+        // A callback that reads the index is evaluated with the whole list.
         const QUERY_FUEL: u64 = 256;
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             for rule in plan.rules.values_mut() {
@@ -13670,18 +13738,32 @@ const hide=handler<void,State>((_,s)=>{
  for(const task of s.tasks) if(task.text==="X") task.text="withdrawn";
 });
 const show=handler<void,State>((_,s)=>{
- for(const task of s.tasks) if(task.text==="withdrawn") task.text="X";
+ for(const task of s.tasks) if(task.text==="withdrawn"||task.text==="fails") task.text="X";
+});
+const breakX=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="X") task.text="fails";
+});
+const breakSeed=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="seed") task.text="fails";
 });
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),send,
+ return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),breakX:breakX(s),breakSeed:breakSeed(s),send,
  tasks:s.tasks.map(task=>{
- const saved=once(send,{text:task.text},task.text);
+ const saved=once(send,{text:task.text},task.text==="fails"?"x".repeat(-1):task.text);
  return {pending:saved.pending};
  })};
 });"#;
         const QUERY_FUEL: u64 = 256;
+        // A callback that reads the index is evaluated with the whole list.
+        let together = code
+            .replace("s.tasks.map(task=>", "s.tasks.map((task,index)=>")
+            .replace("{text:task.text}", r#"{text:index<0?"":task.text}"#);
+        let code = match case {
+            LocalRetry::ExhaustFuel => &together[..],
+            _ => code,
+        };
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
             if matches!(case, LocalRetry::ExhaustFuel) {
@@ -13891,14 +13973,24 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_eq!(label.confidentiality(), [vec![user]]);
             return Ok(());
         }
-        if matches!(case, LocalRetry::Withdraw) {
+        if matches!(
+            case,
+            LocalRetry::Withdraw | LocalRetry::FailBesideWithdrawn | LocalRetry::FailHeld
+        ) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             let key = scan.targets.first().unwrap();
             // The marker includes the owning row. Withdraw the candidate
             // through a normal write and restore that same occurrence.
-            submit(&mut turn, 3, &first, "hide")?;
+            match case {
+                LocalRetry::FailBesideWithdrawn => {
+                    submit(&mut turn, 5, &first, "breakSeed")?;
+                    submit(&mut turn, 3, &first, "hide")?;
+                }
+                LocalRetry::FailHeld => submit(&mut turn, 3, &first, "breakX")?,
+                _ => submit(&mut turn, 3, &first, "hide")?,
+            }
             turn.slot.update(|mut live| {
                 live.application.issue_time = Some(at);
                 Ok(live
@@ -13907,11 +13999,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             })?;
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let db = rusqlite::Connection::open(&path)?;
+            // A row that failed can still have the event. The failure of
+            // another row says nothing about it.
             for table in ["issue_sources", "issue_writers"] {
-                assert!(
-                    !db.prepare(&format!("SELECT 1 FROM {table} WHERE target=?"))?
-                        .exists([key])?
+                assert_eq!(
+                    db.prepare(&format!("SELECT 1 FROM {table} WHERE target=?"))?
+                        .exists([key])?,
+                    matches!(case, LocalRetry::FailHeld)
                 );
+            }
+            if matches!(case, LocalRetry::FailHeld) {
+                return Ok(());
             }
             let live = turn.slot.live.as_ref().unwrap();
             assert!(

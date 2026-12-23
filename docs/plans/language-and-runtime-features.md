@@ -241,8 +241,11 @@ result on every target
 
 ## Events of a shared list
 
-20. [ ] **Events of a shared list are independent.** Send the `once` event of
-    each row of a shared list whatever the results of the other rows are.
+20. [x] **Events of a shared list are independent.** Send the `once` event of
+    each row of a shared list whatever the results of the other rows are. This
+    holds for a callback that reads its own row and single values (VIEW-110).
+    One that also reads a whole list for each row is still evaluated with all
+    rows together, because its cost is the product of the two lists.
     _Done when_ each row's event is sent on a first run, after a change of a
     single value, and on a retry. _Needs_ steps 1 and 2.
 
