@@ -140,6 +140,14 @@ describe("SpaceViews", () => {
       expect(log).toEqual(["open one", "close one", "open two"]);
     });
 
+    it("removes the view when its address no longer has a value", async () => {
+      const { host, binding } = await show(views.bind, address("one"));
+      binding.write(undefined);
+      await settled();
+      expect(host.childElementCount).toBe(0);
+      expect(log).toEqual(["open one", "close one"]);
+    });
+
     it("removes the view when its element goes away", async () => {
       const { host, binding } = await show(views.bind, address("one"));
       binding.dispose?.();
