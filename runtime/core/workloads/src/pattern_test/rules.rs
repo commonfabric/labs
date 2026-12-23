@@ -562,12 +562,12 @@ impl Runner<'_> {
         let allowed = !plan.interface.trusted_actions.contains_key(&handler)
             && !plan.interface.reviewed_writers.contains(&handler);
         let relation = relation(&plan, rule);
+        let repeats = matches!(definition.trigger, RuleTrigger::Schedule { .. });
         // Another member's evaluation may miss events of the creator.
         if runner.is_some() {
             let person = personal.then_some(self.session_principals[actor]);
             self.withdraw_timed((person, index), rule, (&events, &failed));
         }
-        let repeats = matches!(definition.trigger, RuleTrigger::Schedule { .. });
         let mut done = true;
         for mut event in events {
             let marker = *event.marker.as_bytes();
