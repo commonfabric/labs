@@ -1118,6 +1118,8 @@ fn every_protection_is_listed_as_relaxed_and_as_tightened() {
             (Sends, "page sink", Some(11))
         ]
     );
+    let found = between(&component("author"), &component("requiredTextIntegrity"));
+    assert!(found.contains(&(IntegrityTightened, "required text", Some(11))));
     relaxes(MORE_EVIDENCE, "callers", 5, |plan| {
         handler(plan).bound = false;
     });
@@ -1677,6 +1679,348 @@ fn the_exports_and_embedded_parts_of_a_plan_are_listed() {
     };
     assert_eq!(
         between(&guest(vec![]), &guest(vec!["downloads".into()])),
+        [(Sends, "guest", Some(11))]
+    );
+}
+
+#[test]
+fn every_kind_has_a_name_of_its_own() {
+    let kinds = [
+        ConfidentialityRelaxed,
+        IntegrityRelaxed,
+        ConfidentialityTightened,
+        IntegrityTightened,
+        Writers,
+        Sends,
+        Stored,
+        Interface,
+        Reads,
+        IdentifierRetired,
+        IdentifierAdded,
+        Unpaired,
+        Code,
+    ];
+    let names: BTreeSet<_> = kinds.into_iter().map(Kind::name).collect();
+    assert_eq!(names.len(), kinds.len());
+    assert!(names.contains("integrity relaxed"));
+}
+
+#[test]
+fn the_type_inside_a_type_is_compared_without_its_position() {
+    // The inner type is at another position where an unused one precedes it.
+    let result = |before: usize, field: &FieldType, wrap: &dyn Fn(TypeId) -> TypeDef| {
+        let mut plan = plan();
+        plan.types.extend(vec![TypeDef::Bool; before]);
+        let inner = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Row {
+            fields: [(FIELD, field.clone())].into(),
+        });
+        plan.types.push(wrap(inner));
+        handler(&mut plan).result = TypeId(inner.0 + 1);
+        plan
+    };
+    let required = FieldType {
+        requires_integrity: Some(OTHER),
+        ..typed(INT)
+    };
+    let interface = InterfaceId(14);
+    let refer = |kind| TypeDef::Reference { kind };
+    let wraps: [&dyn Fn(TypeId) -> TypeDef; 12] = [
+        &|element| TypeDef::Array { element },
+        &|element| TypeDef::Set { element },
+        &|value| TypeDef::Optional { value },
+        &|value| TypeDef::Available { value },
+        &|value| TypeDef::Map { key: TEXT, value },
+        &|row_type| refer(RefKind::RowRef { row_type }),
+        &|row_type| {
+            refer(RefKind::Writable {
+                row_type,
+                field: FIELD,
+            })
+        },
+        &|row_type| refer(RefKind::Collection { row_type }),
+        &|row_type| refer(RefKind::Output { row_type }),
+        &|signature| refer(RefKind::Query { signature }),
+        &|signature| refer(RefKind::Verb { signature }),
+        &|owner| refer(RefKind::PerRowRef { interface, owner }),
+    ];
+    for wrap in wraps {
+        let old = result(0, &required, wrap);
+        assert_eq!(between(&old, &result(1, &required, wrap)), []);
+        assert_eq!(
+            between(&old, &result(1, &typed(INT), wrap)),
+            [(IntegrityRelaxed, "result", Some(5))]
+        );
+    }
+
+    // A reference without an inner type holds permanent numbers only.
+    let changed_result = [(Interface, "result", Some(5))];
+    let members = |interface| {
+        let interface = InterfaceId(interface);
+        result(0, &required, &|_| refer(RefKind::Members { interface }))
+    };
+    assert_eq!(between(&members(14), &members(15)), changed_result);
+    // A type that the plan does not have is another type.
+    let missing = changed(|plan| handler(plan).result = TypeId(99));
+    assert_eq!(missing, changed_result);
+}
+
+#[test]
+fn an_index_is_compared_without_the_positions_of_its_functions() {
+    let site = || SiteId([1; 32]);
+    let with = |index: IndexDef| {
+        let mut plan = plan();
+        let indexes = &mut relation(&mut plan).indexes;
+        indexes.insert(SearchIndexId(0), index);
+        plan
+    };
+    let filter = |id| Some(FunctionId(id));
+    let text = |id| IndexDef::Text {
+        site: site(),
+        fields: vec![],
+        filter: filter(id),
+    };
+    let vector = |id, metric| IndexDef::Vector {
+        site: site(),
+        key: FIELD,
+        metric,
+        filter: filter(id),
+    };
+    let search = |id, prefix| IndexDef::Search {
+        site: site(),
+        key: FunctionId(id),
+        filter: filter(id),
+        parts: vec![FunctionId(id)],
+        spec: SearchSpec::Text {
+            weights: None,
+            any: false,
+            prefix,
+        },
+    };
+    let (near, far) = (Metric::Cosine, Metric::Euclidean);
+    for (old, new) in [
+        (text(0), text(1)),
+        (vector(0, near.clone()), vector(1, near.clone())),
+        (search(0, false), search(1, false)),
+    ] {
+        assert_ne!(old, new);
+        assert_eq!(between(&with(old), &with(new)), []);
+    }
+    for (old, new) in [
+        (text(0), IndexDef::Owner),
+        (vector(0, near), vector(0, far)),
+        (search(0, false), search(0, true)),
+    ] {
+        assert_eq!(
+            between(&with(old), &with(new)),
+            [(Stored, "index", Some(1))]
+        );
+    }
+}
+
+#[test]
+fn a_write_ceiling_is_compared_with_the_bound_that_the_other_plan_has() {
+    let ceiling = |existence, stated| {
+        let mut plan = plan();
+        let policies = &mut relation(&mut plan).policies;
+        policies.declared_floor = Some(POLICY);
+        policies.existence = existence;
+        policies.write_ceiling = stated;
+        plan
+    };
+    // The floor bounds a new row already.
+    let bounded = Some(POLICY);
+    assert_eq!(
+        between(&ceiling(bounded, None), &ceiling(bounded, bounded)),
+        []
+    );
+    // Without one, only public data could decide that the row exists.
+    let relaxed = [(ConfidentialityRelaxed, "write ceiling", Some(1))];
+    let tightened = [(ConfidentialityTightened, "write ceiling", Some(1))];
+    let (none, stated) = (ceiling(None, None), ceiling(None, bounded));
+    assert_eq!(between(&none, &stated), relaxed);
+    assert_eq!(between(&stated, &none), tightened);
+}
+
+#[test]
+fn what_a_bound_query_verb_or_request_passes_is_compared_without_positions() {
+    let input = |id, ty| {
+        changed(|plan| {
+            let id = ParameterId(id);
+            let source = ParameterSource::Caller;
+            let parameters = vec![Parameter { id, ty, source }];
+            let input = plan.inputs.get_mut(&INPUT).unwrap();
+            input.kind = InputKind::Query { parameters };
+        })
+    };
+    assert_eq!(input(0, INT), [(Interface, "input", Some(4))]);
+    let asks = |id, ty| {
+        let mut plan = plan();
+        let id = ParameterId(id);
+        let source = ParameterSource::Caller;
+        let parameters = vec![Parameter { id, ty, source }];
+        let input = plan.inputs.get_mut(&INPUT).unwrap();
+        input.kind = InputKind::Query { parameters };
+        plan
+    };
+    assert_eq!(between(&asks(0, INT), &asks(1, INT)), []);
+    assert_eq!(
+        between(&asks(0, INT), &asks(0, TEXT)),
+        [(Interface, "input", Some(4))]
+    );
+
+    // A handler sends to a verb that it receives as state.
+    let sends = |parameter, bound| {
+        let mut plan = plan();
+        let parameter = ParameterId(parameter);
+        let handler = handler(&mut plan);
+        handler.state = [(parameter, bound)].into();
+        handler.effects = EffectSummary {
+            sends: [EventTarget::VerbParameter { parameter }].into(),
+            ..Default::default()
+        };
+        plan
+    };
+    assert_eq!(between(&sends(0, INPUT), &sends(1, INPUT)), []);
+    assert_ne!(between(&sends(0, INPUT), &sends(0, InputId(20))), []);
+
+    // The function that computes a request is missing.
+    let request = changed(|plan| request(plan).request = FunctionId(9));
+    assert!(request.contains(&(Sends, "request type", Some(9))));
+
+    // A function that calls itself is looked at once.
+    let checks = |count: usize| {
+        let mut plan = plan();
+        plan.functions[0].calls = [FunctionId(0)].into();
+        for _ in 0..count {
+            let (value, meets) = (ValueId(0), ValueId(1));
+            operation(&mut plan, Operation::RequireIntegrity { value, meets });
+        }
+        plan
+    };
+    let lost = (IntegrityRelaxed, "checked value", Some(9));
+    assert!(between(&checks(2), &checks(1)).contains(&lost));
+
+    let provided = |result| {
+        let mut plan = plan();
+        let verb = ContractVerb {
+            name: name("add"),
+            argument_row_type: ROW,
+            result,
+            caller_requirements: None,
+        };
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: [(VERB, verb)].into(),
+            allow_skip: false,
+        };
+        plan.interface.provides = [(InterfaceId(14), contract)].into();
+        plan
+    };
+    assert_eq!(
+        between(&provided(INT), &provided(TEXT)),
+        [(Interface, "provided interface", Some(14))]
+    );
+}
+
+#[test]
+fn the_nodes_of_a_page_are_compared_by_what_they_send_and_receive() {
+    let root = |plan: &mut ExecutablePlan| template(plan).root.clone();
+    // Another place for the same button changes nothing that the page sends.
+    let moved = changed(|plan| {
+        let text = TemplateNode::Text { value: "x".into() };
+        let children = vec![text, root(plan)];
+        template(plan).root = TemplateNode::Fragment { children };
+    });
+    assert_eq!(moved, []);
+
+    let removed = changed(|plan| {
+        plan.views.get_mut(&VIEW).unwrap().template = None;
+        plan.templates = Default::default();
+    });
+    assert_eq!(
+        removed,
+        [(Sends, "page event", Some(11)), (Reads, "view", Some(7))]
+    );
+
+    let click = |target: EventBindingTarget, argument: EventArgument| {
+        let mut plan = plan();
+        let TemplateNode::Element { events, .. } = &mut template(&mut plan).root else {
+            unreachable!()
+        };
+        for event in events.values_mut() {
+            event.target = target.clone();
+            event.arguments = [(FIELD, argument.clone())].into();
+        }
+        plan
+    };
+    let changed_event = [(Sends, "page event", Some(11))];
+    let column = |id| Binding::Column { field: FieldId(id) };
+    let value = || EventArgument::Column { field: FieldId(0) };
+    let targets: [fn(Binding) -> EventBindingTarget; 2] = [
+        |reference| EventBindingTarget::VerbRef { reference },
+        |reference| EventBindingTarget::FieldRef { reference },
+    ];
+    for target in targets {
+        let [old, new] = [0, 1].map(|id| click(target(column(id)), value()));
+        assert_eq!(between(&old, &new), []);
+        let query = |query| Binding::Query {
+            query: QueryId(query),
+            captured: [(ParameterId(0), column(query))].into_iter().collect(),
+        };
+        let [old, new] = [8, 9].map(|id| click(target(query(id)), value()));
+        assert_eq!(between(&old, &new), changed_event);
+    }
+    let handler = || EventBindingTarget::Handler { handler: HANDLER };
+    let guest_row = |name: &str, collection| {
+        let (name, collection) = (name.into(), FieldId(collection));
+        click(handler(), EventArgument::GuestRow { name, collection })
+    };
+    assert_eq!(between(&guest_row("a", 0), &guest_row("a", 1)), []);
+    assert_eq!(
+        between(&guest_row("a", 0), &guest_row("b", 0)),
+        changed_event
+    );
+
+    let frame = |ty, shape: &str| {
+        let mut plan = plan();
+        let file = || GuestFile {
+            specifier: "guest".into(),
+            path: "guest".into(),
+            hash: [0; 32],
+            size: 0,
+            media_type: "text/plain".into(),
+        };
+        let binding = GuestBinding {
+            kind: "read".into(),
+            name: "rows".into(),
+            hole: None,
+            ty,
+            shape: ValueShape {
+                name: "rows".into(),
+                kind: shape.into(),
+                fields: vec![],
+            },
+        };
+        let frame = GuestFrame {
+            version: 1,
+            document: file(),
+            script: file(),
+            assets: vec![],
+            grants: vec![],
+            bindings: vec![binding],
+        };
+        template(&mut plan).root = TemplateNode::Guest {
+            frame: Box::new(frame),
+            events: Default::default(),
+        };
+        plan
+    };
+    assert_eq!(between(&frame(INT, "list"), &frame(TEXT, "list")), []);
+    assert_eq!(
+        between(&frame(INT, "list"), &frame(INT, "text")),
         [(Sends, "guest", Some(11))]
     );
 }
