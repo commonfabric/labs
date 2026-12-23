@@ -199,18 +199,19 @@ fn limited(provider: Provider, cost: u64) -> [Read; 4] {
     let read = Read::new(provider);
     let fuel = cost / 2;
     let rows = 4_097;
-    let (three, large) = (3, 12 << 20);
+    // One text can have this size.
+    let note = 1 << 20;
     [
         Read { fuel, ..read },
         Read { rows, ..read },
         Read {
-            rows: three,
-            note: large,
+            rows: 40,
+            note,
             ..read
         },
         Read {
-            rows: three,
-            note: large / 2,
+            rows: 20,
+            note,
             ..read
         },
     ]
@@ -230,7 +231,10 @@ fn a_provider_call_that_a_limit_ends_has_the_label_and_the_cost_of_what_it_read(
             let found = read.run(&plans);
             let failed = found.outcome.err().unwrap();
             assert_eq!(failed.label, found.alice, "{read:?}");
-            assert!(matches!(failed.reason, Reason::Error { .. }), "{failed:?}");
+            assert!(
+                matches!(failed.reason, Reason::Error { .. }),
+                "{read:?}: {failed:?}"
+            );
             let least = u64::from(read.rows).min(read.fuel / 2);
             assert!(found.used >= least, "{read:?}: {}", found.used);
         }
