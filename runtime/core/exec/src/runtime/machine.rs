@@ -815,6 +815,19 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(value.allocation_bytes())
     }
 
+    /// Counts the values inside a new one, which `allocate_value` leaves out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn allocate_children(&mut self, value: &Value) -> Step<()> {
+        let mut parents = vec![value];
+        while let Some(value) = parents.pop() {
+            for child in value.children() {
+                self.allocate(child.value.allocation_bytes())?;
+                parents.push(&child.value);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
         self.allocate_value(&value)?;

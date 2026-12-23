@@ -84,14 +84,14 @@
         "headers": [
           [
             "Subject",
-            "one two\tthree"
+            "one two three"
           ],
           [
             "Subject",
             "other"
           ]
         ],
-        "subject": "one two\tthree",
+        "subject": "one two three",
         "text": ""
       }
     },
@@ -142,7 +142,10 @@
       ],
       "output": {
         "subject": "=?utf-8?X?a?= =?none?Q?b?=",
-        "text": ""
+        "text": "",
+        "problems": [
+          "Some characters of a header could not be read."
+        ]
       }
     },
     {
@@ -156,6 +159,45 @@
           {
             "address": "rene@example.com",
             "name": "René"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "an encoded word with bytes that are not encoded",
+      "inputs": [
+        "Subject: =?windows-1252?Q? 5?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "€ 5",
+        "text": ""
+      }
+    },
+    {
+      "about": "an encoded word with a byte that is not of its character set",
+      "inputs": [
+        "Subject: =?utf-8?Q?a=FFb?=\r\n\r\n"
+      ],
+      "output": {
+        "subject": "a�b",
+        "text": "",
+        "problems": [
+          "Some characters of a header could not be read."
+        ]
+      }
+    },
+    {
+      "about": "a line break and other control characters in a subject and a name",
+      "inputs": [
+        "Subject: =?utf-8?Q?Hi=0D=0AFrom:_eve?=\r\nFrom: =?utf-8?Q?Ann=00=1B?= <ann@example.com>\r\n\r\n"
+      ],
+      "output": {
+        "subject": "Hi  From: eve",
+        "from": [
+          {
+            "address": "ann@example.com",
+            "name": "Ann  "
           }
         ],
         "text": ""
@@ -214,6 +256,21 @@
           },
           {
             "address": "bob@example.com"
+          }
+        ],
+        "text": ""
+      }
+    },
+    {
+      "about": "a name with a colon",
+      "inputs": [
+        "From: Ann: sales <ann@example.com>\r\n\r\n"
+      ],
+      "output": {
+        "from": [
+          {
+            "address": "ann@example.com",
+            "name": "Ann: sales"
           }
         ],
         "text": ""
@@ -347,11 +404,42 @@
       }
     },
     {
+      "about": "identifiers without brackets, and a remark beside one",
+      "inputs": [
+        "In-Reply-To: Your message of Monday <two@example.com>\r\nReferences: one@example.com two@example.com\r\n\r\n"
+      ],
+      "output": {
+        "inReplyTo": [
+          "two@example.com"
+        ],
+        "references": [
+          "one@example.com",
+          "two@example.com"
+        ],
+        "text": ""
+      }
+    },
+    {
       "about": "an identifier that cannot be read",
       "inputs": [
         "Message-ID: made up\r\n\r\n"
       ],
       "output": {
+        "text": "",
+        "problems": [
+          "An identifier could not be read."
+        ]
+      }
+    },
+    {
+      "about": "a list with an identifier that does not end",
+      "inputs": [
+        "References: <one@example.com> <two@example.com\r\n\r\n"
+      ],
+      "output": {
+        "references": [
+          "one@example.com"
+        ],
         "text": "",
         "problems": [
           "An identifier could not be read."
@@ -496,12 +584,72 @@
       }
     },
     {
+      "about": "file names with pieces that are missing or cannot be read",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename*0=one; filename*2=three\r\n\r\na\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename*1=two\r\n\r\nb\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename*=utf-8''%FF%4\r\n\r\nc\r\n--b\r\nContent-Type: a/b\r\nContent-Disposition: attachment; filename*=made-up''a\r\n\r\nd\r\n--b--\r\n"
+      ],
+      "output": {
+        "attachments": [
+          {
+            "content": "61",
+            "mimeType": "a/b",
+            "filename": "one"
+          },
+          {
+            "content": "62",
+            "mimeType": "a/b"
+          },
+          {
+            "content": "63",
+            "mimeType": "a/b",
+            "filename": "�%4"
+          },
+          {
+            "content": "64",
+            "mimeType": "a/b",
+            "filename": "a"
+          }
+        ],
+        "problems": [
+          "A parameter of a header, such as a file name, is damaged."
+        ]
+      }
+    },
+    {
+      "about": "a part with an empty name is not a file",
+      "inputs": [
+        "Content-Type: text/plain; name=\"\"\r\n\r\none"
+      ],
+      "output": {
+        "text": "one"
+      }
+    },
+    {
       "about": "two texts are joined",
       "inputs": [
         "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n"
       ],
       "output": {
         "text": "one\ntwo"
+      }
+    },
+    {
+      "about": "the parts of an attached multipart are files",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\none\r\n--b\r\nContent-Type: multipart/mixed; boundary=c\r\nContent-Disposition: attachment\r\n\r\n--c\r\n\r\ntwo\r\n--c\r\nContent-Type: text/html\r\n\r\n<p>three\r\n--c--\r\n--b--\r\n"
+      ],
+      "output": {
+        "text": "one",
+        "attachments": [
+          {
+            "content": "74776f",
+            "mimeType": "text/plain"
+          },
+          {
+            "content": "3c703e7468726565",
+            "mimeType": "text/html"
+          }
+        ]
       }
     },
     {
@@ -590,6 +738,15 @@
       ],
       "output": {
         "text": "café"
+      }
+    },
+    {
+      "about": "text that starts with a mark of its encoding",
+      "inputs": [
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nï»¿one\r\n--b\r\nContent-Transfer-Encoding: base64 (encoded)\r\n\r\n//50AHcAbwA=\r\n--b--\r\n"
+      ],
+      "output": {
+        "text": "one\ntwo"
       }
     },
     {

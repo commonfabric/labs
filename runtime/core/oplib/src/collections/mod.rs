@@ -113,7 +113,11 @@ impl Data {
         self.measure(0, &mut |_| Ok(()))
     }
 
-    fn measure(&self, depth: usize, charge: &mut impl FnMut(u64) -> Result<()>) -> Result<usize> {
+    pub(crate) fn measure(
+        &self,
+        depth: usize,
+        charge: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<usize> {
         if depth > MAX_DEPTH {
             return Err(Fault::Range.into());
         }

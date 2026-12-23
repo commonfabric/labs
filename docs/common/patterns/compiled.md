@@ -453,6 +453,7 @@ attachments. Mail services give the whole message as base64:
 import {
   type Default,
   handler,
+  htmlToMarkdown,
   parseMail,
   pattern,
   type PatternState,
@@ -472,7 +473,7 @@ const receive = handler<{ raw: string }, State>(({ raw }, s) => {
   s.letters.push({
     from: mail.from[0]?.address ?? "",
     subject: mail.subject ?? "",
-    text: mail.text ?? "",
+    text: mail.html ? htmlToMarkdown(mail.html) : mail.text ?? "",
     received: mail.date,
   });
 });
@@ -486,11 +487,16 @@ export default pattern((s: PatternState<State>) => ({
 Call it in a handler and store what the view shows. The browser does not have
 the function, so the result appears when the server has run the handler.
 
+Many messages have their text only as HTML. `mail.text` can then be missing, or
+hold no more than the footer of a mailing list.
+
 A malformed message does not refuse the event. `mail.problems` lists what could
-not be read. A message of more than about 550,000 bytes ends the event with a
-fault, so ask the mail service for large files on their own. The sender decides
-what a message says, so `from` does not prove who wrote it, and a file name can
-hold a path.
+not be read. A message of more than about SIZE_FILE bytes with a file, or
+SIZE_TEXT bytes of text that you store, ends the event with a fault. So send one
+message in each event, and ask the mail service for large files on their own.
+
+The sender decides what a message says. `from` does not prove who wrote it, and
+a file name can hold a path.
 
 LANG-148 lists the fields and limits.
 

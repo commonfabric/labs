@@ -1835,30 +1835,40 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - `headers` lists each header in the order of the message, with its lines
     joined and its encoded words decoded. `subject`, `date` and `messageId` come
     from the first header of that name that can be read. The address lists and
-    the lists of identifiers collect every header of their name.
-  - An address list holds the members of each group without the group's name.
-    Its addresses are written as in the message, and comments are left out.
+    the lists of identifiers collect every header of their name. A text from a
+    header has a space in place of each control character, such as a line break
+    in an encoded word.
+  - The identifiers are those in angle brackets, without the text around them.
+    In a header without brackets, a word that is alone or holds an `@` is one.
+  - An address list holds the members of each group without the group's name,
+    which ends in a colon where a semicolon ends the group. Its addresses are written as in the message, and comments are left out.
   - `date` is the number of milliseconds since 1970. An unknown name of a time
     zone counts as UTC.
   - `text` and `html` join the parts of their type that are neither attached nor
     named, in their order. Their lines end in a line feed, and a paragraph that
     the sender split over several lines stays split. Every other part is
-    in `attachments` with its bytes. That includes a message inside the message,
-    which another `parseMail` can read.
+    in `attachments` with its bytes. That includes each part of an attached
+    multipart, and a message inside the message, which another `parseMail` can
+    read. `text` can be less than what a reader sees, such as the footer that a
+    mailing list adds to a message in HTML.
   - The character sets are those of the Encoding Standard. Text that declares
-    none or `us-ascii` is UTF-8, or Windows-1252 if it is not valid UTF-8.
+    none or `us-ascii` has the encoding of its byte order mark. Without a mark
+    it is UTF-8, or Windows-1252 if it is not valid UTF-8.
   - `filename` is what the message says and can hold a path. The sender of a
     message controls everything in it, also the address in `from`.
   - What cannot be read is left out or kept as it is written, and `problems`
     says so in a sentence for a person. The sentences are not an interface.
-  - Multiparts are followed 32 levels deep. At most 4096 headers, parts,
+  - Multiparts are followed 8 levels deep. At most 4096 headers, parts,
     addresses of one list and identifiers are read. A text is cut at 1,048,576
     UTF-16 code units, and a header ends before the line that would take it past
-    1,048,576 bytes. The work and the memory follow the length of the message.
+    1,048,576 bytes. The work and the memory follow the length of the message,
+    and each value of the result counts toward the fuel and the memory of the
+    run.
   - An event pays for reading the bytes that it carries (CORE-111). Bytes that
     the handler decodes from text, or reads from a field, come out of its own
-    fuel, which is enough for a message of about 550,000 bytes with a file. A
-    larger one ends the event with a fault.
+    fuel, which is enough for a message of about SIZE_FILE bytes with a file, or
+    of SIZE_TEXT bytes whose text the handler stores. A larger one ends the
+    event with a fault.
   - The browser build leaves the function out because of its tables of character
     sets (CORE-17). So the last rule of LANG-144 holds for it too: only a handler
     can call it, the server alone runs that handler, and the handler cannot

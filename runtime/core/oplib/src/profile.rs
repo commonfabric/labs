@@ -39,6 +39,8 @@ pub enum Shape {
     RecordRest,
     Array(&'static Shape),
     Optional(&'static Shape),
+    /// A field that a record can lack.
+    OptionalField(&'static Shape),
     Nullable(&'static Shape),
     Record(&'static [Shape]),
     Either(&'static Shape, &'static Shape),
@@ -135,22 +137,23 @@ const HOMOGENEOUS_RECORD: Shape = RecordOf(&ITEM);
 const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
-const ADDRESSES: Shape = Array(&Record(&[String, OPTIONAL_STRING]));
+const TEXT_FIELD: Shape = OptionalField(&String);
+const ADDRESSES: Shape = Array(&Record(&[String, TEXT_FIELD]));
 const MAIL: Shape = Record(&[
-    Array(&Record(&[Bytes, OPTIONAL_STRING, OPTIONAL_STRING, String])),
+    Array(&Record(&[Bytes, TEXT_FIELD, TEXT_FIELD, String])),
     ADDRESSES,
     ADDRESSES,
-    Optional(&Number),
+    OptionalField(&Number),
     ADDRESSES,
     Array(&Record(&[String, String])),
-    OPTIONAL_STRING,
+    TEXT_FIELD,
     STRINGS,
-    OPTIONAL_STRING,
+    TEXT_FIELD,
     STRINGS,
     STRINGS,
     ADDRESSES,
-    OPTIONAL_STRING,
-    OPTIONAL_STRING,
+    TEXT_FIELD,
+    TEXT_FIELD,
     ADDRESSES,
 ]);
 #[cfg(feature = "text")]

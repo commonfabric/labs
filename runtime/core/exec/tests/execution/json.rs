@@ -982,7 +982,7 @@ fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
 }
 
 #[test]
-fn a_handler_reads_a_mail_message_with_a_large_file() {
+fn a_handler_reads_a_large_mail_message() {
     use base64::Engine;
     let app = |argument: &str, raw: &str| {
         App::new(&format!(
@@ -1023,8 +1023,51 @@ fn a_handler_reads_a_mail_message_with_a_large_file() {
         let run = encoded.load(&raw);
         run.result.is_ok().then(|| encoded.written(&run, "out"))
     };
+    for size in (300_000..700_000).step_by(20_000) {
+        println!("file {size} {}", load(size).is_some());
+    }
     assert_eq!(load(500_000), Some(shown(500_000)));
     assert_eq!(load(700_000), None);
+    // Storing the text costs more than reading a file.
+    let mut load = |size: usize| {
+        let raw = format!("Subject: Report\n\n{}", "Hello ".repeat(size / 6));
+        let raw = base64::engine::general_purpose::STANDARD.encode(raw);
+        encoded.load(&raw).result.is_ok()
+    };
+    for size in (300_000..700_000).step_by(20_000) {
+        println!("text {size} {}", load(size));
+    }
+    assert!(load(300_000));
+    assert!(!load(500_000));
+}
+
+/// An address of four bytes is a record with a text.
+#[test]
+fn every_value_of_a_mail_counts_toward_the_memory_of_a_run() {
+    use base64::Engine;
+    let run = |times: usize| {
+        let mut app = App::new(&format!(
+            r#"
+        import {{handler, parseMail, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+        type State = {{ out: Default<string, ""> }};
+        const load = handler<{{raw: string}}, State>(({{raw}}, s) => {{
+            const bytes = Uint8Array.fromBase64(raw);
+            let count = 0;
+            for (let i = 0; i < {times}; i++) count += parseMail(bytes).to.length;
+            s.out = `${{count}}`;
+        }});
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+    "#
+        ));
+        let raw = format!("To: {}\n\n", "a@b,".repeat(4000));
+        let run = app.load(&base64::engine::general_purpose::STANDARD.encode(raw));
+        match &run.result {
+            Ok(_) => Ok(app.written(&run, "out")),
+            Err(refused) => Err(refused.fault.clone()),
+        }
+    };
+    assert_eq!(run(2), Ok(text("8000")));
+    assert_eq!(run(20), Err(RunFault::ResourceLimit));
 }
 
 #[test]

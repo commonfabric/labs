@@ -288,6 +288,7 @@ export interface MailAddress {
 
 /** A part of a mail message that is not its text. */
 export interface MailAttachment {
+  /** The name that the sender chose. It can hold a path. */
   filename?: string;
   mimeType: string;
   /** The name by which the HTML of the message refers to the part. */
@@ -299,6 +300,7 @@ export interface MailAttachment {
 export interface Mail {
   /** Every header in the order of the message. */
   headers: { name: string; value: string }[];
+  /** Whom the message names as its author. It does not prove who wrote it. */
   from: MailAddress[];
   replyTo: MailAddress[];
   to: MailAddress[];
@@ -310,6 +312,7 @@ export interface Mail {
   messageId?: string;
   inReplyTo: string[];
   references: string[];
+  /** The plain text, which can be only a part of what the HTML says. */
   text?: string;
   html?: string;
   attachments: MailAttachment[];

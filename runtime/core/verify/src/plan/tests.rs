@@ -3393,6 +3393,104 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
     );
 }
 
+/// A field that a mail can lack is an optional field of the plan's type. The
+/// first field of what `pop` gives is always there and can hold `undefined`.
+#[test]
+fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let [
+        bytes,
+        strings,
+        address,
+        addresses,
+        file,
+        files,
+        header,
+        headers,
+        mail,
+    ] = std::array::from_fn(|at| TypeId(first + at as u32));
+    let [maybe, popped] = [TypeId(mail.0 + 1), TypeId(mail.0 + 2)];
+    let absent = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    let array = |element| TypeDef::Array { element };
+    let text = || absent(STRING);
+    plan.types.extend([
+        TypeDef::Bytes,
+        array(STRING),
+        record(vec![field(STRING), text()]),
+        array(address),
+        record(vec![field(bytes), text(), text(), field(STRING)]),
+        array(file),
+        record(vec![field(STRING), field(STRING)]),
+        array(header),
+        record(vec![
+            field(files),
+            field(addresses),
+            field(addresses),
+            absent(NUMBER),
+            field(addresses),
+            field(headers),
+            text(),
+            field(strings),
+            text(),
+            field(strings),
+            field(strings),
+            field(addresses),
+            text(),
+            text(),
+            field(addresses),
+        ]),
+        TypeDef::Optional { value: STRING },
+        record(vec![field(maybe), field(strings)]),
+    ]);
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: "Subject: a".into(),
+        },
+    });
+    let library = |op: BootstrapLibraryOp, argument| Operation::Library {
+        op: LibraryOpId(op as u32),
+        arguments: vec![ValueId(argument)],
+        regex: None,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: source }),
+        instruction(Some(bytes), library(BootstrapLibraryOp::BytesFromText, 0)),
+        instruction(Some(mail), library(BootstrapLibraryOp::ParseMail, 1)),
+        instruction(
+            Some(strings),
+            Operation::ArrayNew {
+                elements: vec![ValueId(0)],
+            },
+        ),
+        instruction(Some(popped), library(BootstrapLibraryOp::ArrayPop, 3)),
+    ];
+    install(&plan, &[]).unwrap();
+    for (ty, at, changed) in [
+        (mail, 12, field(STRING)),
+        (mail, 13, field(maybe)),
+        (mail, 3, absent(STRING)),
+        (mail, 7, absent(strings)),
+        (file, 2, field(STRING)),
+        (popped, 0, absent(STRING)),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            let TypeDef::Record { fields } = &mut plan.types[ty.0 as usize] else {
+                unreachable!()
+            };
+            fields.insert(at, changed);
+        });
+    }
+}
+
 #[test]
 fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields() {
     use commonfabric_core_oplib::{Fuel, collections::Data, profile};

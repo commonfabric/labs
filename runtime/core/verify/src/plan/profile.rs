@@ -147,7 +147,7 @@ impl Signature<'_, '_> {
             }
             let valid = match shape {
                 Shape::RegExpGroups => field.optional && self.regexp_groups(field.ty)?,
-                Shape::Optional(inner) if field.optional => self.matches(field.ty, *inner)?,
+                Shape::OptionalField(inner) => field.optional && self.matches(field.ty, *inner)?,
                 _ => !field.optional && self.matches(field.ty, shape)?,
             };
             if !valid {

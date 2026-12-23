@@ -769,6 +769,11 @@ impl Machine<'_, '_, '_> {
                     &self.operation_label()?,
                     &mut self.fuel,
                 )?;
+                // A few bytes of a message give many values.
+                #[cfg(not(target_arch = "wasm32"))]
+                if op.0 == BootstrapLibraryOp::ParseMail as u32 {
+                    self.allocate_children(&value)?;
+                }
                 return self.library_result(value);
             }
             RecordGet { record, field } => {
