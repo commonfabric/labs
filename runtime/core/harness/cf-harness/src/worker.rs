@@ -100,9 +100,15 @@ struct Task {
     inputs: serde_json::Value,
 }
 
-/// Retry one locator independently. Removing its notice aborts both the
-/// subscription and any pending retry.
-async fn notice_loop<F: Future<Output = Result<()>>>(mut follow: impl FnMut() -> F) {
+/// Retry one locator independently.
+///
+/// Dropping the sender of `listed` says that Home no longer lists the
+/// request. The locator is then followed until its follower ends, and is
+/// not retried.
+async fn notice_loop<F: Future<Output = Result<()>>>(
+    mut listed: watch::Receiver<()>,
+    mut follow: impl FnMut() -> F,
+) {
     let mut delay = Duration::from_secs(1);
     loop {
         let started = tokio::time::Instant::now();
@@ -113,7 +119,10 @@ async fn notice_loop<F: Future<Output = Result<()>>>(mut follow: impl FnMut() ->
             delay = Duration::from_secs(1);
         }
         eprintln!("cf-harness: notice unavailable: {error}");
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = listed.changed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
         delay = (delay * 2).min(Duration::from_secs(60));
     }
 }
@@ -156,6 +165,17 @@ fn input_handle(
         label: Some(response.clone()),
         shape,
     })
+}
+
+impl Request {
+    /// Whether a result was recorded or the requester canceled.
+    fn ended(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "canceled")
+    }
+
+    fn canceled(&self) -> bool {
+        self.status == "canceled"
+    }
 }
 
 fn compatible(row: &Request, profile: &str) -> bool {
@@ -381,13 +401,36 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
 // its senders without making any assertion about ownership.
 type Updates = watch::Receiver<Option<Request>>;
 
+/// What a watch for one request that Home lists still has to learn.
+struct Listing {
+    /// Home no longer lists the request.
+    dropped: bool,
+    /// Pages of the queue opened and not yet read. Any can hold the request.
+    unread: usize,
+}
+
+impl Listing {
+    /// Whether no page can still report the end of the dropped request.
+    fn settled(&self) -> bool {
+        self.dropped && self.unread == 0
+    }
+}
+
 #[derive(Default)]
 struct Rows(HashMap<Id, watch::Sender<Option<Request>>>);
 
 impl Rows {
     fn remove(&mut self, id: &Id) {
         if let Some(tx) = self.0.remove(id) {
-            tx.send_replace(None);
+            // The requester can remove a canceled request before its follower
+            // reads the cancellation, which must still end the run.
+            tx.send_if_modified(|row| {
+                let keep = row.as_ref().is_some_and(Request::canceled);
+                if !keep {
+                    *row = None;
+                }
+                !keep
+            });
         }
     }
 
@@ -403,7 +446,7 @@ impl Rows {
             tx.send_replace(Some(row));
             return None;
         }
-        if row.status == "completed" && !in_flight {
+        if row.ended() && !in_flight {
             return None;
         }
         let (tx, rx) = watch::channel(Some(row));
@@ -626,6 +669,15 @@ impl Worker {
                 && active
                     .as_ref()
                     .is_none_or(|lease| lease.claims == row.claims);
+            if row.canceled() {
+                if let Some(session) = session {
+                    self.service
+                        .cancel_request(&session, row.ours)
+                        .await
+                        .map_err(problem)?;
+                }
+                return Ok(());
+            }
             if !ours && let Some(session) = session {
                 self.service
                     .supersede_stored(&session)
@@ -668,12 +720,18 @@ impl Worker {
                         _permit: permit.take().expect("run admitted"),
                     })
                 };
-                return tokio::select! {
+                let ended = tokio::select! {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
                         || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
                     result = self.run(&row, lease.clone()) => result,
                 };
+                // The next pass records the cancellation, which leaves the
+                // claim's signal unset until then.
+                if updates.borrow().as_ref().is_some_and(Request::canceled) {
+                    continue;
+                }
+                return ended;
             }
             if history != row.claims {
                 history = row.claims;
@@ -723,10 +781,12 @@ impl Worker {
             let next = loop {
                 // A projection and its receipt can arrive in either order.
                 // Losing the row stops the run even while a verb is blocked.
-                let Some(current) = updates
-                    .borrow_and_update()
-                    .clone()
-                    .filter(|r| r.ours && r.status == "claimed" && r.claims == row.claims)
+                let current = updates.borrow_and_update().clone();
+                if current.as_ref().is_some_and(Request::canceled) {
+                    return Ok(());
+                }
+                let Some(current) =
+                    current.filter(|r| r.ours && r.status == "claimed" && r.claims == row.claims)
                 else {
                     signal.supersede();
                     return Ok(());
@@ -1099,7 +1159,13 @@ impl Worker {
 
     /// Home carries only a queue locator. Verify the signed deployment's
     /// stock plan before interpreting prompt labels from the source space.
-    async fn announced(&self, space: String, queue: Id, id: Id) -> Result<()> {
+    async fn announced(
+        &self,
+        space: String,
+        queue: Id,
+        id: Id,
+        listed: watch::Receiver<()>,
+    ) -> Result<()> {
         let target = Address::new(
             self.engine.target.authority().clone(),
             Some(space),
@@ -1131,7 +1197,7 @@ impl Worker {
             service: self.service.clone(),
             grant: self.grant.clone(),
         }
-        .watch(Some(id))
+        .watch(Some((id, listed)))
         .await
     }
 
@@ -1198,26 +1264,29 @@ impl Worker {
                     seen.insert(key.clone());
                     watching.entry(key).or_insert_with(|| {
                         let space = space.clone();
-                        let (future, stop) =
-                            futures_util::future::abortable(notice_loop(move || {
-                                self.announced(space.clone(), queue, id)
-                            }));
-                        active.push(future);
-                        stop
+                        let (listing, listed) = watch::channel(());
+                        active.push(notice_loop(listed.clone(), move || {
+                            self.announced(space.clone(), queue, id, listed.clone())
+                        }));
+                        listing
                     });
                 }
-                watching.retain(|key, stop| {
-                    if seen.contains(key) {
-                        return true;
-                    }
-                    stop.abort();
-                    false
-                });
+                // Home can report the end of a request before the queue
+                // does. Its follower still has to stop a canceled run.
+                watching.retain(|key, _| seen.contains(key));
             }
         }
     }
 
-    async fn watch(&self, only: Option<Id>) -> Result<()> {
+    /// Follows every request of the queue, or `only` one that Home lists.
+    /// The latter returns once Home drops it, every page has been read and
+    /// its follower has ended.
+    async fn watch(&self, only: Option<(Id, watch::Receiver<()>)>) -> Result<()> {
+        let (only, mut listed) = only.unzip();
+        let mut listing = Listing {
+            dropped: false,
+            unread: 1,
+        };
         let address = self.address("requests")?;
         let client = &self.engine.client;
         let count = client.limits.window;
@@ -1232,12 +1301,13 @@ impl Worker {
             )
         };
         let read = |after, stream: Option<client::FollowHandle>| async move {
+            let opened = stream.is_none();
             let mut stream = match stream {
                 Some(stream) => stream,
                 None => open(after).await?,
             };
             let delivery = stream.next().await?;
-            Ok::<_, client::ClientError>((stream, delivery))
+            Ok::<_, client::ClientError>((stream, delivery, opened))
         };
         let mut pages = FuturesUnordered::new();
         pages.push(read(None, None));
@@ -1245,7 +1315,19 @@ impl Worker {
         let mut rows = Rows::default();
         let mut followers = FuturesUnordered::new();
         loop {
+            if listing.settled() && followers.is_empty() {
+                return Ok(());
+            }
             let page = tokio::select! {
+                () = async {
+                    match &mut listed {
+                        Some(listed) => while listed.changed().await.is_ok() {},
+                        None => std::future::pending().await,
+                    }
+                }, if !listing.dropped => {
+                    listing.dropped = true;
+                    continue;
+                }
                 Some(id) = followers.next(), if !followers.is_empty() => {
                     rows.finished(&id);
                     continue;
@@ -1253,7 +1335,10 @@ impl Worker {
                 Some(page) = pages.next() => page,
                 else => return Err("Request subscription ended".into()),
             };
-            let (stream, delivery) = page?;
+            let (stream, delivery, opened) = page?;
+            if opened {
+                listing.unread -= 1;
+            }
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
@@ -1262,6 +1347,7 @@ impl Worker {
                     TypedEdit::Place { id, at }
                         if at.checked_add(1) == Some(count) && cursors.insert(id) =>
                     {
+                        listing.unread += 1;
                         pages.push(read(Some(id), None));
                     }
                     TypedEdit::Remove(id) => {
@@ -1281,7 +1367,7 @@ impl Worker {
                             rows.remove(&update.id);
                             continue;
                         };
-                        let in_flight = row.status == "completed"
+                        let in_flight = row.ended()
                             && self
                                 .service
                                 .request_in_flight(&self.key(&row))
@@ -1525,6 +1611,66 @@ mod tests {
         assert!(rows.0.is_empty());
     }
 
+    #[tokio::test]
+    async fn run_27_a_cancellation_leaves_the_signal_to_the_durable_request() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let mut rows = Rows::default();
+        let mut rx = rows.update([1; 32], row.clone(), false).unwrap();
+        let mut canceled = row.clone();
+        canceled.status = "canceled".into();
+        assert!(rows.update([1; 32], canceled.clone(), true).is_none());
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(!signal.is_canceled());
+        drop(rx);
+        assert!(rows.update([1; 32], canceled.clone(), false).is_none());
+        assert!(rows.update([1; 32], canceled, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn run_27_removal_keeps_a_cancellation_that_is_not_yet_read() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let mut rows = Rows::default();
+        let mut rx = rows.update([1; 32], row.clone(), false).unwrap();
+        let mut canceled = row.clone();
+        canceled.status = "canceled".into();
+        rows.update([1; 32], canceled, true);
+        rows.remove(&[1; 32]);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(!signal.is_canceled());
+        assert!(rx.borrow().as_ref().is_some_and(Request::canceled));
+        assert!(rows.0.is_empty());
+    }
+
+    #[test]
+    fn run_27_a_dropped_request_is_sought_on_every_page() {
+        let mut listing = Listing {
+            dropped: true,
+            unread: 1,
+        };
+        assert!(!listing.settled());
+        // The first page is full, so its reader opens the next one.
+        listing.unread -= 1;
+        listing.unread += 1;
+        assert!(!listing.settled());
+        listing.unread -= 1;
+        assert!(listing.settled());
+        listing.dropped = false;
+        assert!(!listing.settled());
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_notice_is_not_retried() {
+        let (listing, listed) = watch::channel(());
+        drop(listing);
+        notice_loop(listed, || std::future::ready(Err("revoked".into()))).await;
+    }
+
     #[test]
     fn run_27_an_exited_follower_can_be_replaced() {
         let mut rows = Rows::default();
@@ -1666,7 +1812,8 @@ mod stock_tests {
     async fn a_revoked_notice_does_not_cancel_a_healthy_space() {
         let (failed, seen) = tokio::sync::oneshot::channel();
         let mut failed = Some(failed);
-        let revoked = notice_loop(|| {
+        let (_listing, listed) = watch::channel(());
+        let revoked = notice_loop(listed, || {
             if let Some(tx) = failed.take() {
                 tx.send(()).unwrap();
             }
