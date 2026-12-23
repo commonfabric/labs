@@ -59,3 +59,17 @@ export const join =
       owner.sees(poll.options, (options) => options[0].image !== undefined),
     ];
   });
+
+/** Each vote button is named by the color it casts. */
+export const vote = test("casts the color named on the button", (t) => {
+  const owner = t.owner("Owner");
+  const poll = LunchPoll({});
+  return [
+    owner.sends(poll.join, { name: "Ada" }),
+    owner.sends(poll.addOption, { detail: { value: "Ramen" } }),
+    owner.presses(button("yellow", poll)),
+    owner.sees(poll.votes, [{ mark: { color: "yellow" } }]),
+    owner.presses(button("green", poll)),
+    owner.sees(poll.votes, [{ mark: { color: "green" } }]),
+  ];
+});

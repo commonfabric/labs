@@ -121,7 +121,7 @@ A client holds an event in one of these states:
 | State | Meaning | What the client does next |
 | --- | --- | --- |
 | Sent | The message left and no response has arrived | Waits |
-| Waiting | The last response was `busy` | Sends the same message after the stated time (CLIENT-24) |
+| Waiting | The last response was `busy`. The event may have committed, if its space failed during the turn ([SERVER-65](11-server-host.md#faults)) | Sends the same message after the stated time (CLIENT-24) |
 | Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, checks `outcome` (CALL-18) first whenever needed to exclude an unjournaled restore gap (such as on a sender-only session with no `first` or when `sent_generation` is unknown), moves to `Unknowable` if a gap cannot be excluded, and otherwise re-signs under the new session's anchor and sends again; for a reviewed action, always queries `outcome` first without re-signing gesture evidence (CLIENT-112): applies if `Settled` (including after a `SERVER-49` restore), waits if `Admitted`, prompts for a fresh gesture only if `NotRecorded` proves non-execution (`created_at_ms >= trimmed_before_ms` and no unjournaled restore gap since `sent_generation`, CALL-18), and moves to `Unknowable` otherwise |
 | Settled | An outcome arrived | Acts on it, and may forget the event |
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |

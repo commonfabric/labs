@@ -563,7 +563,8 @@ impl Live {
             provenance.extend(row.id.as_bytes());
             provenance.extend(column.0.to_le_bytes());
             bindings.insert(hole.0.to_string(), (record.finish(), provenance));
-            let shown = commonfabric_core_exec::cfc::disclosure_text(value)?;
+            let shown =
+                commonfabric_core_exec::cfc::disclosure_text(plan, template.holes[hole].ty, value)?;
             disclosed.insert(hole.0.to_string(), shown);
         }
         let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {

@@ -21,7 +21,7 @@ pub(super) fn compared(d: &Decision, role: LabelRole) -> Option<&Label> {
         .map(|l| &l.label)
 }
 
-fn enforcing(mode: EnforcementMode) -> bool {
+pub(super) fn enforcing(mode: EnforcementMode) -> bool {
     matches!(
         mode,
         EnforcementMode::EnforceStrict | EnforcementMode::EnforceExplicit
@@ -115,7 +115,20 @@ impl Records {
                 .eq((!enforcing(mode)).then_some(mode)),
             "AUD-7: enforcement disclosure",
         )?;
+        require(
+            snapshot
+                .reduced_assurance
+                .contains(&ReducedAssurance::GeneralNetwork)
+                == matches!(profile.network, NetworkPosture::General {}),
+            "AUD-14: network disclosure",
+        )?;
         for provider in &profile.providers {
+            require(
+                provider.trust != TrustKind::LabeledByOrigin
+                    || !enforcing(mode)
+                    || provider.default_label.is_some(),
+                "AUD-13: origin without a default label",
+            )?;
             if provider.trust == TrustKind::Unvouched {
                 require(
                     mode != EnforcementMode::EnforceStrict
@@ -144,6 +157,8 @@ impl Records {
         let mut captures = BTreeMap::new();
         let mut disclosed = BTreeSet::new();
         let mut pending = VecDeque::new();
+        // The event after which the calls that can share a batch begin.
+        let mut batch = 0;
         let mut decisions = Vec::new();
         let mut active = None;
         let mut attempts = BTreeMap::new();
@@ -158,7 +173,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=5)
+                matches!(event.schema.revision, 3..=6)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -333,6 +348,7 @@ impl Records {
                             && pending.is_empty(),
                         "AUD-6: unmatched model message",
                     )?;
+                    batch = event.position;
                     let raw = m.raw.as_ref().ok_or("AUD-9: missing message inputs")?;
                     if let Some(v) = &raw.native_evidence {
                         self.value(v)?;
@@ -384,6 +400,35 @@ impl Records {
                         .as_ref()
                         .and_then(|r| r.inputs.get(ordinal))
                         .ok_or("AGENT-53: missing input")?;
+                    // The loop makes an outcome itself only from a child's return.
+                    require(
+                        record.provider.is_some()
+                            || out.raw.as_ref().is_none_or(|raw| raw.outcome.is_none())
+                            || record.tool == "delegate" && children.contains_key(&record.call),
+                        "AUD-3: outcome without a provider",
+                    )?;
+                    let closed = self.events[i..]
+                        .iter()
+                        .find_map(terminal)
+                        .is_some_and(|report| {
+                            !matches!(report.outcome, RunOutcome::Completed { .. })
+                        });
+                    if let Some(child) = children.get(&record.call) {
+                        // A run that ends after its restore was refused does
+                        // not prepare its open calls, and a call that is
+                        // refused when it is taken up again has no return of
+                        // its child. Neither states a class.
+                        let returned = out.raw.as_ref().is_some_and(|raw| raw.outcome.is_some());
+                        require(
+                            record
+                                .effect
+                                .map_or(closed || !returned, |effect| effect >= child.granted()),
+                            "AUD-3: incorrect effect",
+                        )?;
+                    }
+                    if !self.described_call(out, event, input, batch, closed)? {
+                        batch = event.position;
+                    }
                     self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
@@ -529,6 +574,10 @@ impl Records {
                 d.warning.is_none() && matches!(d.reason.as_deref(), None | Some(reason::DIRECT)),
                 "AUD-3: unsupported write reason",
             )?;
+            require(
+                d.reason.is_none() || profile.enforcement == EnforcementMode::EnforceExplicit,
+                "AUD-2: reason of another mode",
+            )?;
             return Ok(false);
         };
         require(
@@ -657,6 +706,10 @@ impl Records {
         require(
             mode != EnforcementMode::Disabled,
             "AUD-2: decision under disabled",
+        )?;
+        require(
+            d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
+            "AUD-2: reason of another check",
         )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],

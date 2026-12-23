@@ -9,7 +9,7 @@ use commonfabric_core_protocol::describe::Type;
 use tokio::time::sleep;
 
 use super::*;
-use crate::views::{arguments, instance, refer};
+use crate::views::{arguments, bindings, instance, refer};
 
 pub(super) fn plain(disposition: Disposition, label: &Label) -> ToolOutcome {
     let mut out = ToolOutcome::of(disposition);
@@ -247,7 +247,8 @@ impl Engine {
                     .iter()
                     .find(|e| e.name == "instances")
                     .ok_or("Missing instances")?;
-                return self.read(&base, e, args, true).await.map(Some);
+                let args = arguments(call, e, false)?;
+                return self.read(&base, e, args, true, call, false).await.map(Some);
             }
             if verb != "instantiate" {
                 let field = if verb == "name" { "entity" } else { "instance" };
@@ -259,6 +260,9 @@ impl Engine {
                     return Err("Missing instance".into());
                 };
                 args[field] = json!(hex::encode(row));
+            }
+            if matches!(verb, "instantiate" | "bind") {
+                bindings(call, verb, &mut args)?;
             }
             Some(
                 self.client
@@ -325,7 +329,10 @@ impl Engine {
                 generic || e.event.as_ref().is_some_and(catalog::indexed),
             )?;
             if e.kind != ExportKind::Verb {
-                return self.read(&address, &e, args, false).await.map(Some);
+                return self
+                    .read(&address, &e, args, false, call, false)
+                    .await
+                    .map(Some);
             }
             if e.needs_person {
                 let (inbox, plan) = self.inbox().await?;

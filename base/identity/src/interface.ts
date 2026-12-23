@@ -56,28 +56,13 @@ export interface Fail<E extends Error> {
   ok?: undefined;
 }
 
-/**
- * The kind of signature a signer makes, named as a first-party request's
- * `proof-kind` names it: a bare Ed25519 signature, or a principal signature
- * made with an ML-DSA-65 key (`docs/specs/hybrid-identity.md`).
- */
-export type SignatureKind = "ed25519" | "mldsa65";
-
 export interface Signer<ID extends DID = DID> extends Principal<ID> {
   sign<T>(payload: AsBytes<T>): AwaitResult<Signature<T>, Error>;
-
-  /**
-   * The kind of signature {@link sign} makes, which a format that names the
-   * algorithm inside the signed bytes needs before it signs.
-   */
-  readonly signatureKind: SignatureKind;
 
   /**
    * The 32-byte secret this signer's seed derives under `label`, for a
    * symmetric key only the holder of the seed can recompute
    * (`docs/specs/hybrid-identity.md`, "Deriving keys from a seed").
-   *
-   * @throws If this signer holds no seed.
    */
   namedSecret(label: string): Uint8Array<ArrayBuffer>;
 
@@ -87,11 +72,10 @@ export interface Signer<ID extends DID = DID> extends Principal<ID> {
    * This signer's key pair, in a form no holder can use to reach or alter this
    * signer. Callers may rely on that rather than defending themselves.
    *
-   * A `FabricKeyPair` is immutable, and immutable through to the key material
-   * where it holds any, so the same instance can serve every reader. It is
-   * also a `FabricValue`, so it travels as an IPC payload under a
-   * `codec-realm` encoding, which carries either state -- handles included --
-   * across a realm boundary whole.
+   * A `FabricKeyPair` is immutable through to its key material, so the same
+   * instance can serve every reader. It is also a `FabricValue`, so it travels
+   * as an IPC payload under a `codec-realm` encoding, which carries it across
+   * a realm boundary whole.
    */
   keyPair: FabricKeyPair;
 }

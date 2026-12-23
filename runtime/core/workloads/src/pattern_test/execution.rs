@@ -456,6 +456,41 @@ impl Runner<'_> {
             for ((provider, interface), label) in edges {
                 self.project_instance(actor, index, &mut snap, provider, interface, label)?;
             }
+            let instance = &self.instances[index];
+            let reader = instance.declaration(instance.source.plans.len() - 1)?;
+            let prefix = format!("input:{}.", reader.name);
+            for (path, &number) in &reader.lock.exports.active {
+                let input = InputId(number);
+                let Some(name) = path.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some(slot) = reader.plan.inputs.get(&input) else {
+                    continue;
+                };
+                // Only required references have generated member parameters.
+                // Guarded optional reads use the handle in the row directly.
+                let TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } = reader.plan.types[slot.ty.0 as usize]
+                else {
+                    continue;
+                };
+                let Some((key, field)) = snap.world.inputs.get(&input) else {
+                    continue;
+                };
+                if let Some(value) = snap
+                    .world
+                    .rows
+                    .get(key)
+                    .and_then(|row| row.fields.get(field))
+                    && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
+                        *value.value
+                {
+                    reader
+                        .input_arguments(name, id, interface, &mut snap.world)
+                        .map_err(debug)?;
+                }
+            }
         }
         Ok(snap)
     }
@@ -2231,6 +2266,27 @@ fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
   const updated = !(map.get(-0) ?? true);
   const removed = set.delete(0) && map.delete(0) && !set.has(-0) && !map.has(-0);
   s.items.push({ titles: [found && updated && removed ? "open" : "missing"] });"#,
+    );
+}
+
+/// Only a division shows the sign of a zero.
+#[test]
+fn both_engines_keep_a_negative_zero_key_as_zero() {
+    check_created_titles(
+        r#"const zero = -0;
+  const listed = new Set([zero, 0]);
+  const added = new Set<number>();
+  added.add(zero);
+  const map = new Map<number, number>();
+  map.set(zero, zero);
+  const keys = [...listed, ...added, ...map.keys()];
+  const kept = keys.length === 3 && keys.every(key => 1 / key > 0);
+  const signed = [zero, ...map.values()].every(value => 1 / value < 0);
+  const optional = new Set<number | undefined>();
+  optional.add(zero);
+  const present = [...optional];
+  const nested = present.length === 1 && present.every(key => 1 / (key ?? -1) > 0);
+  s.items.push({ titles: [kept && signed && nested ? "open" : "missing"] });"#,
     );
 }
 

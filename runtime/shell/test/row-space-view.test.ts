@@ -163,7 +163,7 @@ const showInstance = (page: Page, name: string, nested = false) =>
 const mounts = async (page: Page) =>
   (await calls(page)).filter((call) => call === "mount").length;
 
-describe("T-CLIENT-36 space views", () => {
+describe("T-CLIENT-37 space views", () => {
   it("draws another instance's view and commits a visible click", () =>
     withPage(async (page) => {
       await show(page);

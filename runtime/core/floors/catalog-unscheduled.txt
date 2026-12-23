@@ -10,10 +10,14 @@ T-CLIENT-33
 T-CLIENT-34
 T-CLIENT-35
 
+# Client and rendering: a parameter of the URL. Written with CLIENT-132 in
+# runtime/shell/test/row-shell-browser.test.ts, outside any package.
+T-CLIENT-36
+
 # Client and rendering: embedded space views and attribute lists. Both have
 # tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
-T-CLIENT-36
 T-CLIENT-37
+T-CLIENT-38
 
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
@@ -30,3 +34,8 @@ T-REPLICA-11
 T-REPLICA-12
 T-REPLICA-13
 T-REPLICA-14
+T-SERVER-19
+
+# Identity and delegation: a device linked by the holder of a root key.
+# Run by the product that holds the root key (CFS), against this server.
+T-IDENT-17

@@ -1,11 +1,8 @@
-// Flat `test()` cases: this package's tests also run in a browser through
-// `deno-web-test`, where `describe()` is not available.
-
 import { expect } from "@std/expect";
 import { base58btc } from "multiformats/bases/base58";
 
 import { test } from "@commonfabric/test-support/test";
-import { encodeBase58btc } from "../src/principals/base58.ts";
+import { encodeBase58btc } from "../src/base58.ts";
 
 test("encodeBase58btc() returns the digits of a known value", () => {
   expect(encodeBase58btc(new TextEncoder().encode("Hello World!"))).toBe(

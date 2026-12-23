@@ -22,9 +22,13 @@ seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
 and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. Copy the four printed
-`CF_HARNESS_FABRIC_*` exports into the agent's environment. Keep the personal
-key out of that environment.
+the home space with further delegation disabled. It writes the matching
+Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
+JSON object into the `providers` list of a
+[harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The object names the agent's key and link by path. Keep the personal key out
+of the agent's environment. Run the command again to renew the link; the
+provider entry stays valid while the port and the deployment are the same.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -204,8 +208,8 @@ cf read "$app/count"
   [--update-lock] [--rename SECTION:OLD=NEW] [--retire SECTION:NAME]
   [--watch]` walks local TypeScript and TSX imports under
   the entry directory or the specified root. With `--lock FILE` it reads an
-  existing lock, selects the installed revision or a first save and atomically
-  writes the returned lock on commit. A rejected edit leaves the file intact.
+  existing lock and atomically writes the returned lock on commit. A rejected
+  edit leaves the file intact.
   Use `--first` to require a new lineage. With a lock, `--revision N`
   (also `--expect-revision N`) requires the installed revision to equal
   `N` at commit. A source edit can advance the revision even when the plan
@@ -213,18 +217,37 @@ cf read "$app/count"
   to the lock. `--watch` permits those changes and saves again when any
   bundled module changes. For example, run
   `cf save "$space" main.tsx --lock pattern.lock --watch`.
+- A committed save with `--lock FILE` records the new revision in
+  `FILE.revisions`, a JSON file beside the lock with one entry for each
+  deployment origin, space, branch and lineage. So does `home setup` when it
+  installs the root. Later `save` and `check` commands without `--revision`
+  require that recorded revision, so a save that someone else made in between
+  is refused rather than overwritten. Saves that run at the same time take
+  turns updating the record by locking `FILE.revisions.lock`, an empty file
+  that stays beside it. The record describes one working copy:
+  keep it out of version control, and keep it with the source and lock when you
+  move them. A lock whose lineage the space does not hold makes a first save.
+- When the space holds the lineage and there is no record, for example because
+  the lock came from version control, `save` and `check` are refused with class
+  `guard` and no `revision`. After either `guard` refusal over a revision, find
+  the lineage's `plan_hash` with `cf lineages "$space"` and fetch the installed
+  source with `cf source "$space" PLAN_HASH`. Merge its `modules` and `lock`
+  with yours, then repeat the command with `--revision` set to the `revision`
+  that `source` printed. One committed save records the revision again.
 - `check` compiles once without installing or writing the lock. Omit
   `--watch`. Inspect `diagnostics` for errors and notices and `changes`
   for the proposed changes. For example,
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
+  `check` never changes the recorded revision.
 - A successful `check` or `save` can include a `D18` notice in
   `diagnostics`. It identifies a path on which a handler write can be
   refused. Another path can reach the same write without that refusal.
   The runtime checks the actual execution. A replay can return the
   recorded installation without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
-  `guard` (exit 26) with the installed `revision` when present. An upgrade
+  `guard` (exit 26) with the installed `revision` when present. An unknown
+  revision returns the same class and status without one. An upgrade
   that fails compatibility checks or requires a migration returns class
   `incompatible` (exit 4). This includes a malformed stored binding or a
   candidate that drops a bound row reference, changes its type, or requires
@@ -269,6 +292,14 @@ cf read "$app/count"
   `LoosenedIntegrity`. Neither `--rename` nor `--retire` converts the
   reservation into a paired writer. A different contract needs a new
   field or lineage and an explicit decision about existing values.
+- To return a pattern to its earlier source, save the earlier modules with
+  the present lock and `--update-lock`. The save takes the next revision and
+  keeps every row. It is checked like any other update. Rows keep their
+  present values. Use `undo` or `recover` to change them back. Take the
+  modules from version control, because `cf source` serves only the present
+  bundle. Reverse a `--rename` with another one. A name that only the later
+  version had is retired, and declaring it again gives it a new identifier
+  and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -298,9 +329,9 @@ cf read "$app/count"
   `check` leaves the lock on disk untouched.
   For a FabriChat room whose lock names `entry#select` and both
   `region/27` templates, preserve the selection handler's ID and retire
-  the two removed regions. Use the room's lock and find the installed
-  revision for the room's lineage with `cf lineages "$space"`. The
-  example assumes revision 1.
+  the two removed regions. Use the room's lock and the revision that
+  `cf source` printed with the room's source. The example assumes
+  revision 1.
   Confirm that `check` shows `Post` and `Obliterate` for the message
   author and display name. Use these decisions only when they match
   the names in the lock and the diagnostic.
@@ -319,8 +350,9 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly. It needs no running instance or
-  subscription. A plan without source returns `no-source`.
+  lock and compiler information directly, with the lineage's `revision`. It
+  needs no running instance or subscription. A plan without source returns
+  `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -333,7 +365,12 @@ cf read "$app/count"
   has ID 5. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
-  `--root` makes the new instance the root.
+  An `InstanceRef` input takes the full instance address returned by
+  `instantiate`. For example, pass `--bindings "$(jq -nc --arg board "$board" '{board:$board}')"`
+  to bind a board in this space or another space on the same server. The
+  server checks the caller's access and the declared interface. An optional
+  reference can be left out and bound later. A text input keeps the same
+  string as text. `--root` makes the new instance the root.
 - `set-root SPACE INSTANCE` lets an owner designate an existing top-level
   instance on the main line. The instance must match the lineage signed
   with `create --root LINEAGE`. A space can make its root only once, even
@@ -341,6 +378,9 @@ cf read "$app/count"
   explicit instance addresses. Open the `instance` returned by
   `instantiate`, or select one from `instances SPACE`.
 - `bind SPACE INSTANCE INPUT VALUE` sets one input to a scalar or array.
+  For an instance input, pass the numeric input ID from the lock and a
+  JSON string, as in `cf bind "$space" "$app" "$input" "$(jq -n --arg ref "$board" '$ref')"`.
+  If the replacement fails validation, the original binding stays in place.
   Use `{"int":7}` for an integer binding and the
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
@@ -591,6 +631,11 @@ space access, still requires its own confirmation.
 The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
 allows any pattern to declare these controls in its own verified templates,
 even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
+
+For example, a reviewer can approve a private order for the same team.
+Copying it to a public field also requires authority to widen its audience.
+See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
+for the authoring limits and the checks to run.
 
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase

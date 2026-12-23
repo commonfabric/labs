@@ -47,7 +47,7 @@ Skills use backticks for far more than paths, so the tripwire only checks a
 backticked token when it is shaped like a path and is rooted at a directory that
 really exists — either at the repo root or inside the citing skill's own
 directory. Both rootings are in use: `skills/cf` names
-`scripts/check-local-dev.sh` at the repo root, while `skills/agent-browser` names
+`docs/development/cf.md` at the repo root, while `skills/agent-browser` names
 `scripts/form-automation.sh`, which lives in `skills/agent-browser/scripts/`.
 
 Everything else is left alone. A token with whitespace is a command line rather

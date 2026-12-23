@@ -21,7 +21,8 @@ Run `deno task check-row-patterns` from the repository root. The task checks
 imports and category order. The Rust compiler checks types and flows, emits and
 verifies the root and linked plans, and compiles the test scenarios. Editors use
 the declarations in `base/pattern-language/`. See the
-[rewrite skill](../skills/pattern-rewrite/SKILL.md) for the parity requirements.
+[rewrite skill](../skills/pattern-rewrite/SKILL.md) for what its tests have to
+cover.
 
 Each `main.ts` or `main.tsx` is an entry, as is any pattern source no other
 pattern source imports. Rust checks imported modules with their entry. Files

@@ -257,7 +257,7 @@ impl Fixture {
                 &self.outbox,
                 demand(id),
                 class,
-                &make_principal(now, &[private(), source()]),
+                &make_principal(now / 1000, &[private(), source()]),
                 now,
             )
             .unwrap()
@@ -435,7 +435,7 @@ fn viewers_share_within_a_class_and_cannot_cross_classes() {
                     &f.outbox,
                     demand(id),
                     class,
-                    &make_principal(3, &[private()]),
+                    &make_principal(0, &[private()]),
                     3
                 )
                 .unwrap(),

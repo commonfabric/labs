@@ -429,6 +429,17 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
+                    if tag == "cf-url-param"
+                        && k == "name"
+                        && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
+                            if commonfabric_core_verify::url_parameter(&String::from_utf16_lossy(&crate::frontend::jsx_attribute(l).to_utf16())))
+                    {
+                        return Err(c.error(
+                            a.span,
+                            "use a literal name of lowercase letters, digits, `-` and `_`, \
+                             other than `panel`, `k` or one that begins with `cf-`",
+                        ));
+                    }
                     if k == "discloses" && !matches!(tag, "" | "cf-space-view") {
                         let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
                         else {
@@ -587,6 +598,9 @@ impl<'a> Checker<'a, '_> {
         if matches!(tag, "cf-space-act" | "cf-space-view") && !x.children.is_empty() {
             return Err(c.error(open.span, "space controls have no children"));
         }
+        if tag == "cf-url-param" && !x.children.is_empty() {
+            return Err(c.error(open.span, "URL parameters have no children"));
+        }
         if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
             return Err(c.error(open.span, "principal controls have no children"));
         }
@@ -636,7 +650,7 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
-        | ("cf-tabs" | "cf-image-input", "oncf-change") => text_data(),
+        | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
         ("cf-input" | "cf-textarea", "oncf-keydown") => T::record([
             ("key", T::String),
             ("altKey", T::Bool),
@@ -742,8 +756,8 @@ impl Ty {
     }
 }
 
-// Structural component records reach the browser with ordinal columns.
-// Extra fields or stored rows would change the meaning of those ordinals.
+// The map reads a marker's values from the record itself. A stored row would
+// arrive as a reference, and an extra field has no meaning to the map.
 fn map_columns(name: &str, value: &Ty) -> bool {
     let position = |ty: &Ty| matches!(ty, T::Record(fields) if fields.len() == 2);
     match (name, value) {

@@ -95,8 +95,9 @@ dedicated worker.
   separately and sum the sizes. JavaScript includes the shell, browser host,
   components and worker. Count the worker once. Report the combined decoded
   size alongside the compressed total and the actual network transfer.
-  WebAssembly has its own limit of 250,000 gzip bytes. JavaScript has limits
-  of 220,000 gzip bytes and 750,000 decoded bytes. The time from fetching
+  WebAssembly has its own limit of 250,000 gzip bytes, and CORE-17 states the
+  higher ceiling that fails a build. JavaScript has limits of 220,000 gzip
+  bytes and 750,000 decoded bytes. The time from fetching
   WebAssembly to first entry has a separate budget. The build is loaded
   with the shell, compiled while it streams, and cached under its hash.
   Fault codes are static identifiers, and the build carries no formatting
@@ -377,7 +378,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -393,6 +398,14 @@ A template holds:
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different
   values read different columns.
+  Text, an attribute and the value of a native control receive the scalar a
+  person sees: a string literal union gives the name of its case, and a union
+  of scalars gives the value it holds. The client gives a component property
+  the same scalar from the names its hole carries, except that a union with a
+  principal keeps its case number. A reviewed action discloses those same
+  characters (CLIENT-65), and a pattern test reads them in text and in
+  accessible names (LIFE-81). The row keeps its typed value for event
+  arguments and region selectors.
 - **CLIENT-28.** A template has no placeholder. A JSX expression the compiler
   cannot lower, an event attribute it does not support, an attribute value of
   a type the component does not accept, and a component it cannot resolve are
@@ -403,7 +416,7 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. No closure from the pattern runs on the main thread.
-- **CLIENT-133.** A template sets only the attributes listed for its
+- **CLIENT-135.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `aria-*` and `data-*`. The others are listed for one
   element at a time, and an unlisted attribute is refused by the plan
@@ -814,6 +827,31 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-132.** `cf-url-param` shares one string with a parameter in the
+  fragment of the page's URL, the part after the `#`. Its `name` is a
+  constant of up to 32 lowercase letters, digits, `-`, and `_` that begins
+  with a letter. The shell keeps `panel`, `k`, and every name that begins
+  with `cf-`. When the page opens with the parameter and the pattern shows
+  another `value`, the host sends the control's `change` event once with the
+  text from the URL. The text stays in the URL until `value` changes, so a
+  handler that refuses it leaves it there. After that the URL follows
+  `value`, with no new entry in the page's history, and an empty `value`
+  removes the parameter. Copying the URL therefore copies the state it
+  names. Where a control has read the URL, a change of the fragment by the
+  person opens the page again.
+  - A person can be led to open a link without choosing what it says, so
+    the event counts as no gesture. A plan is refused unless the event is
+    bound to a handler that runs on the client (CLIENT-52), and such a
+    handler writes only session-scope rows. The text is untrusted: the
+    handler checks it.
+  - The address bar is a display to the viewer, so `value` may hold what
+    that viewer may read, a private value included (CLIENT-62). A browser
+    sends no fragment to a server. It does keep the URL in its history, and
+    a person who copies the URL shares what it holds.
+  - Only the root template of the page's own pattern controls the URL. The
+    control does nothing in a sub-pattern, in an item of a list, in one arm
+    of a conditional, in an instance the page shows inside another, in a
+    past version, or in a frame.
 - **CLIENT-92.** The file control lets a person pick files. When the
   person picks, the host uploads each file (EFFECT-57) and then sends the
   control's event once, with the name and the blob reference of each
@@ -1262,7 +1300,7 @@ collaboration were compared against the real-time targets:
   effect, or tool sends `create` or a reviewed verb of a space instance
   (SPACE-4, SPACE-18). The name is a placeholder.
 
-- **CLIENT-132.** The component `cf-space-view` stands for the view of
+- **CLIENT-134.** The component `cf-space-view` stands for the view of
   another instance on the same deployment, in the same space or another. Any
   pattern may use it. Its one attribute, `address`, names what to draw. It
   takes no other attribute, no child and no event. The renderer passes the
@@ -1592,7 +1630,7 @@ presence.
   session may no longer read something a frame was given, an `update` removes
   it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
   no trusted surface (CLIENT-73) and holds neither a space control
-  (CLIENT-93) nor an embedded view (CLIENT-132).
+  (CLIENT-93) nor an embedded view (CLIENT-134).
 
 ## Failure modes this design rules out
 
@@ -1650,9 +1688,9 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
-| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-132 | T-CLIENT-36 | |
+| A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-134 | T-CLIENT-37 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
-| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-133 | T-CLIENT-37 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-135 | T-CLIENT-38 | |
 
 ## Tests
 
@@ -1746,9 +1784,10 @@ run in a native application in place of a browser.
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
-  build's compressed size or its time to first entry exceeds its budget, or
-  when the JavaScript loaded before the first screen exceeds either ceiling.
-  It also fails when their combined gzip size exceeds the CLIENT-12 total.
+  build's compressed size exceeds the ceiling of CORE-17, when its time to
+  first entry exceeds its budget, or when the JavaScript loaded before the
+  first screen exceeds either ceiling. It warns when the WebAssembly build
+  exceeds its limit in CLIENT-12, or their combined gzip size the total.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
@@ -1933,6 +1972,16 @@ run in a native application in place of a browser.
   synthetic click dispatched by a script in the page opens nothing. A guest
   frame that calls `window.open` or sets its parent's location opens and moves
   nothing.
+- **T-CLIENT-36. A parameter of the URL.** A pattern binds `cf-url-param`
+  to a session-scope field. Opening the page with the parameter shows what
+  it names, and changing the field changes the URL with no reload and no
+  new entry in the history. The URL opened in a second browser shows the
+  same. An empty value removes the parameter. A plan that binds the event
+  to a handler that writes a space-scope field is refused, as is one whose
+  name is `panel` or is not a constant. A value private to the viewer
+  reaches the URL, no request carries it, and a value the viewer may not
+  read does not reach it. The control in a sub-pattern neither reads nor
+  changes the URL.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -2059,7 +2108,7 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
-- **T-CLIENT-36. An embedded view.** A pattern draws a counter from another
+- **T-CLIENT-37. An embedded view.** A pattern draws a counter from another
   space, directly and inside a second embedded view, and a click on it commits
   there. A guest frame in an embedded view does the same. A view that would
   contain itself, a fifth level, and a thirty-third view on a page are
@@ -2067,7 +2116,7 @@ run in a native application in place of a browser.
   transparent, cut off, too narrow, in a scroll window too small to read, or
   covered, and a guest frame is out of use meanwhile. A person can still use a
   view they have scrolled partly out of sight.
-- **T-CLIENT-37. Listed attributes.** The verifier refuses a plan that sets
+- **T-CLIENT-38. Listed attributes.** The verifier refuses a plan that sets
   an unlisted attribute from a constant or a hole, and the renderer refuses
   the same write. Both checks hold the same list.
 

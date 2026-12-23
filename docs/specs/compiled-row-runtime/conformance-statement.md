@@ -18,9 +18,16 @@ their specification functions by section and digest.
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | Label join | Concatenate confidentiality conjunctions and meet hereditary integrity witnesses (§3.1).                                       |
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
-| Write      | Check the confidentiality ordering, required witness coherence and writer identity (§§8.12, 8.10, 8.15).                       |
+| Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
 | Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
+
+The integrity floor is matched by `integrity_satisfies_floor` in
+[`integrity.rs`](../../../runtime/core/kernel/src/integrity.rs) against one
+label at a time, on writes and on reads that require integrity. The decision
+`verify_required_integrity_coherent` (§8.10.3) has no caller outside the
+kernel's tests. The runtime therefore does not check that several labels
+consumed under one requirement share a witness.
 
 The writer decision takes the two explicit writer sets for one local target.
 `verify/src/upgrade/writers.rs` classifies paired controls and writer sets.
@@ -36,6 +43,23 @@ Run `deno task check-cfc-correspondence` to check source citations and the
 function digests against the committed specification snapshot. A successful
 check establishes the references. The host still has to supply all consumed
 labels, current facts and the correct operation identity.
+
+## Reviewed writes and confidentiality
+
+A UI contract checks the event that modifies a field (§8.15.9). A write
+can also require integrity carried from a saved value. The server stores the
+executor's combined label with the row and consumes the gesture in that
+transaction. Neither check widens the audience. Reauthorizing writers at
+an update leaves read restrictions in force.
+
+The [label dictionary](../../../runtime/core/kernel/src/dictionary.rs)
+uses the viewer's facts for access. For a write, it evaluates exchange
+without those facts and checks the result against the destination's
+ceiling (§8.12.5). A space reader rule alone cannot authorize a copy into
+a public field. The [module rule forms](../../../runtime/core/compiler/README.md#module-exchange-declarations)
+do not express a release of a roster-restricted value by a reviewed
+gesture. A new copy for a wider audience (§8.12.7, route 3) needs release
+authority for each restriction that would block the copy (§5.3.3).
 
 ## Trusted rendering (§18.4.4)
 
@@ -143,6 +167,7 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | Cross-space render ACL | Row client maintainers | Check a synchronous membership snapshot and invalidate it on change. |
 | Consumption, exclusions and references | Store maintainers | Verify consumed sets, selection and membership at every dereference, including destination reads. |
 | Integrity propagation and enforcement settings | Engine maintainers | Verify transformed integrity and all enforcement modes and transitions. |
+| Witness coherence of input requirements | Engine maintainers | Check each requirement that covers several consumed labels with the coherence decision (§8.10.3). |
 | Persistence | Store maintainers | Demonstrate physical no-ops for unchanged value, label and schema tuples. |
 | Trigger reads | Executor maintainers | Verify every trigger read joins the program counter. |
 | Existence and index observations | Store maintainers | Verify wildcard, cross-space and delete and re-create cases against the specification. |

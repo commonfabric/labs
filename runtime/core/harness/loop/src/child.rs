@@ -669,7 +669,7 @@ impl Run {
 
         if stored.in_flight {
             let grant = Grant {
-                deadline: self.deadline,
+                active_deadline: self.active_deadline,
                 bindings: self.bindings().to_vec(),
                 delegate: call.clone(),
                 class,

@@ -49,8 +49,9 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
 [Targets and measurement](01-targets-and-measurement.md#floors)),
-`workloads` (plans written by hand, and the builder for them), and `tests`
-(harnesses that span crates).
+`workloads` (plans written by hand, and the builder for them), `testgen`
+([generators](14-verification.md#generators) of plans and states), and
+`tests` (harnesses that span crates).
 
 - **CORE-1.** `reference` does not depend on `exec` or `store`, and `exec`
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
@@ -150,9 +151,13 @@ browser (D1). Both builds are held to one result for one input.
   250,000 gzip bytes for WebAssembly and 220,000 for JavaScript. Report their
   combined decoded size as well. Moving work between the two counts as a
   size reduction only if the total falls. From the client milestone on,
-  continuous integration enforces the ceilings in
-  [Client and rendering](09-client-and-rendering.md). The ceilings follow
-  the cold-open budget and are not raised to make a change pass.
+  continuous integration enforces the JavaScript ceilings in
+  [Client and rendering](09-client-and-rendering.md), and warns when
+  WebAssembly or the total is over its limit. It fails when WebAssembly
+  exceeds **655,360 gzip bytes** (`runtime/core/wasm-size-ceiling.txt`).
+  That ceiling is an exception to the 250,000-byte limit, which stays the
+  target. The owner set it for the planned language and runtime steps
+  together (2026-12-22). A ceiling is not raised to make a change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
   from a pinned toolchain, and fails when the two differ in any byte.
   A deployment fixes the build it serves in one of three ways. It uses
@@ -738,8 +743,8 @@ because a host uses the decoded form.
 3. **Two builds.** One recorded sequence of calls to the entry points is
    replayed through the native build and through the WebAssembly build, and
    every result is compared byte for byte.
-4. **Plain evaluation.** A derived value's source is run as ordinary
-   JavaScript over arrays of the rows a viewer may read, and gives the value
+4. **Plain evaluation.** Generated functions and queries are run as ordinary
+   JavaScript over arrays of the rows a viewer may read, and give the value
    the engine gives that viewer. This tests the compiler, which the verifier
    does not check for meaning. Results of the functions under CORE-84 are
    compared within one unit in the last place.
@@ -969,14 +974,14 @@ verifier admits the derivation.
   keeps today's order, needs no second encoding for index keys, and lets
   SQLite's binary collation serve every string index. Its cost is that `<`
   on two strings differs from a JavaScript engine's for a character outside
-  the basic plane against one from U+E000 to U+FFFF, so the vectors and the
-  plain-evaluation test compare strings with a supplied comparator and not
-  with the engine's own `<`.
+  the basic plane against one from U+E000 to U+FFFF, so the vectors
+  compare strings with a supplied comparator, and the generated functions
+  leave such comparisons out.
 - **Approximated mathematical functions.** Under CORE-84 the engine's result
   can differ from a JavaScript engine's in the last place. Such a function
   may decide membership and order in a view: the one pinned implementation
   gives the same bits in both builds, which is what a view needs. The
-  plain-evaluation test compares such results with a stated tolerance.
+  operation library's vectors compare such results with a stated tolerance.
 - **The limits.** The fuel limit, the memory limit of a run, the size limit
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed

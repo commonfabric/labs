@@ -36,7 +36,12 @@ import {
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
-import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
+import {
+  openExternalUrl,
+  pageParameters,
+  readLocation,
+  rowLocation,
+} from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
@@ -316,6 +321,23 @@ async function browserRuntime(
   const current = route === "personal"
     ? readLocation(new URL(location.href))
     : route;
+  // A framed page has no URL that a person can see or copy.
+  const urlParameters = current && !current.embed && self === top
+    ? pageParameters(
+      current,
+      (url) => history.replaceState(history.state, "", url),
+    )
+    : undefined;
+  if (urlParameters) {
+    // Only a person or a link in the page raises this event. Where the
+    // pattern uses the fragment, another one opens as another link does.
+    globalThis.addEventListener("hashchange", ({ newURL }) => {
+      const url = new URL(newURL);
+      if (!looksLikeDeviceLink(url.hash) && urlParameters.moved(url)) {
+        location.reload();
+      }
+    });
+  }
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (!session) {
@@ -592,6 +614,9 @@ async function browserRuntime(
                 },
               {
                 onSpaceView: history.onSpaceView,
+                urlParameters: sub.branch === undefined
+                  ? urlParameters
+                  : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),
@@ -793,7 +818,8 @@ export async function startRowShell(
   installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
-  async function invitation(address: string, route?: string) {
+  let previewedInstance: string | undefined;
+  async function invitation(address: string) {
     const did = localSpace(address);
 
     joining ??= deployment().then((server) => browserRuntime(server, login))
@@ -805,12 +831,7 @@ export async function startRowShell(
       );
     const app = await joining;
     const remote = await app.connect(did);
-    return {
-      ...app,
-      did,
-      instance: route ?? await remote.driver.spaceInstance(),
-      remote,
-    };
+    return { ...app, did, remote };
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
@@ -843,25 +864,40 @@ export async function startRowShell(
       async preview(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { remote, instance } = await invitation(address, route);
-        return previewInvitation(remote, instance, invitationId, secret);
+        const { remote } = await invitation(address);
+        const terms = await previewInvitation(
+          remote,
+          route,
+          invitationId,
+          secret,
+        );
+        previewedInstance = terms.instance;
+        return terms;
       },
       async join(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { connect, principal, did, instance, remote } = await invitation(
-          address,
-          route,
-        );
+        const { connect, principal, did, remote } = await invitation(address);
         const personal = await directoryFor(connect, principal);
-        const target = membershipTarget(
-          remote.driver,
-          principal,
-          location.host,
-          did,
-          instance,
+        // A spent invitation cannot be previewed again after a lost receipt.
+        const open = async (instance?: string) => {
+          const id = instance ??
+            (await previewInvitation(remote, route, invitationId, secret))
+              .instance;
+          return membershipTarget(
+            remote.driver,
+            principal,
+            location.host,
+            did,
+            id,
+          );
+        };
+        await joinRowSpace(
+          { did, instance: route ?? previewedInstance, open },
+          personal,
+          invitationId,
+          secret,
         );
-        await joinRowSpace(target, personal, invitationId, secret);
         location.replace(rowLocation(new URL(location.href), {
           address: address.replace(/~space$/, "~root"),
           embed: false,

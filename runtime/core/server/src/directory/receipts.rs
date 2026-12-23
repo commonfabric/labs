@@ -742,6 +742,14 @@ impl Live {
                     AdminError::Save(r) => r.class(),
                     _ => ReasonClass::Guard,
                 };
+                // Nothing is recorded for a busy provider, so the client can
+                // send the same event again.
+                if class == ReasonClass::Unavailable
+                    && !self.application.busy_sources.borrow().is_empty()
+                {
+                    let retry_after_ms = peer.limits.retry_after_ms;
+                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));
@@ -821,8 +829,8 @@ impl Live {
                         time,
                     )?);
                 }
-                // RULING-PENDING(SPACE-26) Q27. A `delete` with no evidence
-                // comes only from a session of the principal's own key.
+                // A `delete` with no evidence comes only from a session of the
+                // principal's own key (SPACE-26).
                 if verb.id() == SpaceVerbId::Delete
                     && evidence.is_none()
                     && (m.evidence.is_some() || !peer.direct())

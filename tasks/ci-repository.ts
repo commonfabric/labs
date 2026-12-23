@@ -31,11 +31,9 @@ import { hasExecutableCode } from "./executable-source.ts";
 import { ALL_PACKAGES, integrationRerun } from "./integration.ts";
 import { repositoryFiles } from "./repository-files.ts";
 import { CI_WORKFLOW, LABS_RECORDS } from "./test-records-config.ts";
-import { loadTopology } from "./test-topology.ts";
-import { compiledRowTest } from "./test-topology/compiled-row.ts";
+import { allCoverageMembers, loadTopology } from "./test-topology.ts";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import {
-  coverageMembers,
   EXCLUDED_FROM_COVERAGE_GATE,
   FROZEN_CELL_PACKAGES,
 } from "./test-topology/unit.ts";
@@ -77,7 +75,10 @@ export const LABS_DIALS: ChosenDials = {
   LANES_MAX: 30,
   // GitHub's job-matrix limit.
   FULL_LANES_MAX: 256,
-  UNMEASURED_COST_SECONDS: 1,
+  // Charged only where a suite has no measured unit at all, since one with
+  // any charges an unmeasured unit what its measured units take. Near the 27
+  // seconds a file of the native suite took when nothing had measured it.
+  UNMEASURED_COST_SECONDS: 30,
   VALUE_FLOOR: 0.05,
   WEIGHT_PROVEN: 0.55,
   WEIGHT_BREADTH: 0.25,
@@ -155,10 +156,8 @@ export const LABS_DIALS: ChosenDials = {
  */
 export async function candidateSurfaces(root: string): Promise<string[]> {
   return (await repositoryFiles(root)).filter((file) =>
-    !compiledRowTest(file) && (
-      DENO_TEST_FILE.test(file) ||
-      (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
-    )
+    DENO_TEST_FILE.test(file) ||
+    (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
   );
 }
 
@@ -175,10 +174,6 @@ const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
     path: "patterns-legacy/",
     reason:
       "read-only Cell pattern porting reference kept outside the workspace",
-  },
-  {
-    path: "runtime/core/cf/tests/fixtures/",
-    reason: "pattern test modules run by the native CLI tests",
   },
   {
     path: "runtime/core/compiler/tests/fixtures/",
@@ -322,12 +317,13 @@ export const LABS = {
   topology: loadTopology,
   capabilities: CAPABILITIES,
   coverage: {
-    members: coverageMembers,
+    members: allCoverageMembers,
     excluded: EXCLUDED_FROM_COVERAGE_GATE,
     // A file with no record in a report owes nothing where it opts out of
     // Deno's coverage, which leaves it out of every report, or where it
     // compiles to no executable code; the compile happens only for files a
-    // report leaves out.
+    // report leaves out. A Rust file with a function that no measured binary
+    // compiled owes every line, since its tests did not reach it.
     sources: {
       roots: COVERAGE_ROOTS,
       skippedDirectories: EXCLUDED_DIRECTORIES,

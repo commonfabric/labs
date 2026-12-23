@@ -762,6 +762,19 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. A held firing is recorded and is visible to
   whoever installed the rule.
+- **VIEW-95.** Where the trigger query of a rule that runs as its writer
+  (VIEW-90) is refused, or its rows cannot be loaded, the rule fires nothing.
+  The operator's instrumentation receives the space, the plan, the rule, and
+  the cause: the bound of CALL-29 that the query passed, the kind of refusal,
+  or that the rows could not be loaded. While the space is loaded this is
+  reported once for each rule and writer, until the query succeeds or the plan
+  or the cause changes. Work that runs for the writer without a session that
+  can load every input is reported on its own. Where a commit of the same space
+  asked for the evaluation, the record of that request says that it failed.
+  An input that is pending or syncing (VIEW-80), or a wish without a match, is
+  not a failure: the rule waits for it.
+  The bound a query passes can depend on rows that a person may not read, so
+  anyone else learns of the failure only as LABEL-34 allows.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
@@ -834,6 +847,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A left join cannot tell that no row matched from a matched row whose fields are empty | VIEW-3 | T-VIEW-12 | B-099 |
 | A rule fires on a change a caller pushes in, without comparing the change's relation with the rule's trigger | VIEW-63 | T-VIEW-15 | C-139 |
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
+| A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
 | A rule reported as halted fires again, and a rule's writes and removals skip the checks a handler's writes pass | VIEW-67, VIEW-75 | T-VIEW-15 | C-139 |
@@ -929,7 +943,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   every run. A rule whose principal lost access does not fire, and fires
   again only after access returns. A rule's write that the commit check
   refuses is refused. A budget used up by confidential firings does not
-  delay a public one. A scheduled rule fires in a space parked on disk.
+  delay a public one. A scheduled rule fires in a space parked on disk. A
+  trigger query past its fuel fires nothing, and the record of the
+  evaluation says that it failed. Two such commits give one report, which
+  names the bound, and another rule of the same plan still fires.
 - **T-VIEW-16. Counts are real.** The counts a read reports equal those of
   instrumentation at the store's binding. A read after a wake counts every
   row it decoded.
@@ -958,14 +975,13 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   record is present. A one-shot read that drops nothing wrote nothing.
 - **T-VIEW-24. Unavailable values.** For each of the five reasons, a
   computation that reads the value does not run and its consumers three
-  levels down are unavailable with the same reason, in the engine and in
-  plain evaluation. A guard on the first level runs and sees the reason.
-  With two unavailable inputs the result has the reason VIEW-80 ranks
-  first. A handler with an unavailable input is not run and writes
-  nothing. A row-set read over a refused field is refused when strict and
-  drops the row under `skip`, and over a pending field is pending. A
-  pending result writes nothing to the store. A reason whose label the
-  viewer may not read arrives as refused with no message.
+  levels down are unavailable with the same reason. A guard on the first
+  level runs and sees the reason. With two unavailable inputs the result has
+  the reason VIEW-80 ranks first. A handler with an unavailable input is not
+  run and writes nothing. A row-set read over a refused field is refused
+  when strict and drops the row under `skip`, and over a pending field is
+  pending. A pending result writes nothing to the store. A reason whose
+  label the viewer may not read arrives as refused with no message.
 - **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
   once for each row of a list, and the verb writes a field of the user scope.
   Two people each add a row, with no subscription open: each event has its

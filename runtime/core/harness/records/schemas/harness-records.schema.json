@@ -8602,7 +8602,7 @@
     },
     "ToolName": {
       "description": "A string that is a tool name.",
-      "pattern": "^[a-z][a-z0-9_]*$",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
       "type": "string"
     },
     "ToolOutcome": {

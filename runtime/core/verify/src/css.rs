@@ -370,25 +370,36 @@ fn safe_value(name: &str, value: &str) -> bool {
     }
 }
 
-/// Checks literal declarations and the syntax of custom property references.
-pub fn safe_style(text: &str) -> bool {
+fn declarations(text: &str) -> impl Iterator<Item = &str> {
     text.split(';')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .all(|part| {
-            let Some((name, value)) = part.split_once(':') else {
-                return false;
-            };
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim();
-            match name.as_str() {
-                "background" => literal_color(value),
-                "font-variant-numeric" => {
-                    matches!(value, "normal" | "tabular-nums" | "proportional-nums")
-                }
-                _ => (property(&name) || custom(&name)) && safe_value(&name, value),
-            }
-        })
+}
+
+fn safe_declaration(part: &str) -> bool {
+    let Some((name, value)) = part.split_once(':') else {
+        return false;
+    };
+    let name = name.trim().to_ascii_lowercase();
+    let value = value.trim();
+    match name.as_str() {
+        "background" => literal_color(value),
+        "font-variant-numeric" => {
+            matches!(value, "normal" | "tabular-nums" | "proportional-nums")
+        }
+        _ => (property(&name) || custom(&name)) && safe_value(&name, value),
+    }
+}
+
+/// Checks literal declarations and the syntax of custom property references.
+pub fn safe_style(text: &str) -> bool {
+    declarations(text).all(safe_declaration)
+}
+
+/// Returns the first declaration that `safe_style()` does not accept. Only the
+/// compiler names it, so the browser module does not include this function.
+pub fn refused_declaration(text: &str) -> Option<&str> {
+    declarations(text).find(|part| !safe_declaration(part))
 }
 
 fn literal_color(value: &str) -> bool {

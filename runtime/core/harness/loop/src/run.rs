@@ -52,8 +52,9 @@ const NOT_RUN: &str = "The call was not run, because its run ended first.";
 /// What a child run holds from the `delegate` call that started it
 /// (AGENT-55).
 pub(crate) struct Grant {
-    /// A child must stop by its parent's deadline, even when it starts later.
-    pub(crate) deadline: Timestamp,
+    /// A child must stop by its parent's active elapsed-time deadline, even
+    /// when it starts later.
+    pub(crate) active_deadline: u64,
     /// The parent's released prompt bindings.
     pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
@@ -571,8 +572,9 @@ pub(crate) struct Run {
     /// request being made holds, where it holds any that no earlier request
     /// held (RUN-7).
     through: Option<u64>,
-    /// When the limit on the run's elapsed time is reached (AGENT-10).
-    pub(crate) deadline: Timestamp,
+    /// When the limit on the run's active elapsed time is reached (AGENT-10),
+    /// measured on [`Clock::active_ms`] so system sleep does not expire runs.
+    pub(crate) active_deadline: u64,
     /// The usage of each child that has ended, with its own children's.
     pub(crate) child_usage: HashMap<SessionId, UsageTotal>,
     /// What each child that has ended is known to have cost, in the currency
@@ -629,7 +631,7 @@ impl Run {
             resumed: false,
             overtaken: false,
             through: None,
-            deadline: Timestamp(0),
+            active_deadline: 0,
             child_usage: HashMap::new(),
             child_spent: HashMap::new(),
             unsettled: Vec::new(),
@@ -679,14 +681,9 @@ impl Run {
             }
         }
         run.resumed = run.state.open_calls();
-        run.deadline = Timestamp(
-            run.state
-                .started
-                .map_or(0, |started| started.0)
-                .saturating_add(run.live.profile().limits.elapsed_ms),
-        );
+        run.active_deadline = run.flight.active_deadline;
         if let Some(grant) = &run.grant {
-            run.deadline = run.deadline.min(grant.deadline);
+            run.active_deadline = run.active_deadline.min(grant.active_deadline);
         }
         Ok(run)
     }
@@ -710,6 +707,20 @@ impl Run {
 
     pub(crate) fn now(&self) -> Timestamp {
         self.h.setup().clock.now()
+    }
+
+    pub(crate) fn active_ms(&self) -> u64 {
+        self.h.setup().clock.active_ms()
+    }
+
+    /// Remaining active elapsed-time budget in milliseconds.
+    pub(crate) fn remaining_ms(&self) -> u64 {
+        self.active_deadline.saturating_sub(self.active_ms())
+    }
+
+    /// Wall-clock deadline given to a tool provider for a call starting now.
+    pub(crate) fn call_deadline(&self) -> Timestamp {
+        Timestamp(self.now().0.saturating_add(self.remaining_ms()))
     }
 
     #[cfg(feature = "faults")]
@@ -804,12 +815,12 @@ impl Run {
     }
 
     /// Waits for `future`, and stops waiting when the run is canceled or
-    /// reaches the limit on its elapsed time (AGENT-10, AGENT-18).
+    /// reaches the limit on its active elapsed time (AGENT-10, AGENT-18).
     pub(crate) async fn attend<T>(&self, future: impl Future<Output = T>) -> Step<T> {
         tokio::select! {
             biased;
             () = self.flight.canceled.canceled() => Err(Stop::Cancel),
-            () = self.h.setup().clock.at(self.deadline) => {
+            () = self.h.setup().clock.at_active(self.active_deadline) => {
                 Err(Stop::Fail(failure::limit(LimitName::ElapsedTime)))
             }
             value = future => Ok(value),
@@ -1123,7 +1134,7 @@ impl Run {
         if self.state.step >= limits.model_requests {
             return Err(Stop::Fail(failure::limit(LimitName::ModelRequests)));
         }
-        if self.now() >= self.deadline {
+        if self.active_ms() >= self.active_deadline {
             return Err(Stop::Fail(failure::limit(LimitName::ElapsedTime)));
         }
         if let Some(cost) = &limits.cost
@@ -1492,8 +1503,8 @@ impl Run {
                 }));
             };
             self.flush()?;
-            let until = Timestamp(self.now().0.saturating_add(wait));
-            self.attend(self.h.setup().clock.at(until)).await?;
+            let until = self.active_ms().saturating_add(wait);
+            self.attend(self.h.setup().clock.at_active(until)).await?;
         }
     }
 

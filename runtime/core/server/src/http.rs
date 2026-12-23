@@ -1112,6 +1112,7 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
 pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
+    pub(crate) routed_sessions: crate::resolve::RoutedSessions,
     lookups: LookupPool,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
@@ -1189,6 +1190,7 @@ pub async fn serve(
     let state = Arc::new(HttpState {
         builds: Mutex::new(Arc::new(builds)),
         peers: Mutex::default(),
+        routed_sessions: Default::default(),
         directory,
         compiler,
         compile_frame,
@@ -1443,7 +1445,7 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
     endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
 }
 
-/// Serves each stream a router opens as a session of its own.
+/// Serves each stream a router opens under a lease of its own.
 async fn router_connection(
     state: Arc<HttpState>,
     gate: Arc<dyn crate::interconnect::InterconnectGate>,
@@ -1453,9 +1455,9 @@ async fn router_connection(
     let Ok(connection) = incoming.await else {
         return;
     };
-    let router_id = crate::interconnect::router_identity(&connection);
+    let router = crate::interconnect::connected_router(&connection);
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
+        let (state, gate, router) = (state.clone(), gate.clone(), router.clone());
         state.clone().connections.spawn(async move {
             let header = tokio::time::timeout(
                 ROUTED_HEADER_TIMEOUT,
@@ -1468,7 +1470,7 @@ async fn router_connection(
                         state,
                         gate,
                         require_session_binding,
-                        router_id,
+                        router,
                         header,
                         send,
                         recv,
@@ -1985,6 +1987,28 @@ pub(crate) fn session_peer(
     state.peers.lock().ok()?.get(&token)?.upgrade()
 }
 
+/// The turn of a space that can serve a request, which one that the gate
+/// refuses or that is fenced cannot yet.
+async fn open_turn(
+    directory: &crate::directory::Shared,
+    space: [u8; 32],
+) -> Option<crate::directory::Turn> {
+    let turn = directory.turn(space).await.ok()?;
+    (!directory.fenced(space)).then_some(turn)
+}
+
+/// Tells an HTTP client to repeat its request.
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::RETRY_AFTER, "1"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+    )
+        .into_response()
+}
+
 async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let headers = request.headers();
     let Some(peer) = session_peer(&state, headers) else {
@@ -2013,8 +2037,8 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let Ok(turn) = directory.turn(space).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let Some(turn) = open_turn(&directory, space).await else {
+        return unavailable();
     };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
@@ -2075,17 +2099,8 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let Ok(turn) = directory.turn(decode(&request.space)?).await else {
-        return Some(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [
-                    (header::RETRY_AFTER, "1"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-            )
-                .into_response(),
-        );
+    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
+        return Some(unavailable());
     };
     let (media, bytes) = state
         .lookup(move || directory.fetch(turn, &peer, at))
@@ -2154,8 +2169,8 @@ async fn bootstrap(
         return StatusCode::NOT_FOUND.into_response();
     };
     let directory = state.directory.shared.clone();
-    let Ok(turn) = directory.turn(id).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let Some(turn) = open_turn(&directory, id).await else {
+        return unavailable();
     };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),

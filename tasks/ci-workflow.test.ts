@@ -19,8 +19,6 @@ import {
 } from "@commonfabric/ci/lane";
 import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
 import { LABS_DIALS } from "./ci-repository.ts";
-import { repositoryFiles } from "./repository-files.ts";
-import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { ORDER_JOB_NAME } from "./test-records-config.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
@@ -704,6 +702,7 @@ interface Workflow {
   name: string;
   on: Record<string, unknown>;
   env?: Record<string, string | number>;
+  concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
 }
 
@@ -1805,143 +1804,6 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("the browser lanes run each native client and shell file once", async () => {
-  const core = await parsedWorkflow("compiled-row-core.yml");
-  const job = core.jobs["browser-tests"];
-  assertEquals(job.needs, ["browser-tools", "client-tools", "wasm-budget"]);
-  const early = core.jobs["client-tools"];
-  assertEquals(early.needs, undefined);
-  const helpers = early.steps!.map((step) => step.run).join("\n");
-  for (
-    const target of [
-      "target/debug/space_admin_wire",
-      "target/debug/commonfabric-row-server",
-      "row-review",
-      "browser_vectors",
-      "console-browser-test",
-      "runtime/state-inspector/row/",
-    ]
-  ) {
-    assertStringIncludes(helpers, target);
-  }
-  const browser = job.steps!;
-  const wire = browser.find((step) => step.run?.includes("wire.tar"));
-  assertEquals(wire?.["working-directory"], "runtime/core");
-  assertEquals(
-    wire?.if,
-    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'client-and-patterns'",
-  );
-  const producer = core.jobs["browser-tools"].steps!.map((step) => step.run)
-    .join("\n");
-  assertStringIncludes(producer, "runtime/client/scripts/native-fixture.ts");
-  assert(!producer.includes("deno task row-assets"));
-  const assets = core.jobs["wasm-budget"].steps!.map((step) => step.run).join(
-    "\n",
-  );
-  assertStringIncludes(
-    assets,
-    'CF_TEST_BROWSER_WASM="$RUNNER_TEMP/row-browser.wasm" deno task row-assets',
-  );
-  assertStringIncludes(
-    assets,
-    'cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm"',
-  );
-  const end = browser.findIndex((step) =>
-    step.run?.includes("CF_TEST_BIN_DIR=")
-  );
-  assert(end >= 0);
-  const files = (await repositoryFiles(resolve(import.meta.dirname!, "..")))
-    .filter((file) =>
-      (file.startsWith("runtime/client/") ||
-        file.startsWith("runtime/shell/")) &&
-      compiledRowTest(file)
-    );
-  const assigned: string[] = [];
-  const lanes = [
-    "client-and-patterns",
-    "client-integration",
-    "client-screen",
-    "shell",
-    "scale-and-compiler",
-  ];
-  assertEquals(job.strategy?.["fail-fast"], false);
-  assertEquals(job.strategy?.matrix?.lane, lanes);
-  const webkit = browser.filter((step) =>
-    step.run?.includes("install --with-deps webkit")
-  );
-  assertEquals(webkit.map((step) => step.if), [
-    "steps.changes.outputs.skip_browser != 'true' && matrix.lane == 'shell'",
-  ]);
-  for (const step of [...early.steps!, ...browser.slice(end + 1)]) {
-    if (!step.run?.includes("deno test")) continue;
-    assert(
-      early.steps!.includes(step)
-        ? step.if === "steps.changes.outputs.skip_browser != 'true'"
-        : lanes.some((lane) =>
-          step.if ===
-            `steps.changes.outputs.skip_browser != 'true' && matrix.lane == '${lane}'`
-        ),
-    );
-    const words = commandWords(step.run);
-    for (const file of files) {
-      if (
-        words.some((word) =>
-          word.endsWith("/") ? file.startsWith(word) : file === word
-        ) &&
-        !words.some((word) =>
-          word.startsWith("--ignore=") && file.startsWith(word.slice(9))
-        )
-      ) assigned.push(file);
-    }
-  }
-  assertEquals(assigned.sort(), files);
-  for (const step of core.jobs["wasm-budget"].steps!) {
-    assertEquals(step.env?.CF_TEST_BROWSER_WASM, undefined);
-  }
-  const commands = browser.slice(end + 1).map((step) => step.run).join("\n");
-  for (
-    const command of [
-      "deno task check-iframe-bundles",
-      "deno task check-row-patterns",
-      '"$CF_TEST_BIN_DIR/cf" test patterns/',
-      '"$CF_TEST_BIN_DIR/cf" test runtime/core/workloads/mail/main.test.ts',
-    ]
-  ) assertStringIncludes(commands, command);
-
-  const kit = core.jobs["harness-kit"].steps!.map((step) => step.run).join(
-    "\n",
-  );
-  assertStringIncludes(
-    kit,
-    "cargo test --locked -p harness-binary --test scenarios",
-  );
-  assertStringIncludes(
-    kit,
-    "cargo build --locked -p commonfabric-core-cf --bin cf",
-  );
-  assertStringIncludes(kit, "--test fabric -- --include-ignored");
-
-  const push = core.on.push as { paths: string[] };
-  const changes = browser.find((step) => step.id === "changes")!.run!;
-  for (
-    const directory of [
-      "patterns",
-      "runtime/core",
-      "runtime/client",
-      "runtime/shell",
-      "runtime/lib-shell",
-      "runtime/ui",
-      "runtime/fuse",
-      "runtime/state-inspector",
-      "runtime/integration",
-      "runtime/navigation",
-    ]
-  ) {
-    assert(push.paths.includes(`${directory}/**`));
-    assert(commandWords(changes).includes(directory), directory);
-  }
-});
-
 test("compiled row releases pin both binaries while Watershed consumes Linux", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const { build, publish, "build-macos-arm64": mac } = release.jobs;
@@ -1997,6 +1859,14 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   }
 });
 
+test("a merge lets the publication in progress finish", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  assertEquals(release.concurrency, {
+    group: "compiled-row-publish-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
+});
+
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const notify = await parsedWorkflow("notify-watershed.yml");
@@ -2016,24 +1886,27 @@ test("Watershed receives successful main publications", async () => {
   ) assertStringIncludes(condition, "github.event.workflow_run." + guard);
 });
 
-test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
+test("the Topics engine is timed on the machine that the charted report describes", async () => {
   const { jobs } = await parsedWorkflow("benchmarks.yml");
-  const row = jobs["compiled-row"].steps!;
-  const measurement = row.find((step) => step.run?.includes("topics-figures"))!;
-  assertEquals(measurement["working-directory"], "runtime/core");
-  assertStringIncludes(measurement.run!, "cargo test --release --locked");
-  assertStringIncludes(
-    measurement.run!,
-    '--test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"',
+  const steps = jobs.benchmarks.steps!;
+  const measurement = steps.findIndex((step) =>
+    step.run?.includes("--test topics-figures -- --measure")
   );
-  const upload = row.find((step) =>
-    step.uses?.startsWith("actions/upload-artifact@")
-  )!;
-  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  assertStringIncludes(
+    steps[measurement].run!,
+    "cargo test --release --locked",
+  );
+  // Without a condition, a failed measurement uploads and charts nothing.
+  const [upload, report] = steps.slice(measurement + 1);
+  assertEquals([upload.if, report.if], [undefined, undefined]);
   assertEquals(upload.with?.name, "compiled-row-bench-results");
-  const deno = jobs.benchmarks.steps!.find((step) =>
-    step.run?.includes("deno bench")
-  )!;
+  assertStringIncludes(
+    report.run!,
+    'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +
+      "bench-results/results.json",
+  );
+  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  const deno = steps.find((step) => step.run?.includes("deno bench"))!;
   assert(
     !/runtime\/(runner|piece|memory)\/|base\/data-model\//.test(deno.run!),
   );

@@ -110,11 +110,8 @@ fn resolve(
 }
 
 impl Evaluator<'_> {
-    fn offer(
-        &self,
-        id: InputId,
-        labels: &mut LabelDictionary,
-    ) -> Result<(Match, QueryOutput), Unavailable> {
+    /// The root and the output that the wish `id` matches. This reads no rows.
+    fn matched(&self, id: InputId) -> Result<(&dyn Root, Match), Unavailable> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
@@ -139,7 +136,24 @@ impl Evaluator<'_> {
             .borrow_mut()
             .entry((self.plan.hash(), provider.hash(), id))
             .or_insert_with(|| resolve(self.plan, def, spec, &provider));
-        let shape = shape?;
+        Ok((&**root, shape?))
+    }
+
+    /// Whether `id` is a wish that has no value because nothing matches it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unmatched(&self, id: InputId) -> bool {
+        use Unavailable::{Export, Root, Space};
+        !self.world.inputs.contains_key(&id)
+            && matches!(self.matched(id), Err(Space | Root | Export))
+    }
+
+    fn offer(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<(Match, QueryOutput), Unavailable> {
+        let (root, shape) = self.matched(id)?;
+        let provider = root.plan();
         let world = root
             .materialize(
                 self.session

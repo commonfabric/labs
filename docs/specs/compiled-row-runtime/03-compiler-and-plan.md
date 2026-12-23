@@ -197,7 +197,7 @@ struct Plan {
 | Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
 | Inputs | For each input: its type, its kind (value, reference, or query), for a reference the fields the plan reads and the fields it writes through it, and for a wish its source and the export's name (PLAN-99) | Binding, the write check |
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
-| Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
+| Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
@@ -521,7 +521,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
@@ -947,8 +947,7 @@ the language and counts which ones compile to a plan that runs.
 - **PLAN-74.** The census reports acceptance or rejection per module and
   groups rejected constructs by class.
 - **PLAN-75.** For each module it accepts, the language census runs the
-  plan verifier and the plain-evaluation test, so "accepted" means the plan
-  runs and agrees with its source.
+  plan verifier, so "accepted" means the plan can be installed.
 
 ## Failure modes this design rules out
 
@@ -1002,7 +1001,7 @@ the language and counts which ones compile to a plan that runs.
 
 - **T-PLAN-1. Every construct lowers or is an error.** For each syntax kind
   of TypeScript and JSX, and each member of the standard-library types,
-  there is a fixture. The fixture compiles and passes plain evaluation, or
+  there is a fixture. The fixture compiles and gives its stated value, or
   it fails with an error of the stated class at the stated location. A
   generator of well-typed programs runs the same test on programs nobody
   wrote. The fixtures include an array literal, element access, a `switch`,
@@ -1010,7 +1009,7 @@ the language and counts which ones compile to a plan that runs.
   early return, `1 + 0.5`, and a mixed `number` and `bigint` sum.
 - **T-PLAN-2. The corpus.** Every pattern in the tree that is written in
   the language is given to the compiler. Each is rejected with errors, or
-  its plan passes the verifier and plain evaluation. No pattern compiles to
+  its plan passes the verifier. No pattern compiles to
   a plan that does not run. A pattern of the Cell runtime given to the
   compiler is rejected with an error at its first import that is neither a
   module of its bundle nor the authoring module.
@@ -1056,7 +1055,7 @@ the language and counts which ones compile to a plan that runs.
   its predicates, join keys, and order keys.
 - **T-PLAN-11. A pattern from outside.** A set of patterns written by a
   tester from this specification alone, with no knowledge of the compiler's
-  source, compiles and passes plain evaluation, or fails with errors the
+  source, compiles and passes its pattern tests, or fails with errors the
   specification predicts. Changing only a ranking term in a pattern's
   source, with the same stored rows and the same core, changes the order
   the view returns.

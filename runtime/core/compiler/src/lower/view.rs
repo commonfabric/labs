@@ -1507,6 +1507,13 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
+                    } else if component && let Some((ty, value)) = scalar(e) {
+                        // A literal is part of the template, so the conditions
+                        // around the element add no label to it.
+                        let ty = self.ty(ty);
+                        Attribute::Constant {
+                            value: self.constant(ty, value),
+                        }
                     } else {
                         let mut value = if key == "href" && self.undefined(f, e) {
                             let string = self.ty(TypeDef::String);
@@ -1550,6 +1557,12 @@ impl<'a> Lower<'a, '_> {
                         {
                             value = self.instance(f, value)?.0;
                         }
+                        let shape =
+                            if component && matches!(sink, SinkClass::ComponentProperty { .. }) {
+                                self.property_shape(f, tag, key, value.ty)?
+                            } else {
+                                None
+                            };
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
@@ -1562,7 +1575,13 @@ impl<'a> Lower<'a, '_> {
                                     .ok_or_else(|| f.fail("editor needs a writable field"))?,
                             );
                         }
-                        Attribute::Hole { hole }
+                        match shape {
+                            Some(shape) => Attribute::Named {
+                                hole,
+                                shape: shape.into(),
+                            },
+                            None => Attribute::Hole { hole },
+                        }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
@@ -1578,14 +1597,13 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
+                    let value = crate::frontend::jsx_attribute(l);
+                    if key == "style" {
+                        self.check_style(f, l.span, &String::from_utf16_lossy(&value.to_utf16()))?;
+                    }
                     let ty = self.ty(TypeDef::String);
                     Attribute::Constant {
-                        value: self.constant(
-                            ty,
-                            Literal::String {
-                                value: crate::frontend::jsx_attribute(l),
-                            },
-                        ),
+                        value: self.constant(ty, Literal::String { value }),
                     }
                 }
                 None => {
@@ -1599,6 +1617,23 @@ impl<'a> Lower<'a, '_> {
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
+        }
+        if tag == "cf-url-param" && !choices.pending.is_empty() {
+            return Err(f.fail(
+                "`cf-url-param` does nothing in a conditional, so bind one handler and \
+                 choose inside it",
+            ));
+        }
+        if tag == "cf-url-param"
+            && (events.is_empty()
+                || events
+                    .values()
+                    .any(|event: &EventBinding| event.prediction != Prediction::SessionLocal))
+        {
+            return Err(f.fail(
+                "opening a link sends this event, so bind a handler that writes only \
+                 `PerSession` state",
+            ));
         }
         if choices.pending.is_empty() {
             self.pair_control(f, p, &attributes, &mut events, choices)?;
@@ -1935,7 +1970,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, false) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
@@ -1986,7 +2021,14 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty()
+        let mut captures = false;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
+        }
+        if captures
+            || !self.lists.is_empty()
             || !self.sites.is_empty()
             || !collections.is_empty()
             || self
@@ -2026,6 +2068,7 @@ impl<'a> Lower<'a, '_> {
         let title = outputs.get("[TITLE]").copied();
         // A nested mount must keep the wrapper as the parent of its provider.
         // Give it a private member template, outside the public export set.
+        let exports = outputs.clone();
         let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
         let projections = outputs
             .into_iter()
@@ -2136,6 +2179,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
+            let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2309,6 +2353,24 @@ impl<'a> Lower<'a, '_> {
                     (trace, false)
                 }
             };
+            // Each export evaluates from its own copy of the body's values.
+            let mut observed = false;
+            if f.wrote_capture(start, self.graph.budget)? {
+                for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
+                    let symbols = self.graph.callback_symbols(file, other.span())?;
+                    observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
+                }
+            }
+            if observed {
+                return Err(self.graph.error(
+                    file,
+                    e.span(),
+                    "LANG-116",
+                    "This export changes a value that the pattern's body made, and another \
+                     export cannot see the change. Change a copy in the called function, such \
+                     as `[...items]`, and return it.",
+                ));
+            }
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
@@ -3538,4 +3600,23 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a number or a boolean written directly as a component property.
+fn scalar(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let number = |value| {
+        let value = Number::new(value);
+        Some((TypeDef::Number, Literal::Number { value }))
+    };
+    match e.get_inner_expression() {
+        Expression::NumericLiteral(n) => number(n.value),
+        Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
+            match u.argument.get_inner_expression() {
+                Expression::NumericLiteral(n) => number(-n.value),
+                _ => None,
+            }
+        }
+        Expression::BooleanLiteral(b) => Some((TypeDef::Bool, Literal::Bool { value: b.value })),
+        _ => None,
+    }
 }

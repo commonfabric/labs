@@ -35,7 +35,7 @@ import {
   withWaitForConditionTimeout,
 } from "../utils.ts";
 
-// What the toolshed answers with when its fetch to the shell dev server fails.
+// What a proxy in front of the shell answers with when its fetch fails.
 const PROXY_FAILURE_TEXT =
   "Failed to proxy to http://localhost:6000/. Is the shell dev server running?";
 
@@ -1540,7 +1540,7 @@ describe("shell-failure-reports", () => {
   describe("login()", () => {
     it("throws naming the identity and the page it failed against", async () => {
       await load("/refusing-shell");
-      const identity = await Identity.generate({ implementation: "noble" });
+      const identity = Identity.generate();
 
       const message = await rejectionMessage(login(page, identity));
       expect(message).toContain(

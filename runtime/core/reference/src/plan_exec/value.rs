@@ -195,6 +195,29 @@ const _: () = assert!(
 );
 
 impl Datum {
+    /// Gives the form that a `Map` key or a `Set` element is kept in.
+    pub(super) fn without_negative_zero(mut self) -> Self {
+        fn found(value: &Value) -> bool {
+            match value {
+                Value::Number(n) => n.bits() == (-0.0_f64).to_bits(),
+                Value::Some(inner) | Value::Union { payload: inner, .. } => found(&inner.value),
+                _ => false,
+            }
+        }
+        if !found(&self.value) {
+            return self;
+        }
+        self.value = Rc::new(match &*self.value {
+            Value::Some(inner) => Value::Some(inner.clone().without_negative_zero()),
+            Value::Union { tag, payload } => Value::Union {
+                tag: *tag,
+                payload: payload.clone().without_negative_zero(),
+            },
+            _ => Value::Number(Number::new(0.0)),
+        });
+        self
+    }
+
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
         let height = value
@@ -462,6 +485,49 @@ impl Value {
                 components: components.clone(),
             },
         }
+    }
+
+    /// Returns plain data as a plan literal without its labels, or `None` for
+    /// a value that plain data cannot hold.
+    pub(crate) fn to_literal(&self) -> Option<Literal> {
+        let child = |value: &Datum| value.value.to_literal();
+        Some(match self {
+            Self::Undefined => Literal::None,
+            Self::Bool(value) => Literal::Bool { value: *value },
+            Self::Number(value) => Literal::Number { value: *value },
+            Self::Text(value) => Literal::String {
+                value: value.clone(),
+            },
+            Self::Enum(tag) => Literal::Enum { tag: *tag },
+            Self::Some(value) => Literal::Some {
+                value: Box::new(child(value)?),
+            },
+            Self::Array(values) => Literal::Array {
+                elements: values.iter().map(child).collect::<Option<_>>()?,
+            },
+            Self::Record(fields) => Literal::Record {
+                fields: fields
+                    .iter()
+                    .filter(|(_, value)| *value.value != Self::Undefined)
+                    .map(|(&field, value)| {
+                        // An optional field can hold a wrapped value.
+                        let value = match &*value.value {
+                            Self::Some(value) => value,
+                            _ => value,
+                        };
+                        Some(LiteralField {
+                            field,
+                            value: child(value)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
+            Self::Union { tag, payload } => Literal::Union {
+                tag: *tag,
+                payload: Box::new(child(payload)?),
+            },
+            _ => return None,
+        })
     }
 }
 

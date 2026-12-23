@@ -1,0 +1,194 @@
+/**
+ * The tests that start the runtime's native binaries or its browser build,
+ * and the pattern tests `cf test` runs. Each builds what it needs from this
+ * checkout, in Cargo's debug profile, unless `CF_TEST_BIN_DIR` names
+ * prebuilt binaries, so a lane runs them with a Rust toolchain and nothing
+ * built beforehand.
+ */
+
+import {
+  type Check,
+  commandSuite,
+  type FilePart,
+  fileSuite,
+  type Suite,
+} from "@commonfabric/ci/suite";
+import { shuffleSeed } from "@commonfabric/test-support/shuffle";
+import { repositoryFiles } from "../repository-files.ts";
+import { DENO_TEST_FILE } from "./deno-task.ts";
+import { memberScope } from "./unit.ts";
+
+/**
+ * Each group of such tests: `packageDir` is where `deno test` runs them,
+ * `scope` the directory whose records scope they are kept under where that is
+ * not `packageDir`, and `tests` the tests, each a file, a directory ending in
+ * `/` holding every test file under it, or a pattern every file it matches.
+ */
+const PARTS: readonly {
+  packageDir: string;
+  scope?: string;
+  tests: readonly (string | RegExp)[];
+}[] = [
+  {
+    packageDir: "base/pattern-language",
+    tests: [
+      "base/pattern-language/test/table-parity.test.ts",
+      "base/pattern-language/test/harness/",
+    ],
+  },
+  {
+    packageDir: "runtime/client",
+    tests: ["runtime/client/"],
+  },
+  {
+    packageDir: "runtime/shell",
+    tests: [
+      "runtime/shell/test/row-assets.test.ts",
+      "runtime/shell/test/row-auth-browser.test.ts",
+      "runtime/shell/test/row-entry.test.ts",
+      "runtime/shell/test/row-history-scrubber.test.ts",
+      "runtime/shell/test/row-host-browser.test.ts",
+      "runtime/shell/test/row-shell-browser.test.ts",
+      "runtime/shell/test/row-shell-live.test.ts",
+      "runtime/shell/test/row-space-view.test.ts",
+    ],
+  },
+  {
+    packageDir: "runtime/state-inspector",
+    tests: ["runtime/state-inspector/row/"],
+  },
+  {
+    packageDir: "runtime/fuse",
+    tests: ["runtime/fuse/row-mount/live.test.ts"],
+  },
+  {
+    packageDir: ".",
+    scope: "runtime/core/workloads",
+    tests: ["runtime/core/workloads/tests/"],
+  },
+  {
+    packageDir: ".",
+    scope: "patterns",
+    tests: [
+      "patterns/showcase/iframe-guests.test.mts",
+      /^patterns\/showcase\/iframe-[^/]*\/[^/]*\.test\.mts$/,
+    ],
+  },
+];
+
+/** The test that drives the shell's hosts in WebKit as well as Chrome. */
+const WEBKIT = "runtime/shell/test/row-host-browser.test.ts";
+
+/** The test of the harness console, which its own task builds for. */
+const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
+
+/** The pattern test of the mail workload, which `cf test` runs. */
+const MAIL = "runtime/core/workloads/mail/main.test.ts";
+
+/** The test of collaborative editing the browser budget's check runs. */
+const COLLABORATIVE = "runtime/core/wasm/collaborative.test.mjs";
+
+/** Whether `file` is one of a part's tests. */
+function holds(tests: readonly (string | RegExp)[], file: string): boolean {
+  return DENO_TEST_FILE.test(file) &&
+    tests.some((entry) =>
+      typeof entry !== "string"
+        ? entry.test(file)
+        : entry.endsWith("/")
+        ? file.startsWith(entry)
+        : file === entry
+    );
+}
+
+/** Whether `file` is a pattern test, which `cf test` runs. */
+function patternTest(file: string): boolean {
+  return file.startsWith("patterns/") && /\.test\.tsx?$/.test(file);
+}
+
+/**
+ * Whether `file`, repository-relative, is a test this module's suites run,
+ * or one a check here or in `./cargo.ts` runs, which the package's own
+ * suite therefore leaves out.
+ */
+export function nativeTest(file: string): boolean {
+  return patternTest(file) ||
+    [HARNESS_CONSOLE, MAIL, COLLABORATIVE].includes(file) ||
+    PARTS.some(({ tests }) => holds(tests, file));
+}
+
+/** The part of each package holding some of `files`. */
+function partsOf(files: readonly string[]): FilePart[] {
+  return PARTS.flatMap(({ packageDir, scope, tests }) => {
+    const held = files.filter((file) => holds(tests, file));
+    return held.length === 0 ? [] : [{
+      packageDir,
+      flags: ["-A", "--frozen=true"],
+      records: { kind: "unit", scope: memberScope(scope ?? packageDir) },
+      files: held,
+    }];
+  });
+}
+
+/** The command that runs the pattern test `file` with `cf`. */
+const cfTest = (file: string) => () => [
+  "bin/cf",
+  "test",
+  file,
+  "--seed",
+  String(shuffleSeed()),
+];
+
+/** The checks that run a test through the command its package gives it. */
+const CHECKS: readonly Check[] = [
+  {
+    name: "harness-console-browser",
+    kind: "browser",
+    reachedBy: ["runtime/harness-console/", "runtime/core/harness/"],
+    cwd: "runtime/harness-console",
+    command: () => [Deno.execPath(), "task", "console-browser-test"],
+  },
+  {
+    name: "workloads-mail-pattern",
+    kind: "pattern",
+    reachedBy: ["runtime/core/workloads/mail/"],
+    command: cfTest(MAIL),
+  },
+];
+
+/** Every suite of tests that need the runtime built. */
+export async function loadNativeSuites(root: string): Promise<Suite[]> {
+  const files = await repositoryFiles(root);
+  return [
+    fileSuite({
+      id: "native",
+      needs: ["deno", "browser", "cargo", "binaryen"],
+      parts: partsOf(files.filter((file) => file !== WEBKIT)),
+    }),
+    fileSuite({
+      id: "native-webkit",
+      needs: ["deno", "browser", "cargo", "binaryen", "webkit"],
+      parts: partsOf(files.filter((file) => file === WEBKIT)),
+    }),
+    commandSuite({
+      id: "patterns",
+      needs: ["deno", "cargo"],
+      scope: "patterns",
+      // Each test is a unit of its own, which a change to its file reaches.
+      checks: files.filter(patternTest).map((name) => ({
+        name,
+        kind: "pattern",
+        reachedBy: [],
+        command: cfTest(name),
+      })),
+    }),
+    {
+      ...commandSuite({
+        id: "native-checks",
+        needs: ["deno", "browser", "cargo"],
+        scope: memberScope("runtime/core"),
+        checks: CHECKS,
+      }),
+      sources: [HARNESS_CONSOLE, MAIL],
+    },
+  ];
+}

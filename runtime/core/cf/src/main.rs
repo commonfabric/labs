@@ -32,6 +32,8 @@ mod releases;
 #[cfg(not(target_arch = "wasm32"))]
 mod retire;
 #[cfg(not(target_arch = "wasm32"))]
+mod revisions;
+#[cfg(not(target_arch = "wasm32"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod space;
@@ -326,10 +328,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::CompileWorker {
         memory_bytes,
+        cpu_seconds,
         check_types,
     } = cli.command
     {
-        return match worker::run(memory_bytes, check_types) {
+        return match worker::run(memory_bytes, cpu_seconds, check_types) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };

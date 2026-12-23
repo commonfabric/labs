@@ -10,7 +10,17 @@ impl<'a> Checker<'a, '_> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
-        self.flow.first_write.get_or_insert(span);
+        self.change(Effect::State, span);
+    }
+
+    /// Records what an expression changes and forgets the facts about fields
+    /// that the change can invalidate.
+    pub(super) fn change(&mut self, effect: Effect, span: Span) {
+        match effect {
+            Effect::Pure => return,
+            Effect::Local => self.flow.first_local.get_or_insert(span),
+            Effect::State => self.flow.first_write.get_or_insert(span),
+        };
         self.flow.facts.retain(|(_, path), _| path.is_empty());
     }
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
@@ -157,7 +167,7 @@ impl<'a> Checker<'a, '_> {
                             ("subject", T::String),
                         ])
                         .into(),
-                        false,
+                        Effect::Pure,
                     ));
                 }
                 T::Namespace(file) => {
@@ -313,6 +323,16 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(x.span, "private field"));
             }
         };
+        if write
+            && matches!(ty.present(), T::Instance(_))
+            && let Some((_, name)) = m.static_property_info()
+            && let Expression::Identifier(owner) = m.object().get_inner_expression()
+            && let Some(key) = self.symbol(owner)
+        {
+            self.facts
+                .instance_writes
+                .insert((self.file.clone(), m.span().start), (key, name.to_owned()));
+        }
         Ok(ty)
     }
     // Only a let owned by the enclosing function can be accumulated
@@ -332,6 +352,66 @@ impl<'a> Checker<'a, '_> {
         };
         matches!(self.source().decls.get(&key.1),Some(AstKind::VariableDeclarator(v))
             if v.kind==VariableDeclarationKind::Let && outer.start<=v.span.start && v.span.end<=outer.end)
+    }
+
+    /// Classifies an assignment. A name can hold a stored row, so a member
+    /// is local only when the name always holds the literal record it was
+    /// declared with.
+    fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
+        let (id, member) = match target {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
+            _ => match target
+                .as_member_expression()
+                .map(|m| m.object().get_inner_expression())
+            {
+                Some(Expression::Identifier(id)) => (&**id, true),
+                _ => return Effect::State,
+            },
+        };
+        let source = self.source();
+        match self.symbol(id) {
+            Some((_, symbol))
+                if !source.module.contains(&symbol)
+                    && (!member
+                        || source.stable.contains(&symbol)
+                            && matches!(
+                                source.decls.get(&symbol),
+                                Some(AstKind::VariableDeclarator(v))
+                                    if matches!(
+                                        v.init.as_ref().map(|e| e.get_inner_expression()),
+                                        Some(Expression::ObjectExpression(_))
+                                    )
+                            )) =>
+            {
+                Effect::Local
+            }
+            _ => Effect::State,
+        }
+    }
+
+    /// Classifies a change to the elements of the mutable array `e`. State
+    /// enters a function as a parameter, so a member of one can be stored.
+    pub(super) fn changed_array(&self, e: &Expression) -> Effect {
+        let mut root = e.get_inner_expression();
+        let mut member = false;
+        while let Some(m) = root.as_member_expression() {
+            root = m.object().get_inner_expression();
+            member = true;
+        }
+        match root {
+            Expression::Identifier(id) => match self.symbol(id) {
+                Some((_, symbol)) if self.source().module.contains(&symbol) => Effect::State,
+                Some((_, symbol)) if member && self.source().parameters.contains(&symbol) => {
+                    Effect::State
+                }
+                Some(_) => Effect::Local,
+                None => Effect::State,
+            },
+            Expression::ArrayExpression(_)
+            | Expression::CallExpression(_)
+            | Expression::NewExpression(_) => Effect::Local,
+            _ => Effect::State,
+        }
     }
 
     fn target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Ty> {
@@ -789,7 +869,11 @@ impl<'a> Checker<'a, '_> {
                     .as_simple_assignment_target()
                     .is_some_and(|t| c.local_accumulator(t))
                 {
-                    c.write(s);
+                    let effect = a
+                        .left
+                        .as_simple_assignment_target()
+                        .map_or(Effect::State, |t| c.assigned(t));
+                    c.change(effect, s);
                 }
                 v
             }
@@ -799,7 +883,8 @@ impl<'a> Checker<'a, '_> {
                     return Err(c.error(s, "expected a numeric target"));
                 }
                 if !c.local_accumulator(&u.argument) {
-                    c.write(s);
+                    let effect = c.assigned(&u.argument);
+                    c.change(effect, s);
                 }
                 t
             }
