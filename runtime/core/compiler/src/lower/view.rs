@@ -1643,9 +1643,7 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
-                        if (component || sink == SinkClass::Url)
-                            && self.takes_public_data(tag, key, &sink, value.ty)
-                        {
+                        if component && self.takes_public_data(tag, key, &sink, value.ty) {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
                             let field = FieldId(p.values.len() as u32);
                             p.public.push((field, format!("{tag} {key}"), at));

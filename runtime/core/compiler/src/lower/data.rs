@@ -401,7 +401,7 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    /// Whether the server refuses a page that gives this property of an element
+    /// Whether the server refuses a page that gives this property of a component
     /// a private value of type `ty`.
     pub(super) fn takes_public_data(
         &self,

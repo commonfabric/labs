@@ -7689,7 +7689,6 @@ export default pattern((s: PatternState<State>) => {{
         ),
         ("s.note", "<Copy text={value} />"),
         ("s.note", "<cf-avatar src={value} />"),
-        ("s.note", "<img src={value} alt=\"\" />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
         ("s.done", "<cf-checkbox checked={value} />"),
         (
