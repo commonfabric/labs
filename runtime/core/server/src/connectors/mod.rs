@@ -222,11 +222,21 @@ impl OutboxDispatcher {
     /// Reconciles the journal before making pending work available. An
     /// interrupted non-idempotent attempt is fenced even if access was revoked.
     pub fn open(store: Store, sinks: BTreeMap<SinkId, SinkSpec>) -> HostResult<Self> {
+        Self::start(store, sinks, true)
+    }
+
+    /// Opens the outbox again in the process that opened the space, which has
+    /// checked the whole journal.
+    pub(crate) fn reopen(store: Store, sinks: BTreeMap<SinkId, SinkSpec>) -> HostResult<Self> {
+        Self::start(store, sinks, false)
+    }
+
+    fn start(store: Store, sinks: BTreeMap<SinkId, SinkSpec>, opening: bool) -> HostResult<Self> {
         let initial = crate::directory::restore::first_dispatch(&store)?;
         let (bound, append) = journal(&store)?;
         let admission = EventAdmission::open(store, AdmissionConfig::default(), bound, append)?;
         let mut outbox = Outbox::open(admission)?;
-        crate::directory::restore::reconcile(&mut outbox, initial)?;
+        crate::directory::restore::reconcile(&mut outbox, initial, opening)?;
         for id in outbox.ready()? {
             recover(&mut outbox, id, &sinks)?;
         }

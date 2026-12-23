@@ -298,6 +298,58 @@ pub struct Attempt {
     pub egress: Option<Egress>,
 }
 
+/// Names every attempt that the space holds, in the order of the attempts.
+pub fn attempts(store: &Store) -> Result<Vec<(RequestId, u32)>> {
+    store.db().query(
+        "SELECT request_id,attempt FROM outbox_attempts ORDER BY request_id,attempt",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// How many attempts the space holds, and how many of them have an end.
+pub fn count_attempts(store: &Store) -> Result<[u64; 2]> {
+    let counts = store.db().query(
+        "SELECT (SELECT count(*) FROM outbox_attempts),(SELECT count(*) FROM outbox_egress)",
+        [],
+        |r| Ok([r.get(0)?, r.get(1)?]),
+    )?;
+    Ok(counts.into_iter().next().unwrap_or_default())
+}
+
+pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attempt>> {
+    let bytes = store
+        .db()
+        .query(
+            "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
+            params![id, number],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop();
+    bytes
+        .map(|bytes| {
+            Ok(Attempt {
+                number,
+                reservation: decode(&bytes)?,
+                egress: egress(store, id, number)?,
+            })
+        })
+        .transpose()
+}
+
+fn egress(store: &Store, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
+    store
+        .db()
+        .query(
+            "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
+            params![id, attempt],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop()
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// Owns the space writer during dispatch.
 pub struct Outbox {
     admission: EventAdmission<'static>,
@@ -460,16 +512,7 @@ impl Outbox {
     }
 
     pub fn egress(&self, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
-        self.store()
-            .db()
-            .query(
-                "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
-                params![id, attempt],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop()
-            .map(|bytes| decode(&bytes))
-            .transpose()
+        egress(self.store(), id, attempt)
     }
 
     fn finish_write(&mut self, result: Result<()>) -> Result<()> {
@@ -552,24 +595,7 @@ impl Outbox {
 
     /// Reads the synced attempt and any outcome for directory replication.
     pub fn attempt(&self, id: RequestId, number: u32) -> Result<Option<Attempt>> {
-        let bytes = self
-            .store()
-            .db()
-            .query(
-                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
-                params![id, number],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop();
-        bytes
-            .map(|bytes| {
-                Ok(Attempt {
-                    number,
-                    reservation: decode(&bytes)?,
-                    egress: self.egress(id, number)?,
-                })
-            })
-            .transpose()
+        attempt(self.store(), id, number)
     }
 
     /// Reconciles one trusted directory record, in attempt order, before
