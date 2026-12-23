@@ -607,6 +607,14 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
+                if let Expression::ArrowFunctionExpression(arrow) = cb.without_parentheses()
+                    && let Some(first) = arrow.params.items.first()
+                {
+                    for id in first.pattern.get_binding_identifiers() {
+                        let key = self.key(id)?;
+                        self.events.insert(key);
+                    }
+                }
                 let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
                 let opened =
                     direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
@@ -1284,11 +1292,6 @@ impl<'a> Checker<'a, '_> {
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;
-                        if n == "forEach" {
-                            self.flow.facts.retain(|(key, _), _| {
-                                self.sources[key.0.as_str()].stable.contains(&key.1)
-                            });
-                        }
                         if let Some((effect, site)) = write {
                             if effect == Effect::State {
                                 self.facts

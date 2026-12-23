@@ -248,10 +248,39 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
             "for (const s of list) { for (const t of list) { x = next(t); } out += use(x) + s; }",
             false,
         ),
-        // What the loop does not assign stays narrowed.
-        ("for (const s of list) { out += use(x) + s; }", true),
+        // What the loop does not assign stays narrowed, also after it.
         (
-            "x = 'a'; for (const s of list) { let y = given; y = s; out += use(x) + y; }",
+            "for (const s of list) { out += use(x) + s; } out += use(x);",
+            true,
+        ),
+        (
+            "for (const s of list) { if (s === '') { x = undefined; } } out += use(x);",
+            false,
+        ),
+        // Every assigned value has the narrowed type.
+        (
+            "for (const s of list) { if (s.length > x.length) x = s; } out += use(x);",
+            true,
+        ),
+        (
+            "for (const s of list) { x = s.length > x.length ? s : x; }",
+            true,
+        ),
+        (
+            "for (const s of list) { out += use(x) + s; x = s === '' ? undefined : s; }",
+            false,
+        ),
+        // A callback assigns the variable.
+        (
+            "const any = list.some((s) => { x = undefined; return s === ''; }); out += any ? '' : use(x);",
+            false,
+        ),
+        (
+            "list.forEach((s) => { x = next(s); }); out += use(x);",
+            false,
+        ),
+        (
+            "for (const s of list) { out += use(x); list.forEach((t) => { x = next(t); }); }",
             false,
         ),
         (
@@ -275,9 +304,13 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
             "do { if (x === undefined) break; out += use(x); x = next(x); } while (x !== undefined);",
             true,
         ),
+        (
+            "for (const s of list) { if (!x) { x = s; } else { out += use(x); x = next(x); } }",
+            true,
+        ),
         // A `continue` skips a test that comes after it.
         (
-            "for (let i = 0; i < 2; out += use(x)) { i += 1; if (i === 1) continue; if (x === undefined) break; x = 'a'; }",
+            "for (let i = 0; i < 2; out += use(x)) { i += 1; x = next(out); if (i === 1) continue; if (x === undefined) break; }",
             false,
         ),
         (
@@ -302,6 +335,15 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
         (
             "let mode: Mode = 'first'; for (const s of list) { out += mode === 'rest' ? s : ''; mode = 'rest'; }",
             true,
+        ),
+        (
+            "let mode: Mode = 'first'; for (const s of list) { switch (mode) { case 'first': mode = 'rest'; break; case 'rest': out += s; break; } }",
+            true,
+        ),
+        // A callback replaces the record.
+        (
+            "let row: { x?: string } = { x: given }; if (row.x === undefined) return out; const any = list.some((s) => { row = {}; return s === ''; }); out += any ? '' : use(row.x);",
+            false,
         ),
         (
             "const row: { x?: string } = { x: given }; if (row.x === undefined) return out; for (const s of list) { out += use(row.x) + s; }",
@@ -331,9 +373,11 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
         import { handler, type PatternState } from "@commonfabric/pattern-language";
         type Item = { name: string; note?: string };
         type State = { note?: string; items: Item[]; mode: "first" | "rest" };
-        type List = { list: string[] };
+        type List = { list: string[]; note?: string; item: { note?: string } };
         const use = (text: string): string => text;
-        const go = handler<List, PatternState<State>>(({ list }, s) => {
+        const clear = (s: PatternState<State>): string => { s.note = undefined; return ""; };
+        const go = handler<List, PatternState<State>>((e, s) => {
+          const list = e.list;
           if (s.note === undefined) return;
     "#;
     for (body, accepted) in [
@@ -408,6 +452,49 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
             "for (const t of list) { for (const u of list) { if (u === s.note) { s.items.push({ name: t }); break; } } }",
             false,
         ),
+        (
+            "for (const t of list) { for (const u of list) { if (u === s.note) { s.items.push({ name: t }); return; } } }",
+            true,
+        ),
+        (
+            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); return; } for (const u of list) { use(u); } }",
+            true,
+        ),
+        (
+            "for (const t of list) { switch (s.mode) { case 'first': s.items.push({ name: use(s.note) }); return; case 'rest': break; } }",
+            true,
+        ),
+        // Only one of two ways through a round writes.
+        (
+            "for (const t of list) { use(t === '' ? clear(s) : s.note); }",
+            false,
+        ),
+        (
+            "for (const t of list) { use(t === '' ? s.note : clear(s)); }",
+            false,
+        ),
+        (
+            "for (const t of list) { switch (s.mode) { case 'first': clear(s); break; case 'rest': use(s.note); break; } }",
+            false,
+        ),
+        (
+            "for (const t of list) { switch (s.mode) { case 'first': use(s.note); break; case 'rest': clear(s); break; } }",
+            false,
+        ),
+        // The place takes an absent value too, or a callback makes its own test.
+        (
+            "for (const t of list) { s.items.push({ name: t, note: s.note }); }",
+            true,
+        ),
+        (
+            "for (const t of list) { const notes = list.map((u) => s.note === undefined ? u : use(s.note)); s.items.push({ name: notes.join(t) }); }",
+            true,
+        ),
+        // Nothing can change the event.
+        (
+            "if (e.note === undefined || e.item.note === undefined) return; for (const t of list) { s.items.push({ name: use(e.note) + use(e.item.note) + t }); }",
+            true,
+        ),
         // The end of a round comes after a new test.
         (
             "for (const t of list) { s.items.push({ name: t }); if (s.note === undefined) return; use(s.note); }",
@@ -426,7 +513,7 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
         );
         if !accepted && !body.contains("name: t }); use(s.note)") {
             assert!(
-                format!("{result:?}").contains("Read the field into a `const`"),
+                format!("{result:?}").contains("Read it into a `const` before the loop"),
                 "{body}: {result:?}"
             );
         }
@@ -458,6 +545,15 @@ fn the_code_after_a_switch_runs_after_a_break() {
         ),
         (
             "function f(m: Mode): string { switch (m) { case 'first': return 'a'; case 'rest': break; } }",
+            false,
+        ),
+        // A test before the `switch` holds after it.
+        (
+            "function f(x: string | undefined, m: Mode): string { if (x === undefined) return ''; switch (m) { case 'first': break; case 'rest': break; } return use(x); }",
+            true,
+        ),
+        (
+            "function f(x: string | undefined, m: Mode): string { let y = x; if (y === undefined) return ''; switch (m) { case 'first': y = undefined; break; case 'rest': break; } return use(y); }",
             false,
         ),
     ] {

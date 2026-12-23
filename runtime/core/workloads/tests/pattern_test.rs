@@ -328,19 +328,25 @@ const next = (text: string): string | undefined => text === "" ? undefined : tex
 const run = (text: string): string => {
   let rest = next(text);
   if (rest === undefined) return "nothing";
+  let longest = rest;
   let out = "";
-  while (rest !== undefined) {
-    out += rest + ".";
-    rest = next(rest);
+  for (const word of ["x", "yyy", "zz"]) {
+    out += rest === undefined ? "-" : rest + ".";
+    rest = rest === undefined ? rest : next(rest);
+    if (word.length > longest.length) longest = word;
   }
-  rest = text;
-  for (; rest !== undefined; rest = next(rest)) out += rest.toUpperCase() + "!";
+  let last = next(text);
+  if (last === undefined) return "nothing";
+  for (const letter of ["v", "w"]) {
+    out += last + ",";
+    last = letter;
+  }
   let mode: "first" | "rest" = "first";
   for (const letter of ["x", "y", "z"]) {
     out += mode === "first" ? letter : "," + letter;
     mode = "rest";
   }
-  return out;
+  return out + longest;
 };
 const go = handler<{ text: string }, State>(({ text }, s) => { s.out = run(text); });
 export const App = pattern((s: PatternState<State>) => ({ out: s.out, go: go(s) }));"##;
@@ -353,7 +359,7 @@ export const loops = test("loops", t => {
     ada.sends(app.go, { text: "" }),
     ada.sees(app.out, "nothing"),
     ada.sends(app.go, { text: "ab" }),
-    ada.sees(app.out, "b..AB!B!!x,y,z"),
+    ada.sees(app.out, "b..-b,v,x,y,zyyy"),
   ];
 });"##;
     let report = list_test(main, tests);

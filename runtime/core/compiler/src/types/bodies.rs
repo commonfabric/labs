@@ -202,7 +202,7 @@ impl<'a> Checker<'a, '_> {
                         && matches!(t, T::Union(_))
                         && matches!(actual, T::Record(_) | T::Literal(_))
                     {
-                        self.flow.facts.insert((k.clone(), vec![]), actual);
+                        self.learn((k.clone(), vec![]), actual);
                     }
                     t
                 }
@@ -390,11 +390,10 @@ impl<'a> Checker<'a, '_> {
         expression: bool,
     ) -> Result<(Ty, Option<(Effect, Span)>)> {
         self.bodies.push(body.span);
-        let prior = std::mem::take(&mut self.flow);
-        let writes = self.writes;
-        for ((key, path), ty) in &prior.facts {
+        let mut prior = std::mem::take(&mut self.flow);
+        for ((key, path), fact) in &prior.facts {
             if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
-                self.flow.facts.insert((key.clone(), vec![]), ty.clone());
+                self.flow.facts.insert((key.clone(), vec![]), fact.clone());
             }
         }
         let mut results = vec![];
@@ -407,9 +406,13 @@ impl<'a> Checker<'a, '_> {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
-        let flow = std::mem::replace(&mut self.flow, prior);
-        self.writes = writes;
-        let write = flow.effect;
+        // A callback can assign the variables of the code around it.
+        for (_, symbol) in self.source().assigned.range(body.span.start..body.span.end) {
+            prior
+                .facts
+                .retain(|((file, root), _), _| *file != self.file || root != symbol);
+        }
+        let write = std::mem::replace(&mut self.flow, prior).effect;
         if !ends {
             results.push(T::Undefined)
         }
@@ -557,24 +560,24 @@ impl<'a> Checker<'a, '_> {
                     return Ok(true);
                 }
                 BreakStatement(_) => {
-                    c.breaks = true;
+                    arrive(&mut c.breaks, &c.flow.facts);
                     return Ok(true);
                 }
                 ContinueStatement(_) => {
-                    c.continue_loop();
+                    if let Some(round) = c.loops.last_mut() {
+                        arrive(&mut round.next, &c.flow.facts);
+                    }
                     return Ok(true);
                 }
                 IfStatement(i) => {
                     let reads = c.session_reads;
-                    c.expr(&i.test, None)?;
+                    c.condition(&i.test)?;
                     let guard = c.session_guard;
                     c.session_guard |= reads != c.session_reads;
                     let original = c.flow.facts.clone();
-                    let before = c.flow.written;
                     c.narrow(&i.test, true)?;
                     let a = c.statement(&i.consequent, expected, results)?;
                     let yes = std::mem::replace(&mut c.flow.facts, original);
-                    let written = std::mem::replace(&mut c.flow.written, before);
                     c.narrow(&i.test, false)?;
                     let b = if let Some(alt) = &i.alternate {
                         c.statement(alt, expected, results)?
@@ -583,26 +586,27 @@ impl<'a> Checker<'a, '_> {
                     };
                     if !a {
                         if b {
-                            c.flow.facts = yes;
-                            c.flow.written = written;
+                            c.flow.facts = yes
                         } else {
-                            c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
-                            c.flow.written = c.flow.written.max(written);
+                            meet(&mut c.flow.facts, &yes)
                         }
                     }
                     c.session_guard = guard;
                     return Ok(a && b);
                 }
                 SwitchStatement(sw) => {
+                    for test in sw.cases.iter().filter_map(|case| case.test.as_ref()) {
+                        let value = c.expr(test, None)?;
+                        c.test_again(&sw.discriminant, &value)?;
+                    }
                     let t = c.expr(&sw.discriminant, None)?;
                     let mut left = match &t {
                         T::Union(xs) => (**xs).clone(),
                         _ => vec![t],
                     };
                     let orig = c.flow.facts.clone();
-                    let before = c.writes;
-                    let breaks = std::mem::replace(&mut c.breaks, false);
-                    let mut ends = true;
+                    let breaks = c.breaks.take();
+                    let mut ended = true;
                     for case in &sw.cases {
                         c.flow.facts = orig.clone();
                         if let Some(test) = &case.test {
@@ -612,17 +616,18 @@ impl<'a> Checker<'a, '_> {
                         } else {
                             left.clear()
                         }
-                        ends &= c.block(&case.consequent, expected, results)?;
-                    }
-                    c.flow.facts.clear();
-                    if c.writes > before {
-                        c.flow.written = c.writes;
+                        ended = c.block(&case.consequent, expected, results)?;
                     }
                     if !left.is_empty() {
                         return Err(c.error(sw.span, "non-exhaustive switch"));
                     }
-                    // The code after the `switch` runs after a `break`.
-                    return Ok(ends && !std::mem::replace(&mut c.breaks, breaks));
+                    let mut after = std::mem::replace(&mut c.breaks, breaks);
+                    if !ended {
+                        arrive(&mut after, &c.flow.facts);
+                    }
+                    let ends = after.is_none();
+                    c.flow.facts = after.unwrap_or_default();
+                    return Ok(ends);
                 }
                 ForOfStatement(f) => {
                     let t = c
@@ -632,13 +637,15 @@ impl<'a> Checker<'a, '_> {
                     let ForStatementLeft::VariableDeclaration(v) = &f.left else {
                         return Err(c.bad(f.span, "declare a loop variable"));
                     };
-                    c.enter_loop(f.span);
-                    for d in &v.declarations {
-                        c.bind(&d.id, t.clone())?
-                    }
-                    let ended = c.statement(&f.body, expected, results)?;
-                    c.after_body(ended);
-                    c.leave_loop()?;
+                    c.round(
+                        |c| {
+                            for d in &v.declarations {
+                                c.bind(&d.id, t.clone())?
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |_| Ok(()),
+                    )?;
                 }
                 ForStatement(f) => {
                     if let Some(init) = &f.init {
@@ -650,33 +657,34 @@ impl<'a> Checker<'a, '_> {
                             c.expr(x, None)?;
                         }
                     }
-                    c.enter_loop(f.span);
-                    if let Some(e) = &f.test {
-                        c.expr(e, None)?;
-                        c.narrow(e, true)?;
-                    }
-                    let ended = c.statement(&f.body, expected, results)?;
-                    c.after_body(ended);
-                    if let Some(e) = &f.update {
-                        c.expr(e, None)?;
-                    }
-                    c.leave_loop()?;
+                    c.round(
+                        |c| {
+                            if let Some(e) = &f.test {
+                                c.condition(e)?;
+                                c.narrow(e, true)?;
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |c| {
+                            if let Some(e) = &f.update {
+                                c.expr(e, None)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
-                WhileStatement(w) => {
-                    c.enter_loop(w.span);
-                    c.expr(&w.test, None)?;
-                    c.narrow(&w.test, true)?;
-                    let ended = c.statement(&w.body, expected, results)?;
-                    c.after_body(ended);
-                    c.leave_loop()?;
-                }
-                DoWhileStatement(w) => {
-                    c.enter_loop(w.span);
-                    let ended = c.statement(&w.body, expected, results)?;
-                    c.after_body(ended);
-                    c.expr(&w.test, None)?;
-                    c.leave_loop()?;
-                }
+                WhileStatement(w) => c.round(
+                    |c| {
+                        c.condition(&w.test)?;
+                        c.narrow(&w.test, true)?;
+                        c.statement(&w.body, expected, results)
+                    },
+                    |_| Ok(()),
+                )?,
+                DoWhileStatement(w) => c.round(
+                    |c| c.statement(&w.body, expected, results),
+                    |c| c.condition(&w.test).map(|_| ()),
+                )?,
                 DebuggerStatement(_)
                 | ForInStatement(_)
                 | LabeledStatement(_)

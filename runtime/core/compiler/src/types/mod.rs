@@ -410,8 +410,8 @@ pub(crate) struct Source<'a> {
     parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
-    /// The variable and the fields that each assignment writes, by position.
-    assigned: Map<u32, (SymbolId, Vec<String>)>,
+    /// The variables that assignments write, by the position of the assignment.
+    assigned: Map<u32, SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -462,12 +462,13 @@ impl<'a> Source<'a> {
                 None
             }
             AstKind::IdentifierReference(id) => {
-                if let Some(s) = id
-                    .reference_id
-                    .get()
-                    .and_then(|r| scopes.get_reference(r).symbol_id())
+                if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
+                    && let Some(s) = reference.symbol_id()
                 {
                     self.refs.insert(id.span.start, s);
+                    if reference.is_write() {
+                        self.assigned.insert(id.span.start, s);
+                    }
                 }
                 None
             }
@@ -475,14 +476,6 @@ impl<'a> Source<'a> {
                 if matches!(m.object.get_inner_expression(), Expression::Identifier(_)) =>
             {
                 self.accesses.insert(m.span.start, m);
-                None
-            }
-            AstKind::AssignmentExpression(a) => {
-                self.assign(a.left.as_simple_assignment_target(), scopes);
-                None
-            }
-            AstKind::UpdateExpression(u) => {
-                self.assign(Some(&u.argument), scopes);
                 None
             }
             AstKind::CallExpression(c) => {
@@ -526,53 +519,49 @@ impl<'a> Source<'a> {
         }
     }
 }
-impl Source<'_> {
-    fn assign(&mut self, target: Option<&SimpleAssignmentTarget>, scopes: &oxc_semantic::Scoping) {
-        let Some(target) = target else { return };
-        let symbol = |id: &IdentifierReference| {
-            let reference = scopes.get_reference(id.reference_id.get()?);
-            Some((String::new(), reference.symbol_id()?))
+/// What a test or an assignment shows about a variable or a field.
+#[derive(Clone)]
+struct Fact {
+    ty: Ty,
+    /// The number of loops around the test.
+    loops: usize,
+}
+type FactMap = Map<Path, Fact>;
+
+/// Keeps what holds on both of two ways to the same place.
+fn meet(facts: &mut FactMap, other: &FactMap) {
+    facts.retain(|path, fact| {
+        let Some(same) = other.get(path).filter(|same| same.ty == fact.ty) else {
+            return false;
         };
-        let path = if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
-            symbol(id).map(|key| (key, vec![]))
-        } else {
-            target.as_member_expression().and_then(|member| {
-                let mut path = crate::resolve::path(member.object(), symbol)?;
-                // An assignment to a computed place can change every field.
-                if let Some(name) = member.static_property_name() {
-                    #[cfg(feature = "oxc-0-158")]
-                    let name = name.as_str()?;
-                    path.1.push(name.to_string());
-                }
-                Some(path)
-            })
-        };
-        if let Some(((_, symbol), fields)) = path {
-            self.assigned.insert(target.span().start, (symbol, fields));
-        }
+        fact.loops = fact.loops.min(same.loops);
+        true
+    });
+}
+
+/// Adds one more way to a place that several ways reach.
+fn arrive(place: &mut Option<FactMap>, facts: &FactMap) {
+    match place {
+        Some(known) => meet(known, facts),
+        None => *place = Some(facts.clone()),
     }
 }
+
 #[derive(Default, Clone)]
 struct Flow {
-    facts: Map<Path, Ty>,
+    facts: FactMap,
     /// The first change of the strongest kind.
     effect: Option<(Effect, Span)>,
-    /// The number of the last change to a field on the way here, as
-    /// `Checker::writes` counts them.
-    written: usize,
 }
+
 /// A loop whose body is being checked.
+#[derive(Default)]
 struct Loop {
-    /// The narrowed fields at the start of the loop.
-    fields: Map<Path, Ty>,
-    /// Counts the writes before the loop.
-    writes: usize,
-    /// The first read of one of those fields before a write in the body.
-    read: Option<Span>,
-    /// What holds at every `continue`, and the last write before one.
-    next: Option<(Map<Path, Ty>, usize)>,
-    /// Whether a `break` was found before the loop.
-    breaks: bool,
+    /// The facts from before the loop that the loop relies on, each with the
+    /// first read that does. They have to hold again when a round ends.
+    relied: Map<Path, (Ty, Span)>,
+    /// What holds at every `continue`.
+    next: Option<FactMap>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -622,9 +611,10 @@ struct Checker<'a, 'b> {
     params: Map<Key, Ty>,
     flow: Flow,
     loops: Vec<Loop>,
-    writes: usize,
-    /// Whether the innermost loop or `switch` holds a `break` so far.
-    breaks: bool,
+    /// What holds at every `break` of the innermost loop or `switch`.
+    breaks: Option<FactMap>,
+    /// The parameters that hold the event of a handler.
+    events: Set<Key>,
     // A request depends on the reads of its options and the branch that selects it.
     session_reads: usize,
     session_bindings: Set<Key>,
@@ -664,8 +654,8 @@ pub(crate) fn check<'a>(
         params: Map::new(),
         flow: Flow::default(),
         loops: vec![],
-        writes: 0,
-        breaks: false,
+        breaks: None,
+        events: Set::new(),
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
