@@ -241,7 +241,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
         );
         let response = compile_in_process(&CompileRequest {
             entry: "main.ts".into(),
-            modules: [("main.ts".into(), source.into())].into(),
+            modules: [("main.ts".into(), source)].into(),
             lock: None,
             edits: Default::default(),
             lock_mode: LockMode::Init,
