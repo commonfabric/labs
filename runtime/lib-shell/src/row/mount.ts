@@ -81,6 +81,13 @@ export interface PatternAssets {
   guestHolder?: string;
 }
 
+/** Locates the document that holds a guest frame, on the page's own origin. */
+export function holderLocation({ guestHolder }: PatternAssets) {
+  return guestHolder === undefined
+    ? undefined
+    : new URL(guestHolder, location.origin);
+}
+
 /**
  * Renders one view subscription in `root` on the device engine session,
  * keeping pattern gestures in the session's journal through reconnect and
@@ -170,9 +177,7 @@ export async function mountPattern(
       device.principal,
       () => current.welcome,
       report,
-      assets.guestHolder === undefined
-        ? undefined
-        : new URL(assets.guestHolder, location.origin),
+      holderLocation(assets),
     );
     const provider = document.createElement("cf-theme");
     // A previous build may have registered the element in this document.

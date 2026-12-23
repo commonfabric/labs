@@ -14,7 +14,6 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
-  type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
@@ -33,6 +32,7 @@ import {
   type DeviceLinkFragment,
   looksLikeDeviceLink,
 } from "../lib/device-link.ts";
+import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
@@ -115,19 +115,6 @@ async function deployment(initial?: SignedDescription): Promise<Deployment> {
   return server;
 }
 
-/** Returns the immutable path of a file every build has. */
-function buildPath({ manifest }: VerifiedBuild, name: string) {
-  return manifest.files.find((f) => f.name === name)!.path;
-}
-
-/** Keeps the worker and core together when the entry uses a signed listing. */
-function resources(build: VerifiedBuild): PatternAssets {
-  return {
-    worker: buildPath(build, "worker.js"),
-    wasm: buildPath(build, "commonfabric_core_wasm.wasm"),
-  };
-}
-
 /** Shares an in-flight handshake and its space drivers for one active identity. */
 export function identityConnections<
   T extends Pick<DeviceConnection, "driver" | "socket">,
@@ -205,7 +192,7 @@ async function browserRuntime(
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
   const patternAssets = async (): Promise<PatternAssets> => ({
-    ...(assets ?? resources(await verifiedBuild(server, "startup"))),
+    ...(assets ?? buildAssets(await verifiedBuild(server, "startup"))),
     guestHolder: "/.guest",
   });
   let activeSettled: (() => Promise<void>) | undefined;
@@ -806,35 +793,6 @@ function report(error: unknown) {
 }
 
 /**
- * Runs the main module of a verified build and returns its exports. The page's
- * policy admits a script only from the server, so the browser fetches the
- * module again and refuses bytes that differ from the manifest's digest.
- */
-async function loadEntry({ manifest }: VerifiedBuild) {
-  const file = manifest.files.find((f) => f.name === "main.js")!;
-  const url = new URL(file.path, location.origin).href;
-  // The page's own module is still evaluating while it awaits this call, so an
-  // import of it here would never settle.
-  if (url === import.meta.url) return { startRowShell };
-  const script = document.createElement("script");
-  script.type = "module";
-  script.integrity = "sha256-" + Uint8Array.fromHex(file.sha256).toBase64();
-  script.src = url;
-  const loaded = new Promise((resolve, reject) => {
-    script.onload = resolve;
-    script.onerror = () => reject(new Error("Build main module refused"));
-  });
-  document.head.append(script);
-  try {
-    await loaded;
-  } finally {
-    script.remove();
-  }
-  // The document keeps one module for each location, so this fetches nothing.
-  return await import(url);
-}
-
-/**
  * Opens invitations lazily so the fragment is gone before any network
  * request. The page's entry consumes a device link before it calls this. An
  * earlier build that loads this one passes no link, since it consumed the
@@ -878,12 +836,13 @@ export async function startRowShell(
       );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
-      const module = await loadEntry(build);
-      if (typeof module.startRowShell === "function") {
+      const next = await importMainModule(build, import.meta.url);
+      const start = next ? next.startRowShell : startRowShell;
+      if (typeof start === "function") {
         // This build consumed the device link before it loaded the next.
-        await module.startRowShell(
+        await start(
           initialUrl,
-          resources(build),
+          buildAssets(build),
           { kind: "absent" },
           build.signedDescription,
         );
