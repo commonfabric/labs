@@ -1,7 +1,7 @@
 //! Checks what remains of a row when a computation in it fails (VIEW-79).
 use super::row_labels::{PUBLIC, Tasks};
 use super::*;
-use commonfabric_core_exec::client::views::Field;
+use commonfabric_core_exec::{Reference, client::views::Field};
 
 /// `first` throws for an empty text. Each function below keeps, changes or
 /// only reads a collection around such a failure.
@@ -322,4 +322,132 @@ fn a_failed_field_reaches_a_browser_as_its_reason() {
         assert!(wrong.reason.is_none() || wrong.restore(&plan, ty, &mut tasks.labels).is_err());
     }
     assert_eq!(reasons, 1);
+}
+
+// VIEW-79. A value that is not available is neither equal to another one nor
+// different from it. A comparison with it fails, in both evaluators.
+#[test]
+fn a_comparison_with_an_unavailable_value_fails() {
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let cases = [(0, Text::from("new")), (1, Text::from("done"))].into();
+    let stage = plan_type(&mut plan, TypeDef::Enum { cases });
+    let compared = [
+        (boolean, FieldId(0), Value::Bool(false)),
+        (stage, FieldId(1), Value::Enum(0)),
+    ];
+    let mut relation = plan.relations[&REL].clone();
+    let def = relation.fields[&KEY].clone();
+    relation.fields = compared
+        .each_ref()
+        .map(|(ty, id, _)| {
+            let ty = field(*ty);
+            (*id, FieldDef { ty, ..def.clone() })
+        })
+        .into();
+    let fields = relation.fields.iter();
+    let fields = fields.map(|(id, def)| (*id, def.ty.clone())).collect();
+    relation.row_type = plan_type(&mut plan, TypeDef::Row { fields });
+    let kind = RefKind::RowRef {
+        row_type: relation.row_type,
+    };
+    let row_ref = plan_type(&mut plan, TypeDef::Reference { kind });
+    let held = RelationId(1);
+    plan.relations.insert(held, relation);
+    // Each function reads its field from two rows and compares the values.
+    let functions = compared.each_ref().map(|(ty, id, _)| {
+        let mut body = PureBody::new(vec![row_ref, row_ref]);
+        let [left, right] = [ValueId(0), ValueId(1)]
+            .map(|row| body.add(*ty, Operation::RowGet { row, field: *id }));
+        let equal = body.add(
+            boolean,
+            match id {
+                FieldId(0) => Operation::BoolEq { left, right },
+                _ => Operation::EnumEq { left, right },
+            },
+        );
+        let function = body.finish(&mut plan, boolean, equal);
+        let reads = &mut plan.functions[function.0 as usize].effects.reads;
+        reads.through_parameters = [0, 1].map(|p| (ParameterId(p), [*id].into())).into();
+        function
+    });
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let bindings = Default::default();
+    let writers = Default::default();
+    // Row 1 holds the values, and the others hold a reason in their place. The
+    // viewer may read every row, each under another label.
+    let mut readers = |names: &[&str]| {
+        let clause = names.iter().map(|&name| Atom::User(name.into())).collect();
+        let label = Label {
+            confidentiality: vec![clause],
+            integrity: vec![],
+        };
+        labels.intern(label).unwrap()
+    };
+    let refused = readers(&["reader"]);
+    let pending = readers(&["reader", "other"]);
+    let row_labels = [labels.public(), refused, pending];
+    let mut world = world(&labels);
+    world.existence.insert(held, labels.public());
+    let row = |index| RowKey {
+        relation: held,
+        ..key(&identity, index)
+    };
+    let reasons = [UnavailableReason::Refused, UnavailableReason::Pending];
+    for (index, reason) in [None].into_iter().chain(reasons.map(Some)).enumerate() {
+        let fields = compared.iter().map(|(_, id, value)| {
+            let value = reason.map_or_else(|| value.clone(), Value::Reason);
+            (*id, Datum::new(value, row_labels[index].clone()))
+        });
+        let content = Row {
+            existence: labels.public(),
+            fields: fields.collect(),
+        };
+        world.rows.insert(row(index as u64 + 1), content);
+    }
+    for (_, id, _) in &compared {
+        world.field_labels.insert((held, *id), labels.public());
+    }
+    let reference = oracle_world(&world);
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let env = Environment {
+        origin: Default::default(),
+        world: &reference,
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    for function in functions {
+        for left in 1..=3 {
+            for right in 1..=3 {
+                let args = [left, right].map(|index| {
+                    let row = Reference::Row(row(index));
+                    Datum::new(Value::Reference(row), labels.public())
+                });
+                let expected = args.iter().map(oracle_value).collect();
+                let actual = evaluator
+                    .function(function, args.to_vec(), &mut labels, 1_000)
+                    .unwrap();
+                let expected =
+                    interpret(&plan, function, expected, &env, &mut labels, 1_000).unwrap();
+                assert_eq!(actual.fuel_used, expected.fuel_used);
+                assert_eq!(
+                    format!("{:?}", actual.result),
+                    format!("{:?}", expected.result)
+                );
+                if let Err(fault) = &actual.result {
+                    let [left, right] = [left, right].map(|row| &row_labels[row as usize - 1]);
+                    assert_eq!(fault.label, labels.join_ids(left, right).unwrap());
+                }
+                let answer = actual.result.map(|equal| (*equal.value).clone()).ok();
+                let answers = (left, right) == (1, 1);
+                assert_eq!(answer, answers.then_some(Value::Bool(true)));
+            }
+        }
+    }
 }
