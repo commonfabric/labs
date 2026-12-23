@@ -2,6 +2,8 @@ use std::{cell::RefCell, collections::BTreeSet};
 
 use super::{reasons::*, *};
 
+mod charges;
+
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
 const INT: TypeId = TypeId(2);
@@ -2028,6 +2030,11 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
     };
     mutation(&plan, EventPrediction, indirect);
+    // A declared query counts, even if the function does not run it.
+    mutation(&plan, EventPrediction, |plan| {
+        let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+        handler.effects.reads.queries.insert(PRESENT);
+    });
     let id = VerbId(1);
     let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
     handler.exported_verb = Some(id);
@@ -4073,7 +4080,7 @@ fn collection_field_read_requires_both_relations() {
         target: RELATION,
     };
     let budget = schema::Budget::default();
-    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {
@@ -4914,7 +4921,7 @@ fn only_control_bindings_can_establish_person_input() {
     events.insert("input".into(), event.clone());
     let direct = |plan: &ExecutablePlan| {
         let budget = schema::Budget::default();
-        let inputs = Schema::new(plan, vec![], &budget)
+        let inputs = Schema::new(plan, vec![], &budget, false)
             .unwrap()
             .display_columns()
             .unwrap();
@@ -5012,7 +5019,7 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
         let function = FunctionId(3);
         let check = |plan: &ExecutablePlan| {
             let budget = schema::Budget::default();
-            Schema::new(plan, vec![], &budget)
+            Schema::new(plan, vec![], &budget, false)
                 .unwrap()
                 .display_columns()
         };

@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
 
 use commonfabric_core_oplib::text::relative_index;
 
-use super::{Datum, MAX_ELEMENTS, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, MAX_ELEMENTS, Machine, RunFault, Slot, Step, TimedLabel, Value};
 use crate::plan_exec::{
     QueryCursor, QueryOrder, Row, RowKey, numeric, value::btree_allocation_bytes,
 };
@@ -47,8 +47,22 @@ impl QueryRow {
     }
 }
 
+/// Whether an operator works on one row at a time (LABEL-118). The first match
+/// of a projection depends on every row before it.
+fn by_row(operator: &Operator) -> bool {
+    matches!(
+        operator,
+        Operator::Scan { .. }
+            | Operator::Project { first: false, .. }
+            | Operator::Lookup { .. }
+            | Operator::Filter { .. }
+            | Operator::Map { .. }
+    )
+}
+
 impl<'p> Machine<'p, '_, '_> {
-    /// Evaluates the output's dependencies in graph order and observes its final shape.
+    /// Evaluates a query for a function. Reading the list there reads all of
+    /// it, so each row has the label of the whole result.
     pub(super) fn query(
         &mut self,
         id: QueryId,
@@ -56,6 +70,36 @@ impl<'p> Machine<'p, '_, '_> {
         cardinality: &Cardinality,
         calls: usize,
     ) -> Step<Datum> {
+        let (mut rows, label) = self.query_rows(id, arguments, calls)?;
+        for row in &mut rows {
+            row.label = self.labels.join_ids(&label, &row.label)?;
+        }
+        let value = match cardinality {
+            Cardinality::Many => return self.query_array(rows, label),
+            Cardinality::OptionalRow => match rows.len() {
+                0 => Value::Undefined,
+                1 => Value::Some(rows.pop().expect("one row")),
+                _ => return Err(RunFault::InvalidValue.into()),
+            },
+        };
+        Ok(Datum::new(value, label))
+    }
+
+    /// Charges the array of a query's rows and gives it the label of the result.
+    pub(super) fn query_array(&mut self, rows: Vec<Datum>, label: TimedLabel) -> Step<Datum> {
+        self.reserve_query_values(rows.len(), 32)?;
+        Ok(Datum::new(Value::Array(rows), label))
+    }
+
+    /// Evaluates the output's dependencies in graph order and observes its
+    /// final shape. Returns the rows, each with its own label, and the label
+    /// of the result as a whole (LABEL-118).
+    pub(super) fn query_rows(
+        &mut self,
+        id: QueryId,
+        arguments: Vec<Datum>,
+        calls: usize,
+    ) -> Step<(Vec<Datum>, TimedLabel)> {
         self.branch_on()?;
         let query = self.plan.queries.get(&id).ok_or(RunFault::InvalidPlan)?;
         // Skip reads require an audited host transaction.
@@ -132,52 +176,96 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             }
         }
-        for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
-            let rows = if let Some((source, key)) = fused[i].take() {
-                let Operator::Window { spec, .. } = &node.operator else {
-                    unreachable!()
+        // The branch holds what every later row depends on.
+        let mut whole = self.operation_label()?;
+        let run = || -> Step<()> {
+            for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
+                let by_row = fused[i].is_none() && (!needed || by_row(&node.operator));
+                if !by_row {
+                    self.share(&mut whole)?;
+                }
+                let rows = if let Some((source, key)) = fused[i].take() {
+                    let Operator::Window { spec, .. } = &node.operator else {
+                        unreachable!()
+                    };
+                    self.charge(2)?;
+                    self.window(
+                        nodes.get(source).ok_or(RunFault::InvalidPlan)?,
+                        spec,
+                        &parameters,
+                        calls,
+                        Some(key),
+                    )?
+                } else if needed {
+                    self.charge(1)?;
+                    self.query_node(node, &query.nodes, &nodes, &parameters, calls, &mut whole)?
+                } else {
+                    Vec::new()
                 };
-                self.charge(2)?;
-                self.window(
-                    nodes.get(source).ok_or(RunFault::InvalidPlan)?,
-                    spec,
-                    &parameters,
-                    calls,
-                    Some(key),
-                )?
-            } else if needed {
-                self.charge(1)?;
-                self.query_node(node, &query.nodes, &nodes, &parameters, calls)?
-            } else {
-                Vec::new()
-            };
-            if !windowed[i] && rows.len() > MAX_ELEMENTS {
-                return Err(RunFault::ResourceLimit.into());
+                if by_row {
+                    self.observe_whole(&mut whole)?;
+                } else {
+                    self.share(&mut whole)?;
+                }
+                if !windowed[i] && rows.len() > MAX_ELEMENTS {
+                    return Err(RunFault::ResourceLimit.into());
+                }
+                nodes.push(rows);
             }
-            nodes.push(rows);
+            Ok(())
+        };
+        let result = run();
+        if result.is_err() {
+            // A fault ends the query, so it depends on everything read so far.
+            self.share(&mut whole)?;
         }
+        result?;
 
         let mut rows = nodes.pop().ok_or(RunFault::InvalidPlan)?;
-        let label = self.operation_label()?;
-        self.use_read_label(&label)?;
+        let shared = self.operation_label()?;
+        self.share(&mut whole)?;
+        self.use_read_label(&whole)?;
         for row in &mut rows {
-            row.record.label = self.labels.join_ids(&label, &row.record.label)?;
+            row.record.label = self.labels.join_ids(&shared, &row.record.label)?;
             if let Operator::Window { spec, .. } = &output.operator {
                 row.record.query_cursor = Some(self.capture_window_cursor(row, spec)?);
             }
         }
-        let value = match cardinality {
-            Cardinality::Many => {
-                self.reserve_query_values(rows.len(), 32)?;
-                Value::Array(rows.into_iter().map(|row| row.record).collect())
-            }
-            Cardinality::OptionalRow => match rows.len() {
-                0 => Value::Undefined,
-                1 => Value::Some(rows.pop().expect("one row").record),
-                _ => return Err(RunFault::InvalidValue.into()),
-            },
-        };
-        Ok(Datum::new(value, label))
+        Ok((rows.into_iter().map(|row| row.record).collect(), whole))
+    }
+
+    /// Adds everything observed so far to the label of the whole result.
+    fn observe_whole(&mut self, whole: &mut TimedLabel) -> Step<()> {
+        let observed = self.operation_label()?;
+        *whole = self.labels.join_ids(whole, &observed)?;
+        Ok(())
+    }
+
+    /// Makes every later row depend on everything observed so far.
+    fn share(&mut self, whole: &mut TimedLabel) -> Step<()> {
+        self.observe_whole(whole)?;
+        self.branch = Some(whole.clone());
+        Ok(())
+    }
+
+    /// Runs `read` for one row. What it observes is in the label of the whole
+    /// result, and no other row depends on it.
+    fn for_row<T>(
+        &mut self,
+        whole: &mut TimedLabel,
+        read: impl FnOnce(&mut Self) -> Step<T>,
+    ) -> Step<T> {
+        let shared = (self.branch.clone(), self.operands.clone());
+        let result = read(self)?;
+        self.observe_whole(whole)?;
+        (self.branch, self.operands) = shared;
+        Ok(result)
+    }
+
+    /// Makes the current row depend on what `row` is in its list for.
+    fn depend(&mut self, row: &QueryRow) -> Step<()> {
+        self.operand(&row.record.label)?;
+        self.branch_on()
     }
 
     fn capture_window_cursor(&mut self, row: &QueryRow, spec: &Window) -> Step<Rc<QueryCursor>> {
@@ -222,6 +310,7 @@ impl<'p> Machine<'p, '_, '_> {
         nodes: &[Vec<QueryRow>],
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
+        whole: &mut TimedLabel,
     ) -> Step<Vec<QueryRow>> {
         let rows = |edge: &QueryEdge| -> Step<&[QueryRow]> {
             nodes
@@ -242,6 +331,7 @@ impl<'p> Machine<'p, '_, '_> {
                         kind: RefKind::RowRef { .. }
                     }
                 ),
+                Some(whole),
             ),
             Operator::FirstRows {
                 from,
@@ -308,41 +398,54 @@ impl<'p> Machine<'p, '_, '_> {
                 filter,
                 first,
             } => {
-                let mut args = self.query_arrays(sources, nodes)?;
+                let mut args = self.query_arrays(sources, nodes, whole)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 for argument in fixed {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 let mut output = Vec::new();
                 for row in rows(from)? {
-                    self.charge((args.len() + shared.len()) as u64 + 1)?;
-                    let mut bound = args.clone();
-                    // Recalculate the shared values for each row, so that
-                    // comparison tests check the evaluator that reuses them.
-                    if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
-                        self.hands_over = true;
-                        let values = self.query_function(*function, args.clone(), calls)?;
-                        let Value::Record(fields) = &*values.value else {
-                            return Err(RunFault::InvalidPlan.into());
-                        };
-                        for argument in shared {
-                            let QueryArgument::Shared { field, .. } = argument else {
+                    let project = |machine: &mut Self| {
+                        machine.depend(row)?;
+                        machine.charge((args.len() + shared.len()) as u64 + 1)?;
+                        let mut bound = args.clone();
+                        // Recalculate the shared values for each row, so that
+                        // comparison tests check the evaluator that reuses them.
+                        if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
+                            machine.hands_over = true;
+                            let values = machine.query_function(*function, args.clone(), calls)?;
+                            let Value::Record(fields) = &*values.value else {
                                 return Err(RunFault::InvalidPlan.into());
                             };
-                            bound.push(fields.get(field).ok_or(RunFault::InvalidPlan)?.clone());
+                            for argument in shared {
+                                let QueryArgument::Shared { field, .. } = argument else {
+                                    return Err(RunFault::InvalidPlan.into());
+                                };
+                                let value = fields.get(field).ok_or(RunFault::InvalidPlan)?;
+                                bound.push(value.clone());
+                            }
                         }
-                    }
-                    bound.push(row.record.clone());
-                    let result = self.query_function(*function, bound, calls)?;
-                    let record = if *filter {
-                        self.use_read_label(&result.label)?;
-                        match *result.value {
-                            Value::Bool(false) => continue,
-                            Value::Bool(true) => row.record.clone(),
-                            _ => return Err(RunFault::InvalidValue.into()),
-                        }
+                        bound.push(row.record.clone());
+                        let result = machine.query_function(*function, bound, calls)?;
+                        let record = if *filter {
+                            machine.use_read_label(&result.label)?;
+                            match *result.value {
+                                Value::Bool(false) => return Ok(None),
+                                Value::Bool(true) => row.record.clone(),
+                                _ => return Err(RunFault::InvalidValue.into()),
+                            }
+                        } else {
+                            result
+                        };
+                        machine.with_branch(record).map(Some)
+                    };
+                    let record = if *first {
+                        project(self)?
                     } else {
-                        result
+                        self.for_row(whole, project)?
+                    };
+                    let Some(record) = record else {
+                        continue;
                     };
                     self.push_query_row(
                         &mut output,
@@ -391,15 +494,27 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Lookup { from, field } => {
                 let mut output = Vec::new();
                 for row in rows(from)? {
-                    self.charge(1)?;
-                    let link = row.field(*field)?;
-                    self.use_read_label(&link.label)?;
-                    if *link.value != Value::Undefined
-                        && let Some(mut target) = self.lookup_row(&link)?
-                    {
-                        target.id = row.id;
-                        target.order = Rc::clone(&row.order);
-                        self.push_query_row(&mut output, target)?;
+                    let target = self.for_row(whole, |machine| {
+                        machine.depend(row)?;
+                        machine.charge(1)?;
+                        let link = row.field(*field)?;
+                        machine.use_read_label(&link.label)?;
+                        if *link.value == Value::Undefined {
+                            return Ok(None);
+                        }
+                        let target = machine.lookup_row(&link)?;
+                        target
+                            .map(|target| machine.with_branch(target.record))
+                            .transpose()
+                    })?;
+                    if let Some(record) = target {
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                record,
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
@@ -407,8 +522,20 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Filter { from, predicate } => {
                 let mut output = Vec::new();
                 for row in rows(from)? {
-                    if self.query_predicate(*predicate, row, calls)? {
-                        self.push_query_row(&mut output, row.clone())?;
+                    let record = self.for_row(whole, |machine| {
+                        machine.depend(row)?;
+                        let keep = machine.query_predicate(*predicate, row, calls)?;
+                        keep.then(|| machine.with_branch(row.record.clone()))
+                            .transpose()
+                    })?;
+                    if let Some(record) = record {
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                record,
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
@@ -420,34 +547,47 @@ impl<'p> Machine<'p, '_, '_> {
             } => {
                 let mut output = Vec::new();
                 for row in rows(from)? {
-                    let record = self.query_function(*function, vec![row.record.clone()], calls)?;
-                    if let Some(sub_key) = sub_key {
-                        self.use_read_label(&record.label)?;
+                    self.for_row(whole, |machine| {
+                        machine.depend(row)?;
+                        let record =
+                            machine.query_function(*function, vec![row.record.clone()], calls)?;
+                        let Some(sub_key) = sub_key else {
+                            let record = machine.with_branch(record)?;
+                            return machine.push_query_row(
+                                &mut output,
+                                QueryRow {
+                                    record,
+                                    ..row.clone()
+                                },
+                            );
+                        };
+                        machine.use_read_label(&record.label)?;
                         let Value::Array(projected) = &*record.value else {
                             return Err(RunFault::InvalidValue.into());
                         };
+                        let start = output.len();
                         for (index, record) in projected.iter().enumerate() {
                             let key =
-                                self.query_function(sub_key.key, vec![record.clone()], calls)?;
-                            let id = self.query_key_id(
+                                machine.query_function(sub_key.key, vec![record.clone()], calls)?;
+                            let id = machine.query_key_id(
                                 sub_key.site,
                                 &key,
                                 keys::DeriveKey::SubKey(row.id),
                             )?;
-                            let record = self.with_branch(record.clone())?;
-                            let position = self.query_order(QueryOrder::Ordinal(index as u64))?;
-                            let order = self.order_tuple(vec![Rc::clone(&row.order), position])?;
-                            self.push_query_row(&mut output, QueryRow { id, record, order })?;
+                            let record = record.clone();
+                            let position =
+                                machine.query_order(QueryOrder::Ordinal(index as u64))?;
+                            let order =
+                                machine.order_tuple(vec![Rc::clone(&row.order), position])?;
+                            machine.push_query_row(&mut output, QueryRow { id, record, order })?;
                         }
-                    } else {
-                        self.push_query_row(
-                            &mut output,
-                            QueryRow {
-                                record,
-                                ..row.clone()
-                            },
-                        )?;
-                    }
+                        // Each key was read for this row, and so it decides
+                        // the identity of every element.
+                        for row in &mut output[start..] {
+                            row.record = machine.with_branch(row.record.clone())?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(output)
             }
@@ -624,7 +764,7 @@ impl<'p> Machine<'p, '_, '_> {
                     .iter()
                     .map(|row| (row.id, Rc::clone(&row.order)))
                     .collect::<Vec<_>>();
-                let mut args = self.query_arrays(std::slice::from_ref(from), nodes)?;
+                let mut args = self.query_arrays(std::slice::from_ref(from), nodes, whole)?;
                 args.push(target);
                 let result = self.query_function(*function, args, calls)?;
                 self.ranked_search_rows(&result, &origins, direction)
@@ -635,14 +775,14 @@ impl<'p> Machine<'p, '_, '_> {
                 function,
                 site,
             } => {
-                let mut args = self.query_arrays(sources, nodes)?;
+                let mut args = self.query_arrays(sources, nodes, whole)?;
                 for argument in arguments {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 self.apply_rows(*function, args, *site, calls)
             }
             Operator::Apply { sources, function } => {
-                let args = self.query_arrays(sources, nodes)?;
+                let args = self.query_arrays(sources, nodes, whole)?;
                 self.apply_rows(*function, args, SiteId([0; 32]), calls)
             }
             Operator::Input { .. }
@@ -705,9 +845,15 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(output)
     }
 
-    fn query_arrays(&mut self, sources: &[QueryEdge], nodes: &[Vec<QueryRow>]) -> Step<Vec<Datum>> {
+    /// The rows of each source as one array. Reading the array reads the whole
+    /// list, so it has the label of everything observed so far.
+    fn query_arrays(
+        &mut self,
+        sources: &[QueryEdge],
+        nodes: &[Vec<QueryRow>],
+        whole: &TimedLabel,
+    ) -> Step<Vec<Datum>> {
         self.reserve_query_values(sources.len(), 64)?;
-        let label = self.operation_label()?;
         sources
             .iter()
             .map(|edge| {
@@ -720,7 +866,7 @@ impl<'p> Machine<'p, '_, '_> {
                 self.reserve_query_values(rows.len(), 64)?;
                 Ok(Datum::new(
                     Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
-                    label.clone(),
+                    whole.clone(),
                 ))
             })
             .collect()
@@ -924,7 +1070,7 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Materializes only this relation's rows, including the run's writes and removals.
     pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
-        let rows = self.scan(relation, true)?;
+        let rows = self.scan(relation, true, None)?;
         if rows.len() > MAX_ELEMENTS {
             return Err(RunFault::ResourceLimit.into());
         }
@@ -1030,7 +1176,14 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
-    fn scan(&mut self, relation: RelationId, references: bool) -> Step<Vec<QueryRow>> {
+    /// Reads every row of a relation in its order. Without `whole`, each row
+    /// depends on the rows read before it.
+    fn scan(
+        &mut self,
+        relation: RelationId,
+        references: bool,
+        mut whole: Option<&mut TimedLabel>,
+    ) -> Step<Vec<QueryRow>> {
         let label = self.relation_existence(relation)?;
         self.use_read_label(&label)?;
         let world = self.environment.world;
@@ -1045,8 +1198,14 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(count) = self.row(key).map(|row| row.fields.len()) {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(key).expect("current snapshot row").clone();
-                let occurrence = self.observe_occurrence_order(key)?;
-                let row = self.scan_row(key, &row, occurrence, references)?;
+                let read = |machine: &mut Self| {
+                    let occurrence = machine.observe_occurrence_order(key)?;
+                    machine.scan_row(key, &row, occurrence, references)
+                };
+                let row = match &mut whole {
+                    Some(whole) => self.for_row(whole, read)?,
+                    None => read(self)?,
+                };
                 self.push_query_row(&mut rows, row)?;
             }
         }
@@ -1066,8 +1225,14 @@ impl<'p> Machine<'p, '_, '_> {
             {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(&key).expect("current overlay row").clone();
-                let occurrence = self.observe_occurrence_order(&key)?;
-                let row = self.scan_row(&key, &row, occurrence, references)?;
+                let read = |machine: &mut Self| {
+                    let occurrence = machine.observe_occurrence_order(&key)?;
+                    machine.scan_row(&key, &row, occurrence, references)
+                };
+                let row = match &mut whole {
+                    Some(whole) => self.for_row(whole, read)?,
+                    None => read(self)?,
+                };
                 self.push_query_row(&mut rows, row)?;
             }
         }
