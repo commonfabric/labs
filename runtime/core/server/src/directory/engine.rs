@@ -2589,8 +2589,9 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
     Ok(())
 }
 
-/// Runs again in a process of its own, because an overflow ends the process and
-/// with it every other test.
+/// Covers the threads that take work from others, and not the one that parks
+/// spaces. Runs again in a process of its own, because an overflow ends the
+/// process and with it every other test.
 #[test]
 fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
     use crate::launch::EVALUATION_STACK_BYTES;
@@ -2611,6 +2612,7 @@ fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
         return Ok(());
     }
     // More than a thread has by default.
+    #[inline(never)]
     fn fill() -> bool {
         let block = [1_u8; EVALUATION_STACK_BYTES / 2];
         std::hint::black_box(&block)[0] == 1
