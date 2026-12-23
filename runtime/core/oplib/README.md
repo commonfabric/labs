@@ -53,7 +53,9 @@ marks, strips them after Latin, Greek, and Cyrillic letters, and retains their
 original UTF-16 spans. Each letter of an unspaced script has its own token with
 its attached marks. Search vectors compare BM25 score bits, including when the
 final prefix repeats an earlier exact term. Math approximation and vector square
-roots use the pinned software implementation.
+roots use the pinned software implementation. To move to a later Unicode
+version, follow
+[Changing Unicode or time zone data](../../../docs/common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data).
 
 ## Operation boundaries
 

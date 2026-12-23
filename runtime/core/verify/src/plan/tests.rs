@@ -7281,7 +7281,6 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
     // A principal, a reference or a policy has no JSON form.
     for def in [
         TypeDef::Principal,
-        TypeDef::Opaque,
         TypeDef::Bytes,
         TypeDef::Reference {
             kind: RefKind::RowRef { row_type: ROW },
@@ -7343,6 +7342,140 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
         plan.functions[2].body.instructions[1].result = Some(ty);
         operation(plan, 2, call(LibraryOpId::JSON_STRINGIFY, 1, Some(last)));
     });
+}
+
+#[test]
+fn decode_reads_an_opaque_value_and_gives_two_records() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let unknown = ty(TypeDef::Opaque);
+    let record = |first, second| TypeDef::Record {
+        fields: [(0, field(first)), (1, field(second))].into(),
+    };
+    let fulfilled = ty(record(STRING, NUMBER));
+    let rejected = ty(record(STRING, STRING));
+    let result = ty(TypeDef::Union {
+        cases: [(0, fulfilled), (1, rejected)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let [scalar, opaque, text] = [0, 1, 2].map(|offset| ConstantId(base + offset));
+    plan.constants.extend([
+        Constant::Json {
+            ty: NUMBER,
+            shape: JsonShape::Scalar,
+        },
+        Constant::Json {
+            ty: unknown,
+            shape: JsonShape::Scalar,
+        },
+        Constant::Value {
+            ty: STRING,
+            value: Literal::String { value: "1".into() },
+        },
+    ]);
+    let call = |op, argument, shape| Operation::Library {
+        op,
+        arguments: vec![ValueId(argument)],
+        regex: Some(shape),
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: text }),
+        instruction(Some(unknown), call(LibraryOpId::JSON_PARSE, 0, opaque)),
+        instruction(Some(result), call(LibraryOpId::JSON_DECODE, 1, scalar)),
+    ];
+    // The operand is a text and not a parsed value.
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[2].body.instructions[2].operation =
+            call(LibraryOpId::JSON_DECODE, 0, scalar);
+    });
+    // It can be asked for whether it is there, without a shape.
+    for (regex, expected) in [(None, None), (Some(scalar), Some(OperandType))] {
+        let mut plan = plan.clone();
+        let asks = Operation::Library {
+            op: LibraryOpId::UNAVAILABLE,
+            arguments: vec![ValueId(1)],
+            regex,
+        };
+        plan.functions[2].body.instructions[2] = instruction(Some(BOOL), asks);
+        match (verify_plan(&plan), expected) {
+            (result, None) => drop(result.expect("the question is valid")),
+            (result, Some(expected)) => assert_rejection(result.unwrap_err(), expected),
+        }
+    }
+    let absent = FieldType {
+        optional: true,
+        ..field(STRING)
+    };
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(NUMBER);
+    });
+    for (id, def) in [
+        (fulfilled, record(STRING, STRING)),
+        (fulfilled, record(NUMBER, NUMBER)),
+        (rejected, record(STRING, NUMBER)),
+        (rejected, record(NUMBER, STRING)),
+        (
+            rejected,
+            TypeDef::Record {
+                fields: [(0, field(STRING))].into(),
+            },
+        ),
+        (
+            rejected,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (1, absent)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, fulfilled), (1, STRING)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, fulfilled)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, rejected), (1, fulfilled)].into(),
+            },
+        ),
+    ] {
+        mutation(&plan, ResultType, |plan| {
+            plan.types[id.0 as usize] = def;
+        });
+    }
+    // Nothing compares two unknown values, so a set has none.
+    mutation(&plan, OperandType, |plan| {
+        plan.types.push(TypeDef::Set { element: unknown });
+    });
+    // An unknown value covers every other value, so no choice contains it.
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    for (other, shape) in [
+        (null, JsonShape::Nullable { value: opaque }),
+        (
+            NUMBER,
+            JsonShape::Union {
+                cases: vec![scalar, opaque],
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            let ty = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: [(0, other), (1, unknown)].into(),
+            });
+            plan.constants.push(Constant::Json { ty, shape });
+        });
+    }
 }
 
 #[test]

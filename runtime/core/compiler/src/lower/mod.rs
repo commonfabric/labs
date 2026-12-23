@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty},
+    types::{Field, Fields, Key, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::{
