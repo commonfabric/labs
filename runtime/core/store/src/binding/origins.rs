@@ -103,6 +103,16 @@ impl Store {
             .pop())
     }
 
+    /// Whether an event that `batch` caused has not been sent.
+    pub fn holds_issues(&self, batch: u64) -> Result<bool> {
+        let held = self.db.query(
+            "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE source=?)",
+            [batch as i64],
+            |r| r.get(0),
+        )?;
+        Ok(held == [true])
+    }
+
     /// Returns markers in deterministic order for the cause being settled.
     pub fn queued_issues(&self, cause: i64) -> Result<Vec<EventTarget>> {
         self.db.query(

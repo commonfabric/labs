@@ -8,7 +8,11 @@ use crate::{
     auth::did,
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
-    directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
+    directory::{
+        CreationPolicy, SpaceId,
+        routing::{Publication, RuleWriter},
+        views::InstancePlan,
+    },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
@@ -4156,7 +4160,8 @@ impl Live {
         }
         self.application.response_writer = None;
         for reply in replies {
-            self.application.response_writer = Some(PrincipalId(reply.queued.principal));
+            let requester = PrincipalId(reply.queued.principal);
+            self.application.response_writer = Some(RuleWriter::new(requester, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed

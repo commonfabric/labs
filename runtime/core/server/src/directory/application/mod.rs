@@ -86,7 +86,9 @@ pub(super) struct Worker {
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
-    pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
+    /// Who caused the changes of a commit that no connected session makes, for
+    /// the spaces that read this one.
+    pub(super) response_writer: Option<super::routing::RuleWriter>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,

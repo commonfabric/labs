@@ -3517,10 +3517,7 @@ impl Shared {
                         shared.finish_sources(&mut live)?;
                         let writer = live.application.response_writer.take();
                         if before != live.application.changed.as_ref().map(|c| c.0) {
-                            let cause = writer.map(|actor| RuleCause {
-                                writer: RuleWriter::new(actor, None),
-                                peer: None,
-                            });
+                            let cause = writer.map(|writer| RuleCause { writer, peer: None });
                             shared.invalidate_from(id, cause)?;
                         }
                         Ok(live)
@@ -5162,10 +5159,8 @@ impl Live {
                 .upgrade()
                 .map(|p| RuleCause::session(&p))
                 .or_else(|| {
-                    self.application.response_writer.map(|actor| RuleCause {
-                        writer: RuleWriter::new(actor, None),
-                        peer: None,
-                    })
+                    let writer = self.application.response_writer.clone();
+                    writer.map(|writer| RuleCause { writer, peer: None })
                 })
             && let Some(directory) = self.application.directory.upgrade()
             && directory.unpublished_cut(self.core.space_id()).is_some()
@@ -14590,6 +14585,76 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         assert_eq!(rows.len(), 4);
         let actor = Value::Bytes(creator.session.principal.0.to_vec());
         assert!(rows.iter().all(|row| row.fields[&7] == actor));
+        Ok(())
+    }
+
+    /// A session that acts for a person causes an event over its allowance, and
+    /// ends. The retry sends the event as the creator. Another space learns that
+    /// the change came from that session, and not from the person.
+    #[tokio::test]
+    async fn a_retry_keeps_the_limits_of_a_session_that_ended() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::Delegate, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &creator, code, |plan| {
+            let budget = &mut plan.rules.values_mut().next().unwrap().budget;
+            budget.effects = 1;
+            budget.interval_seconds = 1;
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(delegate.session.principal);
+            Ok(store.set_member(person, Some(Role::Writer))?)
+        })?;
+        space.submit(shared, &mut turn, 1, &creator, "add")?;
+        space.submit(shared, &mut turn, 2, &delegate, "add")?;
+        let relation = space.key(space.plan.rules.keys().next().unwrap().0);
+        let markers = |turn: &Turn| {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            store
+                .read(|s| s.scan_relation(relation))
+                .map(|rows| rows.len())
+        };
+        assert_eq!(markers(&turn)?, 1);
+
+        let edge = (space.id, crate::directory::catalog::EdgeKind::RuleTrigger);
+        shared.catalog.replace_edges([9; 32], &[edge])?;
+        turn.slot.update(|mut live| {
+            live.application.issue_time = Some(start + 2_000);
+            let (&ingress, _) = live.application.issue_deadlines.first_key_value().unwrap();
+            Ok(live
+                .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                .0)
+        })?;
+        assert_eq!(markers(&turn)?, 2);
+        let causes = shared.catalog.pending_rules(None)?;
+        let [cause] = &causes[..] else {
+            panic!("{} causes", causes.len())
+        };
+        assert!(cause.writer.actor == delegate.session.principal);
+        assert_eq!(cause.writer.session, Some(delegate.id));
+        assert!(cause.writer.proof.is_some());
         Ok(())
     }
 

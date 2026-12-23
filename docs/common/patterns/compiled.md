@@ -558,8 +558,9 @@ may read fields in `PerUser`.
 A creator who can no longer write to the space stops these calls for everyone.
 The `error` of a call that was due since then is `creator-lost-access`, and it
 stays: a call is sent once, also when it was refused. New rows send their
-events again once the creator has access. To go on without the creator, another
-person makes a new instance.
+events again once the creator has access. Calls in the scope of a person and
+`agent` calls of the instance stop as well, with the error `policy`. To go on
+without the creator, another person makes a new instance.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:

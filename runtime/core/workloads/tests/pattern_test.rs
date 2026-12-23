@@ -2067,6 +2067,51 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The event of a sender's change waits for its allowance. What it causes later
+/// starts no agent for the sender. The next change of a member does.
+#[test]
+fn a_held_event_of_a_senders_change_starts_no_agent() {
+    let source = r#"import {agent, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string }[], []>; copies: Default<{ name: string }[], []> };
+const add = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.items.push({ name }); });
+const offer = handler<AdmitsSender<{ name: string }>, State>(({ name }, s) => { s.items.push({ name }); });
+const copy = handler<{ name: string }, State>(({ name }, s) => { s.copies.push({ name }); });
+export default pattern((s: PatternState<State>) => {
+  const copyItem = copy(s);
+  return { add: add(s), offer: offer(s), copyItem, copies: s.copies,
+    sent: s.items.map(item => once(copyItem, { name: item.name })),
+    runs: s.copies.map(row => {
+      const run = agent<string>(row.name === "plum" ? { prompt: row.name } : undefined);
+      return { result: run.result, error: run.error };
+    }) };
+});"#;
+    let names = serde_json::to_string(&(0..64).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let names = names.unwrap();
+    let tests = format!(
+        r#"import {{mock, test, wait}} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {{
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({{}});
+  return [
+    mock("harness", {{ ok: '"done"' }}),
+    ada.sends(app.add, {{ names: {names} }}),
+    eve.sends(app.offer, {{ name: "plum" }}),
+    ada.sees(app.copies, rows => rows.length === 64),
+    wait(1000),
+    ada.sees(app.copies, rows => rows.length === 65),
+    ada.sees(app.runs, rows => rows.every(row => row.result === undefined && row.error === undefined)),
+    ada.sends(app.add, {{ names: ["fig"] }}),
+    wait(1000),
+    ada.sees(app.runs, rows => rows.some(row => row.result === "done")),
+  ];
+}});"#
+    );
+    let report = list_test(source, &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// Ben reads `copied` and never `finished`, whose calls stay unsent for them.
 #[test]
 fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {

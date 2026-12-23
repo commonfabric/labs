@@ -747,38 +747,40 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal, or that of an _issue_ (LANG-136), which only the rule of an issue
   has (PLAN-105). An event of a space-scope `once` call belongs to no person.
   It runs as the creator of the instance (LIFE-84), whoever made the commit
-  that caused it, a sender included. The server reads for it in a session of
-  its own, which has the rights of the creator acting with no delegation,
-  belongs to no connection, and serves only this. The event's record then
-  holds no signer and no delegate. An event of a user-scope call
+  that caused it, a sender included. The server evaluates and runs it in a
+  session of its own, which has the rights of the creator acting with no
+  delegation, belongs to no connection, and serves only this. That holds as
+  well for an instance that a delegate made, whose creator is the person it
+  acted for, and after the delegation has ended. The event's record then holds
+  no signer and no delegate. An event of a user-scope call
   ([EFFECT-61](10-effects-and-agents.md)) has the principal of the user it
   fires for: the one whose commit caused it, or the one whose session's read
-  caused it, in which case the firing is recorded with that session's
-  principal as an event of that session is. An event of an `agent` call
-  (LANG-137) has the principal of the person whose commit started the
-  evaluation, or whose request was answered, because a run works for one
-  person. That holds as well where an event that ran as the creator made the
-  agent's event due in the same evaluation. An evaluation that a sender's
-  commit started sends no event of an `agent` call. The record that
-  fixes the principal (LABEL-99) is the record of the instance's creation, or
-  the causing event's own record, beside which the firing is written
-  (VIEW-65), so no party chooses it afterwards. The check of VIEW-67 is made
-  for that principal when the firing runs. A person whose access ended between
-  the write and the firing causes a refusal, which is recorded. Where the
-  instance's creator may no longer write to the space or read the instance, an
-  event that would run as the creator is refused at the next evaluation that a
-  person who may write causes and in which the trigger has the event for that
-  person. The call then reads as the error `creator-lost-access`, labeled with
-  the trigger. Everyone who reads the space may read its member list
-  (SPACE-16), so the error needs no label for that. As after every refusal,
-  that key sends nothing more, and events under other keys are sent once the
-  creator has access. An event that runs as the creator does not depend on the
-  act that caused it: where it was held (VIEW-69) and its retry does not send
-  it, or a newer change in another space replaced the one that caused it, the
-  next evaluation of the instance sends it. Where the causing event of a
-  person's firing came from a session with an `acts-for` link, the firing is
-  bound by that chain as the event was (IDENT-14) and records the same
-  delegate (IDENT-16).
+  caused it, in which case the firing is recorded with that session's principal
+  as an event of that session is. An event of an `agent` call (LANG-137) has
+  the principal of the person whose commit started the evaluation, or whose
+  request was answered, because a run works for one person. That holds as well
+  where an event that ran as the creator made the agent's event due in the same
+  evaluation. An evaluation that a sender's commit started sends no event of an
+  `agent` call. The record that fixes the principal (LABEL-99) is the record of
+  the instance's creation, or the causing event's own record, beside which the
+  firing is written (VIEW-65), so no party chooses it afterwards. The check of
+  VIEW-67 is made for that principal when the firing runs. A person whose
+  access ended between the write and the firing causes a refusal, which is
+  recorded. Where the instance's creator may no longer write to the space or
+  read the instance, an event that would run as the creator is refused at the
+  next evaluation that a person who may write causes and in which the trigger
+  has the event for that person. The call then reads as the error
+  `creator-lost-access`, labeled with the trigger. The error tells whoever
+  reads the call that its creator has lost access. It needs no label for that,
+  because everyone who reads the space may read its member list (SPACE-16). As
+  after every refusal, that key sends nothing more, and events under other keys
+  are sent once the creator has access. An event that runs as the creator does
+  not depend on the act that caused it: where it was held (VIEW-69) and its
+  retry does not send it, or a newer change in another space replaced the one
+  that caused it, the next evaluation of the instance sends it. Where the
+  causing event of a person's firing came from a session with an `acts-for`
+  link, the firing is bound by that chain as the event was (IDENT-14) and
+  records the same delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
