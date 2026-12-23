@@ -882,7 +882,13 @@ impl State {
                     .find(|(_, r)| r.row_type == row_type)
                     .ok_or("Missing collection")?
                     .0;
-                if !self.arguments.values().any(|v| v.value == binding.value)
+                // The rows that hold the instance's own inputs are not lent.
+                if state
+                    .base
+                    .inputs
+                    .values()
+                    .any(|(key, _)| key.relation == *relation)
+                    || !self.arguments.values().any(|v| v.value == binding.value)
                     || source.plan.relations.get(relation).is_none_or(|r| {
                         r.fields
                             .keys()

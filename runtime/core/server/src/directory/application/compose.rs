@@ -2404,7 +2404,8 @@ impl Child {
 
     /// Registers the child’s tables and input labels before the sequencer
     /// opens its transaction. If the commit is then refused, the tables stay
-    /// behind empty, and a later creation uses them.
+    /// behind empty, and a later creation uses them. A label class that stays
+    /// behind has no row, and the next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
     /// so that the event's limits, history and indexes cover them.
     pub fn prepare(

@@ -1741,17 +1741,27 @@ async fn a_refused_creation_leaves_no_rows_behind() {
 // it. The refusal leaves neither the instance nor a row behind.
 #[tokio::test]
 async fn a_private_value_refuses_a_creation_and_its_rows() {
-    for lines in [
-        "[{ text: s.secret }]",
-        r#"[{ text: "one", by: s.secret === "" ? "me" : "you" }]"#,
-        r#"s.secret === "" ? [] : [{ text: "one" }]"#,
+    for arguments in [
+        "lines: [{ text: s.secret }]",
+        r#"lines: [{ text: "one", by: s.secret === "" ? "me" : "you" }]"#,
+        r#"lines: s.secret === "" ? [] : [{ text: "one" }]"#,
+        "title: s.secret",
+        "about: { text: s.secret }",
     ] {
         let source = notes_with_lines(&format!(
             r#"  s.marks.push({{ mark: "early" }});
-  const piece: InstanceRef<Shown> = Note({{ title: "New", lines: {lines} }});
+  const piece: InstanceRef<Shown> = Note({{ {arguments} }});
   s.topics.push({{ name: "New", piece }});
 "#
         ))
+        .replace(
+            "lines: Default<Line[], []> };",
+            if arguments.starts_with("about") {
+                "lines: Default<Line[], []>; about: { text: string } };"
+            } else {
+                "lines: Default<Line[], []> };"
+            },
+        )
         .replace(
             "  handler, once,",
             "  handler, once, type Confidential, type CurrentPrincipal, type PerUser,",
@@ -1772,7 +1782,7 @@ type Board = {
         let refused = settle(&mut author, &make).await;
         assert!(
             matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
-            "{lines}: {refused:?}"
+            "{arguments}: {refused:?}"
         );
         drop(author);
         stop.send(()).unwrap();
@@ -1780,7 +1790,7 @@ type Board = {
         for column in ["piece", "text", "mark"] {
             assert!(
                 stored_rows(dir.path(), &lock, column).1.is_empty(),
-                "{lines}: {column}"
+                "{arguments}: {column}"
             );
         }
     }

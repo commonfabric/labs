@@ -911,9 +911,12 @@ impl ExecutablePlan {
                     TypeDef::Bool
                     | TypeDef::Number
                     | TypeDef::Int
+                    | TypeDef::Decimal { .. }
                     | TypeDef::String
                     | TypeDef::Bytes
                     | TypeDef::Principal
+                    | TypeDef::Time
+                    | TypeDef::Date
                     | TypeDef::Enum { .. },
                 ) => {}
                 Some(TypeDef::Record { fields }) => {

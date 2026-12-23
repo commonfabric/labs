@@ -1083,6 +1083,18 @@ fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
         assert!(!plan.is_data(TypeId(15)), "{i}");
     }
 
+    for (scalar, data) in [
+        (TypeDef::Decimal { scale: 2 }, true),
+        (TypeDef::Time, true),
+        (TypeDef::Date, true),
+        (TypeDef::Blob, false),
+        (TypeDef::Opaque, false),
+    ] {
+        let mut plan = generated_plan(0).executable;
+        plan.types.push(scalar.clone());
+        assert_eq!(plan.is_data(ADDED), data, "{scalar:?}");
+    }
+
     // A type can contain itself, and an unknown type is not data.
     let mut plan = generated_plan(0).executable;
     plan.types.push(TypeDef::Array { element: ADDED });
