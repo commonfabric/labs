@@ -866,7 +866,7 @@ pub(crate) struct Shared {
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
-    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.

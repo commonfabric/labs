@@ -133,9 +133,13 @@ impl Drop for Display<'_> {
 }
 
 impl Worker {
-    /// Marks what this space evaluates next as shown to viewers alone.
-    pub(super) fn display(&self) -> Display<'_> {
-        self.remote.borrow_mut().display = true;
+    /// Marks what this space evaluates next as shown to `peer` alone.
+    pub(super) fn display(&self, peer: &Peer) -> Display<'_> {
+        if self.remote.borrow_mut().begin(peer, true) {
+            // Another viewer's images can be at other cuts of these spaces.
+            let mut observed = self.observed.borrow_mut();
+            observed.retain(|_, observation| observation.cut.image().is_none());
+        }
         Display(self)
     }
 
@@ -806,6 +810,13 @@ impl Live {
         }
     }
 
+    /// The spaces a read crosses before it leaves this server.
+    fn remote_path(&self) -> Vec<Space> {
+        let mut path = self.application.held.borrow().clone();
+        path.push(self.core.space_id());
+        path
+    }
+
     /// Returns the image that shows `peer` a remote instance an event names,
     /// or `None` while one can still arrive. A refusal and a mismatched
     /// interface look like an absent instance.
@@ -822,7 +833,8 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key = ImageKey::new(peer, target, reader.hash(), interface).ok_or(NotFound)?;
+        let key =
+            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -906,7 +918,7 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(ProviderExpiry(None));
         }
-        let key = ImageKey::new(peer, address, reader.hash(), interface)?;
+        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
             .remote
             .borrow_mut()
