@@ -2006,6 +2006,69 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
     );
 }
 
+#[test]
+fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let direct = atom(atom_kind::AUTHORED_BY, ContextValue::Principal);
+    let either = atom(atom_kind::AUTHORED_FOR, ContextValue::Principal);
+    assert!(direct.implies(&direct));
+    assert!(either.implies(&either));
+    assert!(direct.implies(&either));
+    assert!(!either.implies(&direct));
+
+    let represents = atom(atom_kind::REPRESENTS_PRINCIPAL, ContextValue::Principal);
+    assert!(!direct.implies(&represents));
+    assert!(!represents.implies(&either));
+    let other = PolicyAtom {
+        parameters: vec![AtomParameter::Int { value: 1 }],
+        ..either.clone()
+    };
+    assert!(!direct.implies(&other));
+}
+
+#[test]
+fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Int { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = |atoms: &[PolicyAtom]| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: atoms
+                .iter()
+                .map(|atom| PolicyClause {
+                    alternatives: [atom.clone()].into(),
+                })
+                .collect(),
+        }),
+    };
+    let first = atom(atom_kind::HANDLER, 1);
+    let owner = atom(atom_kind::OWNER_PRINCIPAL, 0);
+    let one = policy(&[first.clone(), owner.clone()]);
+    assert_eq!(one.sole_handler(), Some(HandlerId(1)));
+    assert!(one.has_write_conditions());
+    assert_eq!(one.condition(atom_kind::OWNER_PRINCIPAL), Some(&owner));
+    assert_eq!(one.condition(atom_kind::UI_ACTION), None);
+
+    let two = policy(&[first, atom(atom_kind::HANDLER, 2)]);
+    assert_eq!(two.sole_handler(), None);
+    assert!(!two.has_write_conditions());
+    assert_eq!(policy(&[]).sole_handler(), None);
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {

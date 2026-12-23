@@ -792,13 +792,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .entry((peer.id, *handle.as_bytes()))
             .or_default()
             .insert(target.space);
-        reads.remote.display = display;
+        reads.remote.begin(&peer, display);
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
                 return Ok(Ok(target));
             }
-            let Some(key) = super::remote::ImageKey::new(&peer, target, reader.hash(), interface)
+            let path = vec![self.space];
+            let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
             else {
                 return refused;
             };

@@ -2,6 +2,7 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
@@ -416,6 +417,15 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
+            // A comparison with a value that is not available has no answer. In
+            // a view it ends only its own expression (VIEW-79).
+            if left.reason().or(right.reason()).is_some() {
+                return Err(if self.isolated {
+                    Failure::unavailable()
+                } else {
+                    Failure::invalid_value()
+                });
+            }
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
@@ -831,7 +841,11 @@ impl Machine<'_, '_, '_> {
                     self.environment.session.clearance(),
                     fields.iter().map(|v| &v.label),
                     &observed,
-                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                    match *kind {
+                        atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
+                        atom_kind::AUTHORED_FOR => PrincipalClaim::AuthoredFor,
+                        _ => PrincipalClaim::AuthoredBy,
+                    },
                 )?;
                 let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
                     Value::Reason(r) => Some(r),
