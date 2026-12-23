@@ -893,6 +893,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
+    /// Spaces evicted or unmounted since this host last read the revocations
+    /// in their files.
+    unread: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// The peer streams that read each space.
@@ -1183,6 +1186,7 @@ impl Directory {
             failed_effects: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
+            unread: Default::default(),
             weak: weak.clone(),
             gate,
             remote,
@@ -1706,13 +1710,25 @@ impl Shared {
         self.effects.select(id)
     }
 
+    /// Whether this host answers for the revocations of `id`'s home. After an
+    /// eviction the answer first puts those in the home's files on record.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
         };
-        if !matches!(read_registration(&self.space_root(id), id), Ok(Registration::Active {owner,..}) if owner == id)
+        let root = self.space_root(id);
+        if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
         {
             return false;
+        }
+        if self.unread.lock().unwrap().contains(&id) {
+            let indexed = super::restore::recorded_revocations(&root, id)
+                .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
+            if let Err(error) = indexed {
+                crate::auth::log_error("Cannot read the revocations of a home", error);
+                return false;
+            }
+            self.unread.lock().unwrap().remove(&id);
         }
         !self.fenced(id)
     }
@@ -2538,8 +2554,9 @@ impl Shared {
 
     /// Keeps `id`'s files under `root`, an existing directory and not a
     /// symlink, from now on, creating its `records`, `data` and `restore`
-    /// trees if they are missing. Mounting a space at the root it has is a
-    /// no-op; at another, an error, as is mounting a space that is open.
+    /// trees if they are missing. Mounting a space at the root it has reads
+    /// the revocations in its files again and changes nothing else; at
+    /// another, it is an error, as is mounting a space that is open.
     pub(crate) async fn mount(self: &Arc<Self>, id: SpaceId, root: &Path) -> HostResult<()> {
         if !root.symlink_metadata()?.is_dir() {
             return Err("A space root must be a directory, not a symlink".into());
@@ -2560,27 +2577,26 @@ impl Shared {
             }
         }
         let mut turn = self.stoppable_turn(id).await?;
-        if let Some(current) = self.space_roots.read().unwrap().get(&id) {
-            return if *current == root {
-                self.clear_departed(id);
-                Ok(())
-            } else {
-                Err("The space has another root: unmount it first".into())
-            };
-        }
-        if turn.slot.holds_files() {
+        let mounted = match self.space_roots.read().unwrap().get(&id) {
+            Some(current) if *current != root => {
+                return Err("The space has another root: unmount it first".into());
+            }
+            current => current.is_some(),
+        };
+        if !turn.slot.holds_files() {
+            // The home can bring revocations that another host recorded. They
+            // hold before the gate admits it.
+            let proofs = super::restore::recorded_revocations(&root, id)?;
+            self.catalog.recover_revocations(id, &proofs)?;
+            self.unread.lock().unwrap().remove(&id);
+        } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
-        // The home can bring revocations that another host recorded. They
-        // hold before the gate admits it.
-        let journal = layout::locate(&root.join("restore"), id)?;
-        if journal.try_exists()? {
-            self.catalog
-                .recover_revocations(id, &read_restore(&journal)?.revocations)?;
+        if !mounted {
+            // Read again from the new root.
+            turn.slot.record = Registration::Unknown;
+            self.space_roots.write().unwrap().insert(id, root);
         }
-        // Read again from the new root.
-        turn.slot.record = Registration::Unknown;
-        self.space_roots.write().unwrap().insert(id, root);
         self.clear_departed(id);
         Ok(())
     }
@@ -2607,6 +2623,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
+        self.unread.lock().unwrap().insert(id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -2630,6 +2647,7 @@ impl Shared {
 
     fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
+        self.unread.lock().unwrap().insert(id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {

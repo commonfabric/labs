@@ -1313,6 +1313,21 @@ pub(super) fn clear(
     remove_entries(&path)
 }
 
+/// The statements that revoke delegations in `id`'s files under `root`. The
+/// space can be one sync ahead of its journal, so this reads both, and it
+/// repairs neither: the caller need not hold the space's turn.
+pub(super) fn recorded_revocations(root: &Path, id: super::SpaceId) -> HostResult<Vec<Vec<u8>>> {
+    use super::layout::locate;
+    let mut revocations = vec![];
+    let database = locate(&root.join("data"), id)?.join("space.sqlite");
+    if database.try_exists()? {
+        let statements = "SELECT statement FROM revocations";
+        read_revocations(&reader(&database)?, statements, &mut revocations)?;
+    }
+    journaled_revocations(&locate(&root.join("restore"), id)?, &mut revocations)?;
+    Ok(revocations)
+}
+
 fn journaled_revocations(path: &Path, revocations: &mut Vec<Vec<u8>>) -> HostResult<()> {
     if path.try_exists()? {
         add_new(revocations, checkpoint_state(path)?.revocations);

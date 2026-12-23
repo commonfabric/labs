@@ -1753,7 +1753,8 @@ impl SpaceControl {
     /// Only for a space that is not open: one never opened, or
     /// [evicted](Self::evict_space). The next request the gate admits
     /// opens it from `root`, recovering it first if it had effects still to
-    /// deliver. Mounting a space at the root it has already is a no-op.
+    /// deliver. Mounting a space at the root it has already only reads the
+    /// revocations in its files again.
     pub async fn mount_space(&self, space: &str, root: PathBuf) -> crate::HostResult<()> {
         let (directory, id) = self.resolve(space)?;
         directory.mount(id, &root).await

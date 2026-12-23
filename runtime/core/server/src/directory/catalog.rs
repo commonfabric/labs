@@ -365,15 +365,38 @@ impl Catalog {
     /// host can have recorded, and ends the sessions that use a delegation
     /// they revoke.
     pub fn recover_revocations(&self, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
-        if proofs.is_empty() {
-            return Ok(());
-        }
-        let revocations = decode_proofs(id, proofs)?;
-        self.put_on_record(id, revocations.iter().map(|r| &r.target))?;
+        let revocations = self.index_revocations(id, proofs)?;
         if let Some(sessions) = self.2.sessions.get() {
             sessions.end_revoked(&revocations);
         }
         Ok(())
+    }
+
+    /// As [`Self::recover_revocations`] for a [`Revocations`] provider, which
+    /// must not call the session registry. Each session's next use ends it.
+    pub(super) fn index_revocations(
+        &self,
+        id: SpaceId,
+        proofs: &[Vec<u8>],
+    ) -> HostResult<Vec<Revocation>> {
+        let revocations = decode_proofs(id, proofs)?;
+        if !revocations.is_empty() {
+            self.put_on_record(id, revocations.iter().map(|r| &r.target))?;
+        }
+        Ok(revocations)
+    }
+
+    fn on_record(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        let targets = self.2.targets.read().ok()?;
+        Some(
+            targets.contains(&(issuer.digest(), id.to_vec()))
+                || targets.contains(&(issuer.digest(), delegate.digest().to_vec())),
+        )
     }
 
     /// Adds an issuer's revocations to the database and then to the set that
@@ -647,20 +670,20 @@ impl Revocations for IndexedRevocations {
         id: DelegationId,
         delegate: &MlDsa65Did,
     ) -> Option<bool> {
-        let targets = self.catalog.2.targets.read().ok()?;
-        if targets.contains(&(issuer.digest(), id.to_vec()))
-            || targets.contains(&(issuer.digest(), delegate.digest().to_vec()))
-        {
-            Some(true)
-        } else {
-            drop(targets);
+        if self.catalog.on_record(issuer, id, delegate)? {
+            return Some(true);
+        }
+        if self.external.local_only() {
             // IDENT-21. A local index miss says nothing about a foreign issuer.
-            if self.external.local_only() && !self.directory.upgrade()?.hosts_home(issuer.digest())
-            {
+            if !self.directory.upgrade()?.hosts_home(issuer.digest()) {
                 return None;
             }
-            self.external.revoked(issuer, id, delegate)
+            // The home can have put revocations on record just now.
+            if self.catalog.on_record(issuer, id, delegate)? {
+                return Some(true);
+            }
         }
+        self.external.revoked(issuer, id, delegate)
     }
 
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {

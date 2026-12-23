@@ -1666,10 +1666,35 @@ async fn reads(route: &mut Route, target: Target, view: u32) -> bool {
     }
 }
 
-/// T-IDENT-6. The home of principal 1 moves to another host, which records the
-/// revocation of an agent's link, and back to the first, which runs all along.
+/// How the files of a home return to a host that evicted it.
+#[derive(Clone, Copy, PartialEq)]
+enum Return {
+    /// The host unmounts the home and mounts it again.
+    Remounted,
+    /// The home stays mounted, and the host mounts it at the same root.
+    SameRoot,
+    /// The host keeps the home under its own root, and nothing mounts it.
+    OwnRoot,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_home_brings_the_revocations_that_another_host_recorded() {
+    move_home(Return::Remounted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_mounted_again_at_the_same_root_brings_its_revocations() {
+    move_home(Return::SameRoot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_returns_under_the_root_of_its_host_brings_its_revocations() {
+    move_home(Return::OwnRoot).await;
+}
+
+/// T-IDENT-6. The home of principal 1 moves to another host, which records the
+/// revocation of an agent's link, and back to the first, which runs all along.
+async fn move_home(how: Return) {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
     use commonfabric_core_identity::{Revocation, Target as Revoked};
@@ -1681,10 +1706,10 @@ async fn a_moved_home_brings_the_revocations_that_another_host_recorded() {
     fs::create_dir_all(&first).unwrap();
     fs::create_dir_all(&second).unwrap();
     let home = space(1);
-    host.spaces
-        .mount_space(home.as_str(), first.clone())
-        .await
-        .unwrap();
+    let mount = || host.spaces.mount_space(home.as_str(), first.clone());
+    if how != Return::OwnRoot {
+        mount().await.unwrap();
+    }
     for n in [1, 10] {
         host.gate.open(space(n).as_str(), 1);
     }
@@ -1717,8 +1742,15 @@ async fn a_moved_home_brings_the_revocations_that_another_host_recorded() {
 
     host.gate.seal(home.as_str());
     host.spaces.evict_space(home.as_str()).await.unwrap();
-    host.spaces.unmount_space(home.as_str()).await.unwrap();
-    replace_with(&first, &second);
+    if how == Return::Remounted {
+        host.spaces.unmount_space(home.as_str()).await.unwrap();
+    }
+    let own_root = host.dir.path().join("directory");
+    if how == Return::OwnRoot {
+        copy_into(&own_root, &second, &host.own_files(1));
+    } else {
+        replace_with(&first, &second);
+    }
     let next = Host::start().await;
     next.serving().await;
     next.spaces
@@ -1747,20 +1779,23 @@ async fn a_moved_home_brings_the_revocations_that_another_host_recorded() {
     next.spaces.evict_space(home.as_str()).await.unwrap();
     next.stop().await;
 
-    replace_with(&second, &first);
-    host.spaces
-        .mount_space(home.as_str(), first.clone())
-        .await
-        .unwrap();
-    // The agent sends nothing. The host ends its session by itself.
-    let ended = timeout(socket::LIMIT, async {
-        while let Some(HostMsg::Crab(_)) = agents.next().await {}
-    });
-    let ended = ended.await.is_ok();
+    if how == Return::OwnRoot {
+        fs::remove_dir_all(&host.own_files(1)[1]).unwrap();
+        copy(&second, &own_root);
+    } else {
+        replace_with(&second, &first);
+        mount().await.unwrap();
+        // The agent sends nothing. The host ends its session by itself.
+        let ended = timeout(socket::LIMIT, async {
+            while let Some(HostMsg::Crab(_)) = agents.next().await {}
+        });
+        assert!(ended.await.is_ok(), "The agent's session stays open");
+    }
     host.gate.open(home.as_str(), 3);
+    let used = reads(&mut agents, elsewhere, 4).await;
     let mut again = delegated(&host, &connection, 4, &agent, 10).await;
     let admitted = reads(&mut again, elsewhere, 3).await;
-    assert_eq!((ended, admitted), (true, false));
+    assert_eq!((used, admitted), (false, false));
     // The home's other delegation holds, in the open session and in a new one.
     assert!(reads(&mut devices, elsewhere, 4).await);
     let mut devices = delegated(&host, &connection, 5, &device, 10).await;
