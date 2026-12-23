@@ -86,8 +86,8 @@ declares, or changes its type. The lock has an entry for the exported value
 and none for the fields inside it, so `--rename` cannot name such a field.
 `cf check` and `cf save` refuse such an update when a reader in the same space
 was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. That reader answers
-`not-found` once the field is gone, or reads `undefined` when it declares the
+space, or one whose reference a handler stored. A read there returns
+`not-found` once the field is gone, or `undefined` when the reader declares the
 exported value as optional. Tuples and the members of a tagged union are
 matched whole, so adding a field to one member stops its readers in the same
 way. A wish also matches whole records. Keep the order and the tags of a

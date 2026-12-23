@@ -485,7 +485,9 @@ fields may carry.
   one. A record inside a value has names and no identifiers, so its fields
   are matched by name at each of these checks and at each read. Where one
   of the two plans states no field names, such a record matches only a
-  record with the same field types in the same positions.
+  record with the same field types in the same positions. That check does
+  not tell a tuple from a record: a plan whose only records are tuples
+  states no field names.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.

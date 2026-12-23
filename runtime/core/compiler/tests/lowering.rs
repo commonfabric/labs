@@ -11383,9 +11383,10 @@ fn a_reader_matches_the_fields_of_an_exported_record_by_name() {
     let provider = |value: &str| {
         accepted(&request(&format!(
             r#"
-import {{pattern,type PatternState}} from "@commonfabric/pattern-language";
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
 type Dry = {{kind:"dry";heat:number}};
 type State = {{
+    card:InstanceRef<{{title:string;count:number}}>;
     title:string;
     pair:[number,string];
     same:{{kind:"wash";load:number}}|Dry;
@@ -11411,6 +11412,8 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
     let held = format!("{{name:string,state:{tagged}}}");
     let held = held.as_str();
     let paired = "{pair:[number,string]}";
+    let linked = "{card:InstanceRef<{title:string}>,name:string}";
+    let rated = "{card:InstanceRef<{rating:number}>,name:string}";
     // Whether the contract holds, and whether the value has to be selected
     // from instead of copied whole.
     for (ty, value, fits, selects) in [
@@ -11441,6 +11444,9 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
         (paired, "{extra:1,pair:s.pair}", true, true),
         (paired, "{pair:{load:7,name:s.title}}", false, false),
         (flat, "s.pair", false, false),
+        (linked, "{card:s.card,name:s.title}", true, false),
+        (linked, "{card:s.card,extra:1,name:s.title}", true, true),
+        (rated, "{card:s.card,extra:1,name:s.title}", false, false),
     ] {
         let (consumer, source) = (reader(ty), provider(value));
         let (consumer, source) = (

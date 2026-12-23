@@ -92,12 +92,24 @@ fn compatible(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let mut pairs = vec![(local, remote)];
-    // Share the ordered type-pair cache representation with array reachability.
     let mut seen = TypePairs::new();
+    compatible_unless(&mut seen, budget, plan, local, imported, remote)
+}
+
+/// Compares two types, apart from the pairs in `accepted`. The pairs it
+/// compares are added there, also when it does not accept them all.
+pub(super) fn compatible_unless(
+    accepted: &mut TypePairs,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: TypeId,
+    imported: &ExecutablePlan,
+    remote: TypeId,
+) -> Check<bool> {
+    let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
         budget.charge(1)?;
-        if seen.insert((local, remote), true).is_some() {
+        if accepted.insert((local, remote), true).is_some() {
             continue;
         }
         // The key of a record field is its position in one plan, so two plans
