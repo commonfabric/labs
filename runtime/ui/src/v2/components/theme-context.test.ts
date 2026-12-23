@@ -252,6 +252,31 @@ describe("theme-context", () => {
         .toEqual(defaultTheme);
     });
 
+    it("returns the base for a word that its property does not accept", () => {
+      const base = { ...defaultTheme, density: "spacious" } as const;
+      for (const word of ["roomy", "constructor", 1]) {
+        const merged = mergeWithDefaultTheme({
+          density: word,
+          colorScheme: word,
+          animationSpeed: word,
+          borderRadius: "2px",
+        }, base);
+        expect(merged).toEqual({ ...base, borderRadius: "2px" });
+        expect(themeProperties(merged)["--cf-theme-spacing-normal"])
+          .toBe(themeProperties(base)["--cf-theme-spacing-normal"]);
+      }
+    });
+
+    it("returns the base for an entry that is `undefined`", () => {
+      expect(mergeWithDefaultTheme({
+        accentColor: undefined,
+        colors: { primary: undefined, text: "black" },
+      })).toEqual({
+        ...defaultTheme,
+        colors: { ...defaultTheme.colors, text: "black" },
+      });
+    });
+
     it("keeps values that compute or refer to other variables", () => {
       const colors = {
         primary: "color-mix(in srgb, red 20%, transparent)",

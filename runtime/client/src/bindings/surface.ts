@@ -15,17 +15,40 @@ export interface Highlight {
   readonly active: boolean;
 }
 
-/** Reads the compiler's alphabetically ordered record fields. */
+/**
+ * Reads each range by its field names. A plan without names numbers the
+ * columns in field-name order.
+ */
 export function highlights(value: unknown): Highlight[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new TypeError("Expected a list of ranges");
-  return value.map(({ 0: active, 1: { 0: from, 1: to } }) => {
+  return value.map((row) => {
+    const active = row.active ?? row[0];
+    const range = row.range ?? row[1];
+    const from = range.from ?? range[0], to = range.to ?? range[1];
     if (
       typeof active !== "boolean" || !Number.isSafeInteger(from) ||
       !Number.isSafeInteger(to) || from < 0 || to < from
     ) throw new TypeError("Invalid highlight");
     return { from, to, active };
   });
+}
+
+/**
+ * Maps the principal of each profile row to its display name, and skips a row
+ * without them. A plan without names numbers the columns in field-name order.
+ */
+export function profileNames(value: unknown): Map<string, string> {
+  const names = new Map<string, string>();
+  if (!Array.isArray(value)) return names;
+  for (const row of value) {
+    const name = row?.displayName ?? row?.[0];
+    const principal = row?.principal ?? row?.[1];
+    if (typeof name === "string" && typeof principal === "string") {
+      names.set(principal, name);
+    }
+  }
+  return names;
 }
 
 const css = `
