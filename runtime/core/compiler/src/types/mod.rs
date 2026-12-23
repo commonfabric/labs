@@ -95,6 +95,8 @@ pub(crate) enum Ty {
     View,
     Regex,
     Record(Rc<Fields>),
+    /// The requested headers of a response, under the names of the request.
+    Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
     Tuple(Rc<Vec<Ty>>),
@@ -336,7 +338,7 @@ impl Ty {
     fn shape_in_union(&self, tagged: bool) -> String {
         let kind = self.plan();
         match self {
-            T::Record(fs) | T::Row(_, fs) => {
+            T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                 let fields = fs
                     .iter()
                     .map(|(name, field)| {
@@ -389,7 +391,7 @@ impl Ty {
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
-            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
@@ -871,7 +873,7 @@ impl<'a> Checker<'a, '_> {
     fn charge_type(&mut self, t: &Ty) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Record(fs) | T::Row(_, fs) => {
+                T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                     for (k, f) in fs.iter() {
                         c.budget.charge(&c.file, k.len())?;
                         c.charge_type(&f.ty)?;

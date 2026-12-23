@@ -720,7 +720,27 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+    /// The name in a call `headers.get(name)`, which reads that field.
+    pub(super) fn header_name(&self, f: &Frame, call: &CallExpression) -> Option<String> {
+        let Ok(Ty::Method(owner, _)) = self.graph.operation(&f.file, call) else {
+            return None;
+        };
+        let name = call.arguments.first()?.as_expression()?;
+        match self.graph.checked(&f.file, name.span()) {
+            Ok(Ty::Literal(name)) if matches!(**owner, Ty::Headers(_)) && !call.optional => {
+                Some(String::from_utf16_lossy(&name.to_utf16()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the fields of an optional chain. `last` replaces the last name.
+    pub(super) fn chain(
+        &mut self,
+        f: &mut Frame,
+        m: &'a MemberExpression<'a>,
+        last: Option<&str>,
+    ) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
         if self.is_row(&value) {
@@ -730,6 +750,7 @@ impl<'a> Lower<'a, '_> {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
             // `?.` on a null gives undefined, as in JavaScript.
             if link.optional() && self.admits_null(value.ty) {
                 value = self.absent_if_null(f, value)?;
