@@ -1,5 +1,7 @@
 //! Executes an installed verb and commits its row changes and invocation
-//! receipt in a single sequencer turn.
+//! receipt in a single sequencer turn. An event that calls a verb in another
+//! space commits without an outcome. A later turn records it, once the other
+//! space has answered.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
 use crate::session::DeliveryOrigin;

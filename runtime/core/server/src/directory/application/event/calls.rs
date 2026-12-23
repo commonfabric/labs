@@ -17,6 +17,7 @@ use commonfabric_core_exec::{
     client::views::Field,
     members::member_argument,
     runtime::Staged,
+    space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary};
@@ -862,12 +863,13 @@ impl Live {
 
     /// Runs a call that another space recorded, under the access its caller
     /// has here now. [`Self::settled_call`] has found no earlier outcome.
-    /// `charge` returns whether the caller's rate here admits one more event.
+    /// `charge` takes a place in this space's queue if the caller's rate here
+    /// admits one more event. The call keeps the place until it has run.
     pub(in crate::directory) fn receive_call(
         mut self,
         delivery: &Delivery,
         settings: &CreationPolicy,
-        charge: impl FnOnce() -> bool,
+        charge: impl FnOnce() -> Result<Option<QueueSlot>, Busy>,
     ) -> HostResult<(Self, Answer)> {
         let call = &delivery.call;
         let actor = delivery.principal();
@@ -920,9 +922,9 @@ impl Live {
             };
             return Ok((self, Answer::refused(class)));
         }
-        if !charge() {
+        let Ok(_slot) = charge() else {
             return Ok((self, Answer::refused(ReasonClass::Budget)));
-        }
+        };
         let interface = &installed.plan.interface;
         if settings.requires_review(&installed, handler)
             || interface.trusted_actions.contains_key(&handler)
@@ -1052,6 +1054,14 @@ impl Live {
         self.application
             .receipts
             .deliver_to(self.core.store(), actor, target, &mut receipt)?;
+        // The label describes a result or a detail, so it goes only with one
+        // that this space shows the person, as for a direct call.
+        let shown = match &receipt.disposition {
+            Disposition::Committed { result, .. } => matches!(result, call::Shown::Value(_)),
+            Disposition::Refused { reason } => reason.detail().is_some(),
+            _ => false,
+        };
+        let observation = observation.filter(|_| shown);
         Ok(match receipt.disposition {
             Disposition::Committed { .. } => Answer {
                 refusal: None,

@@ -379,7 +379,9 @@ over authenticated peer connections as follows:
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
   caller learns whether the call committed, or the class of the refusal. The
-  called space's refusal text stays there. The called space keeps its retry
+  called space's refusal text stays there. The label of the result goes to the
+  calling space only if the called space shows the person the result. The
+  called space keeps its retry
   record for the retry window (STORE-17). It looks for that record before it
   looks for the verb, so a call that committed is reported as committed after
   its instance was upgraded or removed. A call that arrives after the window, or
@@ -412,7 +414,8 @@ commits, and they run one after the other.
   another space, or another server, before the batch is durable.
 - **XSPACE-13.** A crash between the two commits leaves A's row for the
   event with no recorded outcome. When A is opened it delivers the event
-  again under the same retry key, and B runs it once (XSPACE-10).
+  again under the same retry key, and B runs it once (XSPACE-10). A delivery
+  that stopped because B could not be opened starts again when B is opened.
 - **XSPACE-14.** No batch reads state of another space that is not
   durable, and no batch depends on a batch that is not durable. Recovery
   therefore never discards a durable batch, and a space is recovered from

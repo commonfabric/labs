@@ -1,9 +1,9 @@
 //! Delivers the calls that one space made into another.
 //!
 //! A call is durable in the calling space before it is delivered, so a step
-//! that fails leaves it there. Delivery starts again when either space
-//! reopens after the failure, with the next request to the calling space, or
-//! when the server restarts (XSPACE-13).
+//! that fails leaves it there. Delivery starts again when either space opens,
+//! with the next request to the calling space, or when the server restarts
+//! (XSPACE-13).
 
 use super::{
     SpaceId,
@@ -74,6 +74,11 @@ impl Shared {
     }
 
     fn start_calls(self: &Arc<Self>, route: Route) {
+        // A space can open on a thread that runs no tasks. The first request
+        // sets this runtime, and starts the deliveries once it is served.
+        let Some(host) = self.runtime.get() else {
+            return;
+        };
         let mut calling = self.calling.lock().unwrap();
         let earlier = calling.insert(route, Progress::Running);
         drop(calling);
@@ -81,13 +86,14 @@ impl Shared {
             return;
         }
         let shared = self.clone();
-        self.tasks.spawn(async move {
+        let delivery = async move {
             if let Err(error) = shared.deliver_along(route).await
                 && !shared.stop.is_cancelled()
             {
                 crate::auth::log_error("Cross-space call delivery failed", error);
             }
-        });
+        };
+        self.tasks.spawn_on(delivery, host);
     }
 
     fn stall_calls(&self, route: Route) {
@@ -237,11 +243,10 @@ impl Shared {
         }
         let charge = || {
             let mut spaces = self.ingress.lock().unwrap();
-            spaces.get_mut(&id).is_none_or(|space| {
-                space
-                    .charge(delivery.principal(), Role::Owner, now())
-                    .is_ok()
-            })
+            let space = spaces.get_mut(&id);
+            space
+                .map(|space| space.charge(delivery.principal(), Role::Owner, now()))
+                .transpose()
         };
         let mut answer = None;
         turn.slot.update(|live| {

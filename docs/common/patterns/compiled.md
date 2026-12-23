@@ -493,9 +493,10 @@ checks it as for a call made there. If it refuses, the person sees the kind of
 refusal. The text of an error thrown by the board stays in its space, so check
 what you can in your own view.
 
-A call carries what the person did. Start it from a click, or from an input,
-change, key or submit event of a form control. The server refuses a call from
-any other event, such as scrolling or an event of a guest. Its argument can use
+A call carries what the person did. Start it from a click, from an input,
+change, key or submit event of a form control, or from choosing a tab of
+`cf-tabs` or toggling a `cf-collapsible`. The server refuses a call from any
+other event, such as scrolling or an event of a guest. Its argument can use
 constants, text the person typed and, if the reference is optional as above,
 the board's own exports.
 

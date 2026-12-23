@@ -622,19 +622,19 @@ async fn a_call_counts_against_the_rate_of_a_sender() {
     spaces.stop().await;
 }
 
-#[tokio::test]
-async fn a_called_verb_reads_the_home_of_the_caller() {
+/// A board whose `add` refuses a person whose Home has no alias.
+fn board_that_reads_homes() -> String {
     let alias = r#"last?:Principal;alias?:Wish<string,"home","alias">}"#;
-    let board = BOARD
+    BOARD
         .replace("type Principal,", "type Principal,type Wish,")
         .replace("last?:Principal}", alias)
-        .replace("by===13", "s.alias===undefined");
-    let mut spaces = Spaces::with(&board, VIEW).await;
-    let called = spaces.verb("addOne", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+        .replace("by===13", "s.alias===undefined")
+}
 
+/// Installs the Home of person 1.
+async fn install_home(spaces: &Spaces, source: &str) {
     let server = spaces.server.as_ref().unwrap();
-    let modules = [("main.tsx", HOME)];
+    let modules = [("main.tsx", source)];
     install_instance(
         server,
         1,
@@ -644,6 +644,15 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
         true,
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_called_verb_reads_the_home_of_the_caller() {
+    let mut spaces = Spaces::with(&board_that_reads_homes(), VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+
+    install_home(&spaces, HOME).await;
     // No request has loaded the Home when the call arrives.
     spaces.restart(|_| ()).await;
     let event = spaces.exported("addOne", []);
@@ -728,6 +737,66 @@ async fn a_refusal_by_the_board_reaches_the_caller_without_its_text() {
     assert!(!format!("{called:?}").contains("Thirteen"), "{called:?}");
     spaces.count(0.0).await;
     spaces.stop().await;
+}
+
+/// The clauses on the outcome that the stopped view recorded last.
+fn recorded(spaces: &Spaces) -> Option<Vec<commonfabric_core_kernel::Clause>> {
+    use commonfabric_core_store::log::EventOutcome;
+    let last = "SELECT outcome FROM events WHERE outcome IS NOT NULL ORDER BY ingress DESC";
+    let outcome: Vec<u8> = spaces
+        .database(spaces.view)
+        .query_row(last, [], |row| row.get(0))
+        .unwrap();
+    match EventOutcome::decode(&outcome).unwrap() {
+        EventOutcome::Invocation { receipt, .. } => {
+            receipt.observation.map(|o| o.label.confidentiality)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The label of a refusal's text can name what the verb read.
+#[tokio::test]
+async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
+    let board = board_that_reads_homes().replace("s.alias===undefined", "s.alias!==undefined");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let home = HOME
+        .replace(
+            "type Default}",
+            "type Default,type Confidential,type CurrentPrincipal}",
+        )
+        .replace(
+            r#"Default<string,"">"#,
+            r#"Confidential<Default<string,"person">,readonly [
+                {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+            ]>"#,
+        )
+        .replace(r#"alias:"person""#, "alias:s.note");
+    install_home(&spaces, &home).await;
+    let event = spaces.exported("addOne", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+    let add = spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]);
+    let site = hex::encode(add.outcome_target().unwrap());
+    let mut shown = None;
+    let withhold = |s: &Spaces| {
+        shown = recorded(s);
+        let file = s.dir.path().join("creation.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let policy = serde_json::json!({"detail": {"grant": vec![0; 32]}});
+        settings["outcome_policies"] = serde_json::json!({(site): policy});
+        fs::write(file, settings.to_string()).unwrap();
+    };
+    spaces.restart(withhold).await;
+    let event = spaces.exported("addOne", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+    spaces.stop().await;
+    let labeled = shown.as_ref().is_some_and(|clauses| !clauses.is_empty());
+    assert!(labeled, "{shown:?}");
+    let withheld = recorded(&spaces);
+    assert!(withheld.is_none_or(|clauses| clauses.is_empty()));
 }
 
 #[tokio::test]
@@ -874,6 +943,38 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     assert_eq!(refused(&called), None, "{called:?}");
     let state = settled(&mut spaces, &event).await;
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// Reading the board opens it. The view gets no request.
+#[tokio::test]
+async fn a_waiting_call_runs_when_a_request_opens_the_board() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let file = spaces.file(spaces.board);
+    let away = file.with_extension("away");
+    let closed = |s: &Spaces| {
+        // A server opens the spaces at its start that were open when it stopped.
+        let catalog = s.dir.path().join("spaces/catalog.sqlite");
+        let catalog = rusqlite::Connection::open(catalog).unwrap();
+        let parked = "DELETE FROM active WHERE space_id=?";
+        catalog.execute(parked, [s.board.0]).unwrap();
+        fs::rename(&file, &away).unwrap();
+    };
+    spaces.restart(closed).await;
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    // This request waits for its turn behind the delivery that is running.
+    let server = spaces.server.as_ref().unwrap();
+    let mut refused = server.connect(1).await;
+    let (space, instance) = spaces.board;
+    let count = export(&spaces.board_shape, "n").id;
+    exchange(&mut refused, subscription(space, instance, count)).await;
+    fs::rename(&away, &file).unwrap();
+    let mut watcher = server.connect(1).await;
+    subscribe(&mut watcher, spaces.board, count).await;
+    receive(&mut watcher).await;
     spaces.count(1.0).await;
     spaces.stop().await;
 }

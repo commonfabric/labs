@@ -184,6 +184,18 @@ fn a_condition_that_only_shows_the_button_is_not_carried() {
 }
 
 #[test]
+fn a_button_in_either_branch_carries_the_called_instances_exports() {
+    let button = "<button onClick={()=>board.add({by:board.n})}>Go</button>";
+    for branches in [
+        format!("s.open ? {button} : <b>Closed</b>"),
+        format!("s.open ? <b>Open</b> : {button}"),
+    ] {
+        let markup = format!("{{board!==undefined && ({branches})}}");
+        assert_eq!(call("", &markup), Carried::Nothing, "{branches}");
+    }
+}
+
+#[test]
 fn one_button_with_stored_data_refuses_every_button_for_the_same_verb() {
     assert_eq!(
         call(

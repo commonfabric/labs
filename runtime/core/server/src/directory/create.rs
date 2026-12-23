@@ -858,7 +858,7 @@ pub(crate) struct Shared {
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// The host's runtime. The directory can open before it starts.
-    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
     /// gate admits it.
     recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
@@ -1634,6 +1634,11 @@ impl SpaceSlot {
                 let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                // The deliveries wait for the turn that opened the space.
+                if let Some(shared) = directory.weak.upgrade() {
+                    shared.deliver_calls(id, &live.application.calls.routes);
+                    shared.resume_calls(id);
+                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -2325,7 +2330,6 @@ impl Shared {
         match self.recover_fenced(&mut turn) {
             Ok(deliver) => {
                 turn.slot.faults.reopened(&id);
-                self.resume_calls(id);
                 if deliver {
                     self.deliver(turn);
                 }
