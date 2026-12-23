@@ -1,5 +1,7 @@
 //! Exercises the `cf-peer/1` encodings without a server.
 
+#![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+
 use commonfabric_core_abi::peer::*;
 use commonfabric_core_exec::client::views::Field;
 use commonfabric_core_ir::{
