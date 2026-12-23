@@ -14740,7 +14740,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(LocationGate::default());
-        for seed in [3, 5, 6] {
+        for seed in [3, 8, 9] {
             let key = SigningKey::from_seed(&[seed; 32]);
             gate.table.open(&crate::auth::did(&key.did().digest()), 1);
         }
@@ -14751,8 +14751,8 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
         let shared = &directory.shared;
         let watcher = RuleSpace::install_seeded(&directory, &first, 3, watcher, |_| {}).await?;
-        let other = RuleSpace::install_seeded(&directory, &first, 5, board, |_| {}).await?;
-        let board = RuleSpace::install_seeded(&directory, &first, 6, board, |_| {}).await?;
+        let other = RuleSpace::install_seeded(&directory, &first, 8, board, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &first, 9, board, |_| {}).await?;
         let file = |space: &RuleSpace| {
             let path = super::super::sharded_path(&dir.path().join("data"), space.id);
             path.join("space.sqlite")
@@ -14781,6 +14781,8 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             },
         ];
         for (n, (verb, to)) in (1..).zip(links.into_iter().flatten()) {
+            // A session can pass on only what the server has shown to it.
+            first.ids.lock().unwrap().sent(to.id, to.instance);
             let reference = Argument::ExternalInstance {
                 space: to.id,
                 instance: to.instance,
