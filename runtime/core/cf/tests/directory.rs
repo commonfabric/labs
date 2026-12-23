@@ -511,6 +511,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
 }
 
 #[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let s = Server::start();
     let (space, first) = release_fixture(&s);
