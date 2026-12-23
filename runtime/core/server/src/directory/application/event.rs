@@ -1346,6 +1346,12 @@ impl Live {
                                 &mut overlay.0,
                             )?;
                         }
+                        staged_issues |= self.stage_created_issues(
+                            &queued,
+                            Some(peer),
+                            &overlay.2,
+                            &mut overlay.0,
+                        )?;
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
                                 || message.handler == REQUESTS.verb("recordResult")
@@ -3219,6 +3225,7 @@ impl Execution<'_> {
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
+        let mut first_rows = false;
         for entry in &run.changes {
             match &entry.change {
                 Change::Create(key, _)
@@ -3258,7 +3265,9 @@ impl Execution<'_> {
                             &classes,
                         )
                     };
-                    effects.child = Some(child.map_err(|_| ReasonClass::Policy)?);
+                    let child = child.map_err(|_| ReasonClass::Policy)?;
+                    first_rows = child.has_rows();
+                    effects.child = Some(child);
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
@@ -3447,7 +3456,7 @@ impl Execution<'_> {
             }
         }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-        let mut space = false;
+        let mut space = first_rows;
         let mut user = false;
         let relation_key = |relation| RelationKey {
             lineage: plan.header.lineage,
@@ -3485,7 +3494,7 @@ impl Execution<'_> {
             let def = &plan.relations[&k.relation];
             let partition = match def.scope {
                 Scope::PerSpace => {
-                    space = !session_only;
+                    space |= !session_only;
                     0
                 }
                 Scope::PerUser => {
@@ -4489,12 +4498,19 @@ fn commit_batch(
                 .push((classes.next_class(index).map_err(invalid)?, shape.clone()));
         }
     }
+    let actor = PrincipalId(queued.principal);
     // The sequencer checks the rows of the overlay. These values reach the
     // store beside it.
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
             .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if let Some(child) = &effects.child {
+        // The creation registers the classes of the new instance's policies.
+        // Record the event's own classes first, so that they keep the numbers
+        // that its rows hold. A claim needs the registry as it is afterward.
+        record_classes(store, &effects.staged_labels)?;
+        overlay.upserts.extend(child.prepare(store, actor)?);
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
@@ -4504,7 +4520,6 @@ fn commit_batch(
         )),
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
-    let actor = PrincipalId(queued.principal);
     let (proof, creator_delegate) = match caller {
         Some(Caller {
             replay: Some(event),
@@ -4516,9 +4531,6 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.refused_writer.clone(), None),
     };
-    if let Some(child) = &effects.child {
-        child.prepare(store, actor)?;
-    }
     let mut text = ExecSpaceCore::directory_text(
         store,
         effects

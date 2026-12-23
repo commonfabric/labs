@@ -105,9 +105,36 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
+        let plan = (&*installed.plan, installed.hash);
+        self.stage_issue_scan(source, peer, instance, plan, overlay)
+    }
+
+    /// Scans the state that a creation writes. The event of a `once` in the
+    /// new instance follows the commit that first gives it a value, and that
+    /// can be the creating commit (LANG-136).
+    pub(super) fn stage_created_issues(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        effects: &Effects,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        let Some((instance, plan)) = effects.created() else {
+            return Ok(false);
+        };
+        self.stage_issue_scan(source, peer, instance, plan, overlay)
+    }
+
+    fn stage_issue_scan(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        (plan, hash): (&ExecutablePlan, PlanHash),
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
         if !overlay.commit_decision.applied()
-            || !installed
-                .plan
+            || !plan
                 .rules
                 .values()
                 .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
@@ -122,7 +149,7 @@ impl Live {
         } else {
             ISSUE_SCAN
         };
-        self.stage_internal(source, instance, installed.hash.0, handler, overlay)?;
+        self.stage_internal(source, instance, hash.0, handler, overlay)?;
         Ok(true)
     }
 
