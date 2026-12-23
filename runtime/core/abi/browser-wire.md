@@ -130,7 +130,8 @@ canonical envelopes.
   number. Its success payload is empty, or it is a list with a u32 subscription
   number and a blob for each subscription whose view reads values that the tab
   gave to its own fields. The host puts the blob, which is encoded as the
-  session values of an event, into the `subscribe` of the new session. Each
+  session values of an event, into the `subscribe` of the new session and names
+  no positions there. The blob is empty if none of the values can be sent. Each
   subscription must resume through a catch-up or a fresh baseline before a live
   resync can reuse its confirmed request. The first accepted baseline names the
   new session.

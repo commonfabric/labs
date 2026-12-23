@@ -633,14 +633,20 @@ pub(crate) fn checked_controls(
 }
 
 /// Returns the values that a tab brings to a new session (CLIENT-7), or none
-/// if one of them is invalid. The views then show the declared defaults.
+/// if one of them is invalid. The views then show the declared defaults. A tab
+/// that does not hold the plan gave its values to the fields of another one.
 pub(crate) fn resumed_controls(
     plan: &ExecutablePlan,
+    hash: PlanHash,
     policy: &BrowserPolicy,
+    held: &[[u8; 32]],
     bytes: &[u8],
     labels: &LabelDictionary,
 ) -> Controls {
-    if bytes.is_empty() || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
+    if bytes.is_empty()
+        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
+        || !held.contains(&hash.0)
+    {
         return Controls::default();
     }
     let fields = views::session_fields(plan, policy, plan.views.keys().copied());
@@ -1159,7 +1165,14 @@ impl Subscription {
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
             let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
-            let resumed = resumed_controls(plan, &projection.policy, &resumed, &projection.labels);
+            let resumed = resumed_controls(
+                plan,
+                installed.hash,
+                &projection.policy,
+                &mount.held,
+                &resumed,
+                &projection.labels,
+            );
             for (field, value) in resumed {
                 // A sibling subscription can hold a newer value.
                 let mut controls = mount.controls.lock().ok()?;

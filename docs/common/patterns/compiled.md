@@ -558,7 +558,7 @@ send `null` yet.
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
-| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. |
+| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, what the server computes from a confidential value or from a value in an embedded pattern starts with the default again. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
 **Submit a guarded draft.** A baker edits a public notice in

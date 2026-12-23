@@ -637,10 +637,16 @@ describe("host", () => {
     f.transport.receive(first(again!, 1n));
     f.transport.receive(first(other!, 2n));
     f.resumed.clear();
-    expect(reconnect().map((s) => s.sessionValues)).toEqual([
-      undefined,
-      undefined,
-    ]);
+    const without = reconnect();
+    expect(without.map((s) => s.sessionValues)).toEqual([undefined, undefined]);
+    expect(without.every((s) => s.positions)).toBe(true);
+    f.transport.receive(first(without[0]!, 1n));
+    f.transport.receive(first(without[1]!, 2n));
+    // The page holds a value that it cannot send, so changes are not enough.
+    f.resumed.set(1, new Uint8Array());
+    const [withheld, unchanged] = reconnect();
+    expect(withheld!.positions).toBeUndefined();
+    expect(unchanged!.positions).toBeDefined();
     expect(f.errors).toEqual([]);
     await f.host.close();
   });

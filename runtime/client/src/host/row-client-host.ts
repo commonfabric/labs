@@ -213,7 +213,10 @@ interface Subscription {
   retryAt?: number;
   loading: boolean;
   includeChanges: boolean;
-  /** The tab's values that the next session needs for this view. */
+  /**
+   * The tab's values that the next session needs for this view. They are empty
+   * if the view reads such values and none of them can be sent.
+   */
   sessionValues?: Bytes;
 }
 
@@ -2115,7 +2118,9 @@ export class RowClientHost {
         kind,
         requestId,
         window,
-        positions,
+        // The views on the page can show values that the new session lacks.
+        // Changes alone would leave them there.
+        positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
         heldPlanHashes: this.#heldPlanHashes,
         sessionValues: sub.sessionValues,

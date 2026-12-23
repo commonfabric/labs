@@ -1742,7 +1742,9 @@ impl BrowserBindings {
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
+            hash,
             &policy,
+            &request.held_plan_hashes,
             &request.session_values,
             read.labels.dictionary(),
         );

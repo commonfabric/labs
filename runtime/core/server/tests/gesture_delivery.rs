@@ -939,12 +939,10 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
     app.shutdown().await;
 }
 
-/// CLIENT-7: the server computes the texts from the tab's own field, and a new
-/// session starts without it.
-#[tokio::test]
-async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
+/// A page that saves a draft, first delivered by the engine and then, because
+/// it can show an answer, by the directory.
+fn draft_pages() -> [String; 2] {
     let drafts = include_str!("../../../shell/test/optional-draft.fixture.tsx");
-    // A view that can show an answer is delivered by the directory.
     let answers = drafts
         .replace("  handler,\n", "  generateText,\n  handler,\n")
         .replace(
@@ -952,40 +950,15 @@ async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
             r#"<p>{s.saved}</p><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
         );
     assert_ne!(answers, drafts);
-    for (name, source) in [("engine", drafts), ("directory", &answers)] {
-        for reconnects in [false, true] {
-            let mut app = Harness::install(compile(source), &[1]).await;
-            let print = |app: &Harness, step: &str| {
-                let view = app.view(0);
-                eprintln!(
-                    "DIAG {name} {reconnects} {step}: span={:?} input={:?} p={:?}",
-                    view.one("span").text,
-                    view.one("cf-input").value,
-                    view.one("p").text
-                );
-            };
-            app.fire(0, edit("Rolls")).await;
-            print(&app, "edited");
-            if reconnects {
-                app.reconnect(0).await;
-                print(&app, "reconnected");
-            }
-            let saved = app.fire(0, click("Save draft")).await;
-            print(&app, "saved");
-            eprintln!("DIAG {:?} {:?}", saved.outcome, saved.submission.event);
-            eprintln!("DIAG later frames {}", app.later(0).await);
-            print(&app, "later");
-            app.fire(0, edit("Bread")).await;
-            print(&app, "edited again");
-            app.fire(0, click("Save draft")).await;
-            print(&app, "saved again");
-            app.shutdown().await;
-        }
-    }
-    panic!("diagnostic run");
-    #[allow(unreachable_code)]
-    for source in [drafts, &answers] {
-        let mut app = Harness::install(compile(source), &[1]).await;
+    [drafts.into(), answers]
+}
+
+/// CLIENT-7: the server computes the texts from the tab's own field, and a new
+/// session starts without it.
+#[tokio::test]
+async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
+    for source in draft_pages() {
+        let mut app = Harness::install(compile(&source), &[1]).await;
         let shows = |app: &Harness, draft: &str| {
             assert_eq!(app.view(0).one("span").text, draft);
             assert_eq!(app.view(0).one("cf-input").value, draft);
@@ -1011,6 +984,33 @@ async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
         app.fire(0, edit("Bread")).await;
         app.reload(0).await;
         shows(&app, "");
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-7: the server can have saved and cleared the draft before the
+/// connection dropped.
+#[tokio::test]
+async fn a_draft_that_an_unsettled_event_can_clear_is_not_given_to_a_new_session() {
+    for source in draft_pages() {
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        app.fire(0, edit("Bread")).await;
+        let save = app.submit(0, click("Save draft"));
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("span").text, "");
+        let saved = app.settle(save).await;
+        assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "Bread");
+        assert_eq!(app.view(0).one("span").text, "");
+
+        // A later draft belongs to the tab again.
+        app.fire(0, edit("Rolls")).await;
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("span").text, "Rolls");
+
+        // Another plan can use the same field for something else.
+        app.reconnect_holding(0, vec![]).await;
+        assert_eq!(app.view(0).one("span").text, "");
         app.shutdown().await;
     }
 }

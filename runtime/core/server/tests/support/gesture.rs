@@ -743,32 +743,25 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
-    pub async fn later(&mut self, index: usize) -> String {
-        let viewer = &mut self.viewers[index];
-        let mut seen = 0;
-        while let Ok(message) =
-            timeout(std::time::Duration::from_secs(2), receive(&mut viewer.socket)).await
-        {
-            eprintln!("DIAG frame {message:?}");
-            viewer.deliver(&message, 0);
-            seen += 1;
-        }
-        format!("{seen}")
-    }
-
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
+        self.reconnect_holding(index, vec![self.hash.0]).await;
+    }
+
+    /// Continues the same page and names the plans that it holds.
+    #[allow(dead_code)]
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
         let viewer = &mut self.viewers[index];
         viewer.socket.close(None).await.unwrap();
         let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
-        let session_values = match success(&reply) {
-            [] => vec![],
+        let (positions, session_values) = match success(&reply) {
+            [] => (Some(viewer.positions), vec![]),
             // A count of one, the subscription's number, and a blob.
             edits => {
                 assert_eq!(edits[..4], 1u32.to_le_bytes());
                 assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
-                edits[12..].to_vec()
+                (None, edits[12..].to_vec())
             }
         };
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -786,8 +779,8 @@ impl Harness {
                 cursor: vec![],
                 count: 10,
             },
-            held_plan_hashes: vec![],
-            positions: Some(viewer.positions),
+            held_plan_hashes: plans,
+            positions,
             include_changes: false,
             session_values,
         };

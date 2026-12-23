@@ -162,10 +162,12 @@ impl Core {
             read.finish()?;
             let mut edits = Vec::new();
             for (sub, values) in self.browser.resume_session() {
-                let values = session_values(&values, &Default::default())?;
-                if values.len() <= commonfabric_core_protocol::MAX_SESSION_VALUES {
-                    edits.push((sub, values));
+                // Values that the message cannot hold stay in this tab alone.
+                let mut values = session_values(&values, &Default::default()).unwrap_or_default();
+                if values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
+                    values.clear();
                 }
+                edits.push((sub, values));
             }
             self.browser.reconnect();
             let mut output = Writer::success();

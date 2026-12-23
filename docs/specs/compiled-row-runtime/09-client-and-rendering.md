@@ -69,12 +69,17 @@ dedicated worker.
   view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. The
-  server drops a value that an edit of the same view could not have sent. A
-  view of a branch does not continue, because its branch ends
-  with the connection. A client that keeps a replica holds the confirmed
-  rows, the plans, the pending events, and the session-scope partitions in
-  it as well, across sessions ([Client replica](30-client-replica.md)).
+  that has a confidentiality label or refers to a row, and forgets it. It
+  keeps, but does not send, a value that an event may have replaced: one that
+  has no outcome yet, or a committed one that the client could not run itself.
+  If it leaves out a value, or sends one, the `subscribe` names no positions,
+  because changes alone would not correct a view that shows it. The server
+  drops all values of the message if the client does not hold the plan, or if
+  one of them is not a value that an edit in that plan could have sent. The
+  fields of an embedded pattern are not carried. A view of a branch does not
+  continue, because its branch ends with the connection. A client that keeps
+  a replica holds the confirmed rows, the plans, the pending events, and the
+  session-scope partitions in it as well, across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as

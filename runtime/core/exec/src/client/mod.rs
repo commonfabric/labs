@@ -264,6 +264,9 @@ struct SessionOverlay {
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+    /// The fields that a later committed event can have changed on the server
+    /// while this browser could not repeat its run.
+    uncertain: PlanKeys<FieldUse>,
 }
 
 impl SessionOverlay {
@@ -350,6 +353,8 @@ struct Pending {
     handler: Option<HandlerId>,
     confirmed_mixed: Option<HandlerId>,
     remote_reset: Option<(crate::RowKey, FieldId)>,
+    /// The session fields that the handler can write.
+    session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
     session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     template: TemplateId,
@@ -491,21 +496,25 @@ impl BrowserCore {
     }
 
     /// Returns the values that this tab gave to its own fields, for each
-    /// subscription whose views read them. The server computes those views, and
-    /// a new session starts without the values (CLIENT-7). A value that the new
-    /// session cannot be given is forgotten here too, so that a handler does not
-    /// act on something that the page no longer shows.
+    /// subscription whose views read such a field. The server computes those
+    /// views, and a new session starts without the values (CLIENT-7).
+    ///
+    /// Some values are left out. A selected row and a confidential value are
+    /// forgotten here too, so that a handler does not act on something that the
+    /// page no longer shows. A value that an event can have replaced stays, as
+    /// it does while the connection lasts.
     pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
         let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
         ids.into_iter()
             .filter_map(|id| {
-                let values = self.resume_fields(id).ok()?;
-                (!values.is_empty()).then_some((id, values))
+                let values = self.resume_fields(id).unwrap_or(Some(Default::default()));
+                Some((id, values?))
             })
             .collect()
     }
 
-    fn resume_fields(&mut self, id: u32) -> Result<SessionFields, Refusal> {
+    /// Returns nothing if no view of the subscription reads an edited field.
+    fn resume_fields(&mut self, id: u32) -> Result<Option<SessionFields>, Refusal> {
         let snapshot = &self.snapshots[&id];
         let request = snapshot.request.clone();
         let installed = self.plans[&request.plan].clone();
@@ -527,16 +536,36 @@ impl BrowserCore {
             }
             _ => None,
         };
-        let edited = self
-            .session_local
-            .iter()
-            .filter(|overlay| overlay.belongs(&request))
-            .flat_map(|overlay| overlay.edits.iter().filter_map(input))
-            .collect::<PlanKeys<_>>();
-        let mut values = PlanTable::new();
-        if edited.is_empty() {
-            return Ok(values);
+        // The server may already have run a pending event, or will run it with
+        // the values that the event carries.
+        let replaceable = |overlay: &SessionOverlay, input: &FieldUse| {
+            overlay.uncertain.contains(input)
+                || self.pending.iter().any(|event| {
+                    event.ordinal > overlay.ordinal
+                        && event.space == overlay.space
+                        && event.instance == overlay.instance
+                        && event.plan == overlay.plan
+                        && event.session_writes.contains(input)
+                })
+        };
+        let mut edited = PlanKeys::new();
+        let mut found = false;
+        for overlay in self.session_local.iter().filter(|o| o.belongs(&request)) {
+            for (key, field) in overlay.edits.iter().filter_map(input) {
+                found = true;
+                let input = FieldUse {
+                    relation: key.relation,
+                    field,
+                };
+                if !replaceable(overlay, &input) {
+                    edited.insert((key, field));
+                }
+            }
         }
+        if !found {
+            return Ok(None);
+        }
+        let mut values = PlanTable::new();
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let identity = prediction_identity(&browser);
         let (session, _) = policy.session(&browser, 0, &self.labels)?;
@@ -578,7 +607,7 @@ impl BrowserCore {
             }
             self.session_local.retain(|state| !state.edits.is_empty());
         }
-        session_payload(verified.executable(), values, &mut self.labels)
+        session_payload(verified.executable(), values, &mut self.labels).map(Some)
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -974,6 +1003,20 @@ impl BrowserCore {
                 }
                 if let Some(edits) = recovered.remove(&entry.id) {
                     entry.edits = edits;
+                } else if entry.edits.is_empty()
+                    && (entry.handler.is_none() || entry.confirmed_mixed.is_some())
+                {
+                    for overlay in &mut self.session_local {
+                        if overlay.ordinal < entry.ordinal
+                            && overlay.space == entry.space
+                            && overlay.instance == entry.instance
+                            && overlay.plan == entry.plan
+                        {
+                            overlay
+                                .uncertain
+                                .extend(entry.session_writes.iter().cloned());
+                        }
+                    }
                 }
                 for (&old, &new) in &rekeys {
                     for edit in &mut entry.edits {
@@ -1022,6 +1065,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
+                        uncertain: Default::default(),
                     });
                 }
             } else {
@@ -1590,6 +1634,7 @@ impl BrowserCore {
                 instance: request.instance,
                 plan,
                 edits,
+                uncertain: Default::default(),
             });
             refresh
         } else {
@@ -1639,6 +1684,10 @@ impl BrowserCore {
                     remote_reset: remote.filter(|_| !projected).and_then(|id| {
                         session_reset(&verified, id, &world, &fields, &self.labels.public())
                     }),
+                    session_writes: handler
+                        .or(remote.filter(|_| !projected))
+                        .map(|id| session_writes(&verified, &verified.handlers[&id], &world))
+                        .unwrap_or_default(),
                     args,
                     session_values,
                     template,
@@ -2459,16 +2508,32 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     Ok((now_ms / 1000.0) as i64)
 }
 
-fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> bool {
+/// Returns the session fields that the handler can write, directly or through
+/// a bound state parameter.
+fn session_writes(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> PlanKeys<FieldUse> {
     let effects = &def.effects;
+    let bound = effects
+        .writes_through_parameters
+        .keys()
+        .filter_map(|param| {
+            let (row, field) = world.inputs.get(def.state.get(param)?)?;
+            Some(FieldUse {
+                relation: row.relation,
+                field: *field,
+            })
+        });
+    effects
+        .writes
+        .iter()
+        .cloned()
+        .chain(bound)
+        .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
+        .collect()
+}
+
+fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> bool {
     let session_row = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-    writes_to(effects, session_row)
-        || effects.writes_through_parameters.keys().any(|param| {
-            def.state
-                .get(param)
-                .and_then(|input| world.inputs.get(input))
-                .is_some_and(|(row, _)| session_row(&row.relation))
-        })
+    writes_to(&def.effects, session_row) || !session_writes(plan, def, world).is_empty()
 }
 
 /// CLIENT-50 leaves durable reads to the server. A committed receipt can
