@@ -238,8 +238,8 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
     exports: "sha256",
     test: typed(`
       import { sha256 } from "@commonfabric/pattern-language";
-      export function probe(file: { content: Uint8Array }): string {
-        return sha256(file.content).toHex();
+      export function probe(file: { content: Uint8Array }): Uint8Array {
+        return sha256(file.content);
       }
     `),
   },
