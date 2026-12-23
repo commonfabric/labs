@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::{Session, resolve_readers},
+    cfc::{self, Session, resolve_readers},
     client::views,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
@@ -27,6 +27,66 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
+
+/// Starts the failure of a view with a declaration that no style can hold.
+pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
+
+/// Returns a refused declaration that a computed style on the page of `view`
+/// holds. A style in a branch that is not shown does not count.
+fn refused_style(
+    plan: &ExecutablePlan,
+    delivered: &views::Delivered,
+    view: ViewId,
+) -> Option<String> {
+    let rows = |view: ViewId, slot| {
+        let output = delivered.get(&(plan.views[&view].query, slot));
+        output.into_iter().flat_map(|output| &output.rows)
+    };
+    let root = plan.views[&view].template?;
+    let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
+    while let Some((row, id)) = shown.pop() {
+        let template = &plan.templates[&id];
+        for hole in template.holes.values() {
+            if hole.sink != SinkClass::Style {
+                continue;
+            }
+            let style = row.field(hole.field).ok();
+            let style = style.and_then(|style| cfc::disclosure_text(plan, hole.ty, style));
+            if let Some(style) = style
+                && let Some(refused) = commonfabric_core_verify::refused_declaration(&style)
+            {
+                return Some(refused.trim().to_owned());
+            }
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    let selector = row.field(template.holes[selector].field).ok()?;
+                    let Some(arm) = controls::selected_arm(selector).ok()? else {
+                        continue;
+                    };
+                    shown.extend(arms.get(&arm).or(default.as_ref()).map(|&arm| (row, arm)));
+                }
+                TemplateNode::List {
+                    view, item, window, ..
+                } => {
+                    let slot = views::window_id(plan, window).ok()?;
+                    shown.extend(rows(*view, slot).map(|row| (row, *item)));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
@@ -776,12 +836,37 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(views::Delivered, Snapshot)> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
-            return Err("read refused: not-found".into());
-        }
+        self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
         self.demand(actor, index, view, &mut snap)?;
+        let delivered = self.delivered(index, view, params, &snap)?;
+        Ok((delivered, snap))
+    }
+
+    fn check_readable(&self, actor: usize) -> Result<()> {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+            return Err("read refused: not-found".into());
+        }
+        Ok(())
+    }
+
+    /// Evaluates `view` for `actor` as its state stands, without the rules and
+    /// requests that a read of the view causes.
+    pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
+        self.check_readable(actor)?;
+        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.delivered(index, view, None, &snap).map(|_| ())
+    }
+
+    /// Evaluates `view` over `snap` as the server delivers it.
+    fn delivered(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -851,7 +936,7 @@ impl Runner<'_> {
             }
             evaluator.query_bindings = Some(&inputs);
             let mut output =
-                evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
             if let Some(window) = window {
                 output = evaluator.template_window(
                     query,
@@ -889,19 +974,23 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            views::check(
+            if let Err(error) = views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            )
-            .map_err(|e| format!("display refused: {e:?}"))?;
+            ) {
+                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+                return Err(match refused_style(&plan, &delivered, view) {
+                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
+                    None => format!("display refused: {error:?}"),
+                });
+            }
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(
@@ -1051,6 +1140,19 @@ impl Runner<'_> {
                 _,
                 Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
             ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (
+                TypeDef::Union { cases },
+                Shape::Union(shapes),
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => {
+                let (tag, ty) = value::nullable_case(&plan, cases, false)
+                    .ok_or("unsupported union argument")?;
+                let shape = shapes.get(tag as usize).ok_or("missing union case")?;
+                Value::Union {
+                    tag,
+                    payload: self.event_value(actor, index, ty, shape, expr)?,
+                }
+            }
             (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
                 let element = *element;
                 Value::Array(
@@ -1357,6 +1459,10 @@ impl Runner<'_> {
         };
         if !space::admit_sender_verb(role, declared, true) {
             return Ok(refused(ReasonClass::Policy));
+        }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if arg.reason().is_some() {
+            return Ok(refused(ReasonClass::Invalid));
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
@@ -2074,15 +2180,19 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
+    compile_modules(&[("main.tsx", pattern), ("main.test.ts", test)])
+}
+
+#[cfg(test)]
+fn compile_modules(modules: &[(&str, &str)]) -> TestPlan {
     use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 
     compile_test_bundle(&CompileRequest {
         entry: "main.test.ts".into(),
-        modules: [
-            ("main.tsx".into(), pattern.into()),
-            ("main.test.ts".into(), test.into()),
-        ]
-        .into(),
+        modules: modules
+            .iter()
+            .map(|&(path, source)| (path.into(), source.into()))
+            .collect(),
         lock: None,
         lock_mode: LockMode::Init,
         edits: Default::default(),
@@ -2230,6 +2340,152 @@ export const check = test("guard a projection", t => {
         runner.step(&test.steps[1].action).unwrap_err(),
         "query refused: Refused"
     );
+}
+
+#[test]
+fn a_failed_value_carries_the_label_of_what_it_read() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    let plan = compile_scenario(
+        r#"import { type Confidential, isUnavailable, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  open: string;
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const first = (code: string): string => {
+  if (code === "") throw new Error("empty");
+  return code.slice(0, 1);
+};
+export default pattern((s: PatternState<State>) => ({
+  code: first(s.code),
+  state: isUnavailable(first(s.code)) ? "failed" : "fine",
+  open: s.open.slice(0, 1),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("read a code", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const failed = App({ staff: [sam], open: "xy", code: "" });
+  const fine = App({ staff: [sam], open: "xy", code: "ab" });
+  return [
+    sam.sees(failed.open, "x"),
+    sam.sees(failed.state, "failed"),
+    sam.sees(fine.code, "a"),
+    lin.sees(failed.code, "a"),
+    lin.sees(fine.code, "a"),
+    lin.sees(failed.open, "x"),
+    lin.sees(fine.open, "x"),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps[..3] {
+        runner.step(&step.action).unwrap();
+    }
+    // A viewer who may not read the code is told the same in both cases
+    // (VIEW-83).
+    let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
+    assert_eq!(refused, ["query refused: Refused"; 2]);
+    for step in [5, 6] {
+        runner.step(&test.steps[step].action).unwrap();
+    }
+    let mut read = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("code").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("code"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        output.rows[0].field(field).unwrap().clone()
+    };
+    let [failed, fine] = [read(0), read(1)];
+    assert_eq!(*failed.value, Value::Reason(UnavailableReason::Error));
+    assert_eq!(*fine.value, Value::Text("a".into()));
+    let shown = |label| {
+        runner
+            .labels
+            .resolve(label)
+            .unwrap()
+            .confidentiality()
+            .to_vec()
+    };
+    assert_eq!(shown(&failed.label), shown(&fine.label));
+    assert!(!shown(&failed.label).is_empty());
+}
+
+#[test]
+fn a_guard_on_a_child_that_failed_as_a_whole_has_the_label_of_the_child() {
+    let plan = compile_modules(&[
+        (
+            "door.tsx",
+            r#"import { type Confidential, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const check = (code: string): void => {
+  if (code === "") throw new Error("empty");
+};
+export const Door = pattern((s: PatternState<State>) => {
+  check(s.code);
+  return { ok: true };
+});"#,
+        ),
+        (
+            "main.tsx",
+            r#"import { type InstanceRef, isUnavailable, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type Door = { ok: boolean };
+export default pattern((s: PatternState<{ door: InstanceRef<Door> }>) => ({
+  state: isUnavailable(s.door.ok) ? "failed" : "fine",
+}));"#,
+        ),
+        (
+            "main.test.ts",
+            r#"import { test } from "@commonfabric/pattern-language/test";
+import { Door } from "./door.tsx";
+import App from "./main.tsx";
+export const check = test("ask about a door", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const shut = Door({ staff: [sam], code: "" });
+  const open = Door({ staff: [sam], code: "ab" });
+  const failed = App({ door: shut });
+  const fine = App({ door: open });
+  return [sam.sees(failed.state, "failed"), sam.sees(fine.state, "fine")];
+});"#,
+        ),
+    ]);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let mut label = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("state").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("state"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        let label = output.rows[0].field(field).unwrap().label.clone();
+        let label = runner.labels.resolve(&label).unwrap();
+        label.confidentiality().to_vec()
+    };
+    let [failed, fine] = [label(2), label(3)];
+    assert_eq!(failed, fine);
+    assert!(!failed.is_empty());
 }
 
 #[test]

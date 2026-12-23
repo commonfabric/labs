@@ -11,13 +11,6 @@ identifiers!(u32;
     LibraryOpId,
 );
 
-tagged! {
-    /// Types reserved for transient values in function bodies and signatures.
-    FunctionType {
-        0 => Null,
-    }
-}
-
 record! {
     Function {
         signature: TypeId,
@@ -136,6 +129,65 @@ impl Operation {
         false
     }
 
+    /// Reports whether a block of this instruction can end one that encloses
+    /// it, so that the instruction after this one is not reached.
+    pub fn may_leave_block(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut depth = 1;
+        while !pending.is_empty() {
+            let mut inner = Vec::new();
+            for block in pending {
+                let leaves = |branch: &Branch| branch.depth >= depth;
+                if match &block.exit {
+                    Exit::Return { .. } => true,
+                    Exit::Branch { target } => leaves(target),
+                    Exit::BranchIf { yes, no, .. } => leaves(yes) || leaves(no),
+                    Exit::Yield { .. } | Exit::Fault { .. } | Exit::InvalidValue => false,
+                } {
+                    return true;
+                }
+                for instruction in &block.instructions {
+                    instruction.operation.push_blocks(&mut inner);
+                }
+            }
+            pending = inner;
+            depth += 1;
+        }
+        false
+    }
+
+    /// Reports whether a block of this instruction ends with a `throw`.
+    pub fn may_throw(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            if matches!(block.exit, Exit::Fault { .. }) {
+                return true;
+            }
+            for instruction in &block.instructions {
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        false
+    }
+
+    /// The variables that a block of this instruction can assign.
+    pub fn assigned_locals(&self) -> Vec<LocalId> {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut locals = Vec::new();
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                if let Self::LocalSet { local, .. } = instruction.operation {
+                    locals.push(local);
+                }
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        locals
+    }
+
     /// Adds the blocks directly inside this operation.
     pub fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {
@@ -155,6 +207,27 @@ impl Operation {
 }
 
 impl Block {
+    /// Visits each instruction, also those of nested blocks.
+    pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
+        for instruction in &self.instructions {
+            visit(&instruction.operation);
+            match &instruction.operation {
+                Operation::Block { arm } => arm.body.operations(visit),
+                Operation::If { yes, no, .. } => {
+                    yes.body.operations(visit);
+                    no.body.operations(visit);
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        arm.body.operations(visit);
+                    }
+                }
+                Operation::Loop { body, .. } => body.operations(visit),
+                _ => {}
+            }
+        }
+    }
+
     /// A fixed copy needs both the destination and the source to follow
     /// unchanged projections from parameters (LABEL-108).
     pub fn copies_field(
@@ -805,6 +878,17 @@ impl LibraryOpId {
     pub const JSON_PARSE: Self = Self(0xffff_0108);
     /// Writes a value of the type that its constant operand describes.
     pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
+    /// Reads a value of type `unknown` as the type that its constant operand
+    /// describes. The result holds the value, or the reason that it does not fit.
+    pub const JSON_DECODE: Self = Self(0xffff_010a);
+
+    /// Reports whether the constant operand is the shape of a type.
+    pub fn is_json(self) -> bool {
+        matches!(
+            self,
+            Self::JSON_PARSE | Self::JSON_STRINGIFY | Self::JSON_DECODE
+        )
+    }
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the

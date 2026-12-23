@@ -3383,6 +3383,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3474,6 +3475,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),
@@ -4754,6 +4756,11 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
         Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Null => oracle::Value::Null,
+        Value::Union { tag, payload } => oracle::Value::Union {
+            tag: *tag,
+            payload: oracle_value(payload),
+        },
         Value::Vector { origin, components } => oracle::Value::Vector {
             origin: origin.clone(),
             components: components.clone(),
@@ -4765,6 +4772,7 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 
 /// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
@@ -4772,6 +4780,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()
@@ -6435,6 +6444,10 @@ mod null;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
@@ -8188,6 +8201,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failures.rs"]
+mod failures;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;

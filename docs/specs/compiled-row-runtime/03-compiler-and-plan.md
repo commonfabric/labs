@@ -211,9 +211,8 @@ struct Plan {
 
 - **PLAN-13.** The header states a format version and the _execution
   profile_ the plan was compiled for, by its hash. The profile is what
-  [Core execution](04-core-execution.md) defines: the fuel cost table, the
-  limits of a run, the Unicode data version, the time-zone data version,
-  the source of mathematical functions, and the regular-expression dialect.
+  [Core execution](04-core-execution.md) defines (CORE-63). It holds no
+  Unicode, time zone, or other data version (CORE-113).
   The core refuses to install a plan whose format or profile it does not
   implement.
 - **PLAN-14.** Every edge between operators, every exported output, every
@@ -412,7 +411,8 @@ an `Apply`.
   gets the same values as if it did the work itself, and every value
   keeps the evidence it would have there. A row's label joins the label
   of everything the shared work read. If that work fails, so does the
-  operator, and it reports this failure before one in a row. Work under a
+  operator, and it reports this failure before one in a row. In a view, only
+  the values that use the failed work are unavailable (VIEW-79). Work under a
   condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
@@ -530,7 +530,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed, decoded or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
@@ -894,6 +894,7 @@ and allows the build to proceed.
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
+| Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
