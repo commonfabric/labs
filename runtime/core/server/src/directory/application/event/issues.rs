@@ -309,16 +309,29 @@ impl Live {
     }
 }
 
+/// A change of another space, for which rules run here.
+struct Remote<'a> {
+    cause: i64,
+    /// The spaces whose turns this evaluation has.
+    held: &'a BTreeSet<SpaceId>,
+    /// The other spaces that a rule has to read and that had no turn to give.
+    /// The rule has not run then.
+    busy: &'a mut BTreeSet<SpaceId>,
+}
+
 impl Live {
     /// VIEW-90 binds a space trigger to the causing session, including
-    /// its live delegation chain and write bound.
+    /// its live delegation chain and write bound. The caller has the turns
+    /// of `held`. A rule that has to read another space while that space has no
+    /// turn to give does not run, and the result names the space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &crate::directory::catalog::PendingRule,
         peer: Option<&Peer>,
         current: bool,
+        held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>)> {
+    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         if !current
@@ -337,9 +350,10 @@ impl Live {
                 });
             }
             self = self.refuse_issues(writer, targets, settings)?;
-            return Ok((self, None));
+            return Ok((self, None, BTreeSet::new()));
         }
         let mut retry = None;
+        let mut busy = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -369,7 +383,14 @@ impl Live {
                 actor,
                 (target, &installed),
                 None,
-                (None, Some(cause.id)),
+                (
+                    None,
+                    Some(Remote {
+                        cause: cause.id,
+                        held,
+                        busy: &mut busy,
+                    }),
+                ),
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
@@ -377,12 +398,24 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() {
+        if retry.is_none() && busy.is_empty() {
             // A newer projection may have withdrawn a deferred candidate.
             let remaining = self.core.store().queued_issues(cause.id)?;
             self = self.refuse_issues(writer, remaining, settings)?;
         }
-        Ok((self, retry))
+        Ok((self, retry, busy))
+    }
+
+    /// Keeps the spaces that this server holds or is about to open.
+    fn retain_local(&self, spaces: &mut BTreeSet<SpaceId>) {
+        use crate::interconnect::GateRefusal;
+        let directory = self.application.directory.upgrade();
+        spaces.retain(|&space| {
+            directory.as_ref().is_some_and(|directory| {
+                let admitted = directory.admit_local(space);
+                !matches!(admitted, Err(GateRefusal::GateClosed { current: None }))
+            })
+        });
     }
 
     fn refuse_issues(
@@ -547,7 +580,7 @@ impl Live {
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
-        (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
+        (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
@@ -625,6 +658,7 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
+                let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -639,6 +673,16 @@ impl Live {
                     }
                     rows
                 })?;
+                let busy = self.application.busy_sources.replace(before);
+                if let Some(remote) = &mut remote {
+                    let mut waits = busy.difference(remote.held).copied().collect();
+                    self.retain_local(&mut waits);
+                    if !waits.is_empty() {
+                        remote.busy.append(&mut waits);
+                        continue;
+                    }
+                }
+                self.application.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the writer"
@@ -775,7 +819,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    cause,
+                    remote.as_ref().map(|remote| remote.cause),
                     (&writer, passes.depth()),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;

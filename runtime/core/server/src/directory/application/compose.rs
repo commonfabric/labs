@@ -1268,11 +1268,11 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(address.space);
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(address.space);
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1357,11 +1357,11 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(live.core.space_id());
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(live.core.space_id());
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;

@@ -889,6 +889,8 @@ pub(crate) struct Shared {
     pub(super) cold: Mutex<super::catchup::Mounted>,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) awaiting_source: tokio::sync::Notify,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -1217,6 +1219,8 @@ impl Directory {
             cold,
             #[cfg(test)]
             awaiting_projection: Default::default(),
+            #[cfg(test)]
+            awaiting_source: Default::default(),
             #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
