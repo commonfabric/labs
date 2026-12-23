@@ -63,7 +63,7 @@ import {
 } from "./ci-check-lib.ts";
 import { GitHubRepository } from "./post-main-report.ts";
 import { baselinesFrom } from "./test-selection/baselines.ts";
-import { collectMeasuredSetDebt, readReports } from "./coverage-metrics.ts";
+import { collectMeasuredSetDebt } from "./coverage-metrics.ts";
 import { say } from "./step-summary.ts";
 import {
   coverageGateIdentity,
@@ -512,7 +512,9 @@ async function judge(
     ? undefined
     : await collectMeasuredSetDebt({
       rootDir: input.root,
-      lcov: readReports(paths),
+      lcov: (await Promise.all(
+        paths.map((at) => Deno.readTextFile(at)),
+      )).join("\n"),
       member,
       members: input.members,
       sources: input.sources,
