@@ -59,6 +59,10 @@ number of rows cannot be computed makes the whole view unavailable. So does a
 statement that only checks something, such as `check(state.total)`. Inside the
 function of a row, such a statement makes only that row's values unavailable.
 
+A loop, search or lookup table above a list runs once for the list, however many
+rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
+compares with the row, runs for each row.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.

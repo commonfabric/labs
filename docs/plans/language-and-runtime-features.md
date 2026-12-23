@@ -321,6 +321,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   space that it reads, because `source_ready` stops waiting for a space that the
   gate reports elsewhere. Until then every export of that read waits, also one
   that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with

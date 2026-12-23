@@ -51,14 +51,19 @@ fn run(functions: &str, body: &str) -> [Option<String>; 2] {
                 .map(|_| None)
                 .expect("a record or a reason");
         };
-        match &*fields.values().next().unwrap().value {
-            Value::Text(text) => Some(String::from_utf8(text.index_key().to_vec()).unwrap()),
-            Value::Number(number) => Some(f64::from_bits(number.bits()).to_string()),
-            Value::Reason(UnavailableReason::Error) => None,
-            value => panic!("{value:?}"),
-        }
+        shown(fields.values().next().unwrap())
     });
     texts.collect::<Vec<_>>().try_into().unwrap()
+}
+
+/// The text of a displayed value, or nothing for a failed one.
+fn shown(value: &Datum) -> Option<String> {
+    match &*value.value {
+        Value::Text(text) => Some(String::from_utf8(text.index_key().to_vec()).unwrap()),
+        Value::Number(number) => Some(f64::from_bits(number.bits()).to_string()),
+        Value::Reason(UnavailableReason::Error) => None,
+        value => panic!("{value:?}"),
+    }
 }
 
 #[test]
@@ -241,6 +246,44 @@ fn a_query_that_fails_leaves_the_rest_of_its_row() {
         assert_eq!(
             shown,
             [expected; 2].map(|text| text.map(String::from)),
+            "{value}"
+        );
+    }
+}
+
+/// Work that all rows share runs once. Where it fails, each row keeps the
+/// values that do not use it.
+#[test]
+fn work_that_rows_share_fails_in_the_values_that_use_it() {
+    const TOTAL: &str = r#"
+const total = (tasks: readonly { text: string }[]): number => {
+  let n = 0;
+  for (const task of tasks) n += first(task.text).length;
+  return n;
+};
+"#;
+    for (value, bad) in [
+        ("total(s.tasks) + t.rank", None),
+        ("t.rank", Some("1")),
+        (r#"isUnavailable(total(s.tasks)) ? "?" : "ok""#, Some("?")),
+    ] {
+        let functions = format!("{FUNCTIONS}{TOTAL}");
+        // The first value uses the shared work in every case.
+        let list = format!(
+            "{{ [UI]: <main>{{s.tasks.map((t) => <i>{{{value}}}{{total(s.tasks)}}</i>)}}</main> }}"
+        );
+        let mut tasks = Tasks::with_functions(&functions, &list);
+        assert!(format!("{:?}", tasks.plan.queries).contains("Shared {"));
+        tasks.insert(1, PUBLIC, "fig", None);
+        tasks.insert(2, PUBLIC, "", None);
+        let rows = tasks.view().unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        let Value::Record(fields) = &*rows[0].record.value else {
+            panic!("{:?}", rows[0].record)
+        };
+        assert_eq!(
+            shown(fields.values().next().unwrap()).as_deref(),
+            bad,
             "{value}"
         );
     }
