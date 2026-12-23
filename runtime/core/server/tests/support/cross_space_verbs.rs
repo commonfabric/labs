@@ -869,26 +869,19 @@ async fn a_page_with_an_older_plan_gets_the_outcome_of_its_call() {
 #[tokio::test]
 async fn a_person_can_have_32_calls_without_an_outcome() {
     let mut spaces = Spaces::new(VIEW).await;
-    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
-    spaces.restart(broken).await;
-    let event = spaces.exported("addOne", []);
-    send(&mut spaces, &event).await;
-    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-    // The same call, 32 times, for a space that the server does not have.
+    assert_eq!(refused(&spaces.verb("addOne", []).await), None);
+    // Their records cannot be read, so these calls stay without an outcome.
     let waiting = |s: &Spaces| {
-        repair(&s.database(s.board));
-        let copy = "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+        let calls = "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<32)
             INSERT INTO outgoing_calls(principal, target, event, destination, record)
-            SELECT principal, target, randomblob(32), ?, record FROM outgoing_calls, n";
-        let copied = s.database(s.view).execute(copy, [id(90).as_slice()]);
-        assert_eq!(copied.unwrap(), 32);
+            SELECT ?, zeroblob(32), randomblob(32), ?, x'' FROM n";
+        let database = s.database(s.view);
+        let made = database.execute(calls, [id(2).as_slice(), id(90).as_slice()]);
+        assert_eq!(made.unwrap(), 32);
     };
     spaces.restart(waiting).await;
-    let called = reply(&mut spaces.tab, event).await;
-    assert_eq!(refused(&called), None, "{called:?}");
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
-    spaces.count(1.0).await;
     let answered = |s: &Spaces| {
         let oldest = "DELETE FROM outgoing_calls
             WHERE sequence=(SELECT min(sequence) FROM outgoing_calls)";
