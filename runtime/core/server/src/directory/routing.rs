@@ -14836,16 +14836,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// A row makes an event of the instance due, whose query asks a model and
     /// whose handler asks a service. Both requests are made as the creator. The
     /// agent that the answers make due works for the person who added the row, and
-    /// a sender starts none.
+    /// a sender starts none. Where several people wait for the same answer, one who
+    /// may write starts it.
     #[tokio::test]
     async fn an_answer_starts_an_agent_only_for_the_person_who_began() -> HostResult<()> {
-        for (seed, role) in [(5, Role::Writer), (6, Role::Sender)] {
-            check_agent_after_answers(seed, role).await?;
+        let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
+        for people in [&[writer][..], &[sender], &[sender, writer]] {
+            check_agent_after_answers(people).await?;
         }
         Ok(())
     }
 
-    async fn check_agent_after_answers(seed: u8, role: Role) -> HostResult<()> {
+    async fn check_agent_after_answers(people: &[(u8, Role)]) -> HostResult<()> {
         use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
         use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
         use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
@@ -14872,7 +14874,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         }
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
-        let (_b, person, _out_b) = connect_as(&host, AuthorityCase::Direct, seed);
+        let sessions = people
+            .iter()
+            .map(|&(seed, role)| (connect_as(&host, AuthorityCase::Direct, seed), role))
+            .collect::<Vec<_>>();
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -14951,7 +14956,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         }
         turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
         space.edit(shared, &mut turn, |store| {
-            store.set_member(Subject::Principal(person.session.principal), Some(role))?;
+            for ((_, person, _), role) in &sessions {
+                store.set_member(Subject::Principal(person.session.principal), Some(*role))?;
+            }
             LabelStore::open(store)?.write(store, |tx| {
                 grants
                     .into_iter()
@@ -14960,7 +14967,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok(())
         })?;
 
-        space.submit(shared, &mut turn, 1, &person, "add")?;
+        for (n, ((_, person, _), _)) in (1..).zip(&sessions) {
+            space.submit(shared, &mut turn, n, person, "add")?;
+        }
         let (mut suspended, mut next, mut deadline) = (None, None, None);
         while turn.slot.live.as_ref().unwrap().application.pending {
             turn.slot.update(|live| {
@@ -14973,7 +14982,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 )
             })?;
         }
-        assert_eq!(*asked.lock().unwrap(), [7, 8]);
+        // Their texts are the same, so the model is asked once.
+        let mut expected = vec![7];
+        expected.extend(vec![8; people.len()]);
+        assert_eq!(*asked.lock().unwrap(), expected);
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let sent = |agent: bool| -> HostResult<Vec<Value>> {
             let mut actors = vec![];
@@ -14990,11 +15002,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok(actors)
         };
         let actor = |peer: &Peer| Value::Bytes(peer.session.principal.0.to_vec());
-        assert_eq!(sent(false)?, [actor(&creator)]);
-        match role {
-            Role::Sender => assert!(sent(true)?.is_empty()),
-            _ => assert_eq!(sent(true)?, [actor(&person)]),
-        }
+        assert_eq!(sent(false)?, vec![actor(&creator); people.len()]);
+        let mut writers = sessions.iter().filter(|(_, role)| role.can_write());
+        let runs = writers.next().map_or(vec![], |((_, writer, _), _)| {
+            vec![actor(writer); people.len()]
+        });
+        assert_eq!(sent(true)?, runs);
         Ok(())
     }
 

@@ -3871,9 +3871,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
-    /// The person whose event began the chain that led to the request. What the
-    /// answer makes due works for them.
-    cause: PrincipalId,
+    /// The people whose events began the chains that wait for the answer.
+    causes: Vec<PrincipalId>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -3935,10 +3934,13 @@ impl Response {
                 admitted_at_ms: 0,
                 random_seed,
             };
-            let cause = outbox.store().request_cause(&source.random_seed)?;
+            let mut causes = outbox.store().request_causes(&source.random_seed)?;
+            if let Some(row) = &target.owning_row {
+                causes.extend(outbox.store().request_causes(row)?);
+            }
             replies.push(Self {
                 queued,
-                cause: cause.unwrap_or(request.principal),
+                causes,
                 target,
                 result,
                 request,
@@ -4252,7 +4254,13 @@ impl Live {
         for mut reply in replies {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
-            self.application.response_writer = Some(RuleWriter::new(reply.cause, None));
+            // The answer starts what is due as a change of one person does: the
+            // first who may write of those who waited for it.
+            let writes =
+                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
+            let person = reply.causes.iter().find(writes).or(reply.causes.first());
+            let person = person.copied().unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(RuleWriter::new(person, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -4282,7 +4290,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    (reply.cause, None),
+                    (person, None),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4337,7 +4345,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    (reply.cause, None),
+                    (person, None),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4348,7 +4356,7 @@ impl Live {
             {
                 staged |= self.stage_issues(
                     &reply.queued,
-                    (reply.cause, None),
+                    (person, None),
                     *target,
                     plan,
                     &mut prepared.0,

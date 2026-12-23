@@ -224,9 +224,10 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step
   starts for the rows of a list get their replies in row order. Any person in
-  the test can start a run. A test cannot show the label that a run's own
-  reading would add to its result, or that a deployment refuses to send a
-  labeled prompt to its harness.
+  the test who may write can start a run. A sender's step starts none, and the
+  next step of a person who may write starts it for that person. A test cannot
+  show the label that a run's own reading would add to its result, or that a
+  deployment refuses to send a labeled prompt to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

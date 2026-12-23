@@ -2,7 +2,6 @@
 
 use super::{Result, Store};
 use crate::events::{EventTarget, PrincipalId};
-use rusqlite::params;
 
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
@@ -105,28 +104,15 @@ impl Store {
             .pop())
     }
 
-    /// Records whose event began the chain that led to the requests of the event
-    /// with this random seed. The record is written before the event commits, and
-    /// an ingress number can be given again if it does not. A seed belongs to one
-    /// event, and a later attempt at that event replaces the record.
-    pub fn record_cause(&mut self, event: &[u8; 32], person: PrincipalId) -> Result<()> {
-        self.transact(|db, _| {
-            db.execute(
-                "INSERT OR REPLACE INTO request_causes VALUES(?,?)",
-                params![event, person.0],
-            )
-        })?;
-        Ok(())
-    }
-
-    /// The person that `record_cause` recorded for the event with this seed.
-    pub fn request_cause(&self, event: &[u8; 32]) -> Result<Option<PrincipalId>> {
-        let person = self.db.query(
-            "SELECT person FROM request_causes WHERE event=?",
-            [event],
-            |r| r.get(0),
-        )?;
-        Ok(person.first().copied().map(PrincipalId))
+    /// The people whose chains wait for the answer to a request, in the order in
+    /// which they came to it. `request` is the identifier of the stored response,
+    /// or the random seed of the event of a call that made the request.
+    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
+        self.db.query(
+            "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
+            [request],
+            |r| r.get(0).map(PrincipalId),
+        )
     }
 
     /// Whether an event that `batch` caused has not been sent.
@@ -289,7 +275,7 @@ const ORIGINS: &str = "
       BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
-      CREATE TABLE IF NOT EXISTS request_causes(event BLOB PRIMARY KEY, person BLOB NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN
