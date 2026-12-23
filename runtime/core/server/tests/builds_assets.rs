@@ -340,7 +340,11 @@ async fn t_addr_11_serves_the_shell_for_both_forms_of_a_space_link() {
         "/.embed/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm",
     ] {
         let (status, body) = get(server.addr, path).await;
-        assert_eq!((status, &body[..]), (200, &b"index.html shell"[..]), "{path}");
+        assert_eq!(
+            (status, &body[..]),
+            (200, &b"index.html shell"[..]),
+            "{path}"
+        );
     }
     for path in ["/did", "/didnt", "/peer:3zQm", "/orders", "/.embed/"] {
         assert_eq!(get(server.addr, path).await.0, 404, "{path}");

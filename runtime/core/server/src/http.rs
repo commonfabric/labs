@@ -1102,7 +1102,10 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
     match segments.next().unwrap_or_default() {
         "" | "join" => true,
         ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
-        target if target.starts_with("cf%3A%2F%2F") => true,
+        // The two forms of a space link (ADDR-21). A carrier can escape the
+        // colons of the second.
+        link if link.starts_with("cf%3A%2F%2F") => true,
+        link if link.starts_with("did:") || link.starts_with("did%3A") => true,
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"

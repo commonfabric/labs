@@ -220,9 +220,9 @@ export function parseAddressLenient(input: string, base?: Address): Address {
 
 /**
  * Reads the canonical address from the path of a page that `host` serves, in
- * either form of ADDR-21, and throws for any other path. Each component is
- * compared after percent-decoding, because a carrier can escape more characters
- * than `rowPath()` does.
+ * either form of ADDR-21, and throws for any other path. A component can have
+ * more characters escaped than `rowPath()` escapes, as a chat app or another
+ * carrier of the link can do.
  */
 export function readRowPath(pathname: string, host: string) {
   const embed = pathname.startsWith("/.embed/");
