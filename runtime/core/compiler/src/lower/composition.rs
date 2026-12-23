@@ -430,7 +430,6 @@ pub(super) fn declarations<'a>(
             if let Some(field) = output.get(&name) {
                 // A direct export shares the stored column's write policy.
                 // Output lowering checks the lexical binding before publication.
-                let mut output = field.clone();
                 for attr in field.write_attributes() {
                     let column = state.get_mut(&name).ok_or_else(|| {
                         graph.error(
@@ -444,10 +443,6 @@ pub(super) fn declarations<'a>(
                         column.attributes.push(attr.clone());
                     }
                 }
-                output
-                    .attributes
-                    .retain(|(role, _)| !schema::write_attribute(role));
-                schema::declare_policies(&path, &output, decl)?;
             }
         }
         if let Some(source) = delegate {
@@ -978,6 +973,65 @@ pub(super) fn storage(
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
+        }
+    }
+    Ok(())
+}
+
+/// Declares the policies of the outputs, after those of the stored fields.
+///
+/// A stored field and an output of the same name can each have a policy, and
+/// the two can differ. The output's policy then has a name of its own. A lock
+/// can hold the shorter name for an output, from before the stored field had a
+/// policy or from an earlier compiler. The output keeps that ID (PLAN-10).
+pub(super) fn output_policies(
+    patterns: &Map<String, Pattern>,
+    lock: &mut Option<PlanLock>,
+    decl: &mut Declarations,
+) -> Result<()> {
+    let stored: Set<_> = decl.policies.iter().cloned().collect();
+    for (root, pattern) in patterns {
+        for (name, field) in &pattern.output {
+            if !pattern.outputs.contains_key(name) {
+                continue;
+            }
+            // The stored column has the write policies of a direct export.
+            let mut field = field.clone();
+            field
+                .attributes
+                .retain(|(role, _)| !schema::write_attribute(role));
+            let path = format!("{root}.{name}");
+            let own = schema::own_output_path(&path);
+            let mut output = Declarations::default();
+            schema::declare_policies(&path, &field, &mut output)?;
+            for policy in output.policies {
+                let role = &policy[path.len() + 1..];
+                let shared = schema::policy_path(lock.as_ref(), &path, role);
+                let separate = schema::policy_path(lock.as_ref(), &own, role);
+                let held = |name: &str| {
+                    lock.as_ref()
+                        .is_some_and(|l| l.policies.active.contains_key(name))
+                };
+                let separated = held(&separate);
+                let path = if separated
+                    || stored.contains(&policy)
+                    || pattern.state.contains_key(name) && !held(&shared)
+                {
+                    // Without the stored field, the shorter name was the
+                    // output's.
+                    if !separated
+                        && let Some(lock) = lock
+                        && !lock.exports.active.contains_key(&format!("input:{path}"))
+                        && let Some(id) = lock.policies.active.remove(&shared)
+                    {
+                        lock.policies.active.insert(separate, id);
+                    }
+                    &own
+                } else {
+                    &path
+                };
+                decl.policies.push(format!("{path}:{role}"));
+            }
         }
     }
     Ok(())
