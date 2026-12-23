@@ -4,6 +4,7 @@ use super::{reasons::*, *};
 
 mod charges;
 mod members;
+mod requests;
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
@@ -1795,6 +1796,41 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
         };
         spec.order.clear();
     });
+}
+
+#[test]
+fn a_time_bucket_has_at_least_one_minute() {
+    let read = |plan: &mut ExecutablePlan, seconds| {
+        let bucket = ViewInput::TimeBucket { seconds };
+        plan.views
+            .get_mut(&VIEW)
+            .unwrap()
+            .inputs
+            .insert(bucket.clone());
+        plan.queries.get_mut(&QUERY).unwrap().inputs.insert(bucket);
+    };
+    let bind = |plan: &mut ExecutablePlan, seconds| {
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .parameters
+            .push(Parameter {
+                id: ParameterId(0),
+                ty: TIME,
+                source: ParameterSource::TimeBucket { seconds },
+            });
+    };
+    let mut plan = query_fixture();
+    read(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidParameter, |plan| bind(plan, 59));
+    bind(&mut plan, 60);
+    verify_plan(&plan).unwrap();
+    for seconds in [0, 59] {
+        mutation(&query_fixture(), InvalidParameter, |plan| {
+            read(plan, seconds)
+        });
+    }
 }
 
 #[test]
@@ -5165,7 +5201,11 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
 
 #[test]
 fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         let mut plan = fixture();
         let claim = PolicyAtom {
             kind,
@@ -5197,10 +5237,10 @@ fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot(
         }
         mutation(&plan, InvalidPolicy, |plan| {
             let policy = plan.policies.get_mut(&POLICY).unwrap();
-            if kind == atom_kind::AUTHORED_BY {
-                policy.represented_principal = Some(claim);
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.authorship = Some(claim);
+            } else {
+                policy.represented_principal = Some(claim);
             }
         });
     }

@@ -402,6 +402,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

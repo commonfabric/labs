@@ -67,7 +67,10 @@ fn a_field_stores_bytes() {
     "#;
     let (app, run) = handled(body, "00ff");
     assert!(run.result.is_ok(), "{:?}", run.result);
-    assert_eq!(app.written(&run, "file"), Value::Bytes(Bytes(vec![0, 255])));
+    let Value::Some(stored) = app.written(&run, "file") else {
+        panic!("no file was written");
+    };
+    assert_eq!(*stored.value, Value::Bytes(Bytes(vec![0, 255])));
     assert_eq!(app.written(&run, "size"), Value::Number(Number::new(2.)));
 }
 
@@ -129,16 +132,29 @@ fn both_executors_give_a_conversion_the_label_of_its_source() {
     "#,
     );
     let private = vec![vec![Atom::User("alice".into())]];
-    for (source, results) in [("41", 5), ("ff", 4), ("4", 1)] {
+    // The least number of functions that take the text, and that refuse it. The
+    // compiler can add functions to the five above.
+    for (source, taken, refused) in [("41", 5, 0), ("ff", 4, 1), ("4", 1, 4)] {
         let found = app.compare_executors(source);
-        assert_eq!(found.len(), 5, "{source}");
-        assert_eq!(
-            found.iter().filter(|result| result.is_ok()).count(),
-            results
-        );
+        let failed = found.iter().filter(|result| result.is_err()).count();
+        assert!(failed >= refused, "{source}: {found:?}");
+        assert!(found.len() - failed >= taken, "{source}: {found:?}");
+        assert!(refused > 0 || failed == 0, "{source}: {found:?}");
         for datum in found.into_iter().flatten() {
-            let label = app.labels.resolve(&datum.label).unwrap();
-            assert_eq!(label.confidentiality, private, "{source}");
+            // The label is on each value that comes from the text, and not on
+            // the record or the list around it.
+            let mut parts = vec![&datum];
+            while let Some(part) = parts.pop() {
+                match &*part.value {
+                    Value::Record(fields) => parts.extend(fields.values()),
+                    Value::Array(items) => parts.extend(items.iter()),
+                    value if *value == text("a") => {}
+                    _ => {
+                        let label = app.labels.resolve(&part.label).unwrap();
+                        assert_eq!(label.confidentiality(), private, "{source}: {part:?}");
+                    }
+                }
+            }
         }
     }
 }

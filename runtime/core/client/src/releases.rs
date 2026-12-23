@@ -1,6 +1,8 @@
 //! Client-side construction of publication statements and unreviewed
 //! owner calls. Only the session's local key signs a publication.
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_identity::{
     Kind, MlDsa65Did,
     releases::{
@@ -10,8 +12,8 @@ use commonfabric_core_identity::{
 use commonfabric_core_protocol::{outcome::Value, space::arguments};
 
 use crate::{
-    Address, Client, Credentials, Entity, Id, Json, Read, Result, at, fixed, json, now,
-    parse_lenient, space, usage,
+    Address, Client, Credentials, Delivery, Entity, Failure, Id, Json, Read, Result, at, fixed,
+    json, now, parse_lenient, space, usage,
 };
 pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
 
@@ -142,6 +144,97 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
     })
 }
 
+/// Reads and verifies every statement, controls included, before choosing a
+/// release by the publisher at the head of the chain.
+async fn verify_history(
+    source: Id,
+    lineage: Id,
+    mut page: impl AsyncFnMut(Option<Id>) -> Result<Json>,
+) -> Result<Json> {
+    let mut previous = None;
+    let mut live = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let window = page(after).await?;
+        if window["status"] != "first" {
+            return Err("Expected a release baseline".into());
+        }
+        // The directory appends its continuation byte to the identifiers.
+        let identifiers = hex::decode(
+            window["identifiers"]
+                .as_str()
+                .ok_or("Missing release identifiers")?,
+        )?;
+        let more = match identifiers.last() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err("Invalid release continuation".into()),
+        };
+        let rows = window["rows"].as_array().ok_or("Missing release rows")?;
+        if rows.is_empty() && (more || after.is_some()) {
+            return Err("Incomplete release history".into());
+        }
+        let mut updates = window["edits"]
+            .as_array()
+            .ok_or("Missing release edits")?
+            .iter()
+            .filter(|edit| edit["op"] == "update");
+        for address in rows {
+            let edit = updates.next().ok_or("Missing release statement")?;
+            if edit["address"] != *address {
+                return Err("Unexpected release row".into());
+            }
+            let row = &edit["fields"];
+            let recorded = row["2"].as_u64().ok_or("Missing recording time")?;
+            let signed = SignedStatement::decode(&hex::decode(field(row, "1")?)?)?;
+            let Statement::Publication(p) = &signed.statement else {
+                return Err("Expected a publication statement".into());
+            };
+            if p.source_space.digest() != source || p.lineage != lineage {
+                return Err("Unexpected release source or lineage".into());
+            }
+            verify_statement(&signed, previous.as_ref(), &p.publisher, recorded)?;
+            match &p.action {
+                Action::Release { base: 0, .. } => {
+                    live.insert(p.number, p.publisher.digest());
+                }
+                Action::Retract { target, .. } => {
+                    live.remove(target);
+                }
+                _ => {}
+            }
+            previous = Some(signed);
+        }
+        if updates.next().is_some() {
+            return Err("Unexpected release statement".into());
+        }
+        if !more {
+            break;
+        }
+        let last = rows
+            .last()
+            .and_then(Json::as_str)
+            .ok_or("Missing release cursor")?;
+        let cursor = parse_lenient(last, None)?;
+        let Some(Entity::Row(id)) = cursor.entity() else {
+            return Err("Invalid release cursor".into());
+        };
+        if after == Some(*id) {
+            return Err("Repeated release cursor".into());
+        }
+        after = Some(*id);
+    }
+    let Some(Statement::Publication(head)) = previous.map(|signed| signed.statement) else {
+        return Err(Failure(json!({"status":"not-found"})).into());
+    };
+    let publisher = head.next_publisher();
+    let number = live
+        .into_iter()
+        .rev()
+        .find_map(|(number, owner)| (owner == publisher.digest()).then_some(number));
+    Ok(json!({"publisher":publisher.as_str(),"number":number}))
+}
+
 impl Client {
     /// Resolves a system publication at this session's signed deployment.
     pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
@@ -223,7 +316,45 @@ impl Client {
     }
 
     pub async fn releases(&mut self, base: &Address, lineage: Id) -> Result<Json> {
+        self.release_page(base, lineage, None).await
+    }
+
+    /// Verifies the whole publication history of a lineage and returns the
+    /// publisher at its head, with the newest release that publisher made that
+    /// a new installation can use, as `number`. That release starts from no
+    /// earlier plan and is not retracted. `number` is null when there is none.
+    pub async fn initial_release(&mut self, base: &Address, lineage: Id) -> Result<Json> {
+        verify_history(space_id(base)?, lineage, async |after| {
+            self.release_page(base, lineage, after).await
+        })
+        .await
+    }
+
+    /// Reads one row through a reference that this session received. The
+    /// server checks that the session can still read it (READ-13).
+    pub async fn read_row(&mut self, reference: &Address) -> Result<Delivery> {
+        let (Some(Entity::Row(id)), Some(_), []) =
+            (reference.entity(), reference.space(), reference.tokens())
+        else {
+            return Err(usage("Expected a row reference").into());
+        };
         let read = Read {
+            count: Some(1),
+            parameters: parameters(*id)?,
+            ..Default::default()
+        };
+        let view = at(reference, Entity::SpaceInstance, vec!["row".into()])?;
+        self.read_labeled(&view, read).await
+    }
+
+    async fn release_page(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        after: Option<Id>,
+    ) -> Result<Json> {
+        let read = Read {
+            after,
             parameters: parameters(lineage)?,
             ..Default::default()
         };
@@ -625,5 +756,148 @@ mod tests {
         }
         credentials.chain = vec![agent];
         assert!(sign(&credentials, root.did(), [8; 32], [9; 32], None, action).is_err());
+    }
+
+    const SOURCE: Id = [2; 32];
+    const LINEAGE: Id = [3; 32];
+
+    /// Pages of a signed chain in the form that the directory returns.
+    fn pages(key: &SigningKey, actions: Vec<Action>, size: usize) -> Vec<Json> {
+        let mut previous = None;
+        let mut number = 0;
+        let count = actions.len().div_ceil(size);
+        let mut pages: Vec<_> = (1..=count)
+            .map(|n| {
+                let more = if n < count { "01" } else { "00" };
+                json!({"status":"first","identifiers":more,"rows":[],"edits":[]})
+            })
+            .collect();
+        for (index, action) in actions.into_iter().enumerate() {
+            number += u64::from(matches!(action, Action::Release { .. }));
+            let signed = Statement::Publication(PublicationStatement {
+                publisher: key.did().clone(),
+                source_space: MlDsa65Did::from_digest(SOURCE),
+                lineage: LINEAGE,
+                number,
+                previous,
+                chain: vec![],
+                action,
+            })
+            .sign(key)
+            .unwrap();
+            previous = Some(signed.digest().unwrap());
+            let address = format!(
+                "cf://example.com/{}/cfrow1:{}",
+                MlDsa65Did::from_digest(SOURCE),
+                hex::encode([index as u8 + 1; 32])
+            );
+            let page = &mut pages[index / size];
+            page["rows"].as_array_mut().unwrap().push(json!(address));
+            page["edits"].as_array_mut().unwrap().push(json!({
+                "op":"update","address":address,
+                "fields":{"1":hex::encode(signed.encode().unwrap()),"2":index + 1}
+            }));
+        }
+        pages
+    }
+
+    fn released(revision: u64, base: u64) -> Action {
+        Action::Release {
+            plan: [4; 32],
+            subplans: vec![],
+            lock: [5; 32],
+            bundle: None,
+            revision,
+            base,
+            issued_at_ms: revision,
+        }
+    }
+
+    fn retracted(target: u64) -> Action {
+        Action::Retract {
+            target,
+            reason: "withdrawn".into(),
+            issued_at_ms: 9,
+        }
+    }
+
+    /// The result, with the cursor of each page that was read.
+    async fn history(pages: Vec<Json>) -> (Result<Json>, Vec<Option<Id>>) {
+        let mut cursors = Vec::new();
+        let mut pages = pages.into_iter();
+        let result = verify_history(SOURCE, LINEAGE, async |after| {
+            cursors.push(after);
+            Ok(pages.next().ok_or("Unexpected extra read")?)
+        })
+        .await;
+        (result, cursors)
+    }
+
+    #[tokio::test]
+    async fn a_new_installation_gets_the_newest_release_that_stands_alone_and_is_not_retracted() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let all = vec![
+            released(1, 0),
+            released(2, 0),
+            released(3, 0),
+            released(4, 3),
+            retracted(3),
+        ];
+        let (result, cursors) = history(pages(&key, all, 2)).await;
+        assert_eq!(
+            result.unwrap(),
+            json!({"publisher":key.did().as_str(),"number":2})
+        );
+        assert_eq!(cursors, [None, Some([2; 32]), Some([4; 32])]);
+
+        let (result, _) = history(pages(&key, vec![released(1, 0), retracted(1)], 2)).await;
+        assert_eq!(result.unwrap()["number"], Json::Null);
+    }
+
+    #[tokio::test]
+    async fn another_publishers_release_is_not_offered_after_a_hand_over() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let next = SigningKey::from_seed(&[8; 32]).did().clone();
+        let all = vec![
+            released(1, 0),
+            Action::HandOver {
+                successor: next.clone(),
+            },
+        ];
+        let (result, _) = history(pages(&key, all, 2)).await;
+        assert_eq!(
+            result.unwrap(),
+            json!({"publisher":next.as_str(),"number":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_or_altered_history_is_refused() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let good = pages(&key, vec![released(1, 0), released(2, 0), retracted(2)], 2);
+        assert_eq!(history(good.clone()).await.0.unwrap()["number"], 1);
+
+        let mut altered = good.clone();
+        let statement = altered[1]["edits"][0]["fields"]["1"].as_str().unwrap();
+        let mut bytes = hex::decode(statement).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        altered[1]["edits"][0]["fields"]["1"] = json!(hex::encode(bytes));
+        let empty = json!({"status":"first","identifiers":"00","rows":[],"edits":[]});
+        let mut unmatched = good.clone();
+        unmatched[1]["edits"] = json!([]);
+        for (reason, pages) in [
+            ("an altered signature", altered),
+            ("an empty last page", vec![good[0].clone(), empty.clone()]),
+            ("a repeated page", vec![good[0].clone(), good[0].clone()]),
+            ("a missing first page", vec![good[1].clone()]),
+            ("a row without its statement", unmatched),
+        ] {
+            assert!(history(pages).await.0.is_err(), "{reason} was accepted");
+        }
+        let error = history(vec![empty]).await.0.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().unwrap().0["status"],
+            "not-found"
+        );
     }
 }
