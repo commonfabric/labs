@@ -927,13 +927,12 @@ import {App} from "./main.tsx";
 export const shows = test("shows", t => {
   const ada = t.owner("Ada");
   const app = App({});
-  const tags = control("group", "Tags");
   return [
-    ada.sees(tags.textContent, "none"),
+    ada.sees(control("group", "Tags").textContent, "none"),
     ada.sends(app.set, { tags: ["a", "b"] }),
-    ada.sees(tags.textContent, "a;b;"),
+    ada.sees(control("group", "Tags").textContent, "a;b;"),
     ada.sends(app.set, {}),
-    ada.sees(tags.textContent, "none"),
+    ada.sees(control("group", "Tags").textContent, "none"),
   ];
 });"##;
     let report = list_test(main, tests);
