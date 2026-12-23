@@ -60,3 +60,39 @@ export const sharedLink =
       ben.sees(control("cf-url-param", "").value, "2"),
     ];
   });
+
+export const search =
+  test("Search keeps the typed text and shows its matches until Activity is chosen", (t) => {
+    const ada = t.owner("Ada");
+    const board = Topics({});
+    return [
+      ada.sends(board.file, {
+        rows: [
+          { author: "Ada", title: "Lunch", body: "Where", continuation: [] },
+          { author: "Ada", title: "Dinner", body: "When", continuation: [] },
+        ],
+      }),
+      ada.sees(button("Activity")["aria-pressed"], true),
+      ada.fills(field("Search"), " LUN "),
+      ada.sees(field("Search").value, " LUN "),
+      ada.sees(button("Words")["aria-pressed"], true),
+      ada.sees(button("#1 Lunch · 0 comments").count, 1),
+      ada.sees(button("#2 Dinner · 0 comments").count, 0),
+      ada.presses(button("Activity")),
+      ada.sees(field("Search").value, " LUN "),
+      ada.sees(button("Activity")["aria-pressed"], true),
+      ada.sees(button("#2 Dinner · 0 comments").count, 1),
+      ada.presses(button("Words")),
+      ada.sees(button("#2 Dinner · 0 comments").count, 0),
+      ada.presses(button("Activity")),
+      ada.fills(field("Search"), "din"),
+      ada.sees(field("Search").value, "din"),
+      ada.sees(button("#1 Lunch · 0 comments").count, 0),
+      ada.sees(button("#2 Dinner · 0 comments").count, 1),
+      ada.fills(field("Search"), ""),
+      ada.sees(button("Activity")["aria-pressed"], true),
+      ada.sees(button("#1 Lunch · 0 comments").count, 1),
+      ada.presses(button("Words")),
+      ada.sees(button("Words")["aria-pressed"], true),
+    ];
+  });
