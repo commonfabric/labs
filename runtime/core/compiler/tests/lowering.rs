@@ -13203,8 +13203,8 @@ export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
         assert_eq!(diagnostic.line, line, "{diagnostic:?}");
     };
     let links = "saved: Default<Link[], []>";
-    accepted(&page("links: Link[]", links));
-    accepted(&page("links?: Link[]", "saved?: Link[]"));
+    linked(&page("links: Link[]", links));
+    linked(&page("links?: Link[]", "saved?: Link[]"));
     let types = "the type of its rows is not an `interface`";
     let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
     for (child, own, reason) in [
