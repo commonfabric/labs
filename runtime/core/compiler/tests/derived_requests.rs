@@ -970,8 +970,13 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     };
     let fetch = "const page = fetchText({ url: s.path });";
     let plain = source(fetch, "text: page.result");
+    let dialog = source(
+        r#"const chat = llmDialog({ system: "help" });"#,
+        "pending: chat.pending",
+    );
     let name = "response:entry#default/request/0";
-    let number = 7;
+    // The number that a compiler gives this name when it is free.
+    let number = accepted(&dialog).updated_lock.exports.active[name];
     let recompile = |lock: &PlanLock, source: &str, lock_mode| {
         compile_in_process(&CompileRequest {
             lock: Some(lock.clone()),
@@ -1010,21 +1015,29 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     assert_eq!(errors[0].rule, "PLAN-11");
     assert!(!errors[0].message.contains(name), "{}", errors[0].message);
 
+    // Beside a dialog, only the dialog has the input.
+    let both = source(
+        &format!(r#"{fetch} const chat = llmDialog({{ system: "help" }});"#),
+        "text: page.result, pending: chat.pending",
+    );
+    let first = accepted(&both);
+    let mut stored = first.updated_lock.clone();
+    assert!(
+        stored
+            .exports
+            .active
+            .contains_key("response:entry#default/request/1")
+    );
+    stored.exports.active.insert(name.into(), number);
+    let checked = compiled(&stored, &both, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
     // Without the request the number retires, and no later declaration gets it.
     let without = source("", "");
-    let removed = compiled(&stored, &without, LockMode::Update).updated_lock;
+    let removed = compiled(&added, &without, LockMode::Update).updated_lock;
     assert!(!removed.exports.active.contains_key(name));
     assert!(removed.exports.retired.contains(&number));
-    let dialog = source(
-        r#"const chat = llmDialog({ system: "help" });"#,
-        "pending: chat.pending",
-    );
     let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
     assert_ne!(with_dialog.exports.active[name], number);
-
-    // A dialog does have the input, so dropping one is a change to the lock.
-    assert!(matches!(
-        recompile(&with_dialog, &without, LockMode::Check),
-        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
-    ));
 }
