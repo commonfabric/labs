@@ -4483,6 +4483,14 @@ fn commit_batch(
                 .push((classes.next_class(index).map_err(invalid)?, shape.clone()));
         }
     }
+    let actor = PrincipalId(queued.principal);
+    if let Some(child) = &effects.child {
+        // The creation registers the classes of the new instance's policies.
+        // Record the event's own classes first, so that they keep the numbers
+        // that its rows hold. A claim needs the registry as it is afterward.
+        record_classes(store, &effects.staged_labels)?;
+        overlay.upserts.extend(child.prepare(store, actor)?);
+    }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
         [PlaneRecord::ConsumedClaim { claim }] => Some((
@@ -4491,7 +4499,6 @@ fn commit_batch(
         )),
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
-    let actor = PrincipalId(queued.principal);
     let (proof, creator_delegate) = match caller {
         Some(Caller {
             replay: Some(event),
@@ -4503,9 +4510,6 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.refused_writer.clone(), None),
     };
-    if let Some(child) = &effects.child {
-        overlay.upserts.extend(child.prepare(store, actor)?);
-    }
     let mut text = ExecSpaceCore::directory_text(
         store,
         effects

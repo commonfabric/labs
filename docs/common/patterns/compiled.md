@@ -87,8 +87,12 @@ collection field.
 
 Call a pattern in a handler to create an instance of it, and keep the reference
 in a row. The instance, its rows and the other changes of the event are saved
-together. If the event is refused, none of them exist. An event can create one
-instance.
+together. If the event is refused, none of them exist.
+
+An event can create one instance, and it must be an event that someone sends:
+from a control on the page, or by calling the verb. When `once` or the response
+to a web request runs the handler, the event is refused with `policy`, and none
+of its changes are saved.
 
 ```tsx
 // Shown as a compiled pattern.

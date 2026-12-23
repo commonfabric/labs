@@ -1381,34 +1381,7 @@ fn stored(
 /// Saves the source of the installed pattern and returns its new revision.
 /// Creating an instance needs the saved source of the pattern it links.
 async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
-    use commonfabric_core_abi::{
-        administration::{Condition, Options},
-        session::ClientKind,
-        source::{LockMode, SourceBundle, SourceMessage},
-    };
-    use futures_util::StreamExt;
-    let (mut owner, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
-    let save = SourceMessage::SavePattern {
-        request_id: 1,
-        space: installed::id(7).to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(lock.to_json().unwrap().into_bytes()),
-        },
-    }
-    .encode_with(&Options {
-        condition: Some(Condition::ExpectedRevision(revision)),
-        client_event_id: Some(vec![revision as u8; 32]),
-        ..Default::default()
-    })
-    .unwrap();
-    owner.send(Message::Binary(save.into())).await.unwrap();
-    let reply = owner.next().await.unwrap().unwrap().into_data();
-    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+    socket::save_pattern(addr, installed::id(7), lock, revision, source).await
 }
 
 /// What the older page's clicks get once the pattern was saved again.
@@ -1863,6 +1836,52 @@ export const Note = pattern((s: PatternState<Seen>) => {{
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(stored(dir.path(), &lock, "seen"), [number(7)], "{body}");
+    }
+}
+
+/// A handler that `once` runs cannot create an instance. The refusal also
+/// drops the other changes of that event.
+#[tokio::test]
+async fn an_event_of_once_creates_no_instance() {
+    let create = r#"const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name, piece });"#;
+    for (create, count) in [("", 101), (create, 1)] {
+        let grow = format!(
+            r#"const close = handler<void, Pick<Board, "marks">>((_, s) => {{ s.marks.push({{ name: "Rule" }}); }});
+const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ name }}, s) => {{
+  {create}
+  s.count = s.count + 100;
+}});"#
+        );
+        let source = NOTES
+            .replace(
+                r#"const close = handler<void, Pick<Board, "title">>((_, s) => { s.title = "Closed"; });"#,
+                &grow,
+            )
+            .replace(
+                "pattern((s: PatternState<Board>) => ({",
+                "pattern((s: PatternState<Board>) => {\n  const rule = grow(s);\n  return {\n  rule,\n  sent: s.marks.map(mark => ({ error: once(rule, { name: mark.name }).error })),",
+            )
+            .replace("  </div>\n}));", "  </div>\n};\n});");
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        for (n, name) in [(1, "close"), (2, "add")] {
+            let sent = click(&author, hash, &lock, name, n);
+            let settled = settle(&mut author, &sent).await;
+            assert!(matches!(settled, Outcome::Committed { .. }), "{settled:?}");
+        }
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "piece"), []);
+        assert_eq!(
+            stored(dir.path(), &lock, "count"),
+            [number(count)],
+            "{create}"
+        );
     }
 }
 
