@@ -289,13 +289,15 @@ fn a_write_that_some_passes_make_without_the_secret_is_decided_at_run_time() {
             "for (const x of [1])",
             "for (const x of [1, 2])",
             "for (let i = 0; i < 2; i++)",
-            "for (let i = 0; i < 99; i++)",
             "for (let i = 0; i < s.visible; i++)",
             "while (s.visible < 3)",
         ] {
             decided_at_run_time(&format!("let n = 0; {head} {{ {body} }}"), "branch");
         }
     }
+    // One pass stands for the later ones when there are too many to follow.
+    let body = "let n = 0; for (let i = 0; i < 99; i++) { s.visible = n; if (s.visible > 1) n = s.secret; }";
+    decided_at_run_time(body, "value");
     for body in [
         "for (const x of [1, 2]) { const q = s.secret; s.visible = 1; }",
         "for (let i = 0; i < 2; i++) { const q = s.secret; s.visible = 1; }",
