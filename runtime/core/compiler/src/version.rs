@@ -14,6 +14,9 @@
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
+    "A freshness interval of less than one minute is refused.",
+    "A private field can be exported under its own name.",
+    "A handler can hold each form of loop, with `break` and `continue`.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

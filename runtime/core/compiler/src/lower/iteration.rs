@@ -602,6 +602,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
+        if let Ty::Builtin(_) = self.graph.checked(&f.file, n.span)? {
+            return Err(f.fail(bytes::CONVERTER));
+        }
         let ty = self.scalar(&self.graph.checked(&f.file, n.span)?.clone())?;
         match (&self.plan.types[ty.0 as usize], n.arguments.as_slice()) {
             (TypeDef::Map { .. }, []) => {
@@ -1584,6 +1587,9 @@ impl<'a> Lower<'a, '_> {
             .callee
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a method"))?;
+        if let Some(value) = self.bytes(f, &receiver, &name, m.object(), &args)? {
+            return Ok(value);
+        }
         if f.pure
             && name == "slice"
             && let [start, end] = args.as_slice()
