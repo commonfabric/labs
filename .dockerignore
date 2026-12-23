@@ -2,10 +2,6 @@
 dist
 **/cache
 **/node_modules
-runtime/toolshed/shell-frontend
-runtime/toolshed/shell-frontend-dev
-runtime/toolshed/COMPILED
-runtime/toolshed/*.log
 runtime/shell/dist
 tutorials
 cf.pem

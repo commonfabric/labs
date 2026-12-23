@@ -1349,6 +1349,7 @@ mod tests {
     }
 
     /// The open files under `dir`, as this process holds them.
+    #[cfg(target_os = "linux")]
     fn open_under(dir: &std::path::Path) -> usize {
         std::fs::read_dir("/proc/self/fd")
             .unwrap()
@@ -1359,7 +1360,9 @@ mod tests {
 
     /// Evicting a source a background job reads, even one paused inside a
     /// slice of its projection, ends that job first: once eviction returns
-    /// the process holds no file of the source.
+    /// the process holds no file of the source. Only Linux lists the files
+    /// that a process holds in `/proc`.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn evicting_a_source_ends_the_background_jobs_that_read_it() -> HostResult<()> {
         let root = tempfile::tempdir()?;

@@ -36,7 +36,12 @@ import {
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
-import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
+import {
+  openExternalUrl,
+  pageParameters,
+  readLocation,
+  rowLocation,
+} from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
@@ -316,6 +321,23 @@ async function browserRuntime(
   const current = route === "personal"
     ? readLocation(new URL(location.href))
     : route;
+  // A framed page has no URL that a person can see or copy.
+  const urlParameters = current && !current.embed && self === top
+    ? pageParameters(
+      current,
+      (url) => history.replaceState(history.state, "", url),
+    )
+    : undefined;
+  if (urlParameters) {
+    // Only a person or a link in the page raises this event. Where the
+    // pattern uses the fragment, another one opens as another link does.
+    globalThis.addEventListener("hashchange", ({ newURL }) => {
+      const url = new URL(newURL);
+      if (!looksLikeDeviceLink(url.hash) && urlParameters.moved(url)) {
+        location.reload();
+      }
+    });
+  }
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (!session) {
@@ -591,6 +613,9 @@ async function browserRuntime(
                   }
                 },
               {
+                urlParameters: sub.branch === undefined
+                  ? urlParameters
+                  : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),

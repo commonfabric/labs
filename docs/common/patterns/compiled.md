@@ -332,6 +332,24 @@ confirmed result separate.
   and render the selected row there. Returning `open(row)` can replace the
   document and lose that selection. If the task requires both navigation and details,
   check what the person sees after the destination mounts.
+- To let a person copy a link to what they have open, share a `PerSession`
+  field with the page's URL. Put
+  `<cf-url-param name="recipe" value={s.open} oncf-change={openLinked(s)} />`
+  directly inside the outermost element of the entry's `[UI]`, as its last
+  child. Computing a private value can label everything the view computes
+  after it, and a button there could then no longer write a public field. Opening
+  `#recipe=plum` calls the handler once, unless `value` is already `plum`.
+  The link's text stays in the URL until `value` changes, even where the
+  handler refuses it. From then on the URL follows `value`, and an empty
+  `value` removes the parameter. The handler takes
+  `{ detail: { value: string } }`, checks the text and writes only
+  `PerSession` fields. Bind one handler, not a conditional. The value can be private to the viewer.
+  It stays in the browser, but its history keeps the URL and a copied URL
+  shares it, so choose fields a person expects to find in a link. The
+  control does nothing in a sub-pattern, a list item, a conditional or an
+  embedded instance.
+  [Topics](../../../patterns/apps/topics/ui.tsx) links to the open topic
+  this way.
 - Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Take colors, radii, fonts and spacing for a native element from the theme,
