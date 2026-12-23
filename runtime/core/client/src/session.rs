@@ -389,6 +389,7 @@ fn socket_url(origin: &Uri, location: &str, pinned: bool) -> Option<String> {
     // `Uri` accepts a port that is not a number, which would connect to the
     // default port. Rebuilding the authority refuses that and any user name.
     let authority = match url.port_u16() {
+        Some(0) => return None,
         Some(port) => format!("{host}:{port}"),
         None => host.into(),
     };

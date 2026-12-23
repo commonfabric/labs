@@ -1769,6 +1769,7 @@ fn a_malformed_or_decorated_socket_is_refused_even_when_pinned() {
         "wss://user:pass@ws.server.invalid/ws",
         "wss://ws.server.invalid@evil.test/ws",
         "wss://ws.server.invalid:port/ws",
+        "wss://ws.server.invalid:0/ws",
         "wss://ws.server.invalid:65536/ws",
         "wss://ws.server.invalid/ws?token=1",
         "wss://ws.server.invalid/ws#fragment",
