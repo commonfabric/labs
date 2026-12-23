@@ -1520,8 +1520,9 @@ fn a_sweep_removes_each_attempt_of_a_request_that_is_over_and_shrinks_the_file()
     assert!(fs::metadata(&entries).unwrap().len() < 6 * BODY as u64);
     let state: serde_json::Value = serde_json::from_slice(&fs::read(checkpoint).unwrap()).unwrap();
     assert_eq!(state["swept"], DEADLINE);
+    // The row of the unknown request was added past the count.
     let counted = ["attempts", "ended"].map(|kind| state["rows"][kind].as_u64());
-    assert_eq!(counted, [Some(2), Some(1)]);
+    assert_eq!(counted, [Some(1), Some(0)]);
 }
 
 #[test]
