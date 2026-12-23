@@ -1805,6 +1805,457 @@
       }
     },
     {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        }
+      ],
+      "output": {
+        "bytes": "f1945cd6c19e56b3c1c78943ef5ec18116907a4ca1efc40a57d48ab1db7adfc5"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        }
+      ],
+      "output": {
+        "bytes": "637b2c8da853bb1832c130f7e3bf70d07d3801190af1b8c77a8346faee3bfbb9"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        }
+      ],
+      "output": {
+        "bytes": "6cc77542d1fd3f7e5c7f6ba5301f8d0289b63cc2eb32a3129d2f4c4af71eb077"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        }
+      ],
+      "output": {
+        "bytes": "ee1c21e18d959b1ff182a241e67f712672e91114e8842f420661a75083a68d51"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        }
+      ],
+      "output": {
+        "bytes": "a1c322f9cce05aeda8ead6a9c9e19f5317a65c05977f3a101d4f51f333758840"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": ""
+        }
+      ],
+      "output": {
+        "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": ""
+        }
+      ],
+      "output": {
+        "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        }
+      ],
+      "output": {
+        "bytes": "c6d9de73207bad8074d74d22b01ea11fee04e248129f87f858b480cdeab0fb65"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "41"
+        }
+      ],
+      "output": {
+        "bytes": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        }
+      ],
+      "output": {
+        "bytes": "36062e9d439edc33a6cb9fa56b7ce0e3e62093349bbfe115bcc5786fc03586ed"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        }
+      ],
+      "output": {
+        "bytes": "85d2b0643f0d4536a79193030f5cf732178b0a1857a5cb247fbb693aa2c5dcd7"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        }
+      ],
+      "output": {
+        "bytes": "7b6a5909af065249cbba50d468308d0fd0bb5496a587b56f2f81185d7316d464"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "9080"
+        }
+      ],
+      "output": {
+        "bytes": "9b927cc639a38c6613d9fe8f38239b95989618f27c4a62bb14e402a7dc641475"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        }
+      ],
+      "output": {
+        "bytes": "4dbcf66b07bdb8b399c4fe60e87baa69c138c8b7c7dc7d0523075658d92b5126"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        }
+      ],
+      "output": {
+        "bytes": "2f82caf05e17ad22255060099ebf8d951e8bb136523d485c0cac954c2a8d9084"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        }
+      ],
+      "output": {
+        "bytes": "845549e1a6de15200e14013e42b100454654045998cef2ebb1e40705925a1025"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        }
+      ],
+      "output": {
+        "bytes": "8fdbd6c827719dae83b3ac9db30604a15dd2592eae9ca2b7d31d0a1fe2c9aa51"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        }
+      ],
+      "output": {
+        "bytes": "388422efd62b91250355f31ebf166041f5a7f23939548652e09ecc2572ac7537"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        }
+      ],
+      "output": {
+        "bytes": "f7bd94e5c33b6e549af209c43338cbc3402da589c3c5eddefe8ae2fa878271e9"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        }
+      ],
+      "output": {
+        "bytes": "cbda9ff2ea747f5766f1f6dc51cc1c4d508f8b11873dfb0fdfb043b061bb8038"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        }
+      ],
+      "output": {
+        "bytes": "930ec020ae89bc2f2f6d28ac6c0e124bf1366e41ef5c9faf465fd3f9423587f0"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        }
+      ],
+      "output": {
+        "bytes": "d06925d26d198a3cd7d48851fe2d849f9c9d6d051061f85133005e43cbb3ff32"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        }
+      ],
+      "output": {
+        "bytes": "d94727d6b984d763e0e4bb131f2f919e1a174e8b28166ab77c9410514b420e1c"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        }
+      ],
+      "output": {
+        "bytes": "19c4b9c7810f58c8fdfff8dc59920b6a77ab5b23435a027a71ddcc7ef094c8c8"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        }
+      ],
+      "output": {
+        "bytes": "e35329f58c1299c4e146d4c916dd922db89f449a1a2886d18b3e0db32dfd5af1"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        }
+      ],
+      "output": {
+        "bytes": "c76d747accc775ac4e12c7a0fc50b4ddcdc69fa8d25a05fc4db75002f4bcaba7"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        }
+      ],
+      "output": {
+        "bytes": "4d31a5ccb7b42a0c8d56229a4b52622aac7a7f5411d2882eee2cf115e897b593"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        }
+      ],
+      "output": {
+        "bytes": "a2089efacdb121a6e943f3ee15de90929b8b0416c7e80edeb3a0d29ac497c363"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        }
+      ],
+      "output": {
+        "bytes": "c9179003e4436a950edd16815145b75871516bb67aa9a102b933a4c9d7639830"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        }
+      ],
+      "output": {
+        "bytes": "324e94264d36d502b1a55be50b78322c0f0de9637a53d93eb5f9bfbccde9e4c3"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        }
+      ],
+      "output": {
+        "bytes": "0d461f4a294a008b53f84dade81db18ee02c7f7748bc697515ffc60842e13b02"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        }
+      ],
+      "output": {
+        "bytes": "5873aa2f7b432202f2f8068f03e95b7a2db0090561027f34aa16a7343e6b6509"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "c0"
+        }
+      ],
+      "output": {
+        "bytes": "e4ff5e7d7a7f08e9800a3e25cb774533cb20040df30b6ba10f956f9acd0eb3f7"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        }
+      ],
+      "output": {
+        "bytes": "91ff0db02f82bc1d0a505dc9d15bcb18e404854237af1e8410dd38ba46d191cf"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": ""
+        }
+      ],
+      "output": {
+        "bytes": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "37373737373737373737373737373737373737373737373737373737373737373737373737373737373737373737373737373737373737"
+        }
+      ],
+      "output": {
+        "bytes": "f9e3ac6e56363ff68f01e0642921f38b53a23ee735f35bbfc6fed6c25d10f9ec"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "3838383838383838383838383838383838383838383838383838383838383838383838383838383838383838383838383838383838383838"
+        }
+      ],
+      "output": {
+        "bytes": "16d5189ddf169a234580076802cc1130ab264fb05288c507711eed0ea3813609"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f"
+        }
+      ],
+      "output": {
+        "bytes": "7a0886d9e7c1910452c62a1045761c2e9c20bb9dc23f0eef8940b070438f87b5"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "40404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040"
+        }
+      ],
+      "output": {
+        "bytes": "0baca70e52ced8beea55d8aec7889e8ddd5ee512bb8e331c2f60e99170a3809b"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "4141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+        }
+      ],
+      "output": {
+        "bytes": "836203944f4c0280461ad73d31457c22ba19d1d99e232dc231000085899e00a2"
+      }
+    },
+    {
+      "operation": "sha256",
+      "inputs": [
+        {
+          "bytes": "e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8"
+        }
+      ],
+      "output": {
+        "bytes": "2ea09528f3fb346b2a355872f0c60b5e6151a1a3a9f301630ebfd496c96b6835"
+      }
+    },
+    {
       "operation": "toHex",
       "inputs": [
         {

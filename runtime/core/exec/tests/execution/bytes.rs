@@ -78,6 +78,11 @@ fn an_event_pays_for_decoding_the_text_that_it_carries() {
         ("Uint8Array.fromBase64(text)", "AAAA", 786_432.),
         ("Uint8Array.fromHex(text)", "00ff", 524_288.),
         ("new TextEncoder().encode(text)", "abcd", 1_048_576.),
+        (
+            "sha256(new TextEncoder().encode(text.slice(0, 800_000)))",
+            "abcd",
+            32.,
+        ),
     ] {
         let source = piece.repeat(1_048_576 / 4);
         let (app, run) = handled(&format!("s.size = {call}.length;"), &source);

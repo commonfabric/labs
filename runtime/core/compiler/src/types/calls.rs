@@ -783,6 +783,10 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
             }
+            ("sha256", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                T::Bytes
+            }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())

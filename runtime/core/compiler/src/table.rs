@@ -230,6 +230,7 @@ pub fn language() -> Table {
         ("nearest", "function", &[2][..]),
         ("pattern", "function", &[3, 2][..]),
         ("searchText", "function", &[1][..]),
+        ("sha256", "function", &[0][..]),
         ("toVector", "function", &[0][..]),
         ("unavailable", "function", &[1][..]),
         ("v", "function", &[0][..]),

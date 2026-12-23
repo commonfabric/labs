@@ -1340,6 +1340,11 @@ fn a_byte_conversion_writes_its_options_in_the_call() {
             "new TextEncoder('utf-8').encode('a').toHex()",
             Some("wrong constructor arity"),
         ),
+        ("sha256(bytes).toHex()", None),
+        (
+            "sha256('a').toHex()",
+            Some("String is not assignable to Bytes"),
+        ),
         (
             "Uint8Array.fromHex(bytes).toHex()",
             Some("Bytes is not assignable to String"),
@@ -1349,7 +1354,10 @@ fn a_byte_conversion_writes_its_options_in_the_call() {
             Some("String is not assignable to Bytes"),
         ),
     ] {
-        let source = format!("function read(bytes: Uint8Array): string {{ return {body} }}");
+        let source = format!(
+            "import {{sha256}} from '@commonfabric/pattern-language'; \
+             function read(bytes: Uint8Array): string {{ return {body} }}"
+        );
         match (check(&source), refusal) {
             (CompileResponse::Analyzed { .. }, None) => {}
             (CompileResponse::Rejected(ds), Some(refusal)) => {

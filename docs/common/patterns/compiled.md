@@ -236,6 +236,10 @@ export default pattern((state: PatternState<State>) => ({
 `new TextEncoder().encode(text)` are the other conversions. Write the options in
 the call, as constants. `TextDecoder` reads UTF-8 only.
 
+`sha256(bytes)` gives the SHA-256 hash of a `Uint8Array` as another
+`Uint8Array`. Import it from `@commonfabric/pattern-language`. For the hash of a
+text as hexadecimal, write `sha256(new TextEncoder().encode(text)).toHex()`.
+
 Text that is not base64 or not hexadecimal refuses the event, as text that is
 not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
 and refuses the event instead with `{ fatal: true }`.

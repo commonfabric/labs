@@ -165,10 +165,11 @@ bytes from outside keep the label they arrived with.
     faults on the first value that does not match, so one malformed item refuses
     a whole page. Add a form that checks one item at a time and gives its value,
     or the reason that it does not match.
-12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
-    make or convert one. Add the standard conversions to and from base64 and
-    hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
-    limit.
+12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
+    hexadecimal and UTF-8 text, and `sha256`
+    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
+    bytes in its row, and `BlobRef` is the type for a large file.
 13. [ ] **A response with its status and headers.** An author's `fetch` gives
     the text of the response alone. The connector keeps six headers that never
     reach the pattern, and drops the rest, among them `Link` and `Retry-After`.

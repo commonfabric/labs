@@ -1,5 +1,8 @@
 //! Projects search keys, invokes the profile ranker and joins positions to
 //! their original rows. Query operators also need the position for identity.
+
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+
 use super::*;
 
 pub(super) fn options<'a>(
@@ -643,6 +646,10 @@ impl<'a> Lower<'a, '_> {
                 },
                 value.trace,
             ));
+        }
+        if name == "sha256" {
+            let bytes = self.expr(f, args[0])?;
+            return Ok(self.library(f, Op::BytesSha256, TypeDef::Bytes, vec![bytes]));
         }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;

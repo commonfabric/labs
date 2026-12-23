@@ -1000,6 +1000,19 @@ for (const text of hexSamples) {
     () => converted(() => Uint8Array.fromHex(text)),
   );
 }
+// The hash pads its last block of 64 bytes, which also holds the length.
+const hashSamples = [0, 55, 56, 63, 64, 65, 1_000].map((length) =>
+  new Uint8Array(length).fill(length)
+);
+for (
+  const bytes of [
+    ...utf8Samples.map((sample) => Uint8Array.from(sample)),
+    ...hashSamples,
+  ]
+) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  add("bytes", "sha256", [bytes], () => hash);
+}
 for (const sample of utf8Samples) {
   const bytes = Uint8Array.from(sample);
   add("bytes", "toHex", [bytes], () => bytes.toHex());

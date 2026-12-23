@@ -361,6 +361,7 @@ profile! {
     111 => BytesToHex [Bytes] [] None, String, None, Execute::Direct(bytes::to_hex);
     112 => BytesFromText [String] [] None, Bytes, None, Execute::Direct(bytes::encode);
     113 => BytesToText [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::decode);
+    115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
 }
 
 /// Looks up an operation by its portable profile ID.

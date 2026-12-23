@@ -323,6 +323,9 @@ export declare function principalOf(
   kind: "authored-by" | "represents-principal",
 ): Principal | undefined;
 
+/** Gives the SHA-256 hash of the bytes, which has 32 bytes. */
+export declare function sha256(bytes: Uint8Array): Uint8Array;
+
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
     NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,

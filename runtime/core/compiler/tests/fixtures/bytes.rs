@@ -49,12 +49,17 @@ pub const CONVERSIONS: &[(&str, &str, &str)] = &[
         "a",
         "6f70656e",
     ),
+    (
+        "s.out = sha256(new TextEncoder().encode(text)).toHex();",
+        "abc",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ),
 ];
 
 /// A handler that runs `body` on the event's `text`.
 pub fn handler(body: &str) -> String {
     r#"
-        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        import {handler, pattern, sha256, type Default, type PatternState} from '@commonfabric/pattern-language';
         type State = { out: Default<string, "">; size: Default<number, 0>; file?: Uint8Array };
         const load = handler<{text: string}, State>(({text}, s) => { BODY });
         export default pattern((s: PatternState<State>) => ({

@@ -6,6 +6,7 @@ use crate::{
     text::MAX_STRING_UNITS,
     value::ScalarValue,
 };
+use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -159,6 +160,14 @@ pub(crate) fn decode(args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     Ok(Data::Scalar(ScalarValue::String(units)))
 }
 
+/// `sha256(bytes)`.
+pub(crate) fn sha256(args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    let [value] = operands(args)?;
+    // The hash of an empty value costs a block too.
+    fuel.charge(64)?;
+    Ok(Data::Bytes(Sha256::digest(bytes(&value, fuel)?).to_vec()))
+}
+
 fn operands<const N: usize>(args: Vec<Data>) -> Result<[Data; N]> {
     args.try_into().map_err(|_| Error::InvalidOperands)
 }
@@ -237,6 +246,7 @@ mod tests {
                 "toBase64" => to_base64,
                 "toHex" => to_hex,
                 "encode" => encode,
+                "sha256" => sha256,
                 "decode" => decode as Operation,
                 other => panic!("{other}"),
             };
@@ -250,7 +260,7 @@ mod tests {
                 assert_eq!(result, Ok(data(expected)), "{case}");
             }
         }
-        assert_eq!((vectors.len(), refusals), (496, 196));
+        assert_eq!((vectors.len(), refusals), (537, 196));
     }
 
     #[test]
