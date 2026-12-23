@@ -33,6 +33,8 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod slice;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
@@ -949,30 +951,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = vec![
-            NodeUse {
-                uses: 0,
-                windowed: true,
-                fused: None
-            };
-            end + 1
-        ];
-        demand[end].uses = 1;
-        demand[end].windowed = false;
-        for index in (0..=end).rev() {
-            if demand[index].uses != 0 {
-                let op = &query.nodes[index].operator;
-                // A final one-to-one map feeds a paged output directly.
-                let windowed = demand[index].windowed
-                    || matches!(op, Operator::Window { .. })
-                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-                visit_inputs(op, |edge| {
-                    let source = &mut demand[edge.node.0 as usize];
-                    source.uses += 1;
-                    source.windowed &= windowed;
-                });
-            }
-        }
+        let mut demand = node_uses(query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -3188,6 +3167,36 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     let mut edges = Vec::new();
     visit_inputs(operator, |edge| edges.push(edge));
     edges
+}
+
+/// How the nodes up to the output use each other. The output counts as one use.
+fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+    let end = query.output.node.0 as usize;
+    let mut demand = vec![
+        NodeUse {
+            uses: 0,
+            windowed: true,
+            fused: None
+        };
+        end + 1
+    ];
+    demand[end].uses = 1;
+    demand[end].windowed = false;
+    for index in (0..=end).rev() {
+        if demand[index].uses != 0 {
+            let op = &query.nodes[index].operator;
+            // A final one-to-one map feeds a paged output directly.
+            let windowed = demand[index].windowed
+                || matches!(op, Operator::Window { .. })
+                || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
+            visit_inputs(op, |edge| {
+                let source = &mut demand[edge.node.0 as usize];
+                source.uses += 1;
+                source.windowed &= windowed;
+            });
+        }
+    }
+    demand
 }
 
 /// Visits dependencies in declaration order without a per-node allocation.

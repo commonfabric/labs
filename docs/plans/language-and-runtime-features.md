@@ -247,9 +247,23 @@ result on every target
 ## Events of a shared list
 
 20. [ ] **Events of a shared list are independent.** Send the `once` event of
-    each row of a shared list whatever the results of the other rows are.
+    each row of a shared list whatever the results of the other rows are. This
+    holds for a callback that reads its own row and single values
+    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)).
+    Open: a callback that also reads another list, as in
+    `s.reviews.map((r) => once(classify, { text: r.text, topics: s.topics.map((t) => t.name).join() }))`.
+    It is evaluated with all rows together, because reading the second list
+    again for each row costs the product of both lists. The part that does not
+    depend on the row can be computed once, before the rows, with a label of its
+    own. Its cost then counts once and not for each row, so a row's share of the
+    fuel (VIEW-110) pays only for the work of that row. An event then has the
+    label of its row and of that part. A failure of that part stops all events,
+    because all of them depend on it. VIEW-110 lists the other rules that take all
+    rows together: after a sort, a `slice` or a `flatMap`, and where a callback
+    reads the index, the array or another instance. They stay as they are.
     _Done when_ each row's event is sent on a first run, after a change of a
-    single value, and on a retry. _Needs_ steps 1 and 2.
+    single value, and on a retry, also for a callback that reads another list.
+    _Needs_ steps 1 and 2.
 
 ## Lists that show what a reader may see
 
@@ -322,6 +336,16 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
+- **Held events after a failed retry.** The server tries an event of `once` that
+  the rate limit held again after the interval (VIEW-69). If the whole trigger
+  query fails in that retry, the event stays held and is never sent, also when
+  the query succeeds later. The pattern shows the call as pending. The operator
+  sees "Rule did not run for a writer" in the log, and the store's
+  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
+  lists. An event held for a change in another space is refused when a retry
+  does not find it, also when only its row failed (VIEW-110). Release the event
+  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
+  second case, and count the events that stay held.
 
 ## Not in this plan
 
