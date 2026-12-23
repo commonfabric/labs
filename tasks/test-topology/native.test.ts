@@ -1,7 +1,8 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
-import { loadNativeSuites, nativeTest } from "./native.ts";
+import { repositoryFiles } from "../repository-files.ts";
+import { COMPILER_TESTS, loadNativeSuites, nativeTest } from "./native.ts";
 
 /** The root of this checkout, wherever the tests run from. */
 const ROOT = fromFileUrl(new URL("../../", import.meta.url)).replace(/\/$/, "");
@@ -67,17 +68,30 @@ describe("native", () => {
       );
     });
 
-    it("reaches the test of the compiled fixtures through the compiler", async () => {
+    it("reaches the tests that start the compiler through its sources", async () => {
       const native = (await loadNativeSuites(ROOT))
         .find(({ id }) => id === "native")!;
       const compared = "base/pattern-language/test/harness/compare.test.ts";
+      const declared = "base/pattern-language/test/table-parity.test.ts";
       expect(native.units).toContain(compared);
+      expect(native.units).toContain(declared);
       const reached = (file: string) => native.unitsForChange!(new Set([file]));
-      expect(reached("runtime/core/compiler/src/types/calls.rs"))
-        .toEqual([compared]);
+      const both = [compared, declared];
+      expect(reached("runtime/core/compiler/src/types/calls.rs")).toEqual(both);
       // The compiler is built with the operation library, not with the server.
-      expect(reached("runtime/core/oplib/src/lib.rs")).toEqual([compared]);
+      expect(reached("runtime/core/oplib/src/lib.rs")).toEqual(both);
       expect(reached("runtime/core/server/src/lib.rs")).toEqual([]);
+      expect(reached("base/pattern-language/src/authoring.ts")).toEqual(both);
+      expect(reached("base/pattern-language/test/harness/refused.tsv"))
+        .toEqual([compared]);
+      expect(reached("runtime/client/src/render/sinks.ts")).toEqual([declared]);
+    });
+
+    it("names files that exist as what the compiler's tests read", async () => {
+      const files = await repositoryFiles(ROOT);
+      for (const path of Object.values(COMPILER_TESTS).flat()) {
+        expect(files.some((file) => file.startsWith(path))).toBe(true);
+      }
     });
 
     it("runs each pattern test by itself and records it under its path", async () => {

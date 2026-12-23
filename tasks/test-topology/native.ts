@@ -85,10 +85,28 @@ const WEBKIT = [
 ];
 
 /**
- * The test that compiles and runs every fixture of the pattern language. Its
- * record of what the compiler refuses changes with the compiler.
+ * The tests that start the compiler and compare what it says with a record or
+ * with the declarations of the pattern language, and the paths that each reads
+ * besides the sources of the compiler. A change to those sources reaches both.
+ * The first test also runs the compiled programs, but a change to the executor
+ * alone does not reach it.
  */
-const COMPILED_PROGRAMS = "base/pattern-language/test/harness/compare.test.ts";
+export const COMPILER_TESTS: Readonly<Record<string, readonly string[]>> = {
+  "base/pattern-language/test/harness/compare.test.ts": [
+    "base/pattern-language/deno.jsonc",
+    "base/pattern-language/guest/",
+    "base/pattern-language/src/",
+    "base/pattern-language/test/harness/",
+    "patterns/apps/lunch-poll/main.tsx",
+  ],
+  "base/pattern-language/test/table-parity.test.ts": [
+    "base/api/cfc-authoring.ts",
+    "base/api/cfc.ts",
+    "base/pattern-language/src/",
+    "runtime/client/src/render/sinks.ts",
+    "runtime/ui/src/v2/row-components.ts",
+  ],
+};
 
 /** The test of the harness console, which its own task builds for. */
 const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
@@ -169,10 +187,8 @@ const CHECKS: readonly Check[] = [
 /** Every suite of tests that need the runtime built. */
 export async function loadNativeSuites(root: string): Promise<Suite[]> {
   const files = await repositoryFiles(root);
-  const compiler = [
-    ...builtFrom(await cargoCrates(root, CORE))("commonfabric-core-compiler"),
-    "base/pattern-language/",
-  ];
+  const built = builtFrom(await cargoCrates(root, CORE));
+  const compiler = built("commonfabric-core-compiler");
   return [
     {
       ...fileSuite({
@@ -181,7 +197,11 @@ export async function loadNativeSuites(root: string): Promise<Suite[]> {
         parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
       }),
       unitsForChange: (changed) =>
-        reachedByChange(compiler, changed) ? [COMPILED_PROGRAMS] : [],
+        Object.entries(COMPILER_TESTS)
+          .filter(([, paths]) =>
+            reachedByChange([...compiler, ...paths], changed)
+          )
+          .map(([test]) => test),
     },
     fileSuite({
       id: "native-webkit",
