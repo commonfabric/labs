@@ -27,7 +27,7 @@ impl ParkedRead {
             return Err(Error::Format("Parked space requires migration"));
         }
         // Pin the SQLite read mark before inspecting committed WAL frames.
-        db.record_wal_validation(wal::inspect(&path, false)?);
+        db.record_wal_validation(wal::inspect(&path)?);
         let head = crate::sequencer::check_positions(&db)?;
         let catalog = Catalog::load(&db)?;
         Ok(Self {

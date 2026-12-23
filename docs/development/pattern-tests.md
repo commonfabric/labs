@@ -120,6 +120,10 @@ It uses the core's admission, handler, commit, and labeled read paths.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.
+- `mock(sink, reply)` queues one reply for a request that the pattern sends
+  to a sink, such as `mock("http", { ok: "# Index" })` or
+  `mock("model", { error: "Timeout" })`. A request gets its reply at the next
+  `wait`. Replies to one sink are given in the order you state them.
 
 For the four-argument `reviews(button(...), ...)` assertion, import
 `controlTest` from `@commonfabric/pattern-language/test` and use it to
@@ -152,6 +156,86 @@ pressing Available both opens Ada's view and sets her status. A direct
 also have the publisher observe a control in that view. Then have another
 session check the visible entries and what remains when one session clears
 its status.
+
+### Test events that a rule sends
+
+`cf test` runs the `once` and `agent` calls of a pattern. A test sends what
+a person sends and checks what follows. It does not send the event of a
+`once` call itself.
+
+In this pattern, each order is packed by a `once` call and then described by
+an agent run:
+
+```ts
+// Shown at module scope.
+import {
+  agent,
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = {
+  orders: Default<{ flavor: string }[], []>;
+  packed: Default<{ flavor: string }[], []>;
+};
+
+const order = handler<{ flavor: string }, State>(({ flavor }, state) => {
+  state.orders.push({ flavor });
+});
+const pack = handler<{ flavor: string }, State>(({ flavor }, state) => {
+  state.packed.push({ flavor });
+});
+
+export default pattern((state: PatternState<State>) => {
+  const packOrder = pack(state);
+  return {
+    order: order(state),
+    packOrder,
+    packed: state.packed,
+    sent: state.orders.map((item) => once(packOrder, { flavor: item.flavor })),
+    cards: state.packed.map((item) =>
+      agent<{ text: string }>({ prompt: ["Describe", item.flavor] })
+    ),
+  };
+});
+```
+
+Its test sends one event and supplies the agent's answer:
+
+```text
+mock("harness", { ok: '{"text":"Sweet and dark"}' }),
+ada.sends(shop.order, { flavor: "plum" }),
+ada.sees(shop.packed, [{ flavor: "plum" }]),
+ada.sees(shop.cards, [{ pending: true }]),
+wait(1),
+ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
+```
+
+- A `once` call runs right after the commit that gives its event a value, and
+  before the next step. It runs as the person whose step committed. A call in
+  the user scope also runs when that person first reads its value.
+- An `agent` call stays pending until a `wait`. The reply is the result as
+  JSON, under the sink name `harness`. With no reply queued, the call stays
+  pending, as it does in a space that no harness serves. Runs that one step
+  starts for the rows of a list get their replies in row order. Any person in
+  the test can start a run. A test cannot show the label that a run's own
+  reading would add to its result, or that a deployment refuses to send a
+  labeled prompt to its harness.
+- A refused event reads as `error` in the call's value and is not sent again.
+  If the refusal depends on something that a person may not read, that person
+  may not read the error either. If a later step of the test fails, its
+  report names the refusal.
+- A call sends at most 64 events in a second, counted separately for each
+  label that its events have. The others are sent when a `wait` reaches the
+  next second. A call that keeps causing itself stops after 32 events with the
+  error `budget`.
+- A step fails if its handler commits but a call that follows cannot be
+  evaluated, for example because it reads too many rows, or if the handler of
+  a call's event stops with a fault. It also fails if the calls send more than
+  a fixed number of events within the step.
 
 ## Reproduce a failure
 

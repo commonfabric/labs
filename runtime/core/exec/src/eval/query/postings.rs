@@ -265,6 +265,7 @@ impl Evaluator<'_> {
         let mut read = Read {
             evaluator: self,
             observation: labels.public(),
+            shared: labels.public(),
             labels,
             counts: &mut EvalCounters::default(),
             fuel: Fuel::new(budget),
@@ -395,7 +396,7 @@ impl Read<'_, '_> {
                 .snapshot
                 .text_numbers(site.index, page.owner)
                 .map_err(|_| Refusal::Missing)?;
-            let input = self.scan(site.relation, true)?;
+            let input = self.scan(site.relation, false, true)?;
             let mut documents = Vec::with_capacity(input.len());
             let mut order = Vec::with_capacity(input.len());
             let world = self.evaluator.world;

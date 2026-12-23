@@ -262,8 +262,14 @@ positive `leaseMs` (default 30,000). The connector refuses durations above
 duration if the configured maximum is below 30,000. Only the current signing key
 can renew a live lease. Once it expires, another worker can claim the row. A
 session's write floor must fit the request's response label. Only the current
-claimant can call `recordResult` with `requestId` and the text `result`. See
-`tests/support/harness_delivery.rs` for the complete server and worker setup.
+claimant can call `recordResult` with `requestId` and the text `result`.
+
+The requester can call `cancel` on a pending or claimed row and `remove` on a
+completed or canceled one, both with `requestId`. The server admits them only in
+the requester's own session and refuses one that acts for them. Cancellation
+settles the original effect with a `canceled` error. `remove` returns busy until
+the effect has its response. See `tests/support/harness_delivery.rs` for the
+complete server and worker setup.
 
 ## Standalone delivery
 
@@ -295,6 +301,13 @@ For browser boot, a live unrestricted reader can send its session token as
 `/spaces/<hex space digest>/api/bootstrap` for that space's visible root. The
 client receives verified plan bytes through its subscription. Public assets,
 discovery and health provide no space index or executable download.
+
+An HTML file of the build is served with the content security policy in
+[src/page_policy.rs](src/page_policy.rs), which admits scripts from this server
+and the inline scripts the file holds. `/.guest` serves the document in which
+the shell places a guest frame. A proxy must pass both through with their
+headers (CLIENT-74, CLIENT-133 in
+[Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
 
 See
 [Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
