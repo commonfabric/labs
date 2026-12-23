@@ -290,6 +290,9 @@ export declare function principalOf(
   kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined;
 
+/** Gives the SHA-256 hash of the bytes, which has 32 bytes. */
+export declare function sha256(bytes: Uint8Array): Uint8Array;
+
 /**
  * Checks an item of parsed JSON against the type `T`. An item that does not
  * match gives the reason, and the other items are not affected.
@@ -593,7 +596,10 @@ interface DemandOptions {
   /** Repeatability declaration checked against the installation. */
   repeatable?: true;
 
-  /** Duration of one cache bucket, in milliseconds. */
+  /**
+   * Duration of one cache bucket, in milliseconds. The shortest is 60000, one
+   * minute.
+   */
   freshness_interval_ms?: number;
 
   /** Maximum requests per second at this site and label class. */
@@ -617,9 +623,10 @@ type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
- * runs as the person whose act caused it, but it is not their own writing: an
- * `AuthoredByCurrentUser` field keeps the author that a value already has when
- * the handler stores the value unchanged, and otherwise has none.
+ * runs as the creator of the instance, or as each person with
+ * `once<PerUser<Result>>`. That person has not written what the handler stores:
+ * an `AuthoredByCurrentUser` field keeps the author of a value that is stored
+ * unchanged, and otherwise has none.
  */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },

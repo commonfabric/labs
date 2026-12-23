@@ -5,6 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
     client::views,
+    demand::Consumer,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
@@ -844,8 +845,24 @@ impl Runner<'_> {
         self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
-        let delivered = self.delivered(index, view, params, &snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.delivered(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.delivered(index, view, params.clone(), &snap)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, (consumer, None), &snap, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.delivered(index, view, params, &snap)?;
+        }
         Ok((delivered, snap))
     }
 
@@ -856,11 +873,15 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Evaluates `view` for `actor` as its state stands, without the rules and
-    /// requests that a read of the view causes.
+    /// Evaluates `view` for `actor` as its state stands, without the rules
+    /// that a read of the view causes. It sends no request.
     pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
         self.check_readable(actor)?;
-        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        if let Some(host) = self.requests(index, Default::default())? {
+            snap.world.requests = Some(host);
+        }
         self.delivered(index, view, None, &snap).map(|_| ())
     }
 
@@ -925,15 +946,12 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
@@ -1471,6 +1489,10 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        // The creator signs nothing that a rule sends for them (VIEW-90).
+        if firing.is_some_and(|firing| !firing.personal(&plan)) {
+            snap.session.clear_session_key();
+        }
         let mut edges = vec![];
         if commonfabric_core_exec::instances::visit_handles(
             &plan,
@@ -2001,14 +2023,17 @@ impl Runner<'_> {
                 }
                 None => Outcome::Pending,
             };
-            let request = requests.first().map(|r| {
-                commonfabric_core_exec::outbox::idempotency_key(
+            let mut request = None;
+            for r in &requests {
+                let id = commonfabric_core_exec::outbox::idempotency_key(
                     &snap.identity,
                     ingress,
                     r.site,
                     r.ordinal,
-                )
-            });
+                );
+                self.rules.wait(id, firing.cause);
+                request.get_or_insert(id);
+            }
             let relation = firing.relation(&plan);
             let marker = firing.record(
                 &plan,

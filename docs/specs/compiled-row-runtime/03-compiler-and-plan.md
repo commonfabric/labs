@@ -206,7 +206,7 @@ struct Plan {
 | Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
-| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
@@ -545,7 +545,7 @@ The instructions, by group:
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
-| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, `request(rule, rows, owner)`, which reads the response to a request of a derived value (PLAN-121), and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `invalid_value`, `local.get`, `local.set`, `call(function, args)` |
 
@@ -811,14 +811,24 @@ know about a plan without reading its body.
   whole. The issue states its scope. The rule's trigger is that derived value
   with the marker excluded. It reads no session-scope or presence field, and
   in the space scope no user-scope field. The rule fires for the latest state
-  and runs as its writer, which in the user scope is the user it fires for.
-  Its handler writes the marker and sends one event to the verb the issue
-  names, and does nothing else. The marker is owned by the instance or the row
-  the call belongs to. For an `agent` call the issue also names the result's
-  type and the response relation, and the handler's one request is to the
-  harness's sink (EFFECT-62). A plan in which any other rule runs as its
-  writer, or in which a derived value requests from a sink that is not
-  repeatable, is rejected.
+  and has the principal that VIEW-90 gives an issue. Its handler writes the
+  marker and sends one event to the verb the issue names, and does nothing
+  else. The marker is owned by the instance or the row the call belongs to.
+  For an `agent` call the issue also names the result's type and the response
+  relation, and the handler's one request is to the harness's sink
+  (EFFECT-62). A plan in which any other rule has the principal of an issue,
+  or in which a derived value requests from a sink that is not repeatable, is
+  rejected.
+- **PLAN-121.** The value of a request in a derived position
+  ([LANG-65](02-pattern-language.md)) is an instruction, `request(rule,
+  rows, owner)`. It names the rule that sends the request, the stored rows
+  that the request is made from, and the row it belongs to where the call is
+  inside a `map` ([LANG-150](02-pattern-language.md)). The request's payload
+  is computed only by the rule's own query, whose parameters from a caller are
+  all references to stored rows. No instruction can state a payload. The
+  verifier checks the type of each row, that the result has the type of the
+  rule's responses, and that the function declares its read of the response
+  relation.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

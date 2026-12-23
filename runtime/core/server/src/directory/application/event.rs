@@ -8,7 +8,11 @@ use crate::{
     auth::did,
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
-    directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
+    directory::{
+        CreationPolicy, SpaceId,
+        routing::{Publication, RuleWriter},
+        views::InstancePlan,
+    },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
@@ -19,7 +23,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
-    runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -65,7 +69,7 @@ pub(super) enum Input<'a> {
     ),
     Notice(&'a BTreeMap<u32, String>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
-    Demand(&'a Peer, &'a super::demand::Activation),
+    Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Response(&'a ResponseEvent),
 }
@@ -1346,7 +1350,7 @@ impl Live {
                         }
                         staged_issues = self.stage_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             instance,
                             &installed,
                             &mut overlay.0,
@@ -1356,7 +1360,7 @@ impl Live {
                         {
                             staged_issues |= self.stage_issues(
                                 &queued,
-                                Some(peer),
+                                (actor, Some(peer)),
                                 *target,
                                 plan,
                                 &mut overlay.0,
@@ -1364,7 +1368,7 @@ impl Live {
                         }
                         staged_issues |= self.stage_created_issues(
                             &queued,
-                            Some(peer),
+                            (actor, Some(peer)),
                             &overlay.2,
                             &mut overlay.0,
                         )?;
@@ -1375,7 +1379,7 @@ impl Live {
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
-                                &queued,
+                                (&queued, actor),
                                 instance,
                                 id,
                                 crate::connectors::NOTICE,
@@ -2406,7 +2410,11 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         if let Input::Issue(Some(peer), ..) = input {
-            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            if peer.detached {
+                caller.clear_session_key();
+            } else {
+                caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            }
         }
         let mut claim = None;
         if let Input::Verb(peer, message, _, origin) = input {
@@ -2822,6 +2830,8 @@ impl Execution<'_> {
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;
+        // A demand firing can send the requests of many rows in one commit.
+        let mut batch = vec![];
         let argument = match input {
             Input::Notice(fields) => Datum::new(
                 Value::Record(
@@ -2884,9 +2894,11 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::NotFound)?
                     .record
             }
-            Input::Demand(viewer, activation) => {
+            Input::Demand(reader, activation) => {
+                let mut remaining = plan.rules[&activation.id].budget.fuel;
+                batch = activation.arguments(self, reader, &mut labels, &mut remaining)?;
                 fuel = plan.rules[&activation.id].budget.fuel;
-                activation.argument(self, viewer, &mut labels, &mut fuel)?
+                batch.pop().ok_or(ReasonClass::Invalid)?
             }
             Input::Verb(..) => {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
@@ -2954,11 +2966,15 @@ impl Execution<'_> {
                     .map_err(|error| self.application.unread(&world, error.into()))?,
             })
         }
-        let (execution, observation) =
-            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
-        if world.withheld.read().is_some() {
-            return Err(self.application.unread(&world, ReasonClass::Unavailable));
-        }
+        let invoke = |args, labels: &mut _| {
+            let invoked =
+                evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, &display);
+            if world.withheld.read().is_some() {
+                return Err(self.application.unread(&world, ReasonClass::Unavailable));
+            }
+            Ok(invoked)
+        };
+        let (execution, observation) = invoke(args, &mut labels)?;
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -2972,6 +2988,13 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        for argument in batch {
+            let (execution, _) = invoke(vec![argument], &mut labels)?;
+            // The row reads as pending until a later projection asks again.
+            if let Ok((next, _)) = execution {
+                run.changes.extend(next.changes);
+            }
+        }
         let fetched = fetched.into_inner();
         world
             .rows
@@ -2996,6 +3019,15 @@ impl Execution<'_> {
                 .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
             return Err(ReasonClass::Policy);
+        }
+        let refuse_foreign_files = |run: &Run,
+                                    plan: &ExecutablePlan,
+                                    display: &commonfabric_core_kernel::Clearance,
+                                    labels: &mut _| {
+            run.refuse_foreign_files(&self.core?.space_id(), plan, display, labels)
+        };
+        if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+            return declined(disposition);
         }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
@@ -3104,9 +3136,12 @@ impl Execution<'_> {
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            frame
-                .session
-                .bind_session_key(peer.verified.signer().as_str().into());
+            if peer.detached {
+                frame.session.clear_session_key();
+            } else {
+                let signer = peer.verified.signer();
+                frame.session.bind_session_key(signer.as_str().into());
+            }
             frame.origin = EventOrigin::Engine;
             labels = recipient.labels;
             external_fields = recipient.external_fields;
@@ -3140,6 +3175,12 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
+            // The receiver's own policies protect what it stores.
+            let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let plan = &forwarded.plan;
+            if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
+                return declined(disposition);
+            }
             world = frame.world;
             (id, &*forwarded, required.max(role), recipient.policy)
         } else {
@@ -3830,6 +3871,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
+    /// The people whose events began the chains that wait for the answer.
+    causes: Vec<PrincipalId>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -3891,8 +3934,13 @@ impl Response {
                 admitted_at_ms: 0,
                 random_seed,
             };
+            let mut causes = outbox.store().request_causes(&source.random_seed)?;
+            if let Some(row) = &target.owning_row {
+                causes.extend(outbox.store().request_causes(row)?);
+            }
             replies.push(Self {
                 queued,
+                causes,
                 target,
                 result,
                 request,
@@ -3927,25 +3975,42 @@ impl Response {
 }
 
 /// Resolves delayed inputs against the current instance, plan and clearance.
-fn installation(
+pub(super) fn installation(
     reader: &mut binding::Reader,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
 ) -> HostResult<Option<InstancePlan>> {
+    match reads_instance(reader, id, actor)? {
+        true => installed_plan(reader, id, hash),
+        false => Ok(None),
+    }
+}
+
+/// Whether the label of the instance itself admits `actor`.
+fn reads_instance(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    actor: PrincipalId,
+) -> HostResult<bool> {
+    let Some(class) = reader.read(|s| s.instance_label(id))? else {
+        return Ok(true);
+    };
+    let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
+    let shape = classes.class_shape(class).ok_or("Missing instance label")?;
+    Ok(shape.exchange_units().is_empty()
+        && crate::describe::clearance(actor, &classes).allows(shape))
+}
+
+/// The plan of an instance, where it still is the one that `hash` names.
+fn installed_plan(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    hash: PlanHash,
+) -> HostResult<Option<InstancePlan>> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(None);
     };
-    if let Some(class) = reader.read(|s| s.instance_label(id))? {
-        let classes =
-            reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
-        let shape = classes.class_shape(class).ok_or("Missing instance label")?;
-        if !shape.exchange_units().is_empty()
-            || !crate::describe::clearance(actor, &classes).allows(shape)
-        {
-            return Ok(None);
-        }
-    }
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
@@ -4098,6 +4163,7 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let mut replies = Response::pending(&dispatcher)?;
         // Publish one response at a time when a downstream writer rule
@@ -4188,16 +4254,22 @@ impl Live {
         for mut reply in replies {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
-            self.application.response_writer = Some(PrincipalId(reply.queued.principal));
+            // The answer starts what is due as a change of one person does: the
+            // first who may write of those who waited for it.
+            let writes =
+                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
+            let person = reply.causes.iter().find(writes).or(reply.causes.first());
+            let person = person.copied().unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(RuleWriter::new(person, None));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
                     super::demand::resolve(
+                        &self,
                         installed,
                         reply.target.instance,
                         id,
-                        registry,
                         reply.queued.admitted_at_ms,
                     )
                     .filter(|(site, installer, binding)| {
@@ -4218,7 +4290,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4273,7 +4345,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4282,7 +4354,13 @@ impl Live {
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
             {
-                staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
+                staged |= self.stage_issues(
+                    &reply.queued,
+                    (person, None),
+                    *target,
+                    plan,
+                    &mut prepared.0,
+                )?;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -4295,7 +4373,7 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 self.stage_internal(
-                    &reply.queued,
+                    (&reply.queued, reply.request.principal),
                     queue,
                     reply.request.request_id,
                     crate::connectors::CANCEL_NOTICE,
@@ -4533,7 +4611,13 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
-    if let Some(child) = &effects.child {
+    // The sequencer checks the rows of the overlay. These values reach the
+    // store beside it.
+    if store.holds_foreign_file(effects.owned_values())? {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.

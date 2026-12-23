@@ -1365,3 +1365,201 @@ fn the_journal_keeps_one_row_per_attempt_and_no_answer_in_the_checkpoint() {
     assert_eq!(([rows, ended], counts), ([20, 20], [20, 20]));
     assert!((BODY as u64..BODY as u64 + 1000).contains(&size), "{size}");
 }
+
+/// How many rows a sweep left, and whether it stopped at its limit.
+fn swept(dir: &Path, d: &OutboxDispatcher, before: i64) -> (u64, bool) {
+    let more = d.sweep_journal(before).unwrap();
+    (journaled(dir).0[0], more)
+}
+
+/// The request was sent, and only the journal knew it beside the space that is
+/// gone (SERVER-48).
+#[test]
+fn a_restored_request_that_the_journal_no_longer_holds_ends_as_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(false));
+    let id = enqueue(&mut d, spec(false));
+    drop(d);
+    copy_space(dir.path(), backup.path());
+    let mut d = open(dir.path(), spec(false));
+    let mut sink = TestSink::new(dir.path(), false);
+    d.dispatch(&mut sink, 1010).unwrap();
+    let entries = dir.path().join(JOURNAL[1]);
+    let before = fs::read(&entries).unwrap();
+    assert_eq!(swept(dir.path(), &d, DEADLINE - 1), (1, false));
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
+    drop(d);
+    // A stop after the checkpoint leaves the entries as they were.
+    fs::write(&entries, before).unwrap();
+    let d = open(dir.path(), spec(false));
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
+    drop(d);
+
+    // The space still holds the attempt and does not write it back.
+    let d = open(dir.path(), spec(false));
+    let answer = OutboxResponse::Ok(b"ok".to_vec());
+    assert_settled(&d, id, State::Completed, answer);
+    drop(d);
+    let (rows, counts) = journaled(dir.path());
+    assert_eq!((rows[0], counts), (0, [0, 0]));
+
+    copy(dir.path(), backup.path(), &["space.ingress"]);
+    copy(dir.path(), backup.path(), &JOURNAL);
+    let mut restored = open(backup.path(), spec(false));
+    restored.dispatch(&mut sink, DEADLINE).unwrap();
+    assert_eq!(sink.record().effects, [id]);
+    let expired = OutboxResponse::Error(Failure::Expired);
+    assert_settled(&restored, id, State::Expired, expired);
+}
+
+/// The first request is swept and the second is lost.
+#[test]
+fn a_swept_journal_still_notices_a_lost_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(false));
+    let requests = [DEADLINE, 2 * DEADLINE].map(|expires_at_ms| OutboxRequest {
+        ordinal: expires_at_ms as u64,
+        expires_at_ms,
+        ..request()
+    });
+    submit(&mut d, spec(false), 1, requests.into());
+    drop(d);
+    copy_space(dir.path(), backup.path());
+    let mut d = open(dir.path(), spec(false));
+    let mut sink = TestSink::new(dir.path(), false);
+    d.dispatch(&mut sink, 1010).unwrap();
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (1, false));
+    drop(d);
+
+    let database = ["space", "space-wal", "space.members"];
+    copy(backup.path(), dir.path(), &database);
+    drop(open(dir.path(), spec(false)));
+    copy(backup.path(), dir.path(), &database);
+    fs::remove_file(dir.path().join(JOURNAL[1])).unwrap();
+    let store = Store::open(dir.path().join("space")).unwrap();
+    let Err(error) = OutboxDispatcher::open(store, BTreeMap::from([(SINK, spec(false))])) else {
+        panic!("the second request could go out again");
+    };
+    assert!(error.to_string().contains("lost records"), "{error}");
+}
+
+/// After a sweep and a second request, the entries are lost, or both files are
+/// from before that request.
+#[test]
+fn a_space_gives_its_journal_back_only_what_no_sweep_removed() {
+    for old in [false, true] {
+        let (dir, mut d, _, mut sink) = fixture();
+        d.dispatch(&mut sink, 1010).unwrap();
+        assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
+        let files = JOURNAL.map(|name| dir.path().join(name));
+        let before = files.each_ref().map(|file| fs::read(file).unwrap());
+        let later = OutboxRequest {
+            ordinal: 1,
+            expires_at_ms: 2 * DEADLINE,
+            ..request()
+        };
+        submit(&mut d, spec(true), 2, vec![later]);
+        d.dispatch(&mut sink, 1020).unwrap();
+        drop(d);
+        fs::remove_file(&files[1]).unwrap();
+        if old {
+            for (file, bytes) in files.iter().zip(before) {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+        drop(open(dir.path(), spec(true)));
+        assert_eq!(journaled(dir.path()).0[0], 1, "old {old}");
+    }
+}
+
+#[test]
+fn a_sweep_removes_each_attempt_of_a_request_that_is_over_and_shrinks_the_file() {
+    const BODY: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let spec = SinkSpec {
+        max_response_bytes: BODY,
+        max_retries: 1,
+        ..spec(true)
+    };
+    let mut d = open(dir.path(), spec.clone());
+    let numbered = |ordinal| OutboxRequest {
+        ordinal,
+        ..request()
+    };
+    submit(&mut d, spec.clone(), 1, (0..20).map(numbered).collect());
+    d.dispatch(&mut Page(BODY), 1010).unwrap();
+    // One request takes two attempts, and the last one gets no answer.
+    let mut sink = TestSink::new(dir.path(), true);
+    submit(&mut d, spec.clone(), 2, vec![numbered(20)]);
+    sink.mode = Mode::Error(Failure::Closed);
+    d.dispatch(&mut sink, 1020).unwrap();
+    sink.mode = Mode::Immediate;
+    d.dispatch(&mut sink, 1030).unwrap();
+    submit(&mut d, spec, 3, vec![numbered(21)]);
+    sink.mode = Mode::Deferred;
+    d.dispatch(&mut sink, 1040).unwrap();
+    // The space was restored and does not hold this request.
+    let [checkpoint, entries] = JOURNAL.map(|name| dir.path().join(name));
+    let unknown: RequestId = [9; 32];
+    rusqlite::Connection::open(&entries)
+        .unwrap()
+        .execute(
+            "INSERT INTO dispatch SELECT ?,1,1,record FROM dispatch LIMIT 1",
+            [rmp_serde::to_vec_named(&unknown).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(journaled(dir.path()).0[0], 24);
+    assert!(fs::metadata(&entries).unwrap().len() > 20 * BODY as u64);
+
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (2, false));
+    assert!(fs::metadata(&entries).unwrap().len() < 6 * BODY as u64);
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(checkpoint).unwrap()).unwrap();
+    assert_eq!(state["swept"], DEADLINE);
+    // The row of the unknown request was added past the count.
+    let counted = ["attempts", "ended"].map(|kind| state["rows"][kind].as_u64());
+    assert_eq!(counted, [Some(1), Some(0)]);
+}
+
+#[test]
+fn a_sweep_stops_at_a_hundred_requests_or_4_mebibytes() {
+    let (dir, mut d, _, mut sink) = fixture();
+    d.dispatch(&mut sink, 1010).unwrap();
+    drop(d);
+    let mut space = rusqlite::Connection::open(dir.path().join("space")).unwrap();
+    let mut log = rusqlite::Connection::open(dir.path().join(JOURNAL[1])).unwrap();
+    let (space_tx, log_tx) = (space.transaction().unwrap(), log.transaction().unwrap());
+    for n in 1..=120u32 {
+        let mut id: RequestId = [0; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        let columns = "batch,sink,payload,digest,label,principal,expires_at_ms,state,
+            enqueued_at_ms,repeatable,binding,attempt";
+        let copy = format!(
+            "INSERT INTO outbox(idempotency_key,{columns}) SELECT ?,{columns} FROM outbox LIMIT 1"
+        );
+        space_tx.execute(&copy, [id]).unwrap();
+        log_tx
+            .execute(
+                "INSERT INTO dispatch SELECT ?,1,1,record FROM dispatch LIMIT 1",
+                [rmp_serde::to_vec_named(&id).unwrap()],
+            )
+            .unwrap();
+    }
+    space_tx.commit().unwrap();
+    log_tx.commit().unwrap();
+    drop((space, log));
+    let d = open(dir.path(), spec(true));
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (21, true));
+    let log = rusqlite::Connection::open(dir.path().join(JOURNAL[1])).unwrap();
+    // The second attempts lie after every first one.
+    let large = "INSERT INTO dispatch
+        SELECT id,2,1,zeroblob(3<<20) FROM dispatch ORDER BY rowid LIMIT 3";
+    assert_eq!(log.execute(large, []).unwrap(), 3);
+    drop(log);
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (20, true));
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
+}
