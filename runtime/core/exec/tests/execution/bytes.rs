@@ -141,8 +141,15 @@ fn both_executors_give_a_conversion_the_label_of_its_source() {
         assert!(found.len() - failed >= taken, "{source}: {found:?}");
         assert!(refused > 0 || failed == 0, "{source}: {found:?}");
         for datum in found.into_iter().flatten() {
-            let label = app.labels.resolve(&datum.label).unwrap();
-            assert_eq!(label.confidentiality(), private, "{source}");
+            // A record has the label on each field that comes from the text.
+            let parts: Vec<_> = match &*datum.value {
+                Value::Record(fields) => fields.values().cloned().collect(),
+                _ => vec![datum.clone()],
+            };
+            for part in parts.iter().filter(|part| *part.value != text("a")) {
+                let label = app.labels.resolve(&part.label).unwrap();
+                assert_eq!(label.confidentiality(), private, "{source}: {part:?}");
+            }
         }
     }
 }
