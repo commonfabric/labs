@@ -3210,6 +3210,128 @@ fn stored_row_references_mount_and_dispatch_from_a_list() {
 }
 
 #[test]
+fn a_private_field_can_be_exported_under_its_own_name() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type PatternState} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={title:Confidential<Default<string,''>,Team>;size:Default<number,1>};
+    type Output={title:Confidential<string,Team>};
+    export const Page=pattern((s:PatternState<State>):Output=>({title:s.title}));
+    "#;
+    for source in [
+        source.to_owned(),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title?:Confidential<string,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title?:Confidential<string,Team>}",
+            ),
+        source
+            .replace("string,Team>}", "string,Team>;size:number}")
+            .replace("title:s.title", "title:s.title,size:s.size"),
+        source.replace("title:s.title", "title:s.title,[UI]:<p>{s.size}</p>"),
+        source.replace("({title:s.title})", "({title:`${s.title}!`})"),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title:Confidential<Default<{text:string}[],[]>,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title:Confidential<number,Team>}",
+            )
+            .replace("title:s.title", "title:s.title.length"),
+    ] {
+        let mut request = request(&source);
+        let (compiled, _) = accepted(&request);
+        let policies = &compiled.updated_lock.policies.active;
+        assert_ne!(
+            policies["entry#Page.title:floor"],
+            policies["output:entry#Page.title:floor"]
+        );
+        request.lock = Some(compiled.updated_lock.clone());
+        request.lock_mode = LockMode::Check;
+        assert_eq!(accepted(&request).0.plan_bytes, compiled.plan_bytes);
+    }
+    // The field stays private to its own readers.
+    refused(
+        &request(&source.replace(
+            "Output={title:Confidential<string,Team>}",
+            "Output={title:Confidential<string,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}]>}",
+        )),
+        "D18",
+    );
+}
+
+#[test]
+fn an_output_with_the_name_of_a_passed_list_does_not_widen_its_readers() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    interface Item {name:string}
+    type List=Confidential<Default<Item[],[]>,Alice>;
+    export const Child=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Bob>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Page=pattern((s:PatternState<{list:List}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    let named = source.replace("size:", "items:");
+    for source in [source, &named] {
+        let diagnostic = refused(&request(source), "D18");
+        assert!(diagnostic.message.contains("alice"), "{diagnostic:?}");
+        let source = source.replace("number,Bob", "number,Alice");
+        linked(&request(&source));
+        // The input can declare the readers itself.
+        let source = source.replace("{items:Item[]}", "{items:Confidential<Item[],Alice>}");
+        linked(&request(&source));
+        linked(&request(&source.replace(
+            "List=Confidential<Default<Item[],[]>,Alice>",
+            "List=Confidential<MaxConfidentiality<Default<Item[],[]>,Alice>,Alice>",
+        )));
+    }
+}
+
+#[test]
+fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    interface Item {name:string}
+    export const Grand=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Alice>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Child=pattern((s:PatternState<{items:Confidential<Item[],Alice>}>)=>({[UI]:<Grand items={s.items}/>}));
+    export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    linked(&request(source));
+    refused(
+        &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
+        "D18",
+    );
+}
+
+#[test]
+fn a_write_ceiling_does_not_take_the_readers_of_an_output() {
+    let source = r#"
+    import {pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    type State={size:MaxConfidentiality<Default<number,1>,Alice>};
+    export const Page=pattern((s:PatternState<State>):{size:Confidential<number,Bob>}=>({size:s.size}));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|relation| relation.fields.values())
+        .find(|field| field.write_ceiling.is_some())
+        .unwrap();
+    let ceiling = &plan.policies[&field.write_ceiling.unwrap()];
+    assert_eq!(ceiling.confidentiality.clauses.len(), 1);
+    assert_eq!(field.floor, None);
+}
+
+#[test]
 fn a_confidential_member_output_cannot_be_published() {
     refused(
         &request(
