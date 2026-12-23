@@ -1333,7 +1333,8 @@ impl Schema<'_> {
         Ok(value)
     }
 
-    /// Accepts static geometry only. No other template node inherits this namespace.
+    /// Accepts static geometry and paint, with a fixed name for assistive
+    /// technology. No other template node inherits this namespace.
     fn static_svg(&self, node: &TemplateNode) -> Check {
         let children = match node {
             TemplateNode::Text { value }
@@ -1365,10 +1366,15 @@ impl Schema<'_> {
                     let Attribute::Constant { value } = attribute else {
                         return Err(InvalidTemplate);
                     };
-                    let text =
-                        literal_text(self.attribute_constant(*value)?).ok_or(InvalidTemplate)?;
+                    let value = self.attribute_constant(*value)?;
+                    if name.index_key() == b"aria-hidden" && matches!(value, Literal::Bool { .. }) {
+                        continue;
+                    }
+                    let text = literal_text(value).ok_or(InvalidTemplate)?;
                     let valid = match name.index_key() {
                         b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
+                        b"aria-label" => true,
+                        b"role" => matches!(text.as_str(), "img" | "none" | "presentation"),
                         b"fill" | b"stroke" => {
                             !text.is_empty()
                                 && (text.bytes().all(|b| b.is_ascii_alphabetic())
@@ -2891,9 +2897,16 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {
+    // These ARIA attributes change how a screen reader presents elements
+    // outside the one that carries them, which can belong to the shell or to
+    // another view on the page.
     const BLOCKED: &[&[u8]] = &[
         b"__proto__",
         b"archive",
+        b"aria-activedescendant",
+        b"aria-flowto",
+        b"aria-modal",
+        b"aria-owns",
         b"attributionsrc",
         b"codebase",
         b"constructor",
