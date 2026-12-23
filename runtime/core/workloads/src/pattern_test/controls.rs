@@ -45,7 +45,7 @@ struct PressEvent<'a> {
 struct Shown {
     text: String,
     /// Its share of an accessible name. Text hidden from assistive technology
-    /// is absent, and a named element gives its name.
+    /// is absent, and a drawing gives its label.
     name: String,
 }
 
@@ -491,7 +491,10 @@ impl<'a> Tree<'a> {
         let mut content = self.children(row, t, children, slotted.then_some(&mut slots))?;
         let own = slots.own;
         let inner = std::mem::take(&mut content.name);
-        content.name = label.clone().unwrap_or_else(|| inner.clone());
+        content.name = match &label {
+            Some(label) if tag_name == "svg" => label.clone(),
+            _ => inner.clone(),
+        };
         if let Some(parent) = parent {
             match slot.as_deref() {
                 None | Some("") => parent.own.push_str(&content.name),

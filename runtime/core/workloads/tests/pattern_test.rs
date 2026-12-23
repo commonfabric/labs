@@ -398,6 +398,7 @@ export default pattern((s: PatternState<State>) => {
       <svg role="img" aria-label="Delete"><circle r="4"/></svg>
     </button>
     <div aria-hidden={s.shut}><button onClick={() => pick({ name: "in" })}><i aria-label=" ">In</i>side</button></div>
+    <div role="group"><a href="/milk" aria-label="Milk"> </a>3 loads of milk</div>
   </main> };
 });"#;
     let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
@@ -408,6 +409,7 @@ export const names = test("names", t => {
   return [
     ada.sees(control("note", "3 loads").textContent, "*3 loads"),
     ada.sees(button("Inside").count, 1),
+    ada.sees(control("group", "3 loads of milk").count, 1),
     ada.presses(button("Add")),
     ada.sees(list.chosen, "add"),
     ada.presses(button("Delete")),
