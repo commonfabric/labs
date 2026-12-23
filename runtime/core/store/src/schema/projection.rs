@@ -1,7 +1,7 @@
 //! Edits over either decoded wire fields or executable view fields.
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanTable, RelationId},
+    plan::{PlanTable, RelationId, UnavailableReason},
 };
 use commonfabric_core_kernel::Label;
 
@@ -32,6 +32,8 @@ pub struct AllocationCause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub wrapped: bool,
+    /// Why the column has no value. It then has one label and no `value`.
+    pub reason: Option<UnavailableReason>,
     pub value: Option<super::Value>,
     pub labels: Vec<Label>,
     pub references: PlanTable<[u8; 32], RelationId>,

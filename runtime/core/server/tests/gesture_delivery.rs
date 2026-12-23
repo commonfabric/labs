@@ -966,6 +966,45 @@ interface State"#)
 }
 
 #[tokio::test]
+async fn a_press_does_not_need_the_failed_value_beside_it() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Size = { width: number };
+type Order = { name: string; loaves: number; size: Size };
+type State = { orders: Default<Order[], []>; picked: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: -1, size: { width: 7 } }); });
+const pick = handler<{ size: Size }, State>(({ size }, s) => { s.picked = size.width; });
+export default pattern((s: PatternState<State>) => {
+  const choose = pick(s);
+  return { [UI]: <main style={{ width: `${priced(s.picked - 5)}px` }}>
+    <button onClick={add(s)}>Add</button>
+    <span>{s.picked}</span>
+    {s.orders.map((o) => <p><i>{priced(o.loaves)}</i>
+      {o.name !== "" ? <button onClick={() => choose({ size: o.size })}>Pick</button> : null}</p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    // Both the style of the page and the price in the row have failed.
+    for viewer in 0..2 {
+        assert!(!app.view(viewer).refused);
+        assert_eq!(app.view(viewer).one("i").text, "");
+        assert_eq!(app.view(viewer).one("span").text, "0");
+    }
+    let picked = app.fire(0, click("Pick")).await;
+    assert!(
+        matches!(picked.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        picked.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(app.view(viewer).one("span").text, "7");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
     for name in ["Add A", "Add B"] {
@@ -1787,7 +1826,7 @@ const sample = handler<void, State>((_, s) => {
   s.samples.push({text: "Sample"});
 });
 export default pattern((s: PatternState<State>) => ({[UI]: <div>
-  <cf-input value={s.draft} oncf-submit={edit(s)} />
+  <cf-input oncf-submit={edit(s)} />
   <button onClick={() => add(s)({text: s.draft})}>Send</button>
   <button onClick={sample(s)}>Sample</button>
   <ul>{listWithSkip(s.reviews).map((r) => <li>{r.text} {r.text.length}</li>)}</ul>
@@ -2717,11 +2756,11 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             let frame = state
                 .snapshot(&decl, &actor(viewer), 0, Default::default(), &mut labels)
                 .unwrap();
-            let result = frame.query(
+            let result = frame.read_view(
                 &decl,
                 &identity,
                 &mut labels,
-                plan.views[&decl.output("content").unwrap()].query,
+                decl.output("content").unwrap(),
                 &mut Default::default(),
             );
             assert_eq!(

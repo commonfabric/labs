@@ -2982,6 +2982,127 @@ fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
     }
 }
 
+/// Nests `inner` in one instruction of each kind that has blocks.
+fn enclosed(inner: &Block) -> [Operation; 5] {
+    let arm = |body: &Block| {
+        let (arguments, body) = (vec![], body.clone());
+        Box::new(Arm { arguments, body })
+    };
+    let empty = ends(Exit::Yield { value: None });
+    let arms = |body: &Block| [(0, *arm(body))].into();
+    [
+        Operation::Block { arm: arm(inner) },
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(&empty),
+            no: arm(inner),
+        },
+        Operation::Loop {
+            initial: vec![],
+            body: Box::new(inner.clone()),
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(inner),
+            default: None,
+        },
+        Operation::Switch {
+            value: ValueId(0),
+            arms: arms(&empty),
+            default: Some(arm(inner)),
+        },
+    ]
+}
+
+fn ends(exit: Exit) -> Block {
+    Block {
+        parameters: vec![],
+        result: None,
+        instructions: vec![],
+        exit,
+    }
+}
+
+fn holds(operation: Operation) -> Block {
+    Block {
+        instructions: vec![Instruction {
+            result: None,
+            operation,
+        }],
+        ..ends(Exit::Yield { value: None })
+    }
+}
+
+/// A branch counts its target from the innermost block that encloses it, so
+/// the same branch leaves an instruction or stays in it depending on how many
+/// blocks of the instruction are around the branch.
+#[test]
+fn an_instruction_reports_how_its_blocks_can_end() {
+    let branch = |depth| Branch {
+        depth,
+        kind: BranchKind::Leave,
+        arguments: vec![],
+    };
+    let to = |depth| Exit::Branch {
+        target: branch(depth),
+    };
+    let either = |yes, no| Exit::BranchIf {
+        condition: ValueId(0),
+        yes: branch(yes),
+        no: branch(no),
+    };
+    let reason = ValueId(0);
+    // For one enclosing block and for two: whether the exit leaves the
+    // instruction.
+    for (exit, leaves, throws) in [
+        (Exit::Yield { value: None }, [false, false], false),
+        (Exit::InvalidValue, [false, false], false),
+        (Exit::Fault { reason }, [false, false], true),
+        (Exit::Return { value: None }, [true, true], false),
+        (to(0), [false, false], false),
+        (to(1), [true, false], false),
+        (to(2), [true, true], false),
+        (either(0, 0), [false, false], false),
+        (either(1, 0), [true, false], false),
+        (either(0, 2), [true, true], false),
+    ] {
+        for outer in enclosed(&ends(exit.clone())) {
+            assert_eq!(outer.may_leave_block(), leaves[0], "{outer:?}");
+            assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            assert!(outer.assigned_locals().is_empty());
+            for outer in enclosed(&holds(outer)) {
+                assert_eq!(outer.may_leave_block(), leaves[1], "{outer:?}");
+                assert_eq!(outer.may_throw(), throws, "{outer:?}");
+            }
+        }
+    }
+    let not = Operation::Not { value: reason };
+    assert!(!not.may_leave_block() && !not.may_throw());
+}
+
+#[test]
+fn an_instruction_reports_the_variables_that_its_blocks_assign() {
+    let set = |id| Operation::LocalSet {
+        local: LocalId(id),
+        value: ValueId(0),
+    };
+    // The instruction that assigns has no block that does.
+    assert!(set(1).assigned_locals().is_empty());
+    for outer in enclosed(&holds(set(1))) {
+        assert_eq!(outer.assigned_locals(), [LocalId(1)]);
+        let mut both = holds(outer);
+        both.instructions.push(Instruction {
+            result: None,
+            operation: set(2),
+        });
+        for outer in enclosed(&both) {
+            let mut locals = outer.assigned_locals();
+            locals.sort();
+            assert_eq!(locals, [LocalId(1), LocalId(2)]);
+        }
+    }
+}
+
 // A policy on data names its module's rules by this digest. Rules that differ
 // in any part must not share one.
 #[test]

@@ -121,7 +121,8 @@ pub struct State {
     lent: BTreeSet<RelationId>,
 }
 
-/// The value that an optional column stores, which is its payload.
+/// The value that an optional column stores, which is its payload. A creation
+/// joins the labels of its arguments, so the wrapper holds no label of its own.
 fn payload(value: Datum) -> Datum {
     match &*value.value {
         Value::Some(inner) => inner.clone(),
@@ -691,12 +692,12 @@ impl Frame {
         checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
     }
 
-    pub fn query(
+    pub fn read_view(
         &self,
         decl: &Declaration,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        query: QueryId,
+        view: ViewId,
         counters: &mut EvalCounters,
     ) -> HostResult<QueryOutput> {
         if self.hash != decl.plan.hash() {
@@ -711,7 +712,7 @@ impl Frame {
                 &Default::default(),
                 &Default::default(),
             )
-            .query(query, &[], labels, 16_777_216, counters),
+            .read_view(view, &[], None, labels, 16_777_216, counters),
         )
     }
 }
