@@ -313,7 +313,13 @@ fn projection(
                             }
                         }
                     }
-                    let row = |data| json!({(kind):null,"fields":data});
+                    let row = |data| {
+                        let mut row = json!({(kind):null,"fields":data});
+                        if let Some(reasons) = item.get("unavailable") {
+                            row["unavailable"] = reasons.clone();
+                        }
+                        row
+                    };
                     let size = |row: &Value, named: usize| {
                         row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
                     };
@@ -417,6 +423,11 @@ fn references(
             };
         }
         Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
+        Type::Union(_) if value.is_null() => {}
+        Type::Union(_) if ty.beside_null().is_some() => {
+            let case = ty.beside_null().ok_or_else(invalid)?;
+            references(&case.ty, value, path, held, generic)?;
+        }
         Type::Record(fs) | Type::Union(fs) => {
             // The client also accepts a field's ID as its key. A tool's
             // schema has only names, and a skipped field would reach the
@@ -730,6 +741,61 @@ mod tests {
         assert_eq!(out.referents[2].kind, "instance");
     }
 
+    #[test]
+    fn a_nullable_argument_takes_null_or_the_plain_value() {
+        use commonfabric_core_protocol::describe::Field;
+        let field = |id, name: &str, ty| Field {
+            id,
+            ty,
+            name: name.into(),
+            label: String::new(),
+            optional: false,
+        };
+        let nullable = |ty| {
+            let null = Type::Scalar("null".into());
+            Type::Union(vec![field(0, "0", null), field(1, "1", ty)])
+        };
+        let row = nullable(Type::Reference(5));
+        let rows = nullable(Type::Array(Box::new(row.clone())));
+        let event = vec![
+            field(0, "date", nullable(Type::Scalar("string".into()))),
+            field(1, "row", row),
+            field(2, "rows", rows),
+        ];
+        let mut positions = vec![];
+        let schema = catalog::record(&event, "", &mut positions, false);
+        assert_eq!(
+            schema["properties"]["date"],
+            json!({"anyOf":[{"type":"null"},{"type":"string"}]})
+        );
+        let pointers: Vec<_> = positions.iter().map(|p| p.pointer.as_str()).collect();
+        assert_eq!(pointers, ["/row", "/rows"]);
+        assert!(!catalog::indexed(&Type::Record(event.clone())));
+
+        let held = ["/row", "/rows/1"].map(|pointer| Reference {
+            pointer: pointer.into(),
+            referent: Referent {
+                space: None,
+                identity: "held".into(),
+                kind: "row".into(),
+                shape: "relation/7".into(),
+                label: None,
+            },
+            held: None,
+        });
+        let event = Type::Record(event);
+        let check =
+            |mut args: Value| references(&event, &mut args, "", &held, false).map(|()| args);
+        let address = json!({"relation":7,"address":"held"});
+        assert_eq!(
+            check(json!({"date":"2026-01-02","row":"a","rows":[null,"b"]})).unwrap(),
+            json!({"date":"2026-01-02","row":address,"rows":[null,address]})
+        );
+        let empty = json!({"date":null,"row":null,"rows":null});
+        assert_eq!(check(empty.clone()).unwrap(), empty);
+        assert!(check(json!({"date":null,"row":null,"rows":["a"]})).is_err());
+    }
+
     // AGENT-36. The client reads a field by its name or its ID.
     #[test]
     fn a_field_id_cannot_carry_an_address_past_the_reference_check() {
@@ -951,6 +1017,20 @@ mod tests {
         assert_eq!(last.label, Some(all));
 
         assert!(begin(&held, b"finished").is_err());
+    }
+
+    /// A failed value is distinct from a value that the row does not have.
+    #[test]
+    fn a_row_names_its_values_that_failed() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let ceiling = Label::default();
+        let mut page = labeled(&[ceiling.clone(), ceiling.clone()]);
+        page.json["edits"][1]["unavailable"] = json!({"9":"error"});
+        let out = projection(&space, vec![page], None, None, &ceiling, Reading::default());
+        let rows = &out.unwrap().view.unwrap().fields.unwrap()["rows"];
+        assert_eq!(rows[0].get("unavailable"), None);
+        assert_eq!(rows[1]["unavailable"], json!({"9":"error"}));
     }
 
     #[test]

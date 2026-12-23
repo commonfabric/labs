@@ -2,9 +2,10 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
-    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
+    ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
+    Prediction, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
+    WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -104,6 +105,138 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
     // Only the case with the same fields is the wider record.
     let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
     refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn an_unknown_value_is_only_decoded_or_written_as_json() {
+    let source = |fields: &str, event: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ text: Default<string, "">; {fields} }};
+type Page = {{ items: unknown[]; next?: unknown }};
+const read = (item: unknown): string => {{
+    const order = decode<{{ id: string }}>(item);
+    return order.status === "fulfilled" ? order.value.id : order.reason;
+}};
+const load = handler<{{ text: string; {event} }}, State>((event, s) => {{
+    const page: Page = JSON.parse(event.text);
+    const item = page.items.at(0);
+    if (item === undefined) throw new Error("There is no item.");
+    {body}
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    for body in [
+        "s.text = page.items.map((entry) => read(entry)).join(' ');",
+        "for (const entry of page.items) s.text += read(entry);",
+        "s.text = page.next === undefined ? 'last' : read(page.next);",
+        "s.text = JSON.stringify([page.next, item]) + JSON.stringify({ item, page });",
+        "const last = page.items.at(-1); s.text = last === undefined ? 'none' : read(last);",
+        "const found = page.items.find((entry) => read(entry) === 'a'); if (found !== undefined) s.text = read(found);",
+        "const whole: unknown = JSON.parse(event.text); s.text = read(whole);",
+    ] {
+        let compiled = parity(&source("", "", body));
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{body}: {compiled:?}"
+        );
+    }
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    let made = "Only a value from parsed JSON can have the type `unknown`";
+    for body in [
+        "if (item === page.next) s.text = 'same';",
+        "if (item === 'a') s.text = 'a';",
+        "if (page.items.includes(item)) s.text = 'in';",
+        "if (item) s.text = 'some';",
+        "if (page.next) s.text = 'some';",
+        "s.text = `${item}`;",
+        "s.text = String(item);",
+        "s.text = item;",
+        "s.text = page.items.join(' ');",
+    ] {
+        refused_with(&source("", "", body), check, body);
+    }
+    for (body, message) in [
+        ("const made: unknown = 1; s.text = read(made);", made),
+        ("s.text = read('a');", made),
+        ("s.text = read(page.next);", "can be absent"),
+        (
+            "s.text = JSON.stringify([item, page]);",
+            "`unknown` covers every value",
+        ),
+        (
+            "const seen = new Set<unknown>(); s.text = String(seen.size);",
+            "Map and Set require a scalar key",
+        ),
+    ] {
+        refused_with(&source("", "", body), message, body);
+    }
+    for (fields, event) in [
+        ("raw?: unknown", ""),
+        ("raw: unknown[]", ""),
+        ("", "raw: unknown"),
+    ] {
+        let stored = "`unknown` in raw cannot be stored, sent or shown";
+        refused_with(&source(fields, event, ""), stored, fields);
+    }
+}
+
+#[test]
+fn an_unknown_value_is_not_shown_exported_or_requested() {
+    let source = |types: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,fetchJson,pattern,type PatternState,UI}} from '@commonfabric/pattern-language';
+type State = {{ text: string }};
+{types}
+export default pattern((s: PatternState<State>) => {{
+    const page: Page = JSON.parse(s.text);
+    return {{ {body} }};
+}});"#
+        ))
+    };
+    let page = "type Page = { items: unknown[]; first: unknown; table: unknown[][] };";
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    for body in [
+        "[UI]: <p>{page.first}</p>",
+        "[UI]: <p>{page.items}</p>",
+        "[UI]: <p>{page.items.at(0)}</p>",
+        "[UI]: <p>{page.table}</p>",
+        "[UI]: <p title={page.first}>a</p>",
+        "[UI]: <ul>{page.items.map((item) => <li>{item}</li>)}</ul>",
+        "first: page.first",
+        "items: page.items",
+        "answer: fetchJson<unknown>({ url: '/a' }).error ?? ''",
+        "answer: fetchJson<{ items: unknown[] }>({ url: '/a' }).error ?? ''",
+    ] {
+        refused_with(&source(page, body), check, body);
+    }
+    let shown = "[UI]: <p>{page.items.map((item) => {
+        const read = decode<{ id: string }>(item);
+        return read.status === 'fulfilled' ? read.value.id : read.reason;
+    }).join(', ')}</p>";
+    let compiled = parity(&source(page, shown));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // An interface declares a row, whose fields are stored.
+    let row = page.replace("type Page =", "interface Page");
+    refused_with(
+        &source(&row, "count: page.items.length"),
+        "with `type`",
+        "interface",
+    );
+}
+
+#[track_caller]
+fn refused_with(request: &CompileRequest, message: &str, case: &str) {
+    let CompileResponse::Rejected(errors) = parity(request) else {
+        panic!("accepted {case}")
+    };
+    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
 }
 
 #[test]
@@ -334,6 +467,208 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
+/// How the browser predicts each event of the plan's templates.
+fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
+    fn visit(node: &TemplateNode, out: &mut Vec<Prediction>) {
+        match node {
+            TemplateNode::Element {
+                events, children, ..
+            } => {
+                out.extend(events.values().map(|event| event.prediction.clone()));
+                children.iter().for_each(|child| visit(child, out));
+            }
+            TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| visit(child, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for template in plan.templates.values() {
+        visit(&template.root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn only_the_server_runs_a_handler_that_converts_html() {
+    let source = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { html: Default<string, "">; text: Default<string, ""> };
+const short = (html: string): string => { let out = ""; out += htmlToMarkdown(html); return out; };
+const add = handler<void, State>((_, s) => { s.html = s.html + "a"; });
+const load = handler<void, State>((_, s) => { s.text = LOADED; });
+export default pattern((s: PatternState<State>) => ({
+    text: SHOWN,
+    load: load(s),
+    [UI]: <div><button onClick={add(s)}>Add</button><button onClick={load(s)}>Load</button></div>,
+}));"#;
+    let filled = |loaded: &str, shown: &str| {
+        request(&source.replace("LOADED", loaded).replace("SHOWN", shown))
+    };
+    let confirmed = |loaded: &str| {
+        let (_, plan) = accepted(&filled(loaded, "s.text"));
+        let found = predictions(&plan);
+        assert_eq!(found.len(), 2);
+        found
+            .iter()
+            .filter(|one| **one == Prediction::ConfirmedOnly)
+            .count()
+    };
+    for (loaded, count) in [
+        ("s.html", 0),
+        ("htmlToMarkdown(s.html)", 1),
+        ("short(s.html)", 1),
+        ("[s.html].map((html) => short(html)).join('')", 1),
+        ("[s.html].map(short).join('')", 1),
+        (
+            "[s.html].toSorted((a, b) => short(a) < short(b) ? -1 : 1).join('')",
+            1,
+        ),
+    ] {
+        assert_eq!(confirmed(loaded), count, "{loaded}");
+    }
+    // The server discards the changes of session state that such a handler makes.
+    let session = |body: &str| {
+        let source = source
+            .replace("type Default}", "type Default,type PerSession}")
+            .replace(
+                "html: Default<string, \"\">;",
+                "html: Default<string, \"\">; draft: PerSession<Default<string, \"\">>; \
+                 drafts: PerSession<Default<{ text: string }[], []>>;",
+            )
+            .replace("s.text = LOADED;", body)
+            .replace("SHOWN", "s.text");
+        request(&source)
+    };
+    let discarded = "the server does not keep changes to `PerSession` state";
+    accepted(&session("s.text = htmlToMarkdown(s.html);"));
+    accepted(&session("s.text = s.html; s.draft = \"\";"));
+    for body in [
+        "s.draft = htmlToMarkdown(s.html);",
+        "s.text = htmlToMarkdown(s.html); s.draft = \"\";",
+        "s.drafts.push({ text: short(s.html) });",
+        "s.text = short(s.html); const draft = s.drafts.at(0); if (draft !== undefined) s.drafts.remove(draft);",
+    ] {
+        refused_with(&session(body), discarded, body);
+    }
+    // A child pattern writes the field that its parent gives it.
+    let child = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+type Inner = { html: string; draft: PerSession<Default<string, "">> };
+const load = handler<void, Inner>((_, s) => { s.draft = htmlToMarkdown(s.html); });
+const Child = pattern((s: PatternState<Inner>) => ({ [UI]: <button onClick={load(s)}>{s.draft}</button> }));
+type State = { html: Default<string, "">; draft: PerSession<Default<string, "">> };
+export default pattern((s: PatternState<State>) => ({
+    [UI]: <div><Child html={s.html} draft={s.draft} /></div>,
+}));"#;
+    refused_with(&request(child), discarded, "child");
+    // The browser computes the data that an inline function sends.
+    for sent in ["htmlToMarkdown(s.html)", "short(s.html)"] {
+        for tag in ["button", "cf-button"] {
+            let source = format!(
+                r#"
+import {{handler,htmlToMarkdown,pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ html: Default<string, "">; text: Default<string, ""> }};
+const short = (html: string): string => htmlToMarkdown(html);
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{ s.text = text; }});
+export default pattern((s: PatternState<State>) => {{
+    const send = load(s);
+    return {{ [UI]: <{tag} onClick={{() => send({{ text: {sent} }})}}>Load</{tag}> }};
+}});"#
+            );
+            accepted(&request(&source.replace(sent, "s.html")));
+            let message = "The browser computes what this event sends";
+            refused_with(&request(&source), message, sent);
+        }
+    }
+    let helper = "cannot call a function that uses htmlToMarkdown";
+    for (shown, message) in [
+        (
+            "htmlToMarkdown(s.html)",
+            "htmlToMarkdown runs only on the server. Call it in a handler, and store what the \
+             view shows.",
+        ),
+        ("short(s.html)", helper),
+        ("[s.html].map(short).join('')", helper),
+    ] {
+        refused_with(&filled("s.html", shown), message, shown);
+    }
+}
+
+#[test]
+fn a_union_that_can_be_absent_takes_a_value_of_one_of_its_types() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{ handler, pattern, type Confidential, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Color = "green" | "yellow";
+type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string; must: number | string; all: boolean | number | string; secret: Confidential<number, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}]> }};
+function pick(flag: boolean): number | string | undefined {{ if (flag) return 1.5; return "few"; }}
+function maybe(flag: boolean): number | undefined {{ if (flag) return 2; return undefined; }}
+const run = handler<{{ given?: number }}, State>(({{ given }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ limit: s.limit, run: run(s) }}));"#
+        ))
+    };
+    for value in [
+        "1.5",
+        "s.count",
+        "s.maybe",
+        "given",
+        "s.color",
+        "s.spare",
+        "s.on ? 1.5 : 'few'",
+        "s.on ? 1.5 : 2",
+        "s.on ? 1.5 : undefined",
+        "s.on ? undefined : 'few'",
+        "s.on ? s.maybe : s.color",
+        "s.maybe && 3",
+        "s.maybe ?? s.limit",
+        "maybe(s.on)",
+        "pick(s.on)",
+    ] {
+        accepted(&source(&format!("s.limit = {value};")));
+        accepted(&source(&format!(
+            "let value: number | string | undefined = undefined; value = {value}; s.limit = value;"
+        )));
+        accepted(&source(&format!(
+            "const held: {{ value?: number | string }} = {{ value: {value} }}; s.limit = held.value;"
+        )));
+    }
+    // A union with more types takes one with fewer.
+    accepted(&source("s.mixed = s.limit;"));
+    accepted(&source("s.mixed = s.on;"));
+    // A test shows that the value is there for a union that cannot be absent.
+    for (field, value) in [
+        ("must", "maybe"),
+        ("must", "spare"),
+        ("must", "limit"),
+        ("all", "spare"),
+        ("all", "limit"),
+        ("all", "mixed"),
+    ] {
+        accepted(&source(&format!(
+            "s.{field} = s.{value} !== undefined ? s.{value} : 2;"
+        )));
+        accepted(&source(&format!(
+            "if (s.{value} !== undefined) s.{field} = s.{value};"
+        )));
+    }
+    // Without the test, the value can be absent.
+    for value in ["maybe", "spare", "limit"] {
+        let refused = refused(&source(&format!("s.must = s.{value};")), "Type error");
+        assert!(refused.message.contains("not assignable"), "{refused:?}");
+    }
+    // The converted value keeps its readers.
+    for value in [
+        "s.secret",
+        "s.on ? s.secret : 'few'",
+        "s.secret > 0 ? 1.5 : 2",
+    ] {
+        let refused = refused(&source(&format!("s.limit = {value};")), "D18");
+        assert!(refused.message.contains("secret"), "{refused:?}");
+    }
+}
+
 #[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {
@@ -356,6 +691,79 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
             error.message.contains("Declare each record with `type`"),
             "{ty}: {error:?}"
         );
+    }
+}
+
+/// Writes a JSON shape as a type. `_` stands for a scalar of any value.
+fn json_shape(plan: &ExecutablePlan, id: ConstantId) -> String {
+    let Constant::Json { shape, .. } = &plan.constants[id.0 as usize] else {
+        panic!("{id:?} has no JSON shape")
+    };
+    let text = |text: &Text| String::from_utf16(&text.to_utf16()).unwrap();
+    let all = |ids: &[ConstantId], between: &str| {
+        let shapes = ids.iter().map(|&id| json_shape(plan, id));
+        shapes.collect::<Vec<_>>().join(between)
+    };
+    match shape {
+        JsonShape::Scalar => "_".into(),
+        JsonShape::Literals { values } => {
+            let values = values.iter().map(|value| match value {
+                Literal::String { value } => format!("'{}'", text(value)),
+                Literal::Number { value } => f64::from_bits(value.bits()).to_string(),
+                Literal::Bool { value } => value.to_string(),
+                value => panic!("{value:?}"),
+            });
+            values.collect::<Vec<_>>().join("|")
+        }
+        JsonShape::Array { element } => format!("{}[]", json_shape(plan, *element)),
+        JsonShape::Tuple { elements } => format!("[{}]", all(elements, ", ")),
+        JsonShape::Optional { value } => format!("{}?", json_shape(plan, *value)),
+        JsonShape::Nullable { value } => format!("{} or null", json_shape(plan, *value)),
+        JsonShape::Record { fields } => {
+            let fields = fields
+                .iter()
+                .map(|field| format!("{}: {}", text(&field.name), json_shape(plan, field.shape)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(", "))
+        }
+        JsonShape::Union { cases } => all(cases, " or "),
+        JsonShape::Tagged { tag, cases } => format!("by {}: {}", text(tag), all(cases, " or ")),
+    }
+}
+
+#[test]
+fn json_keeps_the_literals_and_the_tag_of_a_declared_type() {
+    for (ty, expected) in [
+        ("number[]", "_[]"),
+        ("[number, boolean]", "[_, _]"),
+        ("string | null", "_ or null"),
+        ("'all'", "'all'"),
+        ("10 | 20", "10|20"),
+        ("true", "true"),
+        // Literals of one primitive are one case. Any other value of that
+        // primitive makes the case accept all of its values.
+        ("'all' | number", "'all' or _"),
+        ("'all' | 1 | 'none' | 2", "'all'|'none' or 1|2"),
+        (
+            "Note",
+            "by type: {body: _, type: 'text'} or {type: 'image', width: _}",
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Note = {{ type: "text"; body: string }} | {{ type: "image"; width: number }};
+type Held = {{ value: {ty} }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const held: Held = JSON.parse(text);
+    s.text = JSON.stringify(held);
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        )));
+        // The shape of the whole value follows the shapes of its parts.
+        let whole = ConstantId(plan.constants.len() as u32 - 1);
+        let expected = format!("{{value: {expected}}}");
+        assert_eq!(json_shape(&plan, whole), expected, "{ty}");
     }
 }
 
@@ -1482,7 +1890,7 @@ fn a_function_computes_with_null() {
 }
 
 #[test]
-fn a_view_says_what_to_show_for_null() {
+fn a_view_shows_no_text_for_null_and_refuses_a_list_that_holds_it() {
     let source = |shown: &str| {
         request(&format!(
             r#"
@@ -1499,18 +1907,17 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> 
         "nothing(s.text) === null ? 'none' : 'absent'",
         "[known(s.text)].map((x) => x === null ? '' : x)",
         "s.text === '' ? null : <b>some</b>",
+        "known(s.text)",
+        "nothing(s.text)",
+        "null",
     ] {
         accepted(&source(shown));
     }
-    for (shown, message) in [
-        ("known(s.text)", "can be `null` yet"),
-        ("nothing(s.text)", "can be `null` yet"),
-        ("null", "can be `null` yet"),
-        ("[known(s.text)]", "a list that holds `null` yet"),
-    ] {
-        let error = refused(&source(shown), "Type error");
-        assert!(error.message.contains(message), "{shown}: {error:?}");
-    }
+    let error = refused(&source("[known(s.text)]"), "Type error");
+    assert!(
+        error.message.contains("a list that holds `null`"),
+        "{error:?}"
+    );
 }
 
 #[path = "fixtures/composites.rs"]
@@ -3409,22 +3816,18 @@ fn a_literal_null_view_arm_reuses_the_empty_fragment_plan_and_lock() {
 }
 
 #[test]
-fn a_scalar_conditional_with_null_is_not_an_empty_view() {
+fn a_text_child_can_be_null_and_a_conditional_view_needs_a_literal_null() {
     let source = r#"
         import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
         export const App = pattern((s: PatternState<{ ready: boolean }>) => ({
             [UI]: <div>{s.ready ? "Ready" : null}</div>
         }));
     "#;
-    for source in [
-        source.to_string(),
-        source.replace(
-            "s.ready ? \"Ready\" : null",
-            "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
-        ),
-    ] {
-        let shown = refused(&request(&source), "Type error").message;
-        assert!(shown.contains("Write what to show for `null`"), "{shown}");
+    let helper = "const text = (x: boolean): string | null => x ? \"Ready\" : null;";
+    let called = source.replace("s.ready ? \"Ready\" : null", "text(s.ready)");
+    let called = called.replace("export const App", &format!("{helper} export const App"));
+    for source in [source.to_string(), called] {
+        accepted(&request(&source));
     }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
@@ -4816,12 +5219,17 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[test]
-fn connector_replies_reject_references_and_null() {
+fn connector_replies_reject_references_and_accept_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",
         "generateObject<Data>({prompt:s.path})",
     ] {
-        for ty in ["InstanceRef<{name:string}>", "string|null"] {
+        for (ty, accepted) in [
+            ("InstanceRef<{name:string}>", false),
+            ("string|null", true),
+            ("{name:string|null}[]", true),
+            ("InstanceRef<{name:string}>|null", false),
+        ] {
             let source = format!(
                 r#"import {{pattern,fetchJson,generateObject,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
             type Data={{item:{ty}}};
@@ -4830,10 +5238,9 @@ fn connector_replies_reject_references_and_null() {
                 return {{result:request.result}};
             }});"#
             );
-            assert!(matches!(
-                parity(&request(&source)),
-                CompileResponse::Rejected(_)
-            ));
+            let response = parity(&request(&source));
+            let analyzed = matches!(response, CompileResponse::Analyzed { .. });
+            assert_eq!(analyzed, accepted, "{call} {ty}: {response:?}");
         }
     }
 }
@@ -6043,6 +6450,20 @@ fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
             assert_eq!(event.prediction, Prediction::ConfirmedOnly);
         }
     }
+    let nullable = source.replace("title:string;", "title:string | null;");
+    let disclosed = nullable.replace("text:s.title", "text:\"\"");
+    let message = refused(&request(&disclosed), "LANG-122").message;
+    assert!(message.contains("cannot be `null`"), "{message}");
+    let text = nullable
+        .replace(
+            "const commit=",
+            "const shown=s.title === null ? \"none\" : s.title; const commit=",
+        )
+        .replace("[s.title]", "[shown]")
+        .replace("text:s.title", "text:shown")
+        .replace("{s.title}<", "{shown}<");
+    accepted(&request(&text));
+
     let fixed = source
         .replace("discloses={[s.title]}", "")
         .replace("text:s.title", r#"text:"saved""#);
@@ -7652,6 +8073,8 @@ fn t_lang_28_rejects_non_values_and_durable_presence_reads() {
         "Vector<'numbers'>",
         "PatternRef<{name:string},{name:string}>",
         "WriteAuthorizedBy<number,typeof drop>",
+        "number | null",
+        "{ x: number | null }",
         "{ nested: BlobRef }",
         "{ x: string[] }",
     ] {
@@ -8638,10 +9061,10 @@ export default pattern((s:PatternState<State>)=>({count:count(s)}));
 fn a_lookup_that_reads_every_row_gets_a_notice() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
-interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item; closed?:string|null; mark?:"a"|"b"|null; near:Item|null; size:number|"none"|null }
 interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
-interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
+interface Event { name:string; maybe?:string; closed:string|null; row:Item; other?:Item; kinds:Other }
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
@@ -8649,7 +9072,7 @@ const isOpen=(r:Item)=>!r.done;
 function isNamed(r:Item) { return r.name==='x'; }
 const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
 const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
-const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+const run=handler<Event,State>((e,s)=>{ const closed=e.closed, found=CALL; if (!found) throw new Error("None"); });
 export default pattern((s:PatternState<State>)=>({run:run(s)}));
 "#;
     let tests = "An index serves only fields compared by `===` with a value from outside the row.";
@@ -8702,6 +9125,30 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
+        (
+            "closed===null ? undefined : s.items.find((r)=>r.name===closed)",
+            None,
+        ),
+        // A callback does not narrow a field that is checked outside it.
+        (
+            "e.closed===null ? undefined : s.items.find((r)=>r.name===e.closed)",
+            Some(own_type),
+        ),
+        ("s.items.find((r)=>r.name===e.closed)", Some(own_type)),
+        ("s.items.find((r)=>r.closed===e.name)", None),
+        ("s.items.find((r)=>r.closed===e.closed)", None),
+        ("s.items.find((r)=>r.closed===null)", None),
+        ("s.items.find((r)=>null===r.closed)", None),
+        ("s.items.find((r)=>r.closed==='x')", None),
+        ("s.items.find((r)=>r.name===e.name&&r.closed===null)", None),
+        ("s.items.find((r)=>r.mark==='a')", None),
+        ("s.items.find((r)=>r.mark===e.kinds.first)", None),
+        ("s.items.find((r)=>r.mark===null)", None),
+        ("s.items.find((r)=>r.near===e.row)", None),
+        ("s.items.find((r)=>r.near===null)", None),
+        ("s.items.find((r)=>r.size===null)", Some(tests)),
+        ("s.items.find((r)=>r.closed===undefined)", Some(absent)),
+        ("s.items.find((r)=>r.closed===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
         ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
         ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),
@@ -9311,6 +9758,146 @@ export const helper = (on: boolean): string => on ? "color: red" : "float: left"
 }
 
 #[test]
+fn a_style_takes_the_branch_that_a_constant_selects() {
+    let request = |helper: &str, argument: &str| {
+        request(&format!(
+            r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Kind = {{type: 'plain'}} | {{type: 'marked'; mark: string}};
+type State = {{kind: Kind; word: Default<string, ''>}};
+const css = {helper};
+export const App = pattern((s: PatternState<State>) => ({{
+  [UI]: <p style={{css({argument})}}>{{s.word}}{{s.kind.type}}</p>
+}}));"##
+        ))
+    };
+    // Each helper with an argument that selects the refused declaration, and
+    // one that does not.
+    for (helper, refuses, accepts) in [
+        (
+            "(n: number): string => n === 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n !== 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n < 1 ? 'float: left' : ''",
+            "0",
+            "1",
+        ),
+        (
+            "(n: number): string => n <= 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n > 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n >= 1 ? 'float: left' : ''",
+            "1",
+            "0",
+        ),
+        (
+            "(on: boolean): string => !on ? 'float: left' : ''",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w === undefined ? 'float: left' : w; }",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w ?? 'float: left'; }",
+            "false",
+            "true",
+        ),
+        // Nothing runs after a throw.
+        (
+            "(on: boolean): string => { if (on) throw new Error('on'); return 'float: left'; }",
+            "false",
+            "true",
+        ),
+    ] {
+        let d = refused(&request(helper, refuses), "PLAN-61");
+        assert!(d.message.contains("`float: left`"), "{helper}: {d:?}");
+        accepted(&request(helper, accepts));
+    }
+
+    // Constants do not decide these. The style is checked when it renders.
+    for (helper, argument) in [
+        (
+            "(w: string): string => { for (const c of w.split('')) { if (c === 'a') return 'float: left'; } return ''; }",
+            "'b'",
+        ),
+        (
+            "(kind: Kind): string => { switch (kind.type) { case 'plain': return ''; case 'marked': return `float: ${kind.mark}`; } }",
+            "s.kind",
+        ),
+        (
+            "(w: string): string => ({small: '', large: `width: ${w}`}).large",
+            "s.word",
+        ),
+    ] {
+        accepted(&request(helper, argument));
+    }
+}
+
+#[test]
+fn an_optional_field_takes_one_case_of_its_union() {
+    for value in [
+        "1.5",
+        "chosen ? 1.5 : 'few'",
+        "count(chosen)",
+        "chosen ? 'few' : count(chosen)",
+        "color(chosen)",
+        "chosen ? 1.5 : color(chosen)",
+        "chosen ? color(chosen) : undefined",
+    ] {
+        accepted(&request(&format!(
+            r#"import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{out?: number | string}};
+const count = (chosen: boolean): number | undefined => chosen ? 2 : undefined;
+const color = (chosen: boolean): 'red' | 'blue' => chosen ? 'red' : 'blue';
+const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+  const chosen = text === 'a';
+  s.out = {value};
+}});
+export const App = pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"#
+        )));
+    }
+}
+
+#[test]
+fn a_guard_in_a_conditional_gives_a_text_or_a_number() {
+    let (_, plan) = accepted(&request(
+        r#"import {isUnavailable, pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+const total = (prices: number[]): number => {
+  if (prices.length === 0) throw new Error('empty');
+  return prices.reduce((sum, price) => sum + price, 0);
+};
+export const App = pattern((s: PatternState<{open: boolean; prices: number[]}>) => {
+  const sum = total(s.prices);
+  return {[UI]: <div>{s.open ? <p>{isUnavailable(sum) ? '?' : sum}</p> : null}</div>};
+});"#,
+    ));
+    // The branch is not shown at first, so its value can be absent.
+    let optional = plan.types.iter().any(|ty| match ty {
+        TypeDef::Row { fields } => fields.values().any(|field| {
+            field.optional && matches!(plan.types[field.ty.0 as usize], TypeDef::Union { .. })
+        }),
+        _ => false,
+    });
+    assert!(optional, "{:?}", plan.types);
+}
+
+#[test]
 fn long_styles_do_not_use_up_the_budget_of_a_build() {
     // Each use of the helper reaches the limit for one style.
     let part = format!(
@@ -9742,7 +10329,11 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     let stored = source(add, "", "sizes: s.rows.map((r) => add(r.tags))")
         .replace("n: number }[]", "n: number; tags: number[] }[]");
     let d = refused(&request(&stored), "PLAN-61");
-    assert!(d.message.contains("local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
     refused(
         &request(&source(
@@ -9793,7 +10384,11 @@ export default pattern((s: PatternState<State>) => {{
     assert!(d.message.contains("writes state"), "{d:?}");
     let stored = "function f(xs: string[]): number { xs.push(\"a\"); return 1; }";
     let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
-    assert!(d.message.contains("`push` on a local array"), "{d:?}");
+    assert!(
+        d.message
+            .contains("changes an array that this function made"),
+        "{d:?}"
+    );
 }
 
 /// The helper writes the row through its own name for it, which ends the
@@ -11047,7 +11642,12 @@ const add = handler<{ mode: string; pick: boolean }, State>((draft, s) => {
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     let error = refused(&request(source), "PLAN-61");
-    assert!(error.message.contains("local array"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("changes an array that this function made"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -11460,7 +12060,12 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"const titles = (s.titles.length ? s.titles : undefined) ?? ["local"]; titles.push("x");"#,
     ] {
         let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
-        assert!(error.message.contains("local array"), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("changes an array that this function made"),
+            "{error:?}"
+        );
     }
 }
 

@@ -713,8 +713,9 @@ fn type_targets(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             } => instances = true,
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             TypeDef::Unit
+            | TypeDef::Null
             | TypeDef::Bool
             | TypeDef::Number
             | TypeDef::Int

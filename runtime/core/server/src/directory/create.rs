@@ -2783,6 +2783,8 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                     }
                 }
                 assert!(store.text_maintenance_pending());
+                // Merge steps have the larger WAL limits of bulk commits.
+                store.fill_wal_for_test()?;
                 live.core = resume(store)?;
                 Ok(live)
             })
