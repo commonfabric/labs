@@ -1527,11 +1527,11 @@ impl<'a> Lower<'a, '_> {
         }
         // The type of a narrowed value excludes the variants without a case.
         for tag in 0..variants.len() as u32 {
-            if !arms.contains_key(&tag) {
+            if let std::collections::btree_map::Entry::Vacant(place) = arms.entry(tag) {
                 let mut arm = self.branch_frame(f, tag)?;
                 arm.block.result = result;
                 arm.block.exit = Exit::InvalidValue;
-                arms.insert(tag, arm.into_arm());
+                place.insert(arm.into_arm());
             }
         }
         let op = Operation::Switch {
