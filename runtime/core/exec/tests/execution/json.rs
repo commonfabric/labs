@@ -224,7 +224,8 @@ impl App {
 }
 
 fn clearance(viewer: &str) -> Clearance {
-    let viewer = make_principal(0, &[Atom::User(viewer.into())]);
+    let person = [Atom::User(viewer.into())];
+    let viewer = make_principal(0, &person);
     Clearance::new(&viewer, &[], MemoPosition::default())
 }
 
