@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;
