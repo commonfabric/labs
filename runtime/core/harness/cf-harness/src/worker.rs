@@ -407,7 +407,15 @@ struct Rows(HashMap<Id, watch::Sender<Option<Request>>>);
 impl Rows {
     fn remove(&mut self, id: &Id) {
         if let Some(tx) = self.0.remove(id) {
-            tx.send_replace(None);
+            // The requester can remove a canceled request before its follower
+            // reads the cancellation, which must still end the run.
+            tx.send_if_modified(|row| {
+                let keep = row.as_ref().is_some_and(Request::canceled);
+                if !keep {
+                    *row = None;
+                }
+                !keep
+            });
         }
     }
 
@@ -1597,6 +1605,24 @@ mod tests {
         drop(rx);
         assert!(rows.update([1; 32], canceled.clone(), false).is_none());
         assert!(rows.update([1; 32], canceled, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn run_27_removal_keeps_a_cancellation_that_is_not_yet_read() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let mut rows = Rows::default();
+        let mut rx = rows.update([1; 32], row.clone(), false).unwrap();
+        let mut canceled = row.clone();
+        canceled.status = "canceled".into();
+        rows.update([1; 32], canceled, true);
+        rows.remove(&[1; 32]);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(!signal.is_canceled());
+        assert!(rx.borrow().as_ref().is_some_and(Request::canceled));
+        assert!(rows.0.is_empty());
     }
 
     #[tokio::test]
