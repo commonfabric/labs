@@ -85,12 +85,18 @@ async function runMain(
   return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 }
 
-/** What the report `lcov` covers of the tree at `rootDir`, by {@linkcode SOURCES}. */
+/**
+ * What the report `lcov` covers of the tree at `rootDir`, by
+ * {@linkcode SOURCES}.
+ */
 function coverageOf(rootDir: string, lcov: string) {
   return parseLcov(lcov, rootDir, SOURCES.instrumented);
 }
 
-/** The debt metrics of `lcov` over the tree at `rootDir`, by {@linkcode SOURCES}. */
+/**
+ * The debt metrics of `lcov` over the tree at `rootDir`, by
+ * {@linkcode SOURCES}.
+ */
 async function metricsOf(rootDir: string, lcov: string) {
   const debt = await collectGroupDebt({
     rootDir,

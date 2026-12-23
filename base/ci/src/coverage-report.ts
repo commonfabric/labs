@@ -99,7 +99,10 @@ export interface LaneReports {
  * Every LCOV report under a directory, read by
  * {@linkcode readLcovReports} against `root` with `instrumented` saying
  * which named records an instrumenting producer wrote, and whether any lane
- * recorded that a capability made its coverage incomparable.
+ * recorded that a capability made its coverage incomparable. A directory
+ * that does not exist holds no report.
+ *
+ * @throws where a report it holds cannot be read.
  */
 export async function collectReports(
   at: string,

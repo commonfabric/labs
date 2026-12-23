@@ -352,6 +352,27 @@ describe("coverage-report", () => {
         });
     });
 
+    it("throws where a report it finds cannot be read", async () => {
+      // Leaving the report out would publish the lines its lane covered as
+      // uncovered.
+
+      const root = await directoryOf({
+        "lane-1/coverage.lcov": "SF:/a.ts\nDA:1,1\nend_of_record\n",
+      });
+      const collected = () =>
+        collectReports(root, "/repo", SOURCES.instrumented);
+      try {
+        expect([...(await collected()).coverage.keys()]).toEqual(["/a.ts"]);
+        await Deno.symlink(
+          path.join(root, "absent"),
+          path.join(root, "lane-1/unreadable.lcov"),
+        );
+        await expect(collected()).rejects.toThrow(Deno.errors.NotFound);
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
     it("throws where the path names a file rather than a directory", async () => {
       // An absent directory is a run whose lanes uploaded nothing. A
       // path that is something other than a directory is a caller
