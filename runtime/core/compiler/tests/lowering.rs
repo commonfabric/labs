@@ -12424,22 +12424,20 @@ fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
         .find(|(path, _)| path.ends_with("#Bakery.reviews"))
         .unwrap_or_else(|| panic!("{:?}", lock.relations.active));
     let column = lock.fields[&relation].active["text"];
-    let (argument, list) = plan
+    let (argument, row) = plan
         .types
         .iter()
         .enumerate()
         .find_map(|(i, ty)| match ty {
             TypeDef::Record { fields } if fields.len() == 1 => {
-                let list = fields.get(&relation)?.ty;
-                matches!(plan.types[list.0 as usize], TypeDef::Array { .. }).then_some((i, list))
+                match plan.types[fields.get(&relation)?.ty.0 as usize] {
+                    TypeDef::Array { element } => Some((i, element.0 as usize)),
+                    _ => None,
+                }
             }
             _ => None,
         })
         .expect("a record of the collection");
-    let TypeDef::Array { element } = plan.types[list.0 as usize] else {
-        unreachable!()
-    };
-    let row = element.0 as usize;
     assert!(matches!(&plan.types[row], TypeDef::Record { fields } if fields.keys().eq([&column])));
 
     // The verifier compares the argument with the installed collection.
@@ -12464,13 +12462,12 @@ fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
     };
     let record =
         |types: &mut Vec<TypeDef>, at: usize, edit: &dyn Fn(u32, &mut FieldType) -> u32| {
-            let TypeDef::Record { fields } = &mut types[at] else {
-                unreachable!()
-            };
-            *fields = std::mem::take(fields)
-                .into_iter()
-                .map(|(id, mut field)| (edit(id, &mut field), field))
-                .collect();
+            if let TypeDef::Record { fields } = &mut types[at] {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(id, mut field)| (edit(id, &mut field), field))
+                    .collect();
+            }
         };
     for (name, forged) in [
         (
