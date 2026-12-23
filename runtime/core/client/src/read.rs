@@ -938,3 +938,115 @@ fn delivery(
     });
     Ok(Delivery { json, changes })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::MlDsa65Did;
+    use commonfabric_core_ir::plan::{RelationId, ViewId, WorkCounts};
+    use commonfabric_core_protocol::{describe, outcome::Value, payload::id_from_bytes};
+
+    const VIEW: u32 = 4;
+
+    fn export(names: [&str; 2]) -> Export {
+        let field = |id, name: &str| describe::Field {
+            id,
+            name: name.into(),
+            optional: true,
+            label: String::new(),
+            ty: Type::Scalar("string".into()),
+        };
+        Export {
+            id: VIEW,
+            name: "topics".into(),
+            kind: ExportKind::View,
+            description: None,
+            parameters: vec![],
+            rows: Some(Type::Record(vec![field(7, names[0]), field(9, names[1])])),
+            event: None,
+            result: None,
+            effects: vec![],
+            requirements: vec![],
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: true,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person: false,
+            callable: None,
+        }
+    }
+
+    fn update(support: Option<RelationId>) -> Edit<Field> {
+        let text = Field {
+            wrapped: false,
+            value: Some(Value::Text(b"Soup".to_vec())),
+            labels: Default::default(),
+            references: Default::default(),
+        };
+        Edit::Update {
+            support,
+            id: id_from_bytes(&[2; 32]),
+            label: None,
+            fields: [(7, Some(text)), (9, None)].into(),
+        }
+    }
+
+    fn sent(slot: u32, edit: Edit<Field>, export: Option<&Export>) -> Result<Json> {
+        let space = MlDsa65Did::from_digest([1; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{}", space.as_str()), None)?;
+        let changes = [((ViewId(VIEW), slot), vec![edit])].into();
+        let mut edits = edits(&base, &changes, export)?;
+        assert_eq!(edits.len(), 1);
+        Ok(edits.remove(0))
+    }
+
+    #[test]
+    fn an_update_names_only_the_fields_its_export_declares() -> Result<()> {
+        let titles = export(["title", "note"]);
+        let named = json!([{"title": "Soup"}, ["note"]]);
+        let numbered = json!([{"7": "Soup"}, [9]]);
+        let other = Export {
+            id: VIEW + 1,
+            ..titles.clone()
+        };
+        // A query sends the rows of a view with another ID.
+        let query = Export {
+            kind: ExportKind::Query,
+            ..other.clone()
+        };
+        for (slot, support, export, expected) in [
+            (0, None, Some(&titles), &named),
+            (0, None, Some(&query), &named),
+            (0, None, Some(&other), &numbered),
+            (0, None, None, &numbered),
+            (1, None, Some(&titles), &numbered),
+            (0, Some(RelationId(3)), Some(&titles), &numbered),
+        ] {
+            let edit = sent(slot, update(support), export)?;
+            assert_eq!(edit["op"], "update");
+            assert_eq!(&json!([edit["fields"], edit["removed"]]), expected);
+        }
+
+        let repeated = export(["title", "title"]);
+        assert!(sent(0, update(None), Some(&repeated)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_names_the_row_that_it_moves_or_removes() -> Result<()> {
+        let id = id_from_bytes(&[2; 32]);
+        let placed = sent(0, Edit::Place { id, at: 3 }, None)?;
+        assert_eq!((&placed["op"], &placed["at"]), (&json!("place"), &json!(3)));
+        let removed = sent(0, Edit::Remove(id), None)?;
+        assert_eq!(removed["op"], "remove");
+        for edit in [placed, removed] {
+            let row = format!("cfrow1:{}", hex::encode([2; 32]));
+            assert!(edit["address"].as_str().unwrap().ends_with(&row));
+        }
+        Ok(())
+    }
+}
