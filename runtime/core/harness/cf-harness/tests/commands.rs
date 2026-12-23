@@ -292,6 +292,31 @@ fn run_25_run_resumes_a_session_and_starts_its_next_turn() {
 }
 
 #[test]
+fn run_25_run_reports_the_run_it_ended_as_interrupted() {
+    let world = World::new(vec![held(says("Never sent."))], json!({}));
+    world.configure(&json!({ "interrupted_runs": "fail" }));
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+
+    let resumed = || world.output("run", &["--session", session.as_str(), "--json"]);
+    let ended = resumed();
+    assert_eq!(ended.status.code(), Some(1));
+    let report: Value =
+        serde_json::from_slice(&ended.stdout).unwrap_or_else(|_| panic!("{}", text(&ended.stderr)));
+    assert_eq!(report["outcome"]["failure"]["class"], "interrupted");
+
+    // The run has ended, so the session has none for the next command.
+    let none = resumed();
+    assert_eq!(none.status.code(), Some(1));
+    assert!(none.stdout.is_empty());
+    assert!(text(&none.stderr).contains("no run in flight"));
+    assert_eq!(world.gateway.recorded().len(), 1);
+}
+
+#[test]
 fn run_26_the_prompt_of_run_is_a_command_only_where_the_configuration_names_its_person() {
     let order = || [calls("place_order", json!({})), says("Done.")];
     let world = World::with_bakery([order(), order()].concat());
