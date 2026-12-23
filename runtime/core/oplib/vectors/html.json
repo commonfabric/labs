@@ -488,6 +488,20 @@
     {
       "operation": "htmlToMarkdown",
       "inputs": [
+        "a</br>b</img>c <a href=''>d</a>"
+      ],
+      "output": "a\\\nbc d"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<table><tr><th>A<th>B<tr><td>1<td><pre>x\n y</pre></table>"
+      ],
+      "output": "| A | B |\n| --- | --- |\n| 1 | x y |"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
         "<dialog>a</dialog><dialog open>b</dialog>"
       ],
       "output": "b"

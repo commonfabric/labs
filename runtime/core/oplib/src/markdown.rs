@@ -1615,6 +1615,10 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::{
+        collections::Data,
+        profile::{BootstrapLibraryOp, operation},
+    };
 
     fn converted(html: &str, limit: usize) -> Result<String, Fault> {
         convert(html, limit, &mut Fuel::new(u64::MAX))
@@ -1623,10 +1627,17 @@ mod tests {
     #[test]
     fn html_gives_the_markdown_of_the_vectors() {
         let vectors: Value = serde_json::from_str(include_str!("../vectors/html.json")).unwrap();
+        let id = BootstrapLibraryOp::HtmlToMarkdown as u32;
+        assert!(BootstrapLibraryOp::server_only(id));
+        let operation = operation(id).unwrap();
         for case in vectors["cases"].as_array().unwrap() {
             let html = case["inputs"][0].as_str().unwrap();
-            let markdown = from_html(&html.into(), &mut Fuel::new(1 << 20)).unwrap();
-            assert_eq!(markdown, case["output"].as_str().unwrap().into(), "{html}");
+            let markdown = operation.run(vec![Data::text(html)], None, &mut Fuel::new(1 << 20));
+            assert_eq!(
+                markdown,
+                Ok(Data::text(case["output"].as_str().unwrap())),
+                "{html}"
+            );
         }
     }
 
