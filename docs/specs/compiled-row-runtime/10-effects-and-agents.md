@@ -626,11 +626,12 @@ to them.
   a file of a space on another server, and a file that another server's
   answer names. If it cannot evaluate the value because a space that the
   value reads is unavailable, it asks the client to repeat the request.
-  For a value the principal may not read, a value that holds no reference, and bytes the store no
-  longer has, it returns the refusal of DATA-61 in equal bytes. No
-  request names a hash, and no location holds a token. The response
-  states the stored media type and tells the browser to infer no other.
-  This is how EFFECT-51 serves a large result too.
+  For a value the principal may not read, a value that holds no
+  reference, and bytes the store no longer has, it returns the refusal
+  of DATA-61 in equal bytes. No request names a hash, and no location
+  holds a token. The response states the stored media type and tells the
+  browser to infer no other. This is how EFFECT-51 serves a large result
+  too.
 - **EFFECT-60.** The space's store counts the fields that hold each blob
   reference, in the transaction that writes or removes one. The blob
   connector keeps bytes while that count is above zero. It removes bytes
