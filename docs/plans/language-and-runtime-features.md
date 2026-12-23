@@ -174,6 +174,9 @@ bytes from outside keep the label they arrived with.
     the pinned snapshot that the execution profile already names. Repeating
     events are out of scope: a library in the pattern language can expand them
     with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [ ] **HTML to Markdown.** One built-in function converts the visible content
     of an HTML document or fragment. It drops scripts, styles and comments. It
     does not guess which part of a page is the main content. Tools differ in
