@@ -294,7 +294,7 @@ impl LabelDictionary {
         Ok((subject.filter(|_| !ambiguous), label))
     }
 
-    /// Removes value-bound authorship when control flow selects a component.
+    /// Removes authorship from the shape of a value that is assembled again.
     pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(label)?;
         if !original

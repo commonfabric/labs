@@ -109,26 +109,6 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// A row or field projection binds its result to the current overlay.
-    pub(super) fn project_field(
-        &mut self,
-        frame: &Frame<'_>,
-        key: &RowKey,
-        field: FieldId,
-        link: &Datum,
-    ) -> Step<Datum> {
-        if self.in_unconditional_entry(frame) {
-            self.provenance
-                .read(key.relation, key.id, field, frame.slots.len());
-        }
-        let value = self.read_field(key, field, link)?;
-        if link.selected {
-            self.without_authorship(value)
-        } else {
-            Ok(value)
-        }
-    }
-
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let declared = self
             .environment
@@ -368,70 +348,6 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Only the handler's entry block before a possible early exit can
-    /// establish an unconditional copy from the event.
-    fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
-        frame.unconditional()
-            && self
-                .handler
-                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
-    }
-
-    /// A reference can select an authored field even when the link itself
-    /// carries no evidence. The payload is frozen and depth-checked here.
-    fn can_supply_author(&self, value: &Datum) -> Step<bool> {
-        if matches!(*value.value, Value::Reference(_))
-            || self
-                .labels
-                .resolve(&value.label)?
-                .integrity()
-                .iter()
-                .any(IntegrityAtom::is_authorship)
-        {
-            return Ok(true);
-        }
-        for child in value.children() {
-            if self.can_supply_author(child)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Checks provenance before a staged field can supply another write.
-    fn stage_input(
-        &mut self,
-        frame: &Frame<'_>,
-        key: &RowKey,
-        field: FieldId,
-        value: &mut Datum,
-        selected_destination: bool,
-    ) -> Step<bool> {
-        let relevant =
-            !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
-        let copied = if relevant
-            && !selected_destination
-            && !value.selected
-            && self.in_unconditional_entry(frame)
-        {
-            let pc = frame.next - 1;
-            self.charge(pc as u64)?;
-            frame
-                .block
-                .copies_field(pc, field, frame.slots.len(), &self.provenance)
-        } else {
-            false
-        };
-        self.provenance.write(key.relation, key.id, field, copied);
-        if relevant && !copied {
-            self.strip_authorship(value)?;
-            if value.pending_selection {
-                *value = self.freeze(value.clone(), 0)?;
-            }
-        }
-        Ok(copied)
-    }
-
     /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
@@ -440,7 +356,6 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
         label: TimedLabel,
         creating: bool,
-        copied: bool,
     ) -> Step<TimedLabel> {
         let column = self
             .plan
@@ -537,8 +452,8 @@ impl Machine<'_, '_, '_> {
             }
             evidence.extend(claim);
         }
-        // LABEL-108 binds existing authorship to the copied value, independent of its destination.
-        if copied && self.environment.origin == EventOrigin::Engine {
+        // LABEL-108. A firing passes on what its people wrote.
+        if self.environment.origin == EventOrigin::Engine {
             evidence.extend(
                 self.labels
                     .resolve(&value.label)?
@@ -804,7 +719,7 @@ impl Machine<'_, '_, '_> {
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
-                let label = self.attest(key, *field, value, label, false, true)?;
+                let label = self.attest(key, *field, value, label, false)?;
                 let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -829,7 +744,7 @@ impl Machine<'_, '_, '_> {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
                 for (field, value) in &mut row.fields {
                     let label = self.with_branch(value.clone())?.label;
-                    value.label = self.attest(key, *field, value, label, true, true)?;
+                    value.label = self.attest(key, *field, value, label, true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -932,8 +847,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        let copied = self.stage_input(frame, key, field, &mut value, link.selected)?;
-        value.label = self.attest(key, field, &value, attempted, false, copied)?;
+        value.label = self.attest(key, field, &value, attempted, false)?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -1000,10 +914,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
-            let copied = initial.is_some()
-                && owner != Some(*field)
-                && self.stage_input(frame, &key, *field, &mut value, false)?;
-            value.label = self.attest(&key, *field, &value, attempted, true, copied)?;
+            value.label = self.attest(&key, *field, &value, attempted, true)?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

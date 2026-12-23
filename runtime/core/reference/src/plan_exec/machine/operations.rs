@@ -93,7 +93,7 @@ impl Machine<'_, '_, '_> {
                             row: b, field: fb, ..
                         },
                     ) => a == b && fa == fb,
-                    _ => self.equal_data(&left, &right)?,
+                    _ => left.value == right.value,
                 })
             }
             NumberArithmetic { op, left, right } | IntArithmetic { op, left, right } => {
@@ -195,7 +195,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 if let Some(field) = fields.get(field) {
-                    return self.select_field(&value, field);
+                    return self.select(field);
                 } else {
                     Value::Undefined
                 }
@@ -207,11 +207,7 @@ impl Machine<'_, '_, '_> {
                 };
                 self.branch_on()?;
                 self.charge(previous.len() as u64)?;
-                let previous = previous
-                    .iter()
-                    .map(|(&key, value)| Ok((key, self.child(&record, value)?)))
-                    .collect::<Step<_>>()?;
-                Value::Record(self.record_entries(frame, fields, previous)?)
+                Value::Record(self.record_entries(frame, fields, previous.clone())?)
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } => {
@@ -231,13 +227,10 @@ impl Machine<'_, '_, '_> {
                 match &*value.value {
                     Value::Undefined => return Err(RunFault::Range.into()),
                     Value::Some(inner) => {
-                        return self.select(&value, inner);
+                        return self.select(inner);
                     }
                     // Map and array lookups use the selected datum directly.
-                    _ if value.alias.is_some() || value.selected => {
-                        return self.select(&value, &value);
-                    }
-                    value => value.clone(),
+                    _ => return self.select(&value),
                 }
             }
             UnionNew { tag, value } => {
@@ -266,7 +259,7 @@ impl Machine<'_, '_, '_> {
                 if tag != actual {
                     return Err(RunFault::Range.into());
                 }
-                return self.select(&value, payload);
+                return self.select(payload);
             }
             ArrayNew { .. }
             | ArrayLen { .. }
@@ -380,10 +373,7 @@ impl Machine<'_, '_, '_> {
                         return Err(RunFault::InvalidValue.into());
                     }
                     self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
-                    if link.selected {
-                        return self.select(&link, &link);
-                    }
-                    Value::Reference(Reference::Row(key.clone()))
+                    return self.select(&link);
                 }
             }
             RowMoveAfter { row, previous } => {
@@ -410,12 +400,11 @@ impl Machine<'_, '_, '_> {
                 let link = self.arg(frame, *row)?;
                 if let Value::Record(fields) = &*link.value {
                     return match fields.get(&field.0) {
-                        Some(value) => self.select_field(&link, value),
+                        Some(value) => self.select(value),
                         None => self.result(Value::Undefined, false).map(Some),
                     };
                 }
-                return Ok(Some(Slot::immutable(self.project_field(
-                    frame,
+                return Ok(Some(Slot::immutable(self.read_field(
                     Self::row_key(&link)?,
                     *field,
                     &link,
@@ -431,7 +420,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 return Ok(Some(Slot::immutable(
-                    self.project_field(frame, row, *field, &link)?,
+                    self.read_field(row, *field, &link)?,
                 )));
             }
             RowCreate {
@@ -630,12 +619,7 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                let label = if frame.unconditional() {
-                    value.label
-                } else {
-                    self.labels.without_authorship(&value.label)?
-                };
-                Value::Bool(self.meets_requirement(*requirement, &label)?)
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;
@@ -675,8 +659,7 @@ impl Machine<'_, '_, '_> {
             ReasonIs { value, reason } => {
                 let value = self.arg(frame, *value)?;
                 let value = if let Value::Some(child) = &*value.value {
-                    let observed = self.child(&value, child)?;
-                    self.operand(&observed.label)?;
+                    self.operand(&child.label)?;
                     &child.value
                 } else {
                     &value.value
@@ -767,9 +750,6 @@ impl Machine<'_, '_, '_> {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
                 slot.datum.label = self.with_branch(datum)?.label;
-                if !frame.unconditional() {
-                    slot.datum = self.without_authorship(slot.datum)?;
-                }
                 let mut locals = frame.locals.borrow_mut();
                 *locals
                     .get_mut(local.0 as usize)
@@ -877,10 +857,7 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let mut copy = Datum::new((*datum.value).clone(), datum.label);
-                if datum.selected {
-                    copy.mark_selected();
-                }
+                let copy = Datum::new((*datum.value).clone(), datum.label);
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
@@ -921,49 +898,6 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
-    /// Pattern reference equality includes labels on bound inputs. Compare
-    /// their effective labels in structural order after the depth check in
-    /// `inspect`, leaving shared bindings and live aliases in place.
-    fn equal_data(&mut self, left: &Datum, right: &Datum) -> Step<bool> {
-        if !left.pending_selection && !right.pending_selection {
-            return Ok(left.value == right.value);
-        }
-        let same_shape = match (&*left.value, &*right.value) {
-            (
-                Value::Reference(Reference::Pattern {
-                    use_id: a,
-                    bindings: x,
-                }),
-                Value::Reference(Reference::Pattern {
-                    use_id: b,
-                    bindings: y,
-                }),
-            ) => a == b && x.keys().eq(y.keys()),
-            (Value::Record(a), Value::Record(b)) => a.keys().eq(b.keys()),
-            (Value::Object(a), Value::Object(b)) => {
-                a.iter().map(|p| &p.0).eq(b.iter().map(|p| &p.0))
-            }
-            (Value::Array(a), Value::Array(b)) | (Value::Set(a), Value::Set(b)) => {
-                a.len() == b.len()
-            }
-            (Value::Map(a), Value::Map(b)) => a.len() == b.len(),
-            (Value::Some(_), Value::Some(_)) => true,
-            (Value::Union { tag: a, .. }, Value::Union { tag: b, .. }) => a == b,
-            _ => false,
-        };
-        if !same_shape {
-            return Ok(false);
-        }
-        for (a, b) in left.children().zip(right.children()) {
-            let a = self.child(left, a)?;
-            let b = self.child(right, b)?;
-            if a.label != b.label || !self.equal_data(&a, &b)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
@@ -975,11 +909,6 @@ impl Machine<'_, '_, '_> {
         };
         self.inspect(reference, true)?;
         let mut bindings = bindings.clone();
-        if reference.selected {
-            for binding in bindings.values_mut() {
-                self.strip_authorship(binding)?;
-            }
-        }
         for (input, value) in additions {
             let value = self.arg(frame, *value)?;
             self.inspect(&value, true)?;

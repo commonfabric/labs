@@ -661,12 +661,6 @@ impl Read<'_, '_> {
                 )?
             };
             if site.ranked {
-                // The canonical ranker selects the source row with ArrayGet.
-                // A posting hit must carry that selection through later field reads.
-                output
-                    .record
-                    .strip_authorship(self.labels)
-                    .map_err(|_| Refusal::Refused)?;
                 let label = self.observation.clone();
                 let number = |n| Datum::new(Value::Number(Number::new(n)), label.clone());
                 let spans = hit

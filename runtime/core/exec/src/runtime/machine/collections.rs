@@ -49,7 +49,7 @@ impl Machine<'_, '_, '_> {
                         self.operand(label)?;
                         let mut slot = self
                             .result(Value::Reference(crate::Reference::Row(key.clone())), false)?;
-                        slot.datum = self.without_authorship(slot.datum)?;
+                        slot.datum.label = self.passed(label)?;
                         slot.scan_item = true;
                         Ok(Some(slot))
                     }
@@ -66,46 +66,16 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::elements());
                 }
                 self.allocate(range.len() * 128)?;
-                let items = crate::try_map(&rows[range], |row| {
-                    self.inherit_selection(slot.datum.selected, item(row))
-                })?;
-                self.array_result(items)
+                self.array_result(rows[range].iter().map(item).collect())
             }
             // A scan stands for more rows than an array value may hold.
             _ => Err(Failure::elements()),
         }
     }
 
-    /// Copies a range without carrying selection over to unrelated inputs.
-    fn copy_items(&mut self, parent: &Datum, items: &[Datum]) -> Step<Vec<Datum>> {
-        items.iter().map(|item| self.child(parent, item)).collect()
-    }
-
-    fn array_input(&mut self, frame: &Frame<'_>, selected: bool, id: ValueId) -> Step<Datum> {
-        let value = self.arg(frame, id)?;
-        self.inherit_selection(selected || !frame.unconditional(), value)
-    }
-
-    fn mutate(&mut self, slot: &Slot, mut value: Value) -> Step<()> {
+    fn mutate(&mut self, slot: &Slot, value: Value) -> Step<()> {
         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         self.allocate_value(&value)?;
-        // A replacement publishes these entries through every live alias.
-        if slot.datum.selected {
-            match &mut value {
-                Value::Array(items) | Value::Set(items) => {
-                    for item in items {
-                        self.strip_authorship(item)?;
-                    }
-                }
-                Value::Map(entries) => {
-                    for (key, item) in entries {
-                        self.strip_authorship(key)?;
-                        self.strip_authorship(item)?;
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
         let datum = Datum::new(value, self.operation_label()?);
         *cell.borrow_mut() = LocalCollection::new(datum);
         Ok(())
@@ -181,7 +151,7 @@ impl Machine<'_, '_, '_> {
         {
             self.observe_scan(slot, &cell.borrow())?;
             self.charge(1)?;
-            let value = self.array_input(frame, slot.datum.selected, value)?;
+            let value = self.arg(frame, value)?;
             let mut local = cell.borrow_mut();
             let key = |item: &Datum| {
                 if item.query_cursor().is_some() {
@@ -237,9 +207,7 @@ impl Machine<'_, '_, '_> {
                         return Err(Failure::invalid_value());
                     };
                     self.elements(joined.len().saturating_add(items.len()))?;
-                    for item in items {
-                        joined.push(self.child(&datum, item)?);
-                    }
+                    joined.extend_from_slice(items);
                 }
                 return self.array_result(joined);
             }
@@ -271,12 +239,12 @@ impl Machine<'_, '_, '_> {
                         out_of_range,
                         ..
                     } => match self.array_position(frame, *position, items.len())? {
-                        Some(i) => return self.select(&datum, &items[i]),
+                        Some(i) => return self.select(&items[i]),
                         None if *out_of_range == OutOfRange::Absent => Value::Undefined,
                         None => return Err(RunFault::Range.into()),
                     },
                     ArrayPush { value, .. } => {
-                        let value = self.array_input(frame, datum.selected, *value)?;
+                        let value = self.arg(frame, *value)?;
                         let length = items.len() + 1;
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
@@ -298,7 +266,7 @@ impl Machine<'_, '_, '_> {
                         let position = self
                             .array_position(frame, *position, items.len())?
                             .ok_or(RunFault::Range)?;
-                        let value = self.array_input(frame, datum.selected, *value)?;
+                        let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[position] = value;
                         self.replace_array(slot, items)?;
@@ -306,8 +274,7 @@ impl Machine<'_, '_, '_> {
                     }
                     ArraySlice { start, end, .. } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let slice = self.copy_items(&datum, &items[limits])?;
-                        return self.array_result(slice);
+                        return self.array_result(items[limits].to_vec());
                     }
                     ArrayPop { .. } | ArrayShift { .. } => {
                         let mut items = items.clone();
@@ -320,7 +287,7 @@ impl Machine<'_, '_, '_> {
                         };
                         self.replace_array(slot, items)?;
                         if let Some(removed) = removed {
-                            return self.select(&datum, &removed);
+                            return self.select(&removed);
                         } else {
                             Value::Undefined
                         }
@@ -337,16 +304,13 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = insert
-                            .iter()
-                            .map(|&id| self.array_input(frame, datum.selected, id))
-                            .collect::<Step<Vec<_>>>()?;
+                        let insert = self.args(frame, insert)?;
                         let end = start + delete;
                         let mut updated = Vec::with_capacity(items.len() - delete + insert.len());
                         updated.extend_from_slice(&items[..start]);
                         updated.extend(insert);
                         updated.extend_from_slice(&items[end..]);
-                        let removed = self.copy_items(&datum, &items[start..end])?;
+                        let removed = items[start..end].to_vec();
                         self.replace_array(slot, updated)?;
                         return self.array_result(removed);
                     }
@@ -360,7 +324,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.array_input(frame, datum.selected, *value)?;
+                        let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[limits].fill(value);
                         self.replace_array(slot, items)?;
@@ -370,14 +334,7 @@ impl Machine<'_, '_, '_> {
                         compare, captures, ..
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
-                        let items = self.sort(
-                            &datum,
-                            items,
-                            *compare,
-                            &captures,
-                            calls,
-                            !frame.unconditional(),
-                        )?;
+                        let items = self.sort(items, *compare, &captures, calls)?;
                         self.replace_array(slot, items)?;
                         return Ok(Some(slot.clone()));
                     }
@@ -425,19 +382,17 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn sort(
         &mut self,
-        parent: &Datum,
         items: &[Datum],
         compare: FunctionId,
         captures: &[Slot],
         calls: usize,
-        caller_control_dependent: bool,
     ) -> Step<Vec<Datum>> {
         let order = crate::merge_order(
             self,
             items.len(),
             |vm, len| vm.charge(len as u64),
             |vm, i, j| {
-                let (a, b) = (vm.child(parent, &items[i])?, vm.child(parent, &items[j])?);
+                let (a, b) = (&items[i], &items[j]);
                 vm.operand(&a.label)?;
                 vm.operand(&b.label)?;
                 vm.branch_on()?;
@@ -447,10 +402,9 @@ impl Machine<'_, '_, '_> {
                     _ => {
                         vm.charge(1)?;
                         let mut args = captures.to_vec();
-                        args.push(Slot::selected(a));
-                        args.push(Slot::selected(b));
-                        let result =
-                            vm.nested_call(compare, args, calls, None, caller_control_dependent)?;
+                        args.push(Slot::of(a.clone()));
+                        args.push(Slot::of(b.clone()));
+                        let result = vm.nested_call(compare, args, calls, None)?;
                         vm.operand(&result.label)?;
                         vm.branch_on()?;
                         as_number(&result.value)? > 0.0
@@ -475,7 +429,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let (key, value) = self.pair(frame, pair.key, pair.value)?;
-                    self.put(frame, &slot, key, Some(value))?;
+                    self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
             }
@@ -483,7 +437,7 @@ impl Machine<'_, '_, '_> {
                 self.elements(values.len())?;
                 let slot = self.result(Value::Set(Vec::new()), true)?;
                 for item in self.args(frame, values)? {
-                    self.put(frame, &slot, item, None)?;
+                    self.put(&slot, item, None)?;
                 }
                 return Ok(Some(slot));
             }
@@ -518,7 +472,7 @@ impl Machine<'_, '_, '_> {
                 MapSet { value, .. } => Some(self.arg(frame, *value)?),
                 _ => None,
             };
-            self.put(frame, slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
+            self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
             return Ok(Some(slot.clone()));
         }
         let data = current.value.as_ref();
@@ -535,24 +489,17 @@ impl Machine<'_, '_, '_> {
             (SetSize { .. } | MapSize { .. }, _) => self.size(instruction.result, len),
             (SetHas { .. } | MapHas { .. }, _) => Value::Bool(index.is_some()),
             (MapGet { .. }, Value::Map(entries)) => match index {
-                Some(i) => return self.select(&current, &entries[i].1),
+                Some(i) => return self.select(&entries[i].1),
                 None => Value::Undefined,
             },
             (SetValues { .. }, Value::Set(values)) => {
-                let values = self.copy_items(&current, values)?;
-                return self.array_result(values);
+                return self.array_result(values.clone());
             }
             (MapEntries { .. }, Value::Map(entries)) => {
                 let label = self.operation_label()?;
                 let mut pairs = Vec::with_capacity(entries.len());
                 for (key, value) in entries {
-                    let pair = Value::Record(
-                        [
-                            (0, self.child(&current, key)?),
-                            (1, self.child(&current, value)?),
-                        ]
-                        .into(),
-                    );
+                    let pair = Value::Record([(0, key.clone()), (1, value.clone())].into());
                     pairs.push(Datum::new(pair, label.clone()));
                 }
                 return self.array_result(pairs);
@@ -587,13 +534,7 @@ impl Machine<'_, '_, '_> {
         self.immutable_result(result)
     }
 
-    fn put(
-        &mut self,
-        frame: &Frame<'_>,
-        slot: &Slot,
-        key: Datum,
-        value: Option<Datum>,
-    ) -> Step<()> {
+    fn put(&mut self, slot: &Slot, key: Datum, value: Option<Datum>) -> Step<()> {
         let current = self.datum(slot)?;
         let len = match current.value.as_ref() {
             Value::Map(entries) => entries.len(),
@@ -604,14 +545,8 @@ impl Machine<'_, '_, '_> {
         if value.is_none() && index.is_some() {
             return Ok(());
         }
-        let selected = current.selected || !frame.unconditional();
         // The caller's operand keeps the sign of its zero.
-        let key = self
-            .inherit_selection(selected, key)?
-            .without_negative_zero();
-        let value = value
-            .map(|v| self.inherit_selection(selected, v))
-            .transpose()?;
+        let key = key.without_negative_zero();
         drop(current);
         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         {
@@ -755,11 +690,10 @@ impl Machine<'_, '_, '_> {
                         Value::Map(items) => &items[i].0,
                         _ => unreachable!(),
                     };
-                    let observed = self.child(&slot.datum, candidate)?;
-                    self.inspect(&observed, false)?;
+                    self.inspect(candidate, false)?;
                     if ScalarKey::new(&candidate.value).is_none() {
                         local.index = None;
-                        return self.find(&slot.datum, keys(), needle);
+                        return self.find(keys(), needle);
                     }
                     self.index_key(index, candidate, i)?;
                     if candidate.value.same_key(&needle.value) {
@@ -771,18 +705,16 @@ impl Machine<'_, '_, '_> {
                 local.index = None;
             }
         }
-        self.find(&slot.datum, keys(), needle)
+        self.find(keys(), needle)
     }
 
     fn find<'a>(
         &mut self,
-        parent: &Datum,
         values: impl Iterator<Item = &'a Datum>,
         needle: &Datum,
     ) -> Step<Option<usize>> {
         for (index, value) in values.enumerate() {
-            let observed = self.child(parent, value)?;
-            self.inspect(&observed, false)?;
+            self.inspect(value, false)?;
             self.branch_on()?;
             if value.value.same_key(&needle.value) {
                 return Ok(Some(index));
