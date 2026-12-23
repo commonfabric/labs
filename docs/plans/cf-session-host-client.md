@@ -151,7 +151,7 @@ reply it depends on. A caller that already waits needs no change.
 
 A reviewed action, such as granting access to a space, needs a person's
 decision on a surface that showed them its exact terms
-([SPACE-18 and SPACE-25](../specs/compiled-row-runtime/21-spaces-and-membership.md)).
+([SPACE-18 and SPACE-25](../specs/runtime/21-spaces-and-membership.md)).
 The server cannot check that a person made the decision. The evidence states
 that the client showed the terms, so the program that holds the key is trusted
 to do it.

@@ -2,11 +2,11 @@
 
 Import declarations from `@commonfabric/pattern-language`. TypeScript checks
 assignability and the data types visible at these declarations. The
-[Rust compiler](../../docs/specs/runtime/03-compiler-and-plan.md)
-checks the source against the pattern language rules, including restrictions on
-stored values, symbol resolution, and reference provenance. Those rules disallow
-`any` and reserve `unknown` for opaque values. The package uses the policy
-definitions in `@commonfabric/api/cfc-authoring`.
+[Rust compiler](../../docs/specs/runtime/03-compiler-and-plan.md) checks the
+source against the pattern language rules, including restrictions on stored
+values, symbol resolution, and reference provenance. Those rules disallow `any`
+and reserve `unknown` for opaque values. The package uses the policy definitions
+in `@commonfabric/api/cfc-authoring`.
 
 Use `[UI]` for the default view. A pattern can also return JSX under `[UI.web]`,
 `[UI.terminal]`, `[UI.swiftUI]`, or another static member of the imported `UI`

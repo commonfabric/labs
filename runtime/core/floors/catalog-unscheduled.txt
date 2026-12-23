@@ -66,7 +66,7 @@ T-XSPACE-19
 T-LABEL-44
 
 # Addresses: the two forms of a link's path (ADDR-21). Written in
-# runtime/client/src/address/address.test.ts, in the shell's row-shell tests
+# runtime/client/src/address/address.test.ts, in the shell's tests
 # and in server/tests/builds_assets.rs, outside any package.
 T-ADDR-11
 

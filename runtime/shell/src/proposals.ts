@@ -16,7 +16,7 @@ import {
   type StructuralType,
 } from "@commonfabric/client/protocol";
 
-import { RowUnavailable } from "../../../client/src/driver/mod.ts";
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";
 

@@ -5,7 +5,7 @@ import { expect } from "@std/expect";
 import type { StructuralType } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { outputText } from "../src/row/projected-rows.ts";
+import { outputText } from "../src/projected-rows.ts";
 
 describe("outputText()", () => {
   it("shows `null` and the value of a nullable field without a case name", () => {
