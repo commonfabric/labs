@@ -56,6 +56,7 @@ describe("native", () => {
       ]);
       const [native, webkit] = suites;
       expect(webkit?.units).toEqual([
+        "runtime/shell/test/row-entry.test.ts",
         "runtime/shell/test/row-host-browser.test.ts",
       ]);
       expect(native?.units).toContain(
