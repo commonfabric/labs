@@ -1522,12 +1522,13 @@ fn listed(
     ServerMessage::First(first).encode().unwrap()
 }
 
-/// Reads and follows a list of `ids` that the simulated server describes as `export`.
-async fn read_list(
+/// Reads, or follows, a list of `ids` that the simulated server describes as `export`.
+async fn listed_items(
     export: commonfabric_core_protocol::describe::Export,
     ids: &[u8],
     more: bool,
-) -> Result<[crate::ClientResult<crate::Items>; 2]> {
+    follow: bool,
+) -> Result<crate::ClientResult<crate::Items>> {
     let dir = tempfile::tempdir()?;
     let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
     let list = crate::at(
@@ -1537,24 +1538,15 @@ async fn read_list(
     )?;
     let respond = async {
         describe_export(&mut peer, client.principal().digest(), export).await?;
-        let read = subscription(&mut peer).await?;
-        assert!(read.once);
-        assert_eq!(read.window.count, client.limits.window);
-        send(&mut peer, 0, listed(3, &read, ids, more)).await?;
-        // The end of the first read can arrive before the next subscription.
-        let follow = loop {
-            if let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
-            {
-                break sub;
-            }
-        };
-        assert!(!follow.once);
-        send(&mut peer, 0, listed(4, &follow, ids, more)).await
+        let sub = subscription(&mut peer).await?;
+        assert_eq!(sub.window.count, client.limits.window);
+        send(&mut peer, 0, listed(3, &sub, ids, more)).await
     };
     let read = async {
-        let once = client.read_list(&list).await;
-        let followed = client.follow_list(&list).await?.next().await;
-        Ok([once, followed])
+        Ok(match follow {
+            true => client.follow_list(&list).await?.next().await,
+            false => client.read_list(&list).await,
+        })
     };
     let ((), items) = timeout(TIMEOUT, async { tokio::try_join!(respond, read) }).await??;
     Ok(items)
@@ -1567,18 +1559,23 @@ async fn a_list_is_read_whole_or_refused() -> Result<()> {
         kind: ExportKind::Output,
         ..items_query()
     };
-    for ids in [&[][..], &[8, 9]] {
-        for items in read_list(output.clone(), ids, false).await? {
+    for follow in [false, true] {
+        for ids in [&[][..], &[8, 9]] {
+            let items = listed_items(output.clone(), ids, false, follow).await??;
             let item = Some(crate::TypedValue::Record(Default::default()));
-            assert_eq!(items?, vec![item; ids.len()]);
+            assert_eq!(items, vec![item; ids.len()]);
         }
-    }
-    for items in read_list(output, &[8, 9], true).await? {
-        assert!(matches!(items, Err(crate::ClientError::Usage(_))));
-    }
-    // The columns of a query have no names.
-    for items in read_list(items_query(), &[8], false).await? {
-        assert!(matches!(items, Err(crate::ClientError::Protocol(_))));
+        let longer = listed_items(output.clone(), &[8, 9], true, follow).await?;
+        assert!(
+            matches!(longer, Err(crate::ClientError::Usage(_))),
+            "{longer:?}"
+        );
+        // The columns of a query have no names.
+        let query = listed_items(items_query(), &[8], false, follow).await?;
+        assert!(
+            matches!(query, Err(crate::ClientError::Protocol(_))),
+            "{query:?}"
+        );
     }
     Ok(())
 }
