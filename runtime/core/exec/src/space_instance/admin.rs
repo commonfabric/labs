@@ -119,16 +119,23 @@ pub struct CompiledSave<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SaveRefusal {
     Compile,
-    Claim { actual: PlanHash },
-    Condition { present_revision: Option<u64> },
+    Claim {
+        actual: PlanHash,
+    },
+    Condition {
+        present_revision: Option<u64>,
+    },
     Upgrade(UpgradeRejection),
     MigrationRequired,
+    /// The installation did not fit in one commit (STORE-83).
+    TooLarge,
 }
 
 impl SaveRefusal {
     pub fn class(self) -> ReasonClass {
         match self {
             Self::Condition { .. } => ReasonClass::Guard,
+            Self::TooLarge => ReasonClass::Budget,
             _ => ReasonClass::Invalid,
         }
     }
@@ -285,6 +292,12 @@ impl Administration {
 
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
+    }
+
+    pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
+        self.versions
+            .values()
+            .filter_map(|versions| versions.last()?.1)
     }
 
     fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
@@ -1653,7 +1666,16 @@ impl SpaceInstance {
                 compiled.files,
                 Some(receipt),
             )?;
-            sequencer.save_source_with_provenance(install.with_signer(signer), None, provenance)?;
+            let report = sequencer.save_source_with_provenance(
+                install.with_signer(signer),
+                None,
+                provenance,
+            )?;
+            // The sequencer records an oversized commit as refused and rolls
+            // its installation back.
+            if !matches!(report.outcomes.as_slice(), [(_, outcome)] if outcome.applied()) {
+                return Err(AdminError::Save(SaveRefusal::TooLarge));
+            }
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(

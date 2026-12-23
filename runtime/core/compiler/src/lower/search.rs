@@ -502,7 +502,10 @@ impl<'a> Lower<'a, '_> {
                 probe
             });
         }
-        if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
+        if matches!(
+            name,
+            "isReady" | "isUnavailable" | "isRefused" | "isSyncing"
+        ) {
             if matches!(name, "isRefused" | "isReady")
                 && let Expression::CallExpression(call) = args[0].get_inner_expression()
                 && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole" || name == "members")
@@ -525,7 +528,8 @@ impl<'a> Lower<'a, '_> {
                     missing
                 });
             }
-            if name == "isUnavailable"
+            let syncing = name == "isSyncing";
+            if (syncing || name == "isUnavailable")
                 && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
             {
                 let source = match args[0].get_inner_expression() {
@@ -565,8 +569,14 @@ impl<'a> Lower<'a, '_> {
                             .iter()
                             .find(|(_, f)| f.name.current.index_key() == name.as_bytes())
                             .ok_or_else(|| f.fail("unknown export"))?;
-                        (LibraryOpId::MEMBER_UNAVAILABLE, id)
-                    } else if matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
+                        let kind = if syncing {
+                            LibraryOpId::MEMBER_SYNCING
+                        } else {
+                            LibraryOpId::MEMBER_UNAVAILABLE
+                        };
+                        (kind, id)
+                    } else if !syncing
+                        && matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
                     {
                         (LibraryOpId::VIEW_UNAVAILABLE, ExportFieldId(0))
                     } else {
@@ -585,6 +595,9 @@ impl<'a> Lower<'a, '_> {
                         },
                         trace,
                     ));
+                }
+                if syncing {
+                    return Err(f.fail("check a member of a referenced instance"));
                 }
                 let arg = self.expr(f, args[0])?;
                 return Ok(f.push(

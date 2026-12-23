@@ -2786,7 +2786,9 @@ fn a_function_that_reads_only_the_length_of_one_source_is_recognized() {
     let list = |value| Operation::ArrayNew {
         elements: vec![value],
     };
-    let constant = Operation::Constant { id: ConstantId(0) };
+    let constant = Operation::Constant {
+        constant: ConstantId(0),
+    };
     assert!(recognized(1, vec![length()], Some(LENGTH)));
     let used = [
         compare,
