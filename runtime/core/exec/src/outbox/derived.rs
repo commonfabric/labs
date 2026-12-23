@@ -12,8 +12,8 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     identity::{Cause, Derivation, IdentityKey, SiteId, SpaceIdentity, mint},
     plan::{
-        Bytes, Constant, EffectId, FieldId, Literal, Operation, Operator, QueryArgument, QueryId,
-        RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
+        Bytes, Constant, EffectId, FieldId, Literal, MIN_PERIOD_SECONDS, Operation, Operator,
+        QueryArgument, QueryId, RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
     },
 };
 use commonfabric_core_kernel::{
@@ -150,6 +150,8 @@ pub struct Site {
     query: QueryId,
     budget: RuleBudget,
     sink: String,
+    /// The freshness interval that the plan states. An installed plan can state
+    /// less than a minute. [`Self::freshness_period_ms`] applies the minimum.
     pub freshness_interval_ms: Option<NonZeroU64>,
 }
 
@@ -160,6 +162,19 @@ impl Site {
             handler: self.handler,
             owning_row: None,
         }
+    }
+
+    /// Returns the length of a freshness bucket in milliseconds, or nothing for
+    /// a request without a freshness interval (EFFECT-27).
+    pub fn freshness_period_ms(&self) -> Option<u64> {
+        let interval = self.freshness_interval_ms?;
+        Some(interval.get().max(MIN_PERIOD_SECONDS * 1000))
+    }
+
+    /// Returns the freshness bucket of a request key at `time_ms`.
+    pub fn freshness_bucket(&self, time_ms: u64) -> u64 {
+        self.freshness_period_ms()
+            .map_or(0, |period| time_ms / period)
     }
 
     /// Resolves the compiler's linked rule, effect and stored input. Demand
@@ -479,10 +494,7 @@ impl DerivedRequests {
             call_site: self.site.call_site,
             digest: input.digest,
             label_class: input.class,
-            freshness_bucket: self
-                .site
-                .freshness_interval_ms
-                .map_or(0, |interval| now / interval.get()),
+            freshness_bucket: self.site.freshness_bucket(now),
         }
     }
 

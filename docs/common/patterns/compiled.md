@@ -197,8 +197,25 @@ board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
 
-Match record fields by name. A provider can export more fields than the
-reader uses. To publish records from a stored collection, select their
+Match record fields by name. A provider can export more fields than the reader
+uses in a record, also inside a list, an optional value, a value that can be
+`null` or the values of a map. It can add a field later without a change to its
+readers. A reader stops working when the provider removes or renames a field the
+reader declares, or changes its type. The lock has an entry for the exported
+value and none for the fields inside it, so `--rename` cannot name such a field.
+`cf check` and `cf save` refuse such an update when a reader in the same space
+was bound with `instantiate` or `cf bind`. They do not see a reader in another
+space, or one whose reference a handler stored. A read there returns `not-found`
+once the field is gone, or `undefined` when the reader declares the exported
+value as optional. Tuples and the members of a tagged union are matched whole,
+so adding a field to one member stops its readers in the same way. A wish also
+matches whole records. Keep the order and the tags of a union's members when you
+change it: a reader tells the members apart by their order. No check finds a new
+tag, or a swap of members whose fields have the same types. When a field of an
+exported record cannot be computed, a reader on the same server still gets the
+other fields. A reader on another server gets no part of the record.
+
+To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
 A raw stored row reference and a record containing its title have different
 types. Recompile the provider to publish names and keyed result shapes.
