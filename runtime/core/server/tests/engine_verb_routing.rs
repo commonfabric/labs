@@ -1764,6 +1764,55 @@ async fn a_refused_creation_leaves_no_rows_behind() {
     }
 }
 
+// A new instance has no label of its own, so a private value has no place in
+// it. The refusal leaves neither the instance nor a row behind.
+#[tokio::test]
+async fn a_private_value_refuses_a_creation_and_its_rows() {
+    for lines in [
+        "[{ text: s.secret }]",
+        r#"[{ text: "one", by: s.secret === "" ? "me" : "you" }]"#,
+        r#"s.secret === "" ? [] : [{ text: "one" }]"#,
+    ] {
+        let source = notes_with_lines(&format!(
+            r#"  s.marks.push({{ mark: "early" }});
+  const piece: InstanceRef<Shown> = Note({{ title: "New", lines: {lines} }});
+  s.topics.push({{ name: "New", piece }});
+"#
+        ))
+        .replace(
+            "  handler, once,",
+            "  handler, once, type Confidential, type CurrentPrincipal, type PerUser,",
+        )
+        .replace(
+            "type Board = {",
+            r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Board = {
+  secret: PerUser<Confidential<Default<string, "hush">, Own>>;"#,
+        )
+        .replace(r#""topics" | "marks""#, r#""topics" | "marks" | "secret""#);
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let refused = settle(&mut author, &make).await;
+        assert!(
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            "{lines}: {refused:?}"
+        );
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        for column in ["piece", "text", "mark"] {
+            assert!(
+                stored_rows(dir.path(), &lock, column).1.is_empty(),
+                "{lines}: {column}"
+            );
+        }
+    }
+}
+
 /// Replaces the pattern whose instances `make` creates.
 fn notes_with(note: &str, make: &str) -> String {
     let source = notes_with_lines(make);
