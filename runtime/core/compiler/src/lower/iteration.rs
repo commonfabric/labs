@@ -643,13 +643,27 @@ impl<'a> Lower<'a, '_> {
         let [param] = body.params.items.as_slice() else {
             return Ok(None);
         };
-        let Some(symbol) = param
-            .pattern
-            .get_binding_identifier()
-            .and_then(|id| id.symbol_id.get())
-        else {
-            return Ok(None);
-        };
+        // The parameter is the row, or it names the row's fields.
+        let mut row = None;
+        let mut names = Map::new();
+        match &param.pattern {
+            BindingPattern::BindingIdentifier(id) => row = id.symbol_id.get(),
+            BindingPattern::ObjectPattern(object) if object.rest.is_none() => {
+                for property in &object.properties {
+                    let (Some(name), Some(symbol)) = (
+                        property.key.static_name().filter(|_| !property.computed),
+                        property
+                            .value
+                            .get_binding_identifier()
+                            .and_then(|id| id.symbol_id.get()),
+                    ) else {
+                        return Ok(None);
+                    };
+                    names.insert(symbol, name.to_string());
+                }
+            }
+            _ => return Ok(None),
+        }
         let Some(test) = body.returned() else {
             return Ok(None);
         };
@@ -665,21 +679,22 @@ impl<'a> Lower<'a, '_> {
             return Ok(None);
         }
         let row_type = rel.row_type;
+        let refs = &self.graph.sources[f.file.as_str()].refs;
         let column = |expr: &Expression| {
-            let Expression::StaticMemberExpression(m) = expr.get_inner_expression() else {
-                return None;
+            let name = match expr.get_inner_expression() {
+                Expression::Identifier(id) => names.get(refs.get(&id.span.start)?)?.clone(),
+                Expression::StaticMemberExpression(m) => {
+                    let Expression::Identifier(id) = m.object.get_inner_expression() else {
+                        return None;
+                    };
+                    let symbol = refs.get(&id.span.start)?;
+                    (row == Some(*symbol)).then(|| m.property.name.to_string())?
+                }
+                _ => return None,
             };
-            let Expression::Identifier(id) = m.object.get_inner_expression() else {
-                return None;
-            };
-            if self.graph.sources[f.file.as_str()].refs.get(&id.span.start) != Some(&symbol) {
-                return None;
-            }
-            let name = m.property.name.to_string();
             let field = FieldId(*self.lock.fields[&relation.0].active.get(&name)?);
             let def = &rel.fields[&field];
-            (!def.ty.optional
-                && def.ty.requires_integrity.is_none()
+            (def.ty.requires_integrity.is_none()
                 && def.nested_path.is_none()
                 && matches!(
                     self.plan.types[def.ty.ty.0 as usize],
@@ -734,15 +749,14 @@ impl<'a> Lower<'a, '_> {
             while let Expression::StaticMemberExpression(m) = root {
                 root = m.object.get_inner_expression();
             }
+            let literal = matches!(
+                root,
+                Expression::StringLiteral(_)
+                    | Expression::NumericLiteral(_)
+                    | Expression::BooleanLiteral(_)
+            );
             // The callback's own parameter has no binding here.
-            if self.binding(f, root).is_none()
-                && !matches!(
-                    root,
-                    Expression::StringLiteral(_)
-                        | Expression::NumericLiteral(_)
-                        | Expression::BooleanLiteral(_)
-                )
-            {
+            if !literal && self.binding(f, root).is_none() {
                 return Ok(None);
             }
             trace.insert(self.influence(
@@ -752,7 +766,7 @@ impl<'a> Lower<'a, '_> {
                 def.floor,
                 def.write_ceiling.is_some(),
             ));
-            pairs.push((field, value, def.ty.ty));
+            pairs.push((field, value, def.ty.ty, literal));
         }
         let mut keys = vec![];
         let mut values = vec![];
@@ -763,9 +777,14 @@ impl<'a> Lower<'a, '_> {
         // A comparison can accept a wider operand type than the index
         // column. Leave those comparisons with the ordinary predicate.
         let mut candidate = f.clone_with_budget(self.graph.budget)?;
-        for (field, value, ty) in pairs {
+        for (field, value, ty, literal) in pairs {
             let start = candidate.block.instructions.len();
-            let bound = self.expr(&mut candidate, value)?;
+            let bound = if literal && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
+            {
+                self.expected(&mut candidate, value, ty)?
+            } else {
+                self.expr(&mut candidate, value)?
+            };
             // The key is read once, before the lookup (LANG-126). It must not
             // read a whole collection itself.
             if bound.ty != ty
@@ -1155,15 +1174,22 @@ impl<'a> Lower<'a, '_> {
             _ => {}
         }
         if !f.pure
-            && matches!(name.as_str(), "find" | "filter")
+            && matches!(name.as_str(), "find" | "filter" | "some")
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
             && self
                 .state
                 .get(&source)
                 .is_some_and(|slot| slot.field.is_none())
-            && let Some(result) = self.keyed_read(f, c, &source, name == "find")?
+            && let Some(result) = self.keyed_read(f, c, &source, name != "filter")?
         {
-            return Ok(result);
+            if name != "some" {
+                return Ok(result);
+            }
+            return Ok(f.push(
+                bool_ty,
+                Operation::OptionalIsSome { value: result.id },
+                result.trace,
+            ));
         }
         if !f.pure
             && matches!(name.as_str(), "find" | "findLast" | "includes")

@@ -65,7 +65,8 @@ impl Lookup {
             let mut fields = vec![
                 ("name", text("t", id)),
                 ("number", number.clone()),
-                ("status", Value::Enum(u32::from(id != FOUND))),
+                // The cases have the order of their names: "done", "open".
+                ("status", Value::Enum(u32::from(id == FOUND))),
                 ("owner", lookup.reference("people", id / 2)),
                 (
                     "by",
@@ -162,22 +163,65 @@ impl Lookup {
             &bindings,
             &authority,
         );
-        let (&handler, definition) = self.plan.handlers.iter().next().unwrap();
-        let TypeDef::Row { fields } = &self.plan.types[definition.argument_row_type.0 as usize]
-        else {
-            panic!();
-        };
-        let public = self.labels.public();
-        let field = fields.keys().next().unwrap();
-        let event = Value::Record([(field.0, Datum::new(key, public.clone()))].into());
-        let mut args = vec![Datum::new(event, public)];
-        for id in definition.state.values() {
-            args.push(evaluator.input(*id, &mut self.labels).unwrap());
-        }
+        let (handler, args) = arguments(&evaluator, key, &mut self.labels);
         evaluator
             .trace_handler(handler, args, 1, &mut self.labels, 1_000_000)
             .unwrap()
     }
+
+    /// Runs the handler in the reference interpreter, which reads every row.
+    fn expected(&mut self, key: Value) -> oracle::Run {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let (handler, args) = arguments(&evaluator, key, &mut self.labels);
+        let mut world = oracle_world(&self.world);
+        let issuer = Value::Principal("alice".into());
+        let issuer = oracle_value(&Datum::new(issuer, self.labels.public()));
+        world.context.insert(ContextValue::Principal, issuer);
+        let environment = Environment {
+            origin: Default::default(),
+            world: &world,
+            clearance: alice.clearance(),
+            reader: None,
+            library: &BTreeMap::new(),
+            identity: &identity,
+            ingress: 1,
+        };
+        let args = args.iter().map(oracle_value).collect();
+        let labels = &mut self.labels;
+        oracle::interpret_handler(&self.plan, handler, args, &environment, labels, 1_000_000)
+            .unwrap()
+    }
+}
+
+/// The plan's handler, with an event that carries `key` and its state inputs.
+fn arguments(
+    evaluator: &Evaluator<'_>,
+    key: Value,
+    labels: &mut LabelDictionary,
+) -> (HandlerId, Vec<Datum>) {
+    let plan = evaluator.plan();
+    let (&handler, definition) = plan.handlers.iter().next().unwrap();
+    let TypeDef::Row { fields } = &plan.types[definition.argument_row_type.0 as usize] else {
+        panic!();
+    };
+    let field = fields.keys().next().unwrap();
+    let event = Value::Record([(field.0, Datum::new(key, labels.public()))].into());
+    let mut args = vec![Datum::new(event, labels.public())];
+    for id in definition.state.values() {
+        args.push(evaluator.input(*id, labels).unwrap());
+    }
+    (handler, args)
 }
 
 /// Every way to write a key that a handler holds, with the event it is sent.
@@ -269,6 +313,36 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "(_, s, context) => s.tasks.filter((t) => t.by === context.issuer).length",
             "name",
         ),
+        (
+            name,
+            "({ key }, s) => s.tasks.some((t) => t.name === key) ? 1 : 0",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter(({ name }) => name === key).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter(({ name: n, status }) => n === key && status === \"open\").length",
+            "name",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.status === \"open\").length",
+            "name",
+        ),
+        (
+            "Task",
+            "({ key }, s) => s.tasks.filter((t) => t.due === key.number).length",
+            "task",
+        ),
+        (
+            "Task",
+            "({ key }, s) => s.tasks.filter((t) => t.parent === key).length",
+            "task",
+        ),
     ]
 }
 
@@ -287,25 +361,73 @@ fn key(lookup: &Lookup, kind: &str) -> Value {
 fn a_lookup_reads_only_the_rows_it_returns() {
     let mut failed = vec![];
     for (event, handler, kind) in spellings() {
-        let mut fuel = None;
-        for tasks in [100, 20_000] {
+        let runs = [100, 20_000].map(|tasks| {
             let mut lookup = Lookup::new(event, handler, tasks);
             let key = key(&lookup, kind);
-            let run = lookup.run(key);
-            let found = match &run.result {
-                Ok(result) => format!("{:?}", result.value),
-                Err(error) => format!("{:?}", error.fault),
-            };
-            if run.fuel_used != *fuel.get_or_insert(run.fuel_used)
-                || !run.observations.scans.is_empty()
-                || run.observations.ranges.len() != 1
-            {
-                failed.push(format!(
-                    "{tasks} {handler}: {found}, {} fuel",
-                    run.fuel_used
-                ));
-            }
+            lookup.run(key)
+        });
+        let found = runs.each_ref().map(|run| match &run.result {
+            Ok(result) => match &*result.value {
+                Value::Number(found) => f64::from_bits(found.bits()),
+                other => panic!("{other:?}"),
+            },
+            Err(_) => -1.,
+        });
+        // The people and the tasks refer to rows by half of their number.
+        let two = ["t.owner", "t.parent"].iter().any(|n| handler.contains(n));
+        let expected = if two { 2. } else { 1. };
+        if found != [expected; 2]
+            || runs[0].fuel_used != runs[1].fuel_used
+            || runs
+                .iter()
+                .any(|run| !run.observations.scans.is_empty() || run.observations.ranges.len() != 1)
+        {
+            let fuel = runs.each_ref().map(|run| run.fuel_used);
+            failed.push(format!("{handler}: found {found:?}, fuel {fuel:?}"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn a_lookup_has_the_labels_of_every_row_it_compares() {
+    /// One private part of the collection.
+    #[derive(Clone, Copy, Debug)]
+    enum Private {
+        /// The existence of a row.
+        Row(u16),
+        /// Every field of a row, and the absence of its optional fields.
+        Fields(u16),
+    }
+    let cases = [0, 3, FOUND].map(|id| [Private::Row(id), Private::Fields(id)]);
+    for (event, handler, kind) in spellings() {
+        for private in cases.as_flattened() {
+            let mut lookup = Lookup::new(event, handler, 8);
+            let label = Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                ..Default::default()
+            };
+            let secret = lookup.labels.intern(label).unwrap();
+            let relation = lookup.relation("tasks");
+            let (Private::Row(id) | Private::Fields(id)) = *private;
+            let id = row_id(id);
+            let row = lookup.world.rows.get_mut(&RowKey { relation, id }).unwrap();
+            match private {
+                Private::Row(_) => row.existence = secret.clone(),
+                Private::Fields(_) => {
+                    for &field in lookup.plan.relations[&relation].fields.keys() {
+                        let absent = Datum::new(Value::Undefined, secret.clone());
+                        let value = row.fields.entry(field).or_insert(absent);
+                        value.label = secret.clone();
+                    }
+                }
+            }
+            let key = key(&lookup, kind);
+            let found = lookup.run(key.clone()).result.unwrap();
+            let expected = lookup.expected(key).result;
+            let expected = expected.unwrap_or_else(|e| panic!("{handler}: {e:?}"));
+            assert_eq!(oracle_value(&found), expected, "{handler} {private:?}");
+            assert_eq!(found.label, secret, "{handler} {private:?}");
+        }
+    }
 }

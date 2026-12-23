@@ -68,10 +68,15 @@ pub(super) fn scalar(values: impl IntoIterator<Item = impl AsRef<Value>>) -> Opt
         .collect()
 }
 
+/// An absent optional field has a key as well. Its row stays in the index, and
+/// so the row's labels still contribute to every lookup.
 fn row_key(fields: &[FieldId], row: &Row) -> Option<Key> {
     fields
         .iter()
-        .map(|f| ScalarKey::new(&row.fields.get(f)?.value))
+        .map(|f| match row.fields.get(f) {
+            Some(value) => ScalarKey::new(&value.value),
+            None => Some(ScalarKey::Undefined),
+        })
         .collect()
 }
 
