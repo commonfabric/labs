@@ -63,6 +63,12 @@ impl<'a> Builder<'_, 'a, '_> {
         let e = e.get_inner_expression();
         let span = e.span();
         self.charge(128 + span.size() as usize + file.len())?;
+        if let Expression::SequenceExpression(steps) = e {
+            for step in &steps.expressions {
+                self.action(file, step, out)?;
+            }
+            return Ok(());
+        }
         let fail = |why| unsupported(file, span, why);
         let (target, op, rhs) = match e {
             Expression::AssignmentExpression(a) => (

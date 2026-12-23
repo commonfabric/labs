@@ -1276,3 +1276,198 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
     }
     assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
 }
+
+const STEP: &str = r#"
+    type Kind = "a" | "b" | "c";
+    type Step = { kind: "add"; by: number } | { kind: "take"; by: number } | { kind: "stop"; why: string };
+"#;
+
+#[test]
+fn a_case_narrows_the_value_and_the_record_that_holds_it() {
+    for body in [
+        "switch (s.kind) { case 'add': case 'take': return s.by; case 'stop': return s.why.length; }",
+        "switch (s.kind) { case 'stop': return s.why.length; default: return s.by; }",
+        "switch (s.kind) { default: return s.by; case 'stop': return s.why.length; }",
+        "switch (s.kind) { case 'stop': return 0; case 'add': default: return s.by; }",
+        // A case that ends elsewhere leaves out its variant after the `switch`.
+        "switch (s.kind) { case 'stop': return 0; case 'add': case 'take': break; } return s.by;",
+    ] {
+        let result = check(&format!(
+            "{STEP} export function f(s: Step): number {{ {body} }}"
+        ));
+        assert!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            "{body}: {result:?}"
+        );
+    }
+    for body in [
+        "switch (s.kind) { case 'add': case 'stop': return s.by; case 'take': return 1; }",
+        "switch (s.kind) { case 'add': return 1; default: return s.by; }",
+        "switch (s.kind) { case 'add': break; default: } return s.by;",
+    ] {
+        let result = check(&format!(
+            "{STEP} export function f(s: Step): number {{ {body} }}"
+        ));
+        assert!(
+            matches!(result, CompileResponse::Rejected(_)),
+            "accepted {body}"
+        );
+    }
+}
+
+#[test]
+fn a_switch_names_a_case_that_is_missing_repeated_or_impossible() {
+    for (parameter, cases, message) in [
+        (
+            "Kind",
+            "case 'a': break; case 'b': break;",
+            "non-exhaustive",
+        ),
+        (
+            "Kind | undefined",
+            "case 'a': case 'b': case 'c': break;",
+            "non-exhaustive",
+        ),
+        ("boolean", "case true: break;", "non-exhaustive"),
+        (
+            "Kind",
+            "case 'a': break; case 'z': break; default:",
+            "invalid operands",
+        ),
+        ("string", "case 1: break;", "invalid operands"),
+        (
+            "string",
+            "case 'a': break; case 'a': break;",
+            "duplicate case",
+        ),
+        ("number", "case 1: x + 1; case 2: break;", "end each case"),
+        (
+            "string",
+            "case 'a': if (x === 'a') break; default:",
+            "end each case",
+        ),
+    ] {
+        let source = format!(
+            "{STEP} export function f(x: {parameter}): void {{ switch (x) {{ {cases} }} }}"
+        );
+        let CompileResponse::Rejected(errors) = check(&source) else {
+            panic!("accepted {cases}");
+        };
+        assert!(errors[0].message.contains(message), "{cases}: {errors:?}");
+    }
+    for (parameter, cases) in [
+        ("string", "case 'a': break;"),
+        ("number", "case 1: case 2: break;"),
+        (
+            "string | undefined",
+            "case 'a': break; case undefined: break;",
+        ),
+        (
+            "Kind | undefined",
+            "case 'a': case 'b': case 'c': case undefined: break;",
+        ),
+        ("boolean", "case true: break; case false: break;"),
+    ] {
+        let source = format!(
+            "{STEP} export function f(x: {parameter}): void {{ switch (x) {{ {cases} }} }}"
+        );
+        let result = check(&source);
+        assert!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            "{cases}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_function_needs_a_return_where_its_end_can_be_reached() {
+    for (body, accepted) in [
+        ("while (true) { if (x === 'a') return 1; }", true),
+        ("for (;;) { if (x === 'a') return 1; }", true),
+        ("do { if (x === 'a') return 1; } while (true);", true),
+        ("while (true) { for (;;) { break; } }", true),
+        (
+            "while (true) { switch (x) { case 'a': break; default: return 1; } }",
+            true,
+        ),
+        ("while (true) { if (x === 'a') break; }", false),
+        ("while (x === 'a') { return 1; }", false),
+        ("for (; x === 'a';) { return 1; }", false),
+        ("for (const y of [1]) { return y; }", false),
+        ("do { if (x === 'a') return 1; } while (x === 'b');", false),
+        ("switch (x) { case 'a': return 1; }", false),
+        ("switch (x) { case 'a': break; default: return 1; }", false),
+        ("switch (x) { case 'a': return 1; default: }", false),
+        ("if (x === 'a') { return 1; }", false),
+    ] {
+        let result = check(&format!(
+            "export function f(x: string): number {{ {body} }}"
+        ));
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_comma_separates_steps_and_not_values() {
+    let source =
+        |body: &str| format!("export function f(x: number): number {{ {body} return x; }}");
+    let result = check(&source("for (let i = 0, j = x; i < j; i++, j--) {}"));
+    assert!(
+        matches!(result, CompileResponse::Analyzed { .. }),
+        "{result:?}"
+    );
+    assert!(matches!(
+        check(&source("const y = (x, 2);")),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn a_case_keeps_what_an_assignment_in_it_changed() {
+    let source = |cases: &str, rest: &str| {
+        check(&format!(
+            "export function f(k: string, y: string): string {{
+                let x: string | undefined = y;
+                switch (k) {{ {cases} }}
+                {rest}
+            }}"
+        ))
+    };
+    for (cases, rest) in [
+        (
+            "case 'a': x = undefined; break; case 'b': return x;",
+            "return '';",
+        ),
+        ("case 'a': x = undefined; return ''; default:", "return x;"),
+        ("case 'a': case 'b': return x; default:", "return x;"),
+    ] {
+        let result = source(cases, rest);
+        assert!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            "{cases}: {result:?}"
+        );
+    }
+    for (cases, rest) in [
+        // Without `break` the second case would run after the assignment.
+        ("case 'a': x = undefined; case 'b': return x;", "return '';"),
+        (
+            "case 'a': x = undefined; break; case 'b': break;",
+            "return x;",
+        ),
+        ("case 'a': break; case 'b': x = undefined;", "return x;"),
+        (
+            "case 'a': case 'b': x = undefined; break; default:",
+            "return x;",
+        ),
+    ] {
+        let result = source(cases, rest);
+        assert!(
+            matches!(result, CompileResponse::Rejected(_)),
+            "accepted {cases}"
+        );
+    }
+}

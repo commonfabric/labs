@@ -111,13 +111,14 @@ impl<'a> Checker<'a, '_> {
     /// the end of every round. So the loop is checked again without what the
     /// end of a round does not keep, until it keeps everything. `rest` is what
     /// follows the body and each `continue`. The loop ends only at a `break`,
-    /// and `round` and `rest` add the other ways out as breaks.
+    /// and `round` and `rest` add the other ways out as breaks. Reports whether
+    /// there is no way out.
     pub(super) fn repeat(
         &mut self,
         span: Span,
         mut round: impl FnMut(&mut Self) -> Result<bool>,
         mut rest: impl FnMut(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let place = (self.file.clone(), span.start);
         let around = (self.breaks.take(), self.continues.take());
         let comparisons = self.comparisons.len();
@@ -171,9 +172,10 @@ impl<'a> Checker<'a, '_> {
         if self.loops == 0 && !self.comparisons.is_empty() {
             return Err(self.comparisons.remove(0));
         }
+        let ends = self.breaks.is_none();
         self.flow.facts = self.breaks.take().unwrap_or(start);
         (self.breaks, self.continues) = around;
-        Ok(())
+        Ok(ends)
     }
 
     /// Explains an error at an expression that uses what the loop changes.
@@ -869,7 +871,30 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(false)
     }
+    /// Requires that two values can be equal. A loop checks its body several
+    /// times, so an error in one counts only once the loop is known.
+    pub(super) fn comparable(&mut self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        if self.equality_overlap(l, r)? {
+            return Ok(());
+        }
+        let (a, b) = (l.upper_bound().wide(), r.upper_bound().wide());
+        let error = if a == b {
+            self.error(s, "compared literals have no overlap")
+        } else {
+            let operands = format!("{} and {}", a.plan(), b.plan());
+            self.error(s, &format!("invalid operands for {op}: {operands}"))
+        };
+        if self.loops == 0 {
+            return Err(error);
+        }
+        self.comparisons.push(error);
+        Ok(())
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
+        if matches!(op, "===" | "!==") {
+            self.comparable(&l, &r, op, s)?;
+            return Ok(T::Bool);
+        }
         let operand = |t: &Ty| {
             let t = t.upper_bound();
             if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
@@ -884,19 +909,6 @@ impl<'a> Checker<'a, '_> {
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
         match op {
-            "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
-            "===" | "!==" => {
-                let error = if a == b {
-                    self.error(s, "compared literals have no overlap")
-                } else {
-                    invalid(self)
-                };
-                if self.loops == 0 {
-                    return Err(error);
-                }
-                self.comparisons.push(error);
-                Ok(T::Bool)
-            }
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -1177,12 +1189,14 @@ impl<'a> Checker<'a, '_> {
                 c.children(&x.children)?;
                 T::View
             }
+            SequenceExpression(_) => {
+                return Err(c.bad(s, "a comma separates statements and not values"));
+            }
             MetaProperty(_)
             | Super(_)
             | AwaitExpression(_)
             | ClassExpression(_)
             | ImportExpression(_)
-            | SequenceExpression(_)
             | TaggedTemplateExpression(_)
             | ThisExpression(_)
             | YieldExpression(_)

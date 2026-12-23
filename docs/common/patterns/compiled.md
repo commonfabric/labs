@@ -117,6 +117,12 @@ export default pattern((state: PatternState<State>) => ({
 A loop that does not end uses up the budget of its event. The event is refused
 and changes nothing.
 
+A `for` loop can update two variables:
+`for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
+
+An assignment is a statement and not a value. Write `i++` on a line of its own
+instead of inside `items.at(i++)`.
+
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. Declare variables with `const` or
@@ -125,6 +131,66 @@ function and leave them with `return`. In place of `for ... in`, write
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
 that value too. A write there to a field with more readers is refused.
+
+## Choose with a switch
+
+A `switch` can test the tag of a tagged union, a literal union, a string, a
+number or a boolean. Cases without statements share those of the next case.
+Every other case but the last ends with `break`, `continue`, `return` or
+`throw`.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Size = "small" | "medium" | "large";
+type State = { grams: Default<number, 0>; last: Default<string, ""> };
+
+function gramsOf(size: Size): number {
+  switch (size) {
+    case "small":
+      return 250;
+    case "medium":
+    case "large":
+      return 500;
+  }
+}
+
+const key = handler<{ key: string }, State>(({ key }, state) => {
+  switch (key) {
+    case "s":
+      state.grams += gramsOf("small");
+      break;
+    case "l":
+      state.grams += gramsOf("large");
+      break;
+    default:
+      return;
+  }
+  state.last = key;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  grams: state.grams,
+  last: state.last,
+  key: key(state),
+}));
+```
+
+The compiler reports a `switch` that leaves out a value of a union or a
+boolean. Add the missing cases or a `default`. A `switch` on a string or a
+number needs no `default`.
+
+A function that declares a result needs no `return` after a `switch` whose
+cases all return, or after `while (true)` without a `break`.
+
+What a case reads decides what runs after it. If a case returns early because of
+a private value, a later write to a field with more readers is refused.
 
 ## Read another instance's query
 

@@ -4,12 +4,12 @@
 use super::*;
 
 /// A pattern whose handler has the statements `body`.
-fn handler(body: &str) -> CompileRequest {
+pub(super) fn handler(body: &str) -> CompileRequest {
     handler_with("", body)
 }
 
 /// Like [`handler`], with the functions `helpers` on the line before it.
-fn handler_with(helpers: &str, body: &str) -> CompileRequest {
+pub(super) fn handler_with(helpers: &str, body: &str) -> CompileRequest {
     request(&format!(
         r#"import {{handler, pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
@@ -68,7 +68,10 @@ fn an_unsupported_loop_form_names_its_line_and_a_replacement() {
 #[test]
 fn a_callback_cannot_leave_the_loop_around_it() {
     for (jump, message) in [
-        ("break", "`break` leaves a loop of the same function"),
+        (
+            "break",
+            "`break` leaves a loop or a `switch` of the same function",
+        ),
         (
             "continue",
             "`continue` belongs to a loop of the same function",

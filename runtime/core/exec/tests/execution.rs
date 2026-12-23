@@ -6393,6 +6393,10 @@ mod json;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 

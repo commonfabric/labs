@@ -11270,3 +11270,6 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
 
 #[path = "lowering/loops.rs"]
 mod loops;
+
+#[path = "lowering/statements.rs"]
+mod statements;

@@ -333,7 +333,11 @@ const run = handler<{ id: number }, State>(({ id }, s) => { BODY });"#;
 /// one leaves out the write.
 #[track_caller]
 fn check_jump(body: &str, skips: bool) {
-    let handler = Handler::guarded(body);
+    check_jump_of(Handler::guarded(body), body, skips);
+}
+
+#[track_caller]
+fn check_jump_of(handler: Handler, body: &str, skips: bool) {
     let [write] = handler.flows.as_slice() else {
         panic!("{body}: {:?}", handler.flows);
     };
@@ -455,4 +459,57 @@ const run = handler<void, State>((_, s) => { s.visible = count(s); });";
     handler.check(CLOSED, true, PublicWrites(1));
     handler.check(OPEN_ZERO, false, PublicWrites(1));
     handler.check(OPEN_ZERO, true, WriteRefused);
+}
+
+#[test]
+fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
+    let value = "(s.gate ? s.secret : 0)";
+    for body in [
+        format!("switch {value} {{ case 1: break; default: s.visible = 1; }}"),
+        format!("switch {value} {{ case 1: case 2: break; case 0: s.visible = 1; }}"),
+        format!("switch (1) {{ case {value}: break; default: s.visible = 1; }}"),
+    ] {
+        check_jump(&body, true);
+    }
+}
+
+#[test]
+fn a_write_after_a_switch_depends_on_how_its_cases_end() {
+    let switches = |one: &str| {
+        [
+            format!("switch (s.gate ? 'open' : 'shut') {{ case 'open': {one} default: }}"),
+            format!(
+                "const door = doorOf(s.gate); switch (door.kind) {{ case 'open': {one} case 'shut': break; }}"
+            ),
+        ]
+    };
+    let handler = |body: &str, result: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+type Door = {{ kind: 'open' }} | {{ kind: 'shut' }};
+function doorOf(gate: boolean): Door {{ if (gate) return {{ kind: 'open' }}; return {{ kind: 'shut' }}; }}
+{result}
+const run = handler<void, State>((_, s) => {{ {body} }});"
+        ))
+    };
+    for (one, skips) in [
+        ("if (s.secret > 0) return; break;", true),
+        ("if (s.secret > 0) break; break;", false),
+        ("if (s.secret > 0) { return; } else { break; }", true),
+    ] {
+        for body in switches(one) {
+            let body = format!("{body} s.visible = 1;");
+            check_jump_of(handler(&body, ""), &body, skips);
+        }
+    }
+    for body in switches("if (s.secret > 0) continue; break;") {
+        let body = format!("for (const x of [1]) {{ {body} s.visible = 1; }}");
+        check_jump_of(handler(&body, ""), &body, true);
+    }
+    // The function returns the same number for every secret.
+    for body in switches("if (s.secret > 0) return 1; break;") {
+        let pick = format!("function pick(s: State): number {{ {body} return 1; }}");
+        check_jump_of(handler("s.visible = pick(s);", &pick), &body, false);
+    }
 }

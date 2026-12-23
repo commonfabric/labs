@@ -8,6 +8,9 @@ use crate::{limits::Budget, places::Sites};
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use std::{cell::Cell, rc::Rc};
 
+pub(super) const UNREACHABLE: &str =
+    "unreachable statement after `return`, `throw`, `break` or `continue`";
+
 #[derive(Clone)]
 pub(super) struct Value {
     pub id: ValueId,
@@ -17,6 +20,16 @@ pub(super) struct Value {
 }
 
 impl Value {
+    /// The result of a function whose end is never reached.
+    fn unreachable(ty: TypeId) -> Self {
+        Self {
+            id: ValueId(0),
+            ty,
+            trace: Trace::new(),
+            allocations: Allocations::empty(),
+        }
+    }
+
     /// Each influence reference and allocation ID costs one 64-bit entry
     /// on every target, including when copying a shared value for a write.
     pub(super) fn fact_work(&self) -> usize {
@@ -1556,18 +1569,8 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::BinaryExpression(b) => {
                 let left = self.expr(f, &b.left)?;
-                let right = if matches!(b.operator.as_str(), "===" | "!==")
-                    && let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
-                    && let Expression::StringLiteral(l) = b.right.get_inner_expression()
-                {
-                    let name = crate::frontend::literal(l);
-                    let tag = cases
-                        .iter()
-                        .find(|(_, text)| **text == name)
-                        .map(|(&tag, _)| tag)
-                        .ok_or_else(|| f.fail("unknown enum literal"))?;
-                    let constant = self.constant(left.ty, Literal::Enum { tag });
-                    f.push(left.ty, Operation::Constant { constant }, Trace::new())
+                let right = if matches!(b.operator.as_str(), "===" | "!==") {
+                    self.compared(f, &left, &b.right)?
                 } else {
                     self.expr(f, &b.right)?
                 };
@@ -1942,6 +1945,14 @@ impl<'a> Lower<'a, '_> {
                     self.use_row(f, &m.object, s)?;
                 }
                 self.member(f, v, m.property.name.as_str(), s)
+            }
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => {
+                Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "PLAN-61",
+                    "an assignment is a statement and not a value, write it on a line of its own",
+                ))
             }
             _ => Err(self.graph.error(
                 &f.file,
@@ -2319,6 +2330,39 @@ impl<'a> Lower<'a, '_> {
             trace,
         );
         self.fresh_array(f, result)
+    }
+
+    /// The value of `e`, which is compared for equality with `left`.
+    fn compared(&mut self, f: &mut Frame, left: &Value, e: &'a Expression<'a>) -> Result<Value> {
+        if let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
+            && let Expression::StringLiteral(l) = e.get_inner_expression()
+        {
+            let name = crate::frontend::literal(l);
+            let tag = cases
+                .iter()
+                .find(|(_, text)| **text == name)
+                .map(|(&tag, _)| tag)
+                .ok_or_else(|| f.fail("unknown enum literal"))?;
+            let constant = self.constant(left.ty, Literal::Enum { tag });
+            return Ok(f.push(left.ty, Operation::Constant { constant }, Trace::new()));
+        }
+        self.expr(f, e)
+    }
+
+    /// Whether `left` equals the value of `e`.
+    pub(super) fn equal(
+        &mut self,
+        f: &mut Frame,
+        left: Value,
+        e: &'a Expression<'a>,
+    ) -> Result<Value> {
+        if self.undefined(f, e) {
+            let ty = self.ty(TypeDef::Bool);
+            let some = f.push(ty, Operation::OptionalIsSome { value: left.id }, left.trace);
+            return Ok(f.push(ty, Operation::Not { value: some.id }, some.trace));
+        }
+        let right = self.compared(f, &left, e)?;
+        self.binary(f, left, "===", right)
     }
 
     pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
@@ -2784,7 +2828,7 @@ impl<'a> Lower<'a, '_> {
         for (index, st) in body.body.statements.iter().enumerate() {
             if let Statement::ReturnStatement(r) = st {
                 if index + 1 != body.body.statements.len() {
-                    return Err(f.fail("unreachable statement"));
+                    return Err(f.fail(UNREACHABLE));
                 }
                 if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
@@ -2797,14 +2841,22 @@ impl<'a> Lower<'a, '_> {
                     return Ok(Some(v));
                 }
             } else if let Statement::SwitchStatement(sw) = st
-                && f.returns.is_some()
+                && let Some(ty) = f.returns
                 && index + 1 == body.body.statements.len()
             {
-                let v = self
-                    .dispatch(f, sw, f.returns)?
-                    .ok_or_else(|| f.fail("expected switch result"))?;
-                f.block.exit = Exit::Return { value: Some(v.id) };
-                return Ok(Some(v));
+                if let Some(v) = self.returned_switch(f, sw, ty)? {
+                    f.block.exit = Exit::Return { value: Some(v.id) };
+                    return Ok(Some(v));
+                }
+            } else if let Statement::ThrowStatement(t) = st {
+                if index + 1 != body.body.statements.len() {
+                    return Err(f.fail(UNREACHABLE));
+                }
+                self.throw(f, t)
+                    .map_err(|error| self.locate(&f.file, t.span, error))?;
+                return Ok(f.returns.map(|ty| {
+                    Value::unreachable(ty).with_allocations(f.return_allocations.clone())
+                }));
             } else if body.expression
                 && let Statement::ExpressionStatement(st) = st
             {
@@ -2812,6 +2864,7 @@ impl<'a> Lower<'a, '_> {
                     && self.graph.writes(&f.file, c)
                 {
                     self.action(f, &st.expression)?;
+                    return Ok(None);
                 } else {
                     let v = self.expr(f, &st.expression)?;
                     f.block.exit = Exit::Return { value: Some(v.id) };
@@ -2821,7 +2874,24 @@ impl<'a> Lower<'a, '_> {
                 self.statement(f, st)?
             }
         }
-        Ok(None)
+        f.returns.map(|ty| self.end(f, ty)).transpose()
+    }
+
+    /// Ends a function that declares a result, after its last statement. The
+    /// type checker has found that this place is reached only where the result
+    /// can be `undefined`.
+    fn end(&mut self, f: &mut Frame, ty: TypeId) -> Result<Value> {
+        let mut value = Value::unreachable(ty);
+        if let TypeDef::Optional { .. } = self.plan.types[ty.0 as usize] {
+            value = f.push(ty, Operation::OptionalNone, Trace::new());
+            f.block.exit = Exit::Return {
+                value: Some(value.id),
+            };
+        } else {
+            f.block.exit = Exit::InvalidValue;
+        }
+        value.allocations.merge(&f.return_allocations);
+        Ok(value)
     }
 
     pub(super) fn statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
@@ -2832,7 +2902,7 @@ impl<'a> Lower<'a, '_> {
     fn lower_statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
         match st {
             Statement::FunctionDeclaration(_) => Ok(()),
-            Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
+            Statement::SwitchStatement(sw) => self.switch(f, sw),
             Statement::ForOfStatement(st) => self.for_of(f, st),
             Statement::ForStatement(st) => self.for_loop(f, st),
             Statement::WhileStatement(st) => self.repeat(
@@ -2855,10 +2925,7 @@ impl<'a> Lower<'a, '_> {
             ),
             Statement::BreakStatement(_) => {
                 let target = f.exits.on_break.ok_or_else(|| {
-                    f.fail(
-                        "`break` leaves a loop of the same function, \
-                         or a `switch` whose cases do not return a value",
-                    )
+                    f.fail("`break` leaves a loop or a `switch` of the same function")
                 })?;
                 f.block.exit = f.leave(target);
                 Ok(())
@@ -2885,16 +2952,13 @@ impl<'a> Lower<'a, '_> {
                 f.block.exit = Exit::Return { value: Some(v.id) };
                 Ok(())
             }
+            Statement::EmptyStatement(_) => Ok(()),
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => {
                 for st in &b.body {
                     if f.ended() {
-                        return Err(self.plan_error(
-                            &f.file,
-                            st.span(),
-                            "unreachable statement after `return`, `throw`, `break` or `continue`",
-                        ));
+                        return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
                     }
                     self.statement(f, st)?
                 }
@@ -2904,30 +2968,7 @@ impl<'a> Lower<'a, '_> {
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }
-            Statement::ThrowStatement(t) if !f.path.is_empty() => {
-                if let Expression::NewExpression(new) = t.argument.get_inner_expression()
-                    && let Expression::Identifier(id) = &new.callee
-                    && id.name == "Error"
-                    && self.graph.symbol(&f.file, id).is_none()
-                    && let [Argument::StringLiteral(message)] = new.arguments.as_slice()
-                {
-                    let reason = self.literal(
-                        f,
-                        TypeDef::String,
-                        Literal::String {
-                            value: crate::frontend::literal(message),
-                        },
-                    );
-                    f.block.exit = Exit::Fault { reason: reason.id };
-                    return Ok(());
-                }
-                Err(self.graph.error(
-                    &f.file,
-                    t.span,
-                    "PLAN-61",
-                    "throw an Error with a literal message",
-                ))
-            }
+            Statement::ThrowStatement(t) if !f.path.is_empty() => self.throw(f, t),
             Statement::IfStatement(i) => {
                 let cond = self.expr(f, &i.test)?;
                 let cond = self.truthy(f, cond)?;
@@ -2972,6 +3013,32 @@ impl<'a> Lower<'a, '_> {
                 "unsupported statement, use const, if, a call or a state assignment",
             )),
         }
+    }
+
+    /// Refuses the event with the message of the error.
+    fn throw(&mut self, f: &mut Frame, t: &'a ThrowStatement<'a>) -> Result<()> {
+        if let Expression::NewExpression(new) = t.argument.get_inner_expression()
+            && let Expression::Identifier(id) = &new.callee
+            && id.name == "Error"
+            && self.graph.symbol(&f.file, id).is_none()
+            && let [Argument::StringLiteral(message)] = new.arguments.as_slice()
+        {
+            let reason = self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: crate::frontend::literal(message),
+                },
+            );
+            f.block.exit = Exit::Fault { reason: reason.id };
+            return Ok(());
+        }
+        Err(self.graph.error(
+            &f.file,
+            t.span,
+            "PLAN-61",
+            "throw an Error with a literal message",
+        ))
     }
 
     pub(super) fn variables(
@@ -3228,6 +3295,13 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
         match e.get_inner_expression() {
+            Expression::SequenceExpression(steps) => {
+                for step in &steps.expressions {
+                    self.action(f, step)
+                        .map_err(|error| self.locate(&f.file, step.span(), error))?;
+                }
+                Ok(())
+            }
             Expression::AssignmentExpression(a) => {
                 if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
                     return self.local_assignment(f, id, a.operator.as_str(), Some(&a.right));

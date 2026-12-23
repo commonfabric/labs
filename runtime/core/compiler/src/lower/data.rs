@@ -1,7 +1,8 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
-use function::{Allocations, Projection};
+use function::{Allocations, Projection, UNREACHABLE};
+use std::rc::Rc;
 
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
@@ -1355,18 +1356,68 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
-    pub(super) fn dispatch(
+    /// Lowers a `switch` as a statement.
+    pub(super) fn switch(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
+        if self.selects_variant(f, sw)? {
+            self.select_variant(f, sw, None)?;
+            Ok(())
+        } else {
+            self.compare_cases(f, sw)
+        }
+    }
+
+    /// Lowers a `switch` that ends a function whose result has the type `ty`,
+    /// where each case ends in a `return` of its value.
+    pub(super) fn returned_switch(
+        &mut self,
+        f: &mut Frame,
+        sw: &'a SwitchStatement<'a>,
+        ty: TypeId,
+    ) -> Result<Option<Value>> {
+        fn returns(statements: &[Statement]) -> bool {
+            match statements.last() {
+                Some(Statement::ReturnStatement(r)) => r.argument.is_some(),
+                Some(Statement::BlockStatement(b)) => returns(&b.body),
+                _ => false,
+            }
+        }
+        if sw.cases.iter().all(|case| returns(&case.consequent)) && self.selects_variant(f, sw)? {
+            self.select_variant(f, sw, Some(ty))
+        } else {
+            self.switch(f, sw)?;
+            Ok(None)
+        }
+    }
+
+    /// Whether each case has statements of its own and names one variant of a
+    /// tagged union by its tag.
+    fn selects_variant(&self, f: &Frame, sw: &'a SwitchStatement<'a>) -> Result<bool> {
+        let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
+            return Ok(false);
+        };
+        let Ty::Union(variants) = self.graph.checked(&f.file, m.object.span())? else {
+            return Ok(false);
+        };
+        let tag = m.property.name.as_str();
+        Ok(sw.cases.iter().all(|case| {
+            let Some(Expression::StringLiteral(s)) = &case.test else {
+                return false;
+            };
+            !case.consequent.is_empty()
+                && Ty::tagged_case(variants, tag, &crate::frontend::literal(s)).is_some()
+        }))
+    }
+
+    /// Lowers a `switch` on the tag of a union. With `result`, each case yields
+    /// the value that its last statement returns.
+    fn select_variant(
         &mut self,
         f: &mut Frame,
         sw: &'a SwitchStatement<'a>,
         result: Option<TypeId>,
     ) -> Result<Option<Value>> {
         let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
-            return Err(self.plan_error(
-                &f.file,
-                sw.discriminant.span(),
-                "switch on a union discriminant",
-            ));
+            unreachable!("the caller checked the discriminant");
         };
         let union = self.expr(f, &m.object)?;
         let variants =
@@ -1375,10 +1426,11 @@ impl<'a> Lower<'a, '_> {
             })?;
         let mut arms = Map::new();
         let mut trace = union.trace.clone();
-        let rows = f.rows.clone();
-        for (index, case) in sw.cases.iter().enumerate() {
+        // No case sees what another one assigned.
+        let (rows, env) = (f.rows.clone(), f.env.clone());
+        for case in &sw.cases {
             let Some(Expression::StringLiteral(s)) = &case.test else {
-                return Err(self.plan_error(&f.file, case.span, "use literal cases"));
+                unreachable!("the caller checked the cases");
             };
             let tag = Ty::tagged_case(
                 &variants,
@@ -1389,33 +1441,21 @@ impl<'a> Lower<'a, '_> {
                 as u32;
             let mut arm = self.branch_frame(f, tag)?;
             arm.rows = rows.clone();
+            arm.env = env.clone();
             arm.branch.extend(union.trace.clone());
-            arm.returns = result;
-            arm.exits.on_break = result.is_none().then_some(arm.path.len());
-            let terminated = self.case_body(&mut arm, &case.consequent)?;
-            if !terminated && index + 1 < sw.cases.len() {
-                return Err(self.plan_error(
-                    &f.file,
-                    case.span,
-                    "end each case with break, return or throw",
-                ));
-            }
-            if let Some(ty) = result {
-                let Exit::Return { value: Some(value) } = arm.block.exit else {
-                    return Err(self.plan_error(
-                        &f.file,
-                        case.span,
-                        "expected a return in each case",
-                    ));
-                };
+            arm.exits.on_break = Some(arm.path.len());
+            self.case_body(&mut arm, &case.consequent)?;
+            if let Some(ty) = result
+                && let Exit::Return { value: Some(value) } = arm.block.exit
+            {
                 arm.block.result = Some(ty);
                 arm.block.exit = Exit::Yield { value: Some(value) };
+            } else if arm.block.exit == arm.leave(arm.path.len()) {
+                arm.block.exit = Exit::Yield { value: None };
             }
             f.merge_bindings(&arm, self.graph.budget)?;
             trace.extend(arm.branch.iter().cloned());
-            if arms.insert(tag, arm.into_arm()).is_some() {
-                return Err(self.plan_error(&f.file, case.span, "duplicate case"));
-            }
+            arms.insert(tag, arm.into_arm());
         }
         let op = Operation::Switch {
             value: union.id,
@@ -1432,25 +1472,116 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<bool> {
-        let mut terminated = false;
-        for st in statements {
-            if terminated {
-                return Err(self.plan_error(
-                    &f.file,
-                    st.span(),
-                    "unreachable statement after case exit",
-                ));
+    /// Lowers a `switch` that compares its value with each case in turn. Each
+    /// group of cases that share statements is an `if` that ends by leaving the
+    /// block around all of them, so many cases need no deeper nesting. The
+    /// statements of `default` follow the last of them.
+    fn compare_cases(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
+        let value = self.expr(f, &sw.discriminant)?;
+        f.branch.extend(value.trace.iter().cloned());
+        let mut block = self.branch_frame(f, 0)?;
+        let end = block.path.len();
+        let mut after = f.branch.clone();
+        let mut include = |inner: &Frame| {
+            for mut read in inner.branch.difference(&f.branch).cloned() {
+                Rc::make_mut(&mut read).dynamic = true;
+                after.insert(read);
             }
-            terminated = match st {
-                Statement::BlockStatement(b) => self.case_body(f, &b.body)?,
-                Statement::BreakStatement(b) if b.label.is_none() => true,
-                _ => {
-                    self.statement(f, st)?;
-                    f.ended()
-                }
-            };
+        };
+        // No case sees what another one assigned.
+        let env = block.env.clone();
+        let mut default = None;
+        let mut group: (Option<Value>, bool) = (None, false);
+        for (index, case) in sw.cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                let equal = self
+                    .equal(&mut block, value.clone(), test)
+                    .map_err(|error| self.locate(&block.file, test.span(), error))?;
+                block.branch.extend(equal.trace.iter().cloned());
+                group.0 = Some(match group.0.take() {
+                    Some(earlier) => self.either(&mut block, earlier, equal)?,
+                    None => equal,
+                });
+            } else {
+                group.1 = true;
+            }
+            if case.consequent.is_empty() && index + 1 < sw.cases.len() {
+                continue;
+            }
+            let (matched, is_default) = std::mem::take(&mut group);
+            if is_default {
+                default = Some(&case.consequent);
+                continue;
+            }
+            let matched = matched.expect("a group without `default` has a test");
+            let arm = self.case_arm(&block, &env, end, &case.consequent)?;
+            include(&arm);
+            block.merge_bindings(&arm, self.graph.budget)?;
+            let no = self.forwarding_arm(&block, None, Exit::Yield { value: None })?;
+            block.effect(Operation::If {
+                condition: matched.id,
+                yes: Box::new(arm.into_arm()),
+                no,
+            });
         }
-        Ok(terminated)
+        if let Some(statements) = default {
+            let arm = self.case_arm(&block, &env, end, statements)?;
+            include(&arm);
+            block.merge_bindings(&arm, self.graph.budget)?;
+            block.effect(Operation::Block {
+                arm: Box::new(arm.into_arm()),
+            });
+        }
+        include(&block);
+        f.merge_bindings(&block, self.graph.budget)?;
+        f.branch = after;
+        f.effect(Operation::Block {
+            arm: Box::new(block.into_arm()),
+        });
+        Ok(())
+    }
+
+    /// Lowers the statements of a case that ends by leaving the block whose
+    /// path has `end` entries.
+    fn case_arm(
+        &mut self,
+        block: &Frame,
+        env: &Map<Key, function::Binding>,
+        end: usize,
+        statements: &'a [Statement<'a>],
+    ) -> Result<Frame> {
+        let mut arm = self.branch_frame(block, 0)?;
+        arm.env.clone_from(env);
+        arm.exits.on_break = Some(end);
+        self.case_body(&mut arm, statements)?;
+        if !arm.ended() {
+            arm.block.exit = arm.leave(end);
+        }
+        Ok(arm)
+    }
+
+    /// Whether one of two conditions holds, both of which are known.
+    fn either(&mut self, f: &mut Frame, a: Value, b: Value) -> Result<Value> {
+        let yielded = |value: &Value| Exit::Yield {
+            value: Some(value.id),
+        };
+        let mut trace = a.trace.clone();
+        trace.extend(b.trace.iter().cloned());
+        let op = Operation::If {
+            condition: a.id,
+            yes: self.forwarding_arm(f, Some(a.ty), yielded(&a))?,
+            no: self.forwarding_arm(f, Some(a.ty), yielded(&b))?,
+        };
+        Ok(f.push(a.ty, op, trace))
+    }
+
+    fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<()> {
+        for st in statements {
+            if f.ended() {
+                return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
+            }
+            self.statement(f, st)?;
+        }
+        Ok(())
     }
 }
