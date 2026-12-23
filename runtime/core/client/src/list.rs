@@ -131,7 +131,6 @@ fn malformed(message: &str) -> ClientError {
 pub struct ListHandle {
     stream: FollowHandle,
     rows: Rows,
-    window: usize,
 }
 
 impl ListHandle {
@@ -139,8 +138,9 @@ impl ListHandle {
     /// column without a value makes the whole list [`ClientError::Unavailable`].
     /// A later call can then still return the items.
     pub async fn next(&mut self) -> ClientResult<Items> {
-        self.rows.apply(self.stream.next().await?)?;
-        if self.rows.order.len() >= self.window {
+        let (delivery, more) = self.stream.next_window().await?;
+        self.rows.apply(delivery)?;
+        if more {
             return Err(ClientError::Usage(
                 "The list is longer than one window. Read it in parts.".into(),
             ));
@@ -172,16 +172,14 @@ impl Client {
     }
 
     async fn open_list(&self, address: &Address, once: bool) -> ClientResult<ListHandle> {
-        let window = self.limits.window;
         let options = Read {
-            count: Some(window),
+            count: Some(self.limits.window),
             ..Read::default()
         };
         Ok(ListHandle {
             stream: (self.open_view(address, options, once).await)
                 .map_err(ClientError::classify)?,
             rows: Rows::default(),
-            window: window as usize,
         })
     }
 }

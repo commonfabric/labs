@@ -668,9 +668,16 @@ impl FollowHandle {
 
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
+        Ok(self.next_window().await?.0)
+    }
+
+    /// Also reports whether the view has rows after the window.
+    pub(crate) async fn next_window(&mut self) -> ClientResult<(TypedDelivery, bool)> {
         let packet = self.packet().await.map_err(ClientError::classify)?;
+        let more = packet.binding.is_some_and(|binding| binding.has_more);
         let export = self.packet_export(&packet)?;
-        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+        let delivery = TypedDelivery::decode(packet, export).map_err(ClientError::classify)?;
+        Ok((delivery, more))
     }
 
     /// Renders a baseline or delta using the interface of this subscription.

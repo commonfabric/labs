@@ -927,6 +927,15 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
 
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    describe_export(peer, space, items_query()).await
+}
+
+/// Describes a target with `query` and a verb.
+async fn describe_export(
+    peer: &mut Socket,
+    space: Id,
+    query: commonfabric_core_protocol::describe::Export,
+) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
         describe::{Callable, Describe, Described, Export, ExportKind, Type},
@@ -947,7 +956,6 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     };
     send(peer, 0, resolved.encode().unwrap()).await?;
     let request = Describe::decode(&binary(peer).await?).unwrap();
-    let query = items_query();
     let verb = Export {
         id: 18,
         name: "reset".into(),
@@ -1464,6 +1472,114 @@ async fn a_subscription_ended_as_busy_resumes_with_a_fresh_baseline() -> Result<
         seen.iter().map(|n| (n.kind, n.attempt)).collect::<Vec<_>>(),
         [(crate::BusyKind::Follow, 1)]
     );
+    Ok(())
+}
+
+/// A baseline of `ids`, whose rows have no value in their one column.
+fn listed(
+    seq: u64,
+    sub: &commonfabric_core_protocol::protocol::SubscribeMessage,
+    ids: &[u8],
+    more: bool,
+) -> Vec<u8> {
+    use commonfabric_core_protocol::{
+        protocol::{Dictionaries, FirstMessage},
+        wire::Writer,
+    };
+    let mut rows = Writer::payload();
+    for word in [0, 1, 17, 0, 2 * ids.len() as u32] {
+        rows.u32(word).unwrap();
+    }
+    for (id, at) in ids.iter().zip(0..) {
+        rows.byte(1).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.u32(at).unwrap();
+        rows.byte(2).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.byte(0).unwrap();
+        rows.u32(1).unwrap();
+        rows.u32(1).unwrap();
+        rows.bytes(&[1, 0, 0]).unwrap();
+        rows.u32(0).unwrap();
+        rows.u32(0).unwrap();
+    }
+    let mut dictionaries = Dictionaries::default();
+    dictionaries.identifiers.extend(sub.sub_id.to_le_bytes());
+    dictionaries.identifiers.extend([6; 32]);
+    dictionaries.identifiers.extend([5; 32]);
+    dictionaries.identifiers.extend(17u32.to_le_bytes());
+    dictionaries.identifiers.push(more.into());
+    let first = FirstMessage {
+        seq,
+        sub_id: sub.sub_id,
+        request_id: sub.request_id,
+        positions: Default::default(),
+        dictionaries,
+        rows: rows.finish(),
+        support_rows: vec![],
+        changes: None,
+    };
+    ServerMessage::First(first).encode().unwrap()
+}
+
+/// Reads and follows a list of `ids` that the simulated server describes as `export`.
+async fn read_list(
+    export: commonfabric_core_protocol::describe::Export,
+    ids: &[u8],
+    more: bool,
+) -> Result<[crate::ClientResult<crate::Items>; 2]> {
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let list = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_export(&mut peer, client.principal().digest(), export).await?;
+        let read = subscription(&mut peer).await?;
+        assert!(read.once);
+        assert_eq!(read.window.count, client.limits.window);
+        send(&mut peer, 0, listed(3, &read, ids, more)).await?;
+        // The end of the first read can arrive before the next subscription.
+        let follow = loop {
+            if let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+            {
+                break sub;
+            }
+        };
+        assert!(!follow.once);
+        send(&mut peer, 0, listed(4, &follow, ids, more)).await
+    };
+    let read = async {
+        let once = client.read_list(&list).await;
+        let followed = client.follow_list(&list).await?.next().await;
+        Ok([once, followed])
+    };
+    let ((), items) = timeout(TIMEOUT, async { tokio::try_join!(respond, read) }).await??;
+    Ok(items)
+}
+
+#[tokio::test]
+async fn a_list_is_read_whole_or_refused() -> Result<()> {
+    use commonfabric_core_protocol::describe::ExportKind;
+    let output = commonfabric_core_protocol::describe::Export {
+        kind: ExportKind::Output,
+        ..items_query()
+    };
+    for ids in [&[][..], &[8, 9]] {
+        for items in read_list(output.clone(), ids, false).await? {
+            let item = Some(crate::TypedValue::Record(Default::default()));
+            assert_eq!(items?, vec![item; ids.len()]);
+        }
+    }
+    for items in read_list(output, &[8, 9], true).await? {
+        assert!(matches!(items, Err(crate::ClientError::Usage(_))));
+    }
+    // The columns of a query have no names.
+    for items in read_list(items_query(), &[8], false).await? {
+        assert!(matches!(items, Err(crate::ClientError::Protocol(_))));
+    }
     Ok(())
 }
 
