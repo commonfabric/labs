@@ -423,7 +423,8 @@ impl Shared {
         }
         let Some(file) = self.evaluate(live, id, peer, at) else {
             let mut lacking = worker.busy_sources.take();
-            lacking.extend(&worker.remote.borrow().lacking);
+            let remote = worker.remote.borrow();
+            lacking.extend(remote.lacking.union(&remote.closed));
             if lacking.is_empty() {
                 return Fetched::Refused;
             }

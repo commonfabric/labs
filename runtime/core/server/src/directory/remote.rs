@@ -19,7 +19,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{FieldType, InterfaceId},
+    plan::{FieldType, InterfaceId, UnavailableReason},
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -34,7 +34,7 @@ use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
     exec_core::composition::{Frame, ReferenceSite, Unreadable},
-    interconnect::GateRefusal,
+    interconnect::{GateRefusal, SpaceLocation},
 };
 
 /// The position of a remote space that one image shows. A later cut orders
@@ -212,9 +212,10 @@ impl ExportImage {
             world,
             session,
             |name, ty, shape, labels| {
-                let value = (!self.pending.contains(name))
-                    .then(|| self.export(&plan, name, ty, shape, labels))
-                    .flatten();
+                if self.pending.contains(name) {
+                    return Ok(Err(Unreadable::Syncing(labels.public())));
+                }
+                let value = self.export(&plan, name, ty, shape, labels);
                 Ok(value.ok_or(Unreadable::Refused(labels.public())))
             },
         )
@@ -235,10 +236,11 @@ pub enum RemoteLookup {
     Ready(Arc<ExportImage>),
     /// No image is held and a fetch could supply one.
     Pending,
-    /// The space's host refused the viewer. It gives no reason, so an absent
-    /// instance and a forbidden one look alike.
+    /// The space's host refused the viewer, or no server is known to hold the
+    /// space. It gives no reason, so an absent instance, a forbidden one and a
+    /// space that never existed look alike.
     Refused,
-    /// The space's host cannot be reached.
+    /// A server is known to hold the space, and it cannot be reached.
     Unavailable,
 }
 
@@ -406,10 +408,15 @@ pub(super) struct Pass {
     viewer: Option<Viewer>,
     reads: BTreeMap<ImageKey, RemoteLookup>,
     cuts: BTreeMap<(Viewer, SpaceId), (ImageKey, Cut)>,
+    /// The instances that a later image can still show the viewer.
+    awaited: BTreeSet<(Viewer, SpaceId, Id)>,
+    /// The spaces that this server holds and could not open. One that never
+    /// existed or was deleted opens without an error.
+    pub closed: BTreeSet<SpaceId>,
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
-    /// The spaces that could not be read now, but might be read later.
+    /// The other spaces that could not be read now, but might be read later.
     pub lacking: BTreeSet<SpaceId>,
     /// A file whose images this evaluation reads as refused.
     withheld: Option<BlobRef>,
@@ -456,22 +463,51 @@ impl Pass {
                     } else {
                         (key.clone(), image.cut)
                     };
+                    self.await_image(key);
                     self.lack(view, older, Some(cut));
                     return RemoteLookup::Pending;
                 }
             },
             RemoteLookup::Unavailable => {
-                self.lacking.insert(key.space);
+                self.await_image(key);
             }
             RemoteLookup::Refused => (),
         }
         found
     }
 
+    /// Why a view that could not project `target` has no values of it.
+    /// XSPACE-56 has a source that is loading or out of reach read as
+    /// `syncing`. Any other cause reads as `refused`, which tells the viewer
+    /// nothing more. `busy` holds the local spaces that gave no turn.
+    pub fn absence(
+        &self,
+        directory: &Shared,
+        target: &ExternalInstance,
+        busy: &BTreeSet<SpaceId>,
+    ) -> UnavailableReason {
+        let awaited = self.viewer.is_some_and(|viewer| {
+            self.awaited
+                .contains(&(viewer, target.space, target.instance))
+        });
+        let closed = self.closed.contains(&target.space);
+        if awaited || closed || busy.contains(&target.space) && !directory.unlocated(target.space) {
+            UnavailableReason::Syncing
+        } else {
+            UnavailableReason::Refused
+        }
+    }
+
+    fn await_image(&mut self, key: &ImageKey) {
+        self.lacking.insert(key.space);
+        self.awaited
+            .insert((key.read_by(), key.space, key.instance));
+    }
+
     // An event names every image it lacks before the directory requests
     // them, outside the turn. A view has no later point to do so.
     fn lack(&mut self, view: &dyn RemoteView, key: ImageKey, stale: Option<Cut>) {
-        self.lacking.insert(key.space);
+        self.await_image(&key);
         if self.display {
             view.need(key);
         } else {
@@ -578,6 +614,8 @@ impl Pass {
     pub fn absorb(&mut self, other: Self) {
         self.reads.extend(other.reads);
         self.cuts.extend(other.cuts);
+        self.awaited.extend(other.awaited);
+        self.closed.extend(other.closed);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
         self.lacking.extend(other.lacking);
@@ -585,6 +623,19 @@ impl Pass {
 }
 
 impl Shared {
+    /// Whether nothing shows that `id` exists. A space that never existed
+    /// reads as one that refuses the viewer (XSPACE-56).
+    fn unlocated(&self, id: SpaceId) -> bool {
+        let gate = self.gate.as_ref();
+        gate.is_some_and(|gate| {
+            matches!(
+                gate.check(&did(&id), 0),
+                Err(GateRefusal::GateClosed { current: None })
+            )
+        }) && self.space_location(id) == SpaceLocation::Unknown
+            && !self.has_departed(id)
+    }
+
     /// Whether `id` can only be read through the remote view. A space this
     /// host has sealed is still its own.
     pub(super) fn elsewhere(&self, id: SpaceId) -> bool {

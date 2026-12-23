@@ -29,7 +29,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Describe, Described},
     resolve::{Resolve, Resolved, ResolvedMessage},
-    session::{ClientKind, Open, Refused},
+    session::{ClientKind, Closing, Control, CoreSupport, Open, Refused},
 };
 use commonfabric_core_exec::{
     Datum, Value as ExecValue,
@@ -39,7 +39,10 @@ use commonfabric_core_exec::{
         space_review_signing_bytes,
     },
 };
-use commonfabric_core_identity::{Delegation, Kind, MlDsa65Did, Scope, SigningKey};
+use commonfabric_core_identity::{
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, ReadDelegation, ReadsFor, Role as Ceiling,
+    Scope, SigningKey, Target as Revoked,
+};
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{ExecutablePlan, executable_hash},
@@ -52,10 +55,14 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
-        MAX_HOST_FRAME, SessionBinding, SpaceControl, StreamOpenHeader, WireError, WriteGuard,
-        WritePermit,
+        MAX_HOST_FRAME, SessionBinding, SessionDelegation, SpaceControl, StreamOpenHeader,
+        WireError, WriteGuard, WritePermit,
     },
-    lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
+    lifecycle::{
+        Features, SessionConfig, Sessions,
+        chain::{Policy, Revocations, verify_routed_open},
+        open_bytes,
+    },
     protocol::*,
 };
 use commonfabric_core_store::{
@@ -302,6 +309,27 @@ impl Host {
         authority: Option<String>,
         creators: &[u8],
     ) -> Self {
+        let config = SessionConfig {
+            authority,
+            ..Default::default()
+        };
+        Self::serve_with_config(
+            dir,
+            require_session_binding,
+            creator_limit,
+            config,
+            creators,
+        )
+        .await
+    }
+
+    async fn serve_with_config(
+        dir: tempfile::TempDir,
+        require_session_binding: bool,
+        creator_limit: usize,
+        sessions: SessionConfig,
+        creators: &[u8],
+    ) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -324,15 +352,9 @@ impl Host {
         .require_session_binding(require_session_binding);
         let addr = endpoint.local_addr().unwrap();
         let spaces = endpoint.spaces();
-        let auth = Auth::new(
-            key(99),
-            SessionConfig {
-                authority,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .with_interconnect(endpoint);
+        let auth = Auth::new(key(99), sessions)
+            .unwrap()
+            .with_interconnect(endpoint);
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = listener.local_addr().unwrap();
@@ -3447,6 +3469,35 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
     host.stop().await;
 }
 
+/// The binding of a session that `signer` opened at `auth` through the router
+/// whose key is 98, and the proof that the router forwards with it.
+fn make_opn1_binding(signer: &SigningKey, auth: &str) -> (SessionBinding, Vec<u8>) {
+    let router_did = key(98).did().to_string();
+    let challenge_nonce = [0x61u8; 16];
+    let client_nonce = [0x62u8; 16];
+    let binding = SessionBinding {
+        slot: 1,
+        anchor: commonfabric_core_identity::session_anchor(
+            &router_did,
+            &challenge_nonce,
+            &client_nonce,
+            signer.public_key(),
+        ),
+        render_validity_ms: 60_000,
+        public_key: Box::new(*signer.public_key()),
+    };
+    let statement = open_bytes(&challenge_nonce, &router_did, auth);
+    let proof = SessionBinding::encode_open_proof(
+        &router_did,
+        auth,
+        &challenge_nonce,
+        &client_nonce,
+        &signer.try_sign_cose(&statement).unwrap(),
+    )
+    .unwrap();
+    (binding, proof)
+}
+
 /// Full routed interconnect integration test for browser shell delegated
 /// sessions (`EXTENSION_DELEGATION`: `Represents` persona->device chain +
 /// `reads_for` grant) and `ClientKind::Engine` (`EXTENSION_CLIENT_KIND`),
@@ -3454,11 +3505,7 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
 /// extensions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routed_browser_shell_delegated_engine_session_and_rejections() {
-    use commonfabric_core_abi::session::CoreSupport;
-    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role as Ceiling};
-    use commonfabric_core_server::interconnect::{
-        EXTENSION_CLIENT_KIND, EXTENSION_DELEGATION, SessionDelegation,
-    };
+    use commonfabric_core_server::interconnect::{EXTENSION_CLIENT_KIND, EXTENSION_DELEGATION};
     use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 
     let host = Host::serve_with_creators(
@@ -3486,35 +3533,6 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     host.gate.open(space(sp_seed).as_str(), 1);
 
     let (_endpoint, connection) = host.router().await;
-
-    let router_did = key(98).did().to_string();
-    let make_opn1_binding = |signer: &SigningKey, auth: &str| {
-        let challenge_nonce = [0x61u8; 16];
-        let client_nonce = [0x62u8; 16];
-        let anchor = commonfabric_core_identity::session_anchor(
-            &router_did,
-            &challenge_nonce,
-            &client_nonce,
-            signer.public_key(),
-        );
-        let binding = SessionBinding {
-            slot: 1,
-            anchor,
-            render_validity_ms: 60_000,
-            public_key: Box::new(*signer.public_key()),
-        };
-        let statement = open_bytes(&challenge_nonce, &router_did, auth);
-        let detached = &signer.try_sign_cose(&statement).unwrap();
-        let proof = SessionBinding::encode_open_proof(
-            &router_did,
-            auth,
-            &challenge_nonce,
-            &client_nonce,
-            detached,
-        )
-        .unwrap();
-        (binding, proof)
-    };
 
     // Establish Home spaces for Person (1) and Persona (2) so the host's
     // local revocation index is authoritative for both issuers.
@@ -4011,6 +4029,266 @@ export const Page = pattern((_s:PatternState<{}>)=>({
     }
 
     host.stop().await;
+}
+
+/// Revocation records that a test can add to and make unavailable.
+#[derive(Default)]
+struct Records {
+    targets: std::sync::Mutex<Vec<(MlDsa65Did, Revoked)>>,
+    unavailable: AtomicBool,
+}
+
+impl Revocations for Records {
+    fn revoked(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return None;
+        }
+        let revoked = [Revoked::Id(id), Revoked::Delegate(delegate.clone())];
+        let targets = self.targets.lock().unwrap();
+        Some(
+            targets
+                .iter()
+                .any(|(by, target)| by == issuer && revoked.contains(target)),
+        )
+    }
+
+    fn record(&self, issuer: &MlDsa65Did, target: &Revoked) -> HostResult<()> {
+        let record = (issuer.clone(), target.clone());
+        self.targets.lock().unwrap().push(record);
+        Ok(())
+    }
+}
+
+/// A host whose revocations a test controls, and what a router sends it for
+/// device 3, which represents persona 2 and reads for person 1.
+struct Delegated {
+    host: Host,
+    records: Arc<Records>,
+    link: Delegation,
+    grant: ReadDelegation,
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+}
+
+impl Delegated {
+    const AUTHORITY: &str = "router.example.com:443";
+
+    async fn start() -> Self {
+        let records = Arc::new(Records::default());
+        let config = SessionConfig {
+            authority: Some(Self::AUTHORITY.to_owned()),
+            delegations: Some(Policy {
+                represents_ms: 3_600_000,
+                acts_for_ms: 3_600_000,
+                reads_for_ms: 3_600_000,
+                revocations: records.clone(),
+            }),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::serve_with_config(dir, true, 4, config, &[2]).await;
+        host.serving().await;
+        host.gate.open(space(10).as_str(), 1);
+        let (_endpoint, connection) = host.router().await;
+        let start = now() - 1_000;
+        let server = key(98).did().clone();
+        let link = Delegation::issue(
+            &key(2),
+            key(3).did().clone(),
+            Some(server.clone()),
+            Kind::Represents,
+            Scope::ALL,
+            start,
+            Some(start + 3_600_000),
+        )
+        .unwrap();
+        let grant = ReadDelegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(server),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![key(1).did().clone()]),
+                role: Ceiling::Reader,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+                further: false,
+            },
+            start,
+            Some(start + 3_600_000),
+        )
+        .unwrap();
+        Self {
+            host,
+            records,
+            link,
+            grant,
+            _endpoint,
+            connection,
+        }
+    }
+
+    /// Opens a stream of the device's session for space 10.
+    async fn open(&self, kind: &ClientKind) -> Route {
+        let (binding, proof) = make_opn1_binding(&key(3), Self::AUTHORITY);
+        let header = StreamOpenHeader {
+            session_id: [30; 16],
+            principal: PrincipalId(id(2)),
+            space: space(10),
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(proof)
+        .with_client_kind(kind)
+        .with_delegation(&SessionDelegation {
+            chain: vec![self.link.encode().unwrap()],
+            scope: None,
+            reads_for: Some(self.grant.encode().unwrap()),
+        })
+        .unwrap();
+        let (mut send, recv) = self.connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        Route { send, recv }
+    }
+
+    /// Opens a stream that the host has answered, so its session is live.
+    async fn live(&self) -> Route {
+        let mut route = self.open(&ClientKind::Row).await;
+        let reply = route.exchange(create(10)).await;
+        assert!(Created::decode(&reply).is_some(), "{reply:?}");
+        route
+    }
+}
+
+/// Asserts that the stream's one remaining frame is `closing(authority)`.
+async fn assert_authority_lost(route: &mut Route, case: &str) {
+    assert_eq!(
+        Control::decode(&route.crab().await),
+        Some(Control::Closing {
+            reason: Closing::Authority,
+            retry_after_ms: None,
+        }),
+        "{case}"
+    );
+    assert_eq!(route.next().await, None, "{case}");
+}
+
+/// Asserts that the host resets the stream without a frame.
+async fn assert_reset(route: &mut Route, case: &str) {
+    let error = interconnect::read_frame(&mut route.recv, MAX_HOST_FRAME)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "{case}: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_on_record_ends_routed_streams_with_closing_authority() {
+    type Record = fn(&Delegated) -> (MlDsa65Did, Revoked);
+    let cases: [(&str, Record); 3] = [
+        ("the delegation", |d| {
+            (d.link.issuer.clone(), Revoked::Id(d.link.id))
+        }),
+        ("the delegate's key", |d| {
+            (
+                d.link.issuer.clone(),
+                Revoked::Delegate(d.link.delegate.clone()),
+            )
+        }),
+        ("the read grant", |d| {
+            (d.grant.issuer.clone(), Revoked::Id(d.grant.id))
+        }),
+    ];
+    for (case, revoked) in cases {
+        let delegated = Delegated::start().await;
+        let mut live = delegated.live().await;
+
+        let (issuer, target) = revoked(&delegated);
+        delegated.records.record(&issuer, &target).unwrap();
+        delegated.host.sessions.refresh_authority();
+        assert_authority_lost(&mut live, case).await;
+
+        let mut refused = delegated.open(&ClientKind::Row).await;
+        assert_authority_lost(&mut refused, case).await;
+        delegated.host.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_refusal_gives_way_only_to_a_revocation_on_record() {
+    let delegated = Delegated::start().await;
+    let gate = &delegated.host.gate;
+    let space = space(10);
+    let sealed = GateRefusal::GateClosed { current: Some(1) };
+
+    let mut live = delegated.live().await;
+    gate.seal(space.as_str());
+    assert_eq!(live.refused().await, sealed);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+
+    gate.open(space.as_str(), 1);
+    let mut live = delegated.live().await;
+    let id = Revoked::Id(delegated.link.id);
+    delegated
+        .records
+        .record(&delegated.link.issuer, &id)
+        .unwrap();
+    // The session's authority is not checked again, so the gate ends it.
+    gate.seal(space.as_str());
+    assert_authority_lost(&mut live, "open stream").await;
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_authority_lost(&mut refused, "new stream").await;
+
+    delegated.records.unavailable.store(true, Ordering::SeqCst);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_eq!(refused.refused().await, sealed);
+    delegated.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_revocation_records_leave_a_routed_session_free_to_return() {
+    let delegated = Delegated::start().await;
+    let mut live = delegated.live().await;
+
+    delegated.records.unavailable.store(true, Ordering::SeqCst);
+    delegated.host.sessions.refresh_authority();
+    assert_eq!(live.next().await, None);
+    let mut refused = delegated.open(&ClientKind::Row).await;
+    assert_reset(&mut refused, "unavailable records").await;
+
+    delegated.records.unavailable.store(false, Ordering::SeqCst);
+    drop(delegated.live().await);
+    delegated.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_session_that_ends_for_another_reason_gets_no_closing() {
+    let delegated = Delegated::start().await;
+    // The host runs no engine client of this format.
+    let unsupported = ClientKind::Engine(CoreSupport {
+        formats: vec![2],
+        profiles: vec![],
+    });
+    let mut refused = delegated.open(&unsupported).await;
+    assert_reset(&mut refused, "unsupported engine").await;
+
+    let mut live = delegated.live().await;
+    delegated.host.sessions.set_features(Features {
+        requires: vec!["unknown".into()],
+        ..Default::default()
+    });
+    assert_eq!(live.next().await, None);
+    delegated.host.stop().await;
 }
 
 /// Creates space `n` whose root is an instance of `source`. Returns the
