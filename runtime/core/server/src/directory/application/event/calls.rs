@@ -136,6 +136,7 @@ struct Call {
     #[serde(with = "serde_bytes")]
     event: Vec<u8>,
     created_at_ms: i64,
+    /// What the clock showed when the event was admitted.
     admitted_at_ms: i64,
     #[serde(with = "serde_bytes")]
     plan: [u8; 32],
@@ -944,7 +945,7 @@ impl Live {
             owning_row: target.owning_row,
             event: message.client_event_id.clone(),
             created_at_ms: message.created_at_ms as i64,
-            admitted_at_ms: queued.admitted_at_ms,
+            admitted_at_ms: now() as i64,
             plan: queued.plan_hash,
             arguments: queued.arguments,
             seed: queued.random_seed,
@@ -1224,7 +1225,7 @@ impl Live {
             self.core = resume(store)?;
         }
         self = self.with_ingress()?;
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         let entry = match self
             .application
             .reserved()?
@@ -1233,7 +1234,7 @@ impl Live {
                 target,
                 Some(delivery.key.to_vec()),
                 call.admitted_at_ms,
-                time,
+                now() as i64,
             )?
             .ok_or("Missing ingress reservation")?
         {
@@ -1312,6 +1313,7 @@ impl Live {
         if let Some((target, plan)) = &effects.destination {
             issues |= self.stage_issues(&queued, session, *target, plan, &mut overlay)?;
         }
+        issues |= self.stage_created_issues(&queued, session, &effects, &mut overlay)?;
         let report;
         (self, report) = self.commit_alone(
             Some(&installed.plan),
@@ -1386,8 +1388,8 @@ impl Live {
         let Delivery { sequence, call, .. } = delivery;
         let retry = call.retry();
         self = self.with_ingress()?;
-        // The event passed admission when it made the call, so its times are
-        // from then.
+        let time = self.application.sequencing.event_time(self.core.store())?;
+        // The event passed admission when it made the call.
         let admission = self
             .application
             .reserved()?
@@ -1419,13 +1421,7 @@ impl Live {
                 }
                 let made = receipt.observation.take().map(|o| o.label);
                 outcome.record_observation(join(made, answer.observation)?);
-                let queued = entry.queue(
-                    call.plan,
-                    call.arguments,
-                    None,
-                    call.admitted_at_ms,
-                    call.seed,
-                );
+                let queued = entry.queue(call.plan, call.arguments, None, time, call.seed);
                 let mut effects = Effects::default();
                 effects.basis = call.basis;
                 effects.settles = Some(Settled { sequence, signed });

@@ -494,7 +494,7 @@ impl Live {
         let mut overlays = Vec::new();
         let mut prefix = Prefix::new();
         let mut bytes = 0usize;
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         for &(peer, m) in calls {
             let actor = peer.session.principal;
             let stamp = now();
@@ -558,7 +558,7 @@ impl Live {
                 target,
                 retry_key.clone(),
                 m.created_at_ms as i64,
-                time,
+                now() as i64,
             )?
             else {
                 break;
@@ -855,7 +855,7 @@ impl Live {
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
             return Ok((self, Some(outcome), None));
         }
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.application.sequencing.event_time(self.core.store())?;
         if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
@@ -1020,7 +1020,7 @@ impl Live {
                 edit_target,
                 Some(edit.client_event_id.clone()),
                 edit.created_at_ms as i64,
-                time,
+                now() as i64,
             )? {
                 Some(Admission::New(entry)) => {
                     queued.ingress = entry.ingress();
@@ -1039,7 +1039,7 @@ impl Live {
             target,
             branch.is_none().then(|| message.client_event_id.clone()),
             message.created_at_ms as i64,
-            time,
+            now() as i64,
         )?
         else {
             return Err("Missing ingress reservation".into());
@@ -1390,6 +1390,12 @@ impl Live {
                                 &mut overlay.0,
                             )?;
                         }
+                        staged_issues |= self.stage_created_issues(
+                            &queued,
+                            Some(peer),
+                            &overlay.2,
+                            &mut overlay.0,
+                        )?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -3322,6 +3328,7 @@ impl Execution<'_> {
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
+        let mut first_rows = false;
         for entry in &run.changes {
             match &entry.change {
                 Change::Create(key, _)
@@ -3362,7 +3369,9 @@ impl Execution<'_> {
                             &classes,
                         )
                     };
-                    effects.child = Some(child.map_err(|_| ReasonClass::Policy)?);
+                    let child = child.map_err(|_| ReasonClass::Policy)?;
+                    first_rows = child.has_rows();
+                    effects.child = Some(child);
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
@@ -3472,8 +3481,10 @@ impl Execution<'_> {
                         },
                         branch_label: class(&entry.label)?,
                         grant: binding.grant,
+                        // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
+                            .min(now() as i64)
                             .checked_add(binding.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
                         response_target: EventTarget {
@@ -3554,7 +3565,7 @@ impl Execution<'_> {
             }
         }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-        let mut space = false;
+        let mut space = first_rows;
         let mut user = false;
         let relation_key = |relation| RelationKey {
             lineage: plan.header.lineage,
@@ -3592,7 +3603,7 @@ impl Execution<'_> {
             let def = &plan.relations[&k.relation];
             let partition = match def.scope {
                 Scope::PerSpace => {
-                    space = !session_only;
+                    space |= !session_only;
                     0
                 }
                 Scope::PerUser => {
@@ -3959,7 +3970,8 @@ impl Response {
                 plan_hash: source.plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
-                admitted_at_ms: (now() / 1000 * 1000) as i64,
+                // Set when the event runs, after those before it.
+                admitted_at_ms: 0,
                 random_seed,
             };
             replies.push(Self {
@@ -4078,13 +4090,13 @@ impl Live {
                     owning_row: None,
                 };
                 self = self.with_ingress()?;
-                let time = now() as i64;
+                let time = self.application.sequencing.event_time(self.core.store())?;
                 let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                     actor,
                     target,
                     Some(key.as_bytes().to_vec()),
-                    time,
-                    time,
+                    now() as i64,
+                    now() as i64,
                 )?
                 else {
                     continue;
@@ -4256,7 +4268,9 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for reply in replies {
+        for mut reply in replies {
+            // A fetched value is read by the clock that decides its freshness.
+            reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
@@ -4314,6 +4328,8 @@ impl Live {
                 }
                 continue;
             }
+            reply.queued.admitted_at_ms =
+                self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed)
@@ -4590,6 +4606,14 @@ fn commit_batch(
                 .push((classes.next_class(index).map_err(invalid)?, shape.clone()));
         }
     }
+    let actor = PrincipalId(queued.principal);
+    if let Some(child) = &effects.child {
+        // The creation registers the classes of the new instance's policies.
+        // Record the event's own classes first, so that they keep the numbers
+        // that its rows hold. A claim needs the registry as it is afterward.
+        record_classes(store, &effects.staged_labels)?;
+        overlay.upserts.extend(child.prepare(store, actor)?);
+    }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
         [PlaneRecord::ConsumedClaim { claim }] => Some((
@@ -4598,7 +4622,6 @@ fn commit_batch(
         )),
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
-    let actor = PrincipalId(queued.principal);
     let (proof, creator_delegate) = match caller {
         Some(Caller {
             replay: Some(event),
@@ -4610,9 +4633,6 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.writer.clone(), effects.creator_delegate),
     };
-    if let Some(child) = &effects.child {
-        child.prepare(store, actor)?;
-    }
     let mut text = ExecSpaceCore::directory_text(
         store,
         effects
@@ -4881,7 +4901,7 @@ impl super::Worker {
         {
             return Err(ReasonClass::Policy.into());
         }
-        let time = (now() / 1000 * 1000) as i64;
+        let time = self.sequencing.event_time(store)?;
         let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
@@ -4894,7 +4914,7 @@ impl super::Worker {
             .admission
             .as_mut()
             .ok_or(binding::Error::Format("Missing replay admission"))?
-            .admit(actor, target, Some(key.clone()), time, time)?
+            .admit(actor, target, Some(key.clone()), now() as i64, now() as i64)?
         {
             Some(Admission::New(entry)) => entry,
             Some(Admission::Redelivery { outcome, .. }) => {

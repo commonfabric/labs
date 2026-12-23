@@ -9,7 +9,7 @@ use std::{
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock, Severity,
-    collect_modules, compile_in_process, compile_test_file,
+    VERSION, collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
 
@@ -257,6 +257,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     )?;
     let mut manifest = json!({
         "entry": name,
+        "compilerVersion": VERSION,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
         "rootViewId": plan.updated_lock.web_view_id(&plan.root),
