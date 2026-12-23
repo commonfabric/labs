@@ -45,6 +45,8 @@ struct PendingUse {
     target: String,
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
+    /// Where the pattern is written as an element of a view.
+    element: Option<(String, Span)>,
 }
 
 /// Function IDs and block paths identify the same loop on each replay
@@ -92,6 +94,7 @@ struct Lower<'a, 'b> {
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
+    request_inputs: Set<ViewInput>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
@@ -424,6 +427,7 @@ pub(crate) fn build(
             extra_arms: None,
             projection: None,
             request_parameters: vec![],
+            request_inputs: Set::new(),
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
@@ -627,7 +631,21 @@ pub(crate) fn build(
     for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
-            let hash = installed[&child.target].verified().hash();
+            let target = installed[&child.target].verified();
+            if let Some((file, span)) = &child.element
+                && target
+                    .rules
+                    .keys()
+                    .any(|&rule| target.reply(rule).is_some())
+            {
+                return Err(graph.error(
+                    file,
+                    *span,
+                    "LANG-65",
+                    "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
+                ));
+            }
+            let hash = target.hash();
             targets.insert(child.target);
             plan.sub_plans.insert(
                 id,

@@ -13,6 +13,7 @@
 /// stay the same does not show that every plan does.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
+    "A tuple has a type of its own beside a record with the same types.",
     "A private field can be exported under its own name.",
 ];
 

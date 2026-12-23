@@ -13499,3 +13499,104 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         assert!(verify_plan(&altered).is_err());
     }
 }
+
+// DATA-34, LANG-104, XSPACE-38. The two plans number the fields of a record
+// apart, so an equal number says nothing about the field.
+#[test]
+fn a_reader_matches_the_fields_of_an_exported_record_by_name() {
+    let provider = |value: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+type Dry = {{kind:"dry";heat:number}};
+type State = {{
+    card:InstanceRef<{{title:string;count:number}}>;
+    title:string;
+    pair:[number,string];
+    same:{{kind:"wash";load:number}}|Dry;
+    wider:{{kind:"wash";load:number;rpm:number}}|Dry;
+    maybe:{{load:number;name:string}}|null;
+    more:{{dryer:boolean;load:number;name:string}}|null;
+    other:{{liters:number;name:string}}|null;
+}};
+export const Page = pattern((s:PatternState<State>)=>({{ room: {value} }}));
+"#
+        )))
+        .1
+    };
+    let reader = |ty: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>)=>({{ room: s.card.room }}));
+"#
+        )))
+        .1
+    };
+    let flat = "{load:number,name:string}";
+    let nested = "{list:{load:number,name:string}[],on?:{load:number}}";
+    let tagged = r#"{kind:"wash",load:number}|{kind:"dry",heat:number}"#;
+    let held = format!("{{name:string,state:{tagged}}}");
+    let held = held.as_str();
+    let paired = "{pair:[number,string]}";
+    let nullable = "{load:number,name:string}|null";
+    let linked = "{card:InstanceRef<{title:string}>,name:string}";
+    let rated = "{card:InstanceRef<{rating:number}>,name:string}";
+    // Whether the contract holds, and whether the value has to be selected
+    // from instead of copied whole.
+    for (ty, value, fits, selects) in [
+        (flat, "{load:7,name:s.title}", true, false),
+        (flat, "{dryer:true,load:7,name:s.title}", true, true),
+        (flat, "{load:7,name:s.title,size:3}", true, true),
+        (flat, "{liters:7,name:s.title}", false, false),
+        (flat, "{name:s.title}", false, false),
+        (flat, r#"{load:"7",name:s.title}"#, false, false),
+        (
+            nested,
+            "{list:[{a:1,load:7,name:s.title}],on:{b:1,load:2}}",
+            true,
+            true,
+        ),
+        (
+            nested,
+            "{list:[{a:1,name:s.title}],on:{b:1,load:2}}",
+            false,
+            false,
+        ),
+        (tagged, "s.same", true, false),
+        (tagged, "s.wider", false, false),
+        (held, "{name:s.title,state:s.same}", true, false),
+        (held, "{extra:1,name:s.title,state:s.same}", true, true),
+        (held, "{extra:1,name:s.title,state:s.wider}", false, false),
+        (paired, "{pair:s.pair}", true, false),
+        (paired, "{extra:1,pair:s.pair}", true, true),
+        (paired, "{pair:{load:7,name:s.title}}", false, false),
+        (flat, "s.pair", false, false),
+        (nullable, "s.maybe", true, false),
+        (nullable, "s.more", true, true),
+        (nullable, "s.other", false, false),
+        (nullable, "{load:7,name:s.title}", false, false),
+        (flat, "s.maybe", false, false),
+        (linked, "{card:s.card,name:s.title}", true, false),
+        (linked, "{card:s.card,extra:1,name:s.title}", true, true),
+        (rated, "{card:s.card,extra:1,name:s.title}", false, false),
+    ] {
+        let (consumer, source) = (reader(ty), provider(value));
+        let (consumer, source) = (
+            verify_plan(&consumer).unwrap(),
+            verify_plan(&source).unwrap(),
+        );
+        let contract = consumer.interface.requires.values().next().unwrap();
+        let field = contract.outputs.values().next().unwrap();
+        assert_eq!(
+            consumer.accepts_minimum(contract, &source),
+            fits,
+            "{ty} {value}"
+        );
+        assert_eq!(
+            consumer.field_result(field, &source).is_some(),
+            selects,
+            "{ty} {value}"
+        );
+    }
+}
