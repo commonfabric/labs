@@ -13157,6 +13157,17 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
+    async fn an_event_that_an_older_server_held_is_sent_as_the_creator() -> HostResult<()> {
+        check_local_retry(LocalRetry::OlderHeld, Call::Once).await
+    }
+
+    #[tokio::test]
+    async fn an_event_that_an_older_server_gave_up_is_sent_after_the_next_change() -> HostResult<()>
+    {
+        check_local_retry(LocalRetry::OlderEnded, Call::Once).await
+    }
+
+    #[tokio::test]
     async fn a_withdrawn_deferred_key_can_fire_for_the_same_writer_again() -> HostResult<()> {
         check_local_retry(LocalRetry::Withdraw, Call::Once).await
     }
@@ -13802,6 +13813,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         FailHeld,
         Refused,
         Revoke,
+        /// A server that sent these events as the person who caused them has
+        /// pinned one, and stopped before or after it tried it again.
+        OlderHeld,
+        OlderEnded,
         Live,
         Restart,
         Busy,
@@ -14867,7 +14882,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     /// Two instances of one pattern in a space, made by two people. A sender's
-    /// change causes the event of a `once` call and starts no agent.
+    /// change starts nothing. The next change of a member sends the events of
+    /// both rows.
     #[tokio::test]
     async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
         use commonfabric_core_ir::plan::RulePrincipal;
@@ -14928,28 +14944,35 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
             Ok(rows.iter().map(|row| row.fields[&7].clone()).collect())
         };
-        for (n, instance, creator) in [(1, space.instance, &first), (2, own, &second)] {
+        let mut steps = 1..;
+        for (n, instance, creator, member) in [
+            (1, space.instance, &first, &second),
+            (2, own, &second, &first),
+        ] {
             let space = RuleSpace {
                 instance,
                 plan: space.plan.clone(),
                 lock: space.lock.clone(),
                 ..space
             };
-            space.submit(shared, &mut turn, n, &sender, "add")?;
+            let before = [sent(&turn, false)?, sent(&turn, true)?];
+            space.submit(shared, &mut turn, steps.next().unwrap(), &sender, "add")?;
+            assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
+            space.submit(shared, &mut turn, steps.next().unwrap(), member, "add")?;
             let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), usize::from(n));
+            assert_eq!(actors.len(), 2 * n);
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
-            assert!(actors.contains(&creator), "{n}");
-            assert!(sent(&turn, true)?.is_empty(), "{n}");
+            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 2);
         }
         Ok(())
     }
 
     /// A row makes an event of the instance due, whose query asks a model and
     /// whose handler asks a service. Both requests are made as the creator. The
-    /// agent that the answers make due works for the person who added the row, and
-    /// a sender starts none. Where several people wait for the same answer, the
-    /// first of them who may write starts it.
+    /// agent that the answers make due works for the person who added the row. A
+    /// sender's row waits for the next change of a member, who then starts both.
+    /// Where several people wait for the same answer, the first of them who may
+    /// write starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
         /// The stack of a directory worker. An evaluation nests deeply.
@@ -15133,9 +15156,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         shared.deliver(turn);
         shared.tasks.close();
         tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
-        // The model is asked once for each text.
-        let rows = people.len() * (1 + usize::from(over_rate));
-        let mut expected = vec![7; 1 + usize::from(over_rate)];
+        // The model is asked once for each text, and not after a sender's change.
+        let member = people.iter().any(|(_, role)| role.can_write());
+        let texts = usize::from(member) + usize::from(over_rate);
+        let rows = match member {
+            true => people.len() * texts,
+            false => 0,
+        };
+        let mut expected = vec![7; texts];
         expected.extend(vec![8; rows]);
         asked.lock().unwrap().sort();
         assert_eq!(*asked.lock().unwrap(), expected);
@@ -15260,6 +15288,75 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             space.submit(shared, turn, n, peer, name)
         };
         submit(&mut turn, 1, &first, "seed")?;
+        if matches!(case, LocalRetry::OlderHeld | LocalRetry::OlderEnded) {
+            submit(&mut turn, 2, &second, "x")?;
+            directory.shutdown().await;
+            drop(turn);
+            drop(directory);
+            let db = super::super::restore::space_writer(&path)?;
+            let (key, pin): (Vec<u8>, Vec<u8>) =
+                db.query_row("SELECT target, writer FROM issue_writers", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            type Pin<T> = (
+                PrincipalId,
+                Option<SpaceId>,
+                Option<commonfabric_core_store::space::Provenance>,
+                T,
+            );
+            let (actor, session, proof, (depth, as_creator)): Pin<(u32, bool)> = {
+                let (actor, session, proof, depth, as_creator) = rmp_serde::from_slice(&pin)?;
+                (actor, session, proof, (depth, as_creator))
+            };
+            assert!(as_creator);
+            assert_eq!(actor, second.session.principal);
+            let pin: Pin<u32> = (actor, session, proof, depth);
+            let pin = rmp_serde::to_vec(&pin)?;
+            db.execute("UPDATE issue_writers SET writer=?", [pin])?;
+            if matches!(case, LocalRetry::OlderEnded) {
+                let scan = "SELECT ingress FROM deferred_issue_scans";
+                let sql = format!("UPDATE events SET outcome=? WHERE ingress IN ({scan})");
+                assert_eq!(db.execute(&sql, [b"refused"])?, 1);
+                assert!(!db.prepare(scan)?.exists([])?);
+            }
+            drop(db);
+            let directory = super::super::Directory::open(dir.path(), Default::default())?;
+            let shared = &directory.shared;
+            shared.tasks.close();
+            shared.tasks.wait().await;
+            let mut turn = shared.turn(id).await.unwrap();
+            turn.slot.wake(shared, id)?;
+            let marker: [u8; 32] = key[36..].try_into()?;
+            let sent = |turn: &Turn| -> HostResult<Option<Value>> {
+                let live = turn.slot.live.as_ref().unwrap();
+                let row = live.core.store().read(|s| s.get(markers, &marker))?;
+                Ok(row.map(|row| row.fields[&7].clone()))
+            };
+            if matches!(case, LocalRetry::OlderEnded) {
+                assert_eq!(sent(&turn)?, None);
+                // The next change finds the event beside its own.
+                let at = start + 10_000;
+                turn.slot.live.as_mut().unwrap().application.issue_time = Some(at);
+                space.submit(shared, &mut turn, 3, &first, "y")?;
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(at + 2_000);
+                    let held = live.application.issue_deadlines.keys().copied();
+                    for ingress in held.collect::<Vec<_>>() {
+                        live = live
+                            .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                            .0;
+                    }
+                    Ok(live)
+                })?;
+            }
+            assert_eq!(sent(&turn)?, Some(Value::Bytes(creator.0.to_vec())));
+            let db = rusqlite::Connection::open(&path)?;
+            for table in ["issue_sources", "issue_writers", "deferred_issue_scans"] {
+                let sql = format!("SELECT 1 FROM {table}");
+                assert!(!db.prepare(&sql)?.exists([])?, "{table}");
+            }
+            return Ok(());
+        }
         submit(&mut turn, 2, &first, "x")?;
         if matches!(case, LocalRetry::Revoke | LocalRetry::ExhaustFuel) {
             let live = turn.slot.live.as_ref().unwrap();
