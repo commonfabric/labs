@@ -1102,7 +1102,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the event. A user-scope issue sends nothing for a person who has neither
   written nor read. It sends one event for a person on their first read, as
   that person, and none on their second read or on another person's read or
-  write. Each person's marker is in that person's partition.
+  write. Each person's marker is in that person's partition. Opening a page
+  sends the calls of its lists too. A person who may only read sends nothing
+  by opening it, and no refusal is recorded. They send the event when they
+  open the page after they may write.
 - **T-VIEW-25. Concatenation.** `older.concat(latest)` and
   `[...older, ...latest]`, where the two inputs are a window of the first
   replies of a thread and a window of its last 100, give under the engine

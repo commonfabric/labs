@@ -3632,11 +3632,16 @@ impl Shared {
         let mut held = None;
         slot.update(|mut live| {
             live.application.writer = Arc::downgrade(peer);
-            let (mut live, _, at) =
+            let (mut live, changed, at) =
                 live.fire_read_issues(peer, (instance, &installed, view), &self.policy)?;
             held = at;
             live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
+            if changed {
+                // Another space can show the rows that these events changed.
+                let space = live.core.space_id();
+                self.invalidate_from(space, Some(RuleCause::session(peer)))?;
+            }
             Ok(live)
         })?;
         Ok(held)

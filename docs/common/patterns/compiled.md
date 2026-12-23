@@ -961,8 +961,8 @@ read the space. Opening a page sends the calls of the page's own pattern. The
 calls of an instance that is embedded in the page are sent when the person opens
 that instance's own page or changes something in it.
 
-A creator who can no longer write to the space, or read the instance, stops the
-calls that run as the creator for everyone. An event that becomes due then is
+A creator who can no longer write to the space, or read the instance, stops, for
+everyone, the calls that run as the creator. An event that becomes due then is
 not sent. Its call has the `error` `creator-lost-access` and keeps it, because
 an event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
