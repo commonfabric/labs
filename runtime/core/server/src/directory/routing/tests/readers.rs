@@ -83,7 +83,10 @@ impl Relays {
     }
 
     async fn link(&self, reader: usize, read: usize) -> HostResult<()> {
-        let read = Argument::Handle(self.instances[read].instance);
+        let RuleSpace { id, instance, .. } = self.instances[read];
+        // A session can name an instance only after the server sent it.
+        self.peer.ids.lock().unwrap().sent(id, instance);
+        let read = Argument::Handle(instance);
         self.send(reader, "link", Some(read)).await
     }
 
