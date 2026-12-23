@@ -1288,6 +1288,90 @@ fn json_conversions_refuse_null_and_name_the_alternative() {
 }
 
 #[test]
+fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
+    let source = |body: &str| {
+        format!(
+            r#"
+            type Inner = {{ kind: "a"; x: number }} | {{ kind: "b"; y: string }};
+            type Outer = {{ tag: "x"; inner: Inner }} | {{ tag: "y"; n: number }};
+            type Nested = {{ tag: "x"; inner: Inner }} | {{ tag: "y"; inner: Inner }};
+            type Partly = {{ tag: "x"; opt?: string }} | {{ tag: "y"; n: number }};
+            function run(v: Outer, p: Partly, r: Inner | undefined, list: string[]): number {{
+                let out = 0;
+                {body}
+                return out;
+            }}
+            "#
+        )
+    };
+    for (body, accepted) in [
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') out = v.inner.x; else if (v.inner.kind === 'b') out = v.inner.y.length; }",
+            true,
+        ),
+        (
+            "if (v.tag === 'x') { if (v.inner.kind !== 'a' && v.inner.kind !== 'b') out = 1; }",
+            true,
+        ),
+        (
+            "out = v.tag !== 'x' ? v.n : v.inner.kind === 'a' ? v.inner.x : v.inner.kind === 'b' ? 2 : 3;",
+            true,
+        ),
+        (
+            "if (r === undefined) out = 1; else if (r.kind === 'a') out = r.x; else if (r.kind === 'b') out = r.y.length;",
+            true,
+        ),
+        (
+            "if (r) { if (r.kind === 'a') { out = r.x; } else if (r.kind === 'b') { out = 2; } else { out = 3; } }",
+            true,
+        ),
+        (
+            "if (v.tag === 'y') { const o: { m?: string } = {}; if (o.m === undefined) { if (o.m) out = v.n; } }",
+            true,
+        ),
+        (
+            "if (p.tag === 'x') { if (p.opt === undefined) out = 1; else if (p.opt) out = 2; if (p.opt === undefined && p.opt) out = 3; }",
+            true,
+        ),
+        // The code after the last case still knows the record around it.
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { if (v.inner.kind === 'a') out = v.inner.x; } }",
+            true,
+        ),
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { out = v.n; } }",
+            false,
+        ),
+        // What follows the tests knows no more than before them.
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} out = v.inner.x; }",
+            false,
+        ),
+        (
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') return 1; else if (v.inner.kind === 'b') {} out = v.inner.y.length; }",
+            true,
+        ),
+        // A later round of a loop has another value, also of the record around.
+        (
+            "let i: Inner = { kind: 'a', x: 1 }; for (const s of list) { if (i.kind === 'a') { i = { kind: 'b', y: s }; } else { out = i.y.length; } }",
+            true,
+        ),
+        (
+            "let n: Nested = { tag: 'x', inner: { kind: 'a', x: 1 } }; for (const s of list) { if (n.inner.kind === 'b') { out = n.inner.y.length; } else { n = { tag: 'y', inner: { kind: 'b', y: s } }; } }",
+            true,
+        ),
+    ] {
+        let source = source(body);
+        let result = check(&source);
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn mixed_optional_chain() {
     let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = { a?: { b: { c: string } } };
