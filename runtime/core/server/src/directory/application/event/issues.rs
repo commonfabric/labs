@@ -435,10 +435,7 @@ impl Live {
         let mut incomplete = BTreeMap::new();
         // Some inputs load only for a session that acts as the writer alone.
         let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
-<<<<<<< HEAD
         let mut batches = settled::Batches::default();
-=======
->>>>>>> origin/main
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
             let mut fired = false;

@@ -153,6 +153,7 @@ fn computes(op: &Operation) -> bool {
         | RefEq { .. }
         | RowGet { .. }
         | RowExists { .. }
+        | RowResolve { .. }
         | RowScan { .. }
         | RowSeek { .. }
         | FieldGet { .. }

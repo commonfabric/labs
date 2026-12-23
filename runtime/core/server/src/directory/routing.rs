@@ -12880,7 +12880,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         assert_eq!(small[3], large[3], "{loads:?}");
         // A write that sends no event reads the list once. An event that was
         // sent needs a second read, which finds no further event.
-        assert!(large[0] < 2 * 200 && large[2] < 3 * 200, "{loads:?}");
+        assert!((200..2 * 200).contains(&large[0]), "{loads:?}");
+        assert!((2 * 200..3 * 200).contains(&large[2]), "{loads:?}");
         Ok(())
     }
 
@@ -12932,6 +12933,62 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         space.submit(shared, &mut turn, 5, &first, "other")?;
         space.submit(shared, &mut turn, 6, &first, "add")?;
         assert_eq!(results(&turn)?, [2, 2]);
+        // No batch records this row, so only the count of such writes shows it.
+        space.submit(shared, &mut turn, 7, &first, "other")?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..1, true)?;
+        space.submit(shared, &mut turn, 8, &first, "other")?;
+        assert_eq!(results(&turn)?, [3, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rule_over_personal_rows_runs_for_each_writer() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace,type PerUser} from "@commonfabric/pattern-language";
+interface State {mine:PerUser<Default<{text:string}[],[]>>; open:PerSpace<Default<boolean,false>>; saved:PerSpace<Default<number,0>>; unread:PerSpace<Default<string,"">>}
+const add=handler<void,State>((_,s)=>{s.mine.push({text:"mine"});});
+const start=handler<void,State>((_,s)=>{s.open=true;});
+const other=handler<void,State>((_,s)=>{s.unread="other";});
+const save=handler<{text:string},State>((_,s)=>{s.saved+=1;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),start:start(s),other:other(s),send,
+ mine:s.mine.map(row=>({pending:once<PerUser<boolean>>(send,s.open?{text:row.text}:undefined).pending}))};
+});"#;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let mut store = Store::open(&path.join("space.sqlite"))?;
+        let member = Subject::Principal(second.session.principal);
+        store.set_member(member, Some(Role::Writer))?;
+        store.park()?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        // The first writer has no row, so opening the list sends nothing. The
+        // rule still has to run for the second writer, who has one.
+        for (n, (peer, name, sent)) in (1..).zip([
+            (&second, "add", 0),
+            (&first, "start", 0),
+            (&first, "other", 0),
+            (&second, "other", 1),
+            (&first, "add", 2),
+        ]) {
+            space.submit(shared, &mut turn, n, peer, name)?;
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let rows = core.store().read(|s| s.scan_relation(marker))?;
+            assert_eq!(rows.len(), sent, "{n}: {name}");
+        }
         Ok(())
     }
 
