@@ -2,8 +2,9 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, ExecutablePlan, ExportQueryId, FunctionKind, Operation, Operator, Scope,
-    TemplateNode, Text, ValueShape, decode_hashed_executable,
+    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportQueryId, FunctionKind, Instruction,
+    Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
+    decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -111,8 +112,10 @@ fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
         request(&format!(
             r#"
 import {{listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState}} from '@commonfabric/pattern-language';
-type Rows = Default<{{ rank: number }}[], []>;
-type State = {{ names: {names}; other: Rows }};
+interface Other {{ rank: number }}
+interface Row {{ rank: number; next: Other }}
+type Rows = Default<Row[], []>;
+type State = {{ names: {names}; other: Default<Other[], []> }};
 export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
   {list}.map(n => <li>{{n.rank}}</li>)
 }}</ul> }}));"#
@@ -129,13 +132,18 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
         ),
         (
             allowed,
+            "listWithSkip(s.names).filter(n => n.next.rank === 1)",
+            "declare `other`",
+        ),
+        (
+            allowed,
             "[...listWithSkip(s.names), ...s.names]",
             "combine listWithSkip only with",
         ),
     ] {
         let error = refused(&source(names, list), "PLAN-61");
         assert!(error.message.contains(expected), "{error:?}");
-        assert_eq!(error.line, 6, "{error:?}");
+        assert_eq!(error.line, 8, "{error:?}");
     }
     let compiled = parity(&source(allowed, sorted));
     assert!(
@@ -145,19 +153,22 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
 }
 
 #[test]
-fn the_callback_of_a_listing_cannot_receive_its_shortened_rows() {
-    let (_, mut plan) = accepted(&request(
+fn no_function_receives_the_shortened_rows_of_a_listing() {
+    let (_, plan) = accepted(&request(
         r#"
 import {listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState} from '@commonfabric/pattern-language';
 type State = { names: AllowListingSkip<Default<{ rank: number }[], []>> };
-export default pattern((s: PatternState<State>) => ({ [UI]: <ul>{
-  listWithSkip(s.names).map(n => <li>{n.rank} of {s.names.length}</li>)
-}</ul> }));"#,
+export default pattern((s: PatternState<State>) => ({ [UI]: <div>
+  {listWithSkip(s.names).map(n => <p>{n.rank} of {s.names.length}</p>)}
+  {s.names.map(n => <b>{n.rank}</b>)}
+</div> }));"#,
     ));
-    let (&query, &listing) = plan.interface.listing_reads.first_key_value().unwrap();
-    let sources = plan
+    let (&listing, &omits) = plan.interface.listing_reads.first_key_value().unwrap();
+
+    let mut captured = plan.clone();
+    let sources = captured
         .queries
-        .get_mut(&query)
+        .get_mut(&listing)
         .unwrap()
         .nodes
         .iter_mut()
@@ -166,12 +177,52 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <ul>{
             _ => None,
         })
         .unwrap();
-    assert_ne!(sources[0].node, listing);
-    sources[0].node = listing;
+    assert_ne!(sources[0].node, omits);
+    sources[0].node = omits;
     assert_eq!(
-        verify_plan(&plan).unwrap_err(),
+        verify_plan(&captured).unwrap_err(),
         PlanRejection::QueryRowSetMode
     );
+
+    // A function may run the strict list and not the listing.
+    let run = |query: QueryId| {
+        let mut plan = plan.clone();
+        let array = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array {
+            element: plan.queries[&query].output.row_type,
+        });
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![],
+            result: array,
+        });
+        let mut reader = plan.functions[0].clone();
+        reader.signature = TypeId(array.0 + 1);
+        reader.kind = FunctionKind::Pure;
+        reader.locals.clear();
+        reader.calls = Default::default();
+        reader.effects = Default::default();
+        reader.effects.reads.queries.insert(query);
+        reader.body = Block {
+            parameters: vec![],
+            result: None,
+            instructions: vec![Instruction {
+                result: Some(array),
+                operation: Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+            }],
+            exit: Exit::Return {
+                value: Some(ValueId(0)),
+            },
+        };
+        plan.functions.push(reader);
+        verify_plan(&plan).map(|_| ())
+    };
+    let strict = plan.queries.keys().find(|id| **id != listing).unwrap();
+    assert_eq!(run(*strict), Ok(()));
+    assert_eq!(run(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
 #[test]

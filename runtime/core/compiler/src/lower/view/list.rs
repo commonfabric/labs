@@ -2541,11 +2541,11 @@ impl<'a> Lower<'a, '_> {
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         self.check_list_replay(&f.file, &pipe)?;
         let query = QueryId(view.0);
+        let last = self.pipeline_labels(query, &mut pipe);
         if let Some(source) = pipe.skip {
             self.check_skip(&f.file, c.span, &pipe)?;
             self.plan.interface.listing_reads.insert(query, source);
         }
-        let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
             write: false,
             direct: None,

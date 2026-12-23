@@ -381,9 +381,10 @@ customers and of the baker.
   that is mapped to elements. A constant or an export cannot hold its result.
   Keep the list in the pattern that owns the collection. A pattern that is
   mounted in another one cannot leave out rows yet.
-- **Give every collection that the list reads the permission.** A callback that
-  looks up a name in `s.people` needs `AllowListingSkip` on `people` too. The
-  lookup itself still needs every row of `people`.
+- **Permit it on the collections that the callback reads.** A callback that
+  looks up a name in `s.people`, or reads `review.by.name` from a reference,
+  needs `AllowListingSkip` on `people` too. A lookup still needs every row of
+  `people`.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 

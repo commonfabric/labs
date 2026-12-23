@@ -878,6 +878,17 @@ impl InstructionCheck<'_, '_, '_> {
 
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
         let def = self.schema().query(query)?;
+        // Only a list may receive the rows of a listing. A function could
+        // count them without the omitted ones.
+        require(
+            !self
+                .schema()
+                .plan
+                .interface
+                .listing_reads
+                .contains_key(&query),
+            QueryRowSetMode,
+        )?;
         let params: Vec<_> = def
             .parameters
             .iter()
