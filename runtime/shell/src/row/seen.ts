@@ -27,6 +27,11 @@ const gestures = [
   "dragstart",
   "drop",
   "submit",
+  // A drop zone learns of a drag from the source, wherever that is, and not
+  // from a pointer event in the view.
+  "cf-drag-enter",
+  "cf-drag-leave",
+  "cf-drop",
 ];
 
 interface Box {
@@ -126,6 +131,15 @@ function shadowReach(shadows: string) {
 }
 
 /**
+ * Whether this is the text `cf-drag-source` draws beside the pointer. A
+ * pattern cannot add a child to the page's body.
+ */
+function dragPreview(element: Element) {
+  return element.parentElement === document.body &&
+    element.hasAttribute("data-drag-preview");
+}
+
+/**
  * Areas outside the view that can be painted over it although hit testing
  * passes through them: shadows, and elements that take no pointer events.
  * One that lies behind the view counts too, because nothing here can tell.
@@ -135,7 +149,7 @@ function untouchable(view: Element): Box[] {
   for (let at: Element | null = view; at; at = parentOf(at)) around.add(at);
   const areas: Box[] = [];
   for (const element of elementsOutside(view)) {
-    if (around.has(element)) continue;
+    if (around.has(element) || dragPreview(element)) continue;
     const { pointerEvents, boxShadow, visibility, opacity } = getComputedStyle(
       element,
     );

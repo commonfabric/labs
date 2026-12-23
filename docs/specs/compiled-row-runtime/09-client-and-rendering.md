@@ -1314,8 +1314,8 @@ collaboration were compared against the real-time targets:
 
   The surrounding pattern decides where the view goes and how much room it
   has, so it could try to have the person click on something they cannot see.
-  Before the view receives a click, a key, or typed text, the shell checks
-  that the person can see what they are using. Every element around the view
+  Before the view receives a click, a key, typed text, or a drop, the shell
+  checks that the person can see what they are using. Every element around the view
   must be opaque. None may cut the view off or leave it a scroll window too
   small to read, and the view must be at least 80 pixels wide. No other
   element may cover more than a third of the view or of the control used. A
@@ -2112,8 +2112,8 @@ run in a native application in place of a browser.
   space, directly and inside a second embedded view, and a click on it commits
   there. A guest frame in an embedded view does the same. A view that would
   contain itself, a fifth level, and a thirty-third view on a page are
-  refused. A click, a key, and typed text each do nothing while the view is
-  transparent, cut off, too narrow, in a scroll window too small to read, or
+  refused. A click, a key, typed text, and a drop each do nothing while the
+  view is transparent, cut off, too narrow, in a scroll window too small to read, or
   covered, and a guest frame is out of use meanwhile. A person can still use a
   view they have scrolled partly out of sight.
 - **T-CLIENT-38. Listed attributes.** The verifier refuses a plan that sets

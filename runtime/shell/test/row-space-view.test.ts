@@ -4,6 +4,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 import { chrome, run, serve } from "../../client/integration/browser.ts";
+import type * as Components from "../../ui/src/v2/row-components.ts";
 import type * as Module from "../src/row/space-view.ts";
 
 const other = "did:peer:3zQmT4JxRtWPPM2TusnCTeLHX1oTXbt9y9LB3RzuGoYxvnQm";
@@ -38,19 +39,37 @@ function shellModule() {
   ]);
 }
 
+let components: Promise<string> | undefined;
+
+/** Bundles the registered components once for every test. */
+function componentModule() {
+  return components ??= run(Deno.execPath(), [
+    "bundle",
+    "--platform",
+    "browser",
+    "--frozen",
+    "runtime/ui/src/v2/row-components.ts",
+  ]);
+}
+
 /** Opens a page whose shell module embeds instances that hold a button. */
 async function withPage(test: (page: Page) => Promise<void>) {
-  const script = await shellModule();
+  const scripts = new Map([
+    ["/shell.js", shellModule],
+    ["/components.js", componentModule],
+  ]);
   await serve(
-    (request) =>
-      new URL(request.url).pathname === "/shell.js"
-        ? new Response(script, {
+    async (request) => {
+      const script = scripts.get(new URL(request.url).pathname);
+      return script
+        ? new Response(await script(), {
           headers: { "Content-Type": "text/javascript" },
         })
         : new Response(
           '<!doctype html><link rel="icon" href="data:,"><main></main>',
           { headers: { "Content-Type": "text/html" } },
-        ),
+        );
+    },
     (origin) =>
       chrome(async (tab) => {
         await tab.goto(origin);
@@ -160,6 +179,43 @@ const showInstance = (page: Page, name: string, nested = false) =>
       (globalThis as Fixtured).fixture!.showInstance(name, nested),
     [name, nested] as const,
   );
+
+/** Adds something to drag beside the view, or in it, and a place to drop it. */
+const addDragging = (page: Page, source: "beside" | "within") =>
+  page.evaluate(async (source) => {
+    const url = new URL("/components.js", location.href).href;
+    const { registerRowComponents }: typeof Components = await import(url);
+    registerRowComponents();
+    const { calls } = (globalThis as Fixtured).fixture!;
+    const view = document.querySelector(".row-inline-space")!;
+    const item = document.createElement("cf-drag-source");
+    item.cell = "row";
+    item.type = "A topic title";
+    item.textContent = "Drag me";
+    item.style.cssText = "width:120px;height:40px";
+    const zone = document.createElement("cf-drop-zone");
+    zone.textContent = "Drop here";
+    zone.style.cssText = "width:200px;height:60px";
+    for (const type of ["cf-drag-enter", "cf-drag-leave", "cf-drop"]) {
+      zone.addEventListener(type, () => calls.push(type));
+    }
+    item.addEventListener("cf-drag-end", () => calls.push("cf-drag-end"));
+    view.append(zone);
+    if (source === "within") view.append(item);
+    else document.querySelector("main")!.after(item);
+    await Promise.all([item.updateComplete, zone.updateComplete]);
+  }, source);
+
+/** Drags from the item's corner to a point this far from the target's. */
+async function drag(page: Page, target: string, across: number, down: number) {
+  const from = (await page.locator("cf-drag-source").boundingBox())!;
+  const to = (await page.locator(target).boundingBox())!;
+  await page.mouse.move(from.x + 4, from.y + 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + across, to.y + down, { steps: 4 });
+  await page.mouse.up();
+}
+
 const mounts = async (page: Page) =>
   (await calls(page)).filter((call) => call === "mount").length;
 
@@ -378,6 +434,40 @@ describe("T-CLIENT-37 space views", () => {
         expect(await calls(page)).toEqual(["mount"]);
       }));
   }
+
+  it("accepts a drop on a view and refuses one its surroundings hide", () =>
+    withPage(async (page) => {
+      await show(page);
+      await addDragging(page, "beside");
+      await drag(page, "cf-drop-zone", 20, 20);
+      const dropped = [
+        "mount",
+        "cf-drag-enter",
+        "cf-drag-leave",
+        "cf-drag-end",
+        "cf-drop",
+      ];
+      await page.waitForFunction(
+        (count) => (globalThis as Fixtured).fixture!.calls.length === count,
+        dropped.length,
+      );
+      expect(await calls(page)).toEqual(dropped);
+      await page.evaluate(() => {
+        document.querySelector("section")!.style.opacity = "0.01";
+      });
+      await drag(page, "cf-drop-zone", 20, 20);
+      // A drop is delivered in a later task than the release.
+      await page.evaluate(() => new Promise((done) => setTimeout(done)));
+      expect(await calls(page)).toEqual([...dropped, "cf-drag-end"]);
+    }));
+
+  it("ends a drag in a view although its preview covers the item", () =>
+    withPage(async (page) => {
+      await show(page);
+      await addDragging(page, "within");
+      await drag(page, "cf-drag-source", 12, 2);
+      expect(await calls(page)).toEqual(["mount", "cf-drag-end"]);
+    }));
 
   it("accepts use of a view beside an element with an ordinary shadow", () =>
     withPage(async (page) => {
