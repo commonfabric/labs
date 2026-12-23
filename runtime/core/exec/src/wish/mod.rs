@@ -7,7 +7,12 @@ use crate::{
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// An immutable source image with the same label dictionary as the read.
 pub trait Root {
@@ -47,6 +52,7 @@ type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable
 pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Option<Arc<dyn Root>>>,
+    absent: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
 }
 
@@ -54,6 +60,13 @@ impl Sources {
     pub fn reset(&mut self, local: [u8; 32]) {
         self.local = Some(local);
         self.roots.clear();
+        self.absent.clear();
+    }
+
+    /// Records that the root which answers this wish of a plan has no such
+    /// export. A host uses it when it checks the root without attaching it.
+    pub fn no_export(&mut self, plan: PlanHash, input: InputId) {
+        self.absent.insert((plan, input));
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -115,6 +128,9 @@ impl Evaluator<'_> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
+        if sources.absent.contains(&(self.plan.hash(), id)) {
+            return Err(Unavailable::Export);
+        }
         // LABEL-98: Use the reader's session and clearance through the entire
         // source query, including reads by a rule.
         let space = match spec.source {
