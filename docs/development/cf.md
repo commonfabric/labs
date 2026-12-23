@@ -194,9 +194,9 @@ cf read "$app/count"
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
   that other users can read or write. It also refuses one that they can replace,
-  because they own or can write to a directory or link on the way to it. The
-  message says what to change. A sticky directory such as `/tmp` is accepted when
-  you or the administrator own it.
+  because they own or can write to a directory on the way to it. The message says
+  what to change. A sticky directory such as `/tmp` is accepted when you or the
+  administrator own both it and the entry that the path uses in it.
   A file in any other form, such as the PEM key files of the earlier tools,
   is refused with exit status 2 and a message that names the file and says
   which form it is in, without showing its content.

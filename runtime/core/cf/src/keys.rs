@@ -120,9 +120,15 @@ fn check_private(
                 let entry = fs::symlink_metadata(&next)?;
                 let holder = fs::metadata(&directory)?;
                 if replaceable((holder.uid(), holder.mode()), entry.uid(), user) {
+                    // Only the directory's owner can change its mode.
+                    let chmod = if holder.uid() == user {
+                        format!("Run `chmod go-w '{}'`, or move", directory.display())
+                    } else {
+                        "Move".into()
+                    };
                     return Ok(Err(usage(&format!(
                         "Other users can replace the key file {}, because they can change the \
-                         directory {1}. Run `chmod go-w '{1}'`, or move the key to a directory \
+                         directory {} or what the path uses in it. {chmod} the key to a directory \
                          that only you can change.",
                         path.display(),
                         directory.display()
