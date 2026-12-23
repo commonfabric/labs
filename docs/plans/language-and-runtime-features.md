@@ -162,13 +162,11 @@ bytes from outside keep the label they arrived with.
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
     limit.
-13. [ ] **A response with its status and headers.** An author's `fetch` gives
-    the text of the response alone. The connector keeps six headers that never
-    reach the pattern, and drops the rest, among them `Link` and `Retry-After`.
-    Give the author the status and headers, following the standard `Response`
-    where it fits. The sink's binding lists the headers it may return, and a
-    request chooses among them. `Set-Cookie` and authentication headers cannot
-    be listed.
+13. [x] **A response with its status and headers.** An author's `fetch` gives
+    the status, the text and the headers of the response, following the standard
+    `Response` where it fits. The sink's binding lists the headers it may
+    return, and a request chooses among them. `Set-Cookie` and authentication
+    headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
 14. [ ] **Dates and time zones.** Parse the common written forms, convert

@@ -685,7 +685,29 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+    /// The name in a call `headers.get(name)`, which reads that field.
+    pub(super) fn header_name(&self, f: &Frame, call: &'a CallExpression<'a>) -> Option<&'a str> {
+        let Ok(Ty::Method(owner, _)) = self.graph.operation(&f.file, call) else {
+            return None;
+        };
+        let name = call.arguments.first()?.as_expression()?;
+        match name.get_inner_expression() {
+            Expression::StringLiteral(name)
+                if matches!(**owner, Ty::Headers(_)) && !call.optional =>
+            {
+                Some(name.value.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the fields of an optional chain. `last` replaces the last name.
+    pub(super) fn chain(
+        &mut self,
+        f: &mut Frame,
+        m: &'a MemberExpression<'a>,
+        last: Option<&str>,
+    ) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
         if self.is_row(&value) {
@@ -695,6 +717,7 @@ impl<'a> Lower<'a, '_> {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
             value = self.map_optional(f, value, |lower, frame, row| {
                 lower.member(frame, row, name, link.span())
             })?;

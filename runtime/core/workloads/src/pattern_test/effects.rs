@@ -42,7 +42,7 @@ pub(super) struct Effects {
     turns: Map<(usize, RuleId), (usize, u32, String)>,
     dialogs: Map<(usize, RuleId), dialog::Dialog<'static>>,
     pub(super) sinks: Map<Id, SinkSpec>,
-    replies: Map<Id, VecDeque<Result<String>>>,
+    replies: Map<Id, VecDeque<Result<Reply>>>,
     requests: Map<(usize, RuleId), DerivedRequests>,
 }
 
@@ -142,7 +142,7 @@ fn event(
 }
 
 impl Effects {
-    pub(super) fn mock(&mut self, name: &str, r: Result<String>) {
+    pub(super) fn mock(&mut self, name: &str, r: Result<Reply>) {
         self.replies
             .entry(content_hash(name.as_bytes()))
             .or_default()
@@ -153,8 +153,12 @@ impl Effects {
         let Some(reply) = self.replies.get_mut(&sink).and_then(VecDeque::pop_front) else {
             return OutboxResponse::Error(Failure::Connector);
         };
-        let s = match reply {
-            Ok(s) => s,
+        let Reply {
+            body: s,
+            status,
+            headers,
+        } = match reply {
+            Ok(reply) => reply,
             Err(e) if e == "Unknown" => return OutboxResponse::Unknown,
             Err(e) => {
                 return OutboxResponse::Error(match e.as_str() {
@@ -174,8 +178,15 @@ impl Effects {
             && serde_json::from_str::<Json>(&s).is_ok_and(|v| v.get("calls").is_some())
         {
             s.into_bytes()
-        } else if payload.contains(&b'\n') {
-            format!("{{\"headers\":{{}},\"status\":200}}\n{s}").into_bytes()
+        } else if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
+            let request: Json = serde_json::from_slice(&payload[..end]).unwrap_or_default();
+            let asked = |name: &String| {
+                request["responseHeaders"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|asked| asked == name))
+            };
+            let headers: Map<_, _> = headers.into_iter().filter(|(k, _)| asked(k)).collect();
+            format!("{}\n{s}", json!({"headers": headers, "status": status})).into_bytes()
         } else if serde_json::from_slice::<Json>(payload).is_ok_and(|v| v.get("schema").is_some()) {
             s.into_bytes()
         } else {

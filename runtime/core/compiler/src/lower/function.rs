@@ -1404,11 +1404,17 @@ impl<'a> Lower<'a, '_> {
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && let Some(name) = self.header_name(f, call)
+                {
+                    return self.chain(f, member, Some(name));
+                }
                 let member = c
                     .expression
                     .as_member_expression()
                     .ok_or_else(|| f.fail("unsupported optional call"))?;
-                self.chain(f, member)
+                self.chain(f, member, None)
             }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)

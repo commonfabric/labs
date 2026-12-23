@@ -146,6 +146,57 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Read a response and its headers
+
+`fetch` gives the status, the text and the headers of a response. List the
+headers that you read in the request. For example, a service that sends a long
+list in pages names the next page in `Link`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  fetch,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type State = { path: string };
+
+export default pattern((s: PatternState<State>) => {
+  const page = fetch({
+    url: s.path,
+    responseHeaders: ["Link", "Retry-After"],
+  });
+  const response = page.result;
+  return {
+    [UI]: (
+      <div>
+        {page.pending && <p>Loading</p>}
+        {page.error && <p>The request failed: {page.error}</p>}
+        {response && response.ok && <pre>{response.text}</pre>}
+        {response && !response.ok && (
+          <p>
+            The service answered {response.status}. Try again in{" "}
+            {response.headers.get("Retry-After") ?? "some"} seconds.
+          </p>
+        )}
+        {response?.headers.get("Link") && <p>There are more pages.</p>}
+      </div>
+    ),
+  };
+});
+```
+
+`headers.get` takes a name from `responseHeaders`, written the same way, and
+gives `undefined` if the response has no such header. The server that runs the
+pattern has to allow each header for the destination. If it does not, `error` is
+`Destination` and nothing is sent. Cookies and authentication headers never
+reach a pattern.
+
+Use `fetchText` or `fetchJson` if you need only the body. They give an error for
+a status outside 200 to 299.
+
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |

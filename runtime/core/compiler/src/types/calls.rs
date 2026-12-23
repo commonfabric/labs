@@ -1,5 +1,6 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
+use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, readable_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
     fn args(&self, args: &'a [Argument<'a>]) -> Result<Vec<&'a Expression<'a>>> {
@@ -132,7 +133,14 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        let mut callee = self.expr(&call.callee, None)?;
+        let mut callee = match call.callee.as_member_expression() {
+            Some(m) if crate::frontend::chain_links(m)[0].optional() => {
+                let callee = self.chain(m)?;
+                self.save(m.span(), &callee)?;
+                callee
+            }
+            _ => self.expr(&call.callee, None)?,
+        };
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
         let mut decorated_result = false;
@@ -167,6 +175,10 @@ impl<'a> Checker<'a, '_> {
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {
+            self.facts.calls.insert(
+                (self.file.clone(), s.start, s.end),
+                (call, (**target).clone(), vec![]),
+            );
             return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
         }
         if let T::Generic(k) = callee {
@@ -458,6 +470,13 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
+    fn header_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            rule: "EFFECT-75".into(),
+            ..self.effect_error(span, message)
+        }
+    }
+
     fn non_repeatable(&self, span: Span, name: &str) -> Diagnostic {
         self.effect_error(
             span,
@@ -470,6 +489,57 @@ impl<'a> Checker<'a, '_> {
 
     fn invalid_fetch_method(&self, span: Span) -> Diagnostic {
         self.effect_error(span, "Use a literal `fetch()` method. Use GET in a derived expression or POST, PUT, DELETE, or PATCH in a handler.")
+    }
+
+    /// The type of the headers that a request asks for.
+    fn response_headers(&mut self, e: &Expression) -> Result<Ty> {
+        let Expression::ArrayExpression(names) = e.get_inner_expression() else {
+            return Err(self.header_error(
+                e.span(),
+                "List the response headers in the request, as in `responseHeaders: [\"Link\"]`.",
+            ));
+        };
+        if names.elements.len() > MAX_RESPONSE_HEADERS {
+            return Err(self.header_error(
+                e.span(),
+                format!("A request can ask for at most {MAX_RESPONSE_HEADERS} response headers."),
+            ));
+        }
+        let mut fields = Fields::new();
+        let mut seen = Set::new();
+        for name in &names.elements {
+            let Some(Expression::StringLiteral(name)) =
+                name.as_expression().map(|e| e.get_inner_expression())
+            else {
+                return Err(self.header_error(
+                    name.span(),
+                    "Write each response header as a literal name, such as `\"Link\"`.",
+                ));
+            };
+            let lower = name.value.to_ascii_lowercase();
+            if !readable_response_header(&lower) {
+                return Err(self.header_error(
+                    name.span,
+                    format!(
+                        "A pattern cannot read the response header `{}`. Cookies and \
+                         authentication headers stay with the server.",
+                        name.value
+                    ),
+                ));
+            }
+            if !seen.insert(lower) {
+                return Err(self.header_error(
+                    name.span,
+                    format!(
+                        "The response header `{}` is listed twice. Case does not matter in \
+                         the name of a header.",
+                        name.value
+                    ),
+                ));
+            }
+            fields.insert(name.value.to_string(), Field::new(T::String.optional()));
+        }
+        Ok(T::Headers(fields.into()))
     }
 
     pub(super) fn mutation_error(&self, member: Span, obj: &Ty, name: &str) -> Diagnostic {
@@ -827,6 +897,7 @@ impl<'a> Checker<'a, '_> {
                 };
                 let mut method = "GET";
                 let mut demand = true;
+                let mut headers = T::Headers(Fields::new().into());
                 for p in &options.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(self.error(s, "name each request field"));
@@ -838,6 +909,9 @@ impl<'a> Checker<'a, '_> {
                                 return Err(self.invalid_fetch_method(s));
                             };
                             method = m.value.as_str();
+                        }
+                        Some("responseHeaders") if n == "fetch" => {
+                            headers = self.response_headers(&p.value)?;
                         }
                         Some("repeatable" | "allow_demand") => {
                             demand &= matches!(p.value.get_inner_expression(),Expression::BooleanLiteral(b) if b.value)
@@ -908,11 +982,22 @@ impl<'a> Checker<'a, '_> {
                 if !demand {
                     return Err(self.non_repeatable(s, n));
                 }
-                let data = ts.first().cloned().unwrap_or(T::String);
-                self.stored(&data, s, "model response")?;
-                if (n == "generateObject" && !matches!(data, T::Record(_) | T::Row(..)))
-                    || !decodable(&data)
-                    || matches!(data, T::Optional(_))
+                let data = if n == "fetch" {
+                    T::record([
+                        ("headers", headers),
+                        ("ok", T::Bool),
+                        ("status", T::Number),
+                        ("text", T::String),
+                    ])
+                } else {
+                    let data = ts.first().cloned().unwrap_or(T::String);
+                    self.stored(&data, s, "model response")?;
+                    data
+                };
+                if n != "fetch"
+                    && ((n == "generateObject" && !matches!(data, T::Record(_) | T::Row(..)))
+                        || !decodable(&data)
+                        || matches!(data, T::Optional(_)))
                 {
                     return Err(
                         self.error(s, "EFFECT-41 requires plain JSON data without references")
@@ -1042,6 +1127,29 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (T::Writable(t), "get", []) => (**t).clone(),
+            (T::Headers(fields), "get", [name]) => {
+                let ty = self.expr(name, None)?;
+                let field = match &ty {
+                    T::Literal(name) => fields.get(&String::from_utf16_lossy(&name.to_utf16())),
+                    _ => None,
+                };
+                let Some(field) = field else {
+                    let names: Vec<_> = fields.keys().map(|name| format!("\"{name}\"")).collect();
+                    return Err(self.error(
+                        name.span(),
+                        &format!(
+                            "`headers.get` takes a literal name from the `responseHeaders` of \
+                             the request, written the same way. This request lists {}.",
+                            if names.is_empty() {
+                                "none".into()
+                            } else {
+                                names.join(", ")
+                            }
+                        ),
+                    ));
+                };
+                field.ty.clone()
+            }
             (T::Writable(t), "set", [x]) => {
                 self.checked(x, t)?;
                 T::Void

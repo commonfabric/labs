@@ -547,6 +547,22 @@
     [
       "ok",
       "const weights=[{n:1},{n:2}].filter(({n})=>n>0).map(function (item){return item.n})"
+    ],
+    [
+      "ok",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const link:string|undefined=page.result?.headers.get('Link'); const ok:boolean=page.result?.ok??false; const status:number=page.result?.status??0; return {out:ok?`${status}${link??''}`:page.result?.text??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('Link')}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('ETag')??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result??''}})"
     ]
   ],
   "substitutions_and_guards": [

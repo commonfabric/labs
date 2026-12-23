@@ -111,6 +111,13 @@ The origin must match exactly, including the port and excluding the path.
 The connector adds the bearer authorization header. An unreadable file,
 empty token or mismatched origin stops startup.
 
+A pattern's `fetch` can read the response headers `Cache-Control`,
+`Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
+`Last-Modified`. To allow others, list every header that a request may ask for,
+as in `{"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}`.
+A request for a header that is not listed is not sent. `Set-Cookie` and
+authentication headers such as `WWW-Authenticate` stop startup.
+
 For model requests give `url` the complete endpoint path and set
 `connector` to `{"model":{"default":"small","allowed":["small"]}}`.
 Only listed models are accepted. For a raw body at a fixed HTTP path use

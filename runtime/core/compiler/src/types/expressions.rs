@@ -211,6 +211,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -273,7 +276,7 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.

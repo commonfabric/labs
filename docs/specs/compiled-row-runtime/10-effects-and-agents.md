@@ -241,6 +241,23 @@ declares one.
   reads as an error that says so.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
+- **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
+  `ok`, which is true for a status from 200 to 299, the body as `text`, and
+  `headers`. A response of any status is a result. The results of `fetchText`
+  and `fetchJson` are the body alone, and for them a status outside 200 to 299
+  is an error. A body that is not UTF-8 text is an error for all three.
+  - The request lists the headers it reads in `responseHeaders`, at most 32
+    literal names. `headers.get(name)` takes one of these names, written the
+    same way, and gives `undefined` for a header that the response did not
+    have. The values of a repeated header are joined by a comma and a space.
+    The compiler refuses any other name.
+  - The sink's binding lists the headers that it may return. A request that
+    lists another one is refused before it is sent, and reads as an error. The
+    connector stores only the headers that the request lists.
+  - `Set-Cookie` and the headers of HTTP authentication can be in neither list.
+    The compiler refuses the request, and the server does not start with such a
+    binding.
+  - The status and the headers have the label of the body.
 
 The rule's commit is a durable write that a read caused, and the sink learns
 that someone looked, and when. Both are the row "a request issued by a
@@ -696,7 +713,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   does not flow to the model's sink, the next request to the model is
   refused, and the dialog shows the refusal.
 - **T-EFFECT-14. Decoding.** A response that does not match the declared
-  type yields a response of kind `error` and no value of that type.
+  type yields a response of kind `error` and no value of that type. A header
+  that the request and the binding list arrives, with the values of a repeated
+  one joined. One that the request does not list and `Set-Cookie` do not. A
+  request for a header that the binding does not list is not sent.
 - **T-EFFECT-15. Once.** A generated image: the view is closed and reopened
   during generation, the event that started it is delivered again, and the
   server restarts. The connector records one generation, and the row holds a

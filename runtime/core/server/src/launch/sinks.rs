@@ -56,6 +56,7 @@ pub(super) struct Sink {
 enum Protocol {
     Http {
         methods: Vec<String>,
+        response_headers: Option<Vec<String>>,
     },
     Post {
         path: String,
@@ -209,13 +210,21 @@ pub(super) fn registries(
             .map(Binding::resolve)
             .collect::<HostResult<_>>()?;
         match sink.connector {
-            Protocol::Http { methods } => {
+            Protocol::Http {
+                methods,
+                response_headers,
+            } => {
                 let methods = methods
                     .iter()
                     .map(|s| s.parse())
                     .collect::<Result<_, _>>()?;
-                let http =
+                let mut http =
                     HttpConnector::new(config, methods).map_err(|_| "Invalid HTTP connector")?;
+                if let Some(names) = response_headers {
+                    http = http.with_response_headers(names).map_err(
+                        |_| "A connector cannot return a cookie or an authentication header",
+                    )?;
+                }
                 registry.register(spec, http, bindings)?;
             }
             Protocol::Post { path } => {
@@ -227,6 +236,7 @@ pub(super) fn registries(
                         headers: Default::default(),
                         method: "POST".into(),
                         path,
+                        response_headers: Default::default(),
                     },
                 );
                 if !post.accepts(&[]) {

@@ -205,6 +205,66 @@ export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
     }
 }
 
+#[test]
+fn a_request_names_the_response_headers_it_reads() {
+    let page = |request: &str, read: &str| {
+        format!(
+            r#"import {{ pattern, fetch, fetchText }} from "@commonfabric/pattern-language";
+export const App = pattern<{{}}, {{ out: string }}>(() => {{
+    const page = {request};
+    return {{ out: {read} }};
+}});"#
+        )
+    };
+    let listed = r#"fetch({ url: "/", responseHeaders: ["Link", "ETag"] })"#;
+    let link = r#"page.result?.headers.get("Link") ?? """#;
+    accepted(&page(listed, link));
+    accepted(&page(
+        r#"fetch({ url: "/" })"#,
+        r#"page.result?.text ?? """#,
+    ));
+    accepted(&page(
+        listed,
+        r#"page.result === undefined ? "" : page.result.headers.get("Link") ?? """#,
+    ));
+    for (request, read, message) in [
+        (
+            listed,
+            r#"page.result?.headers.get("link") ?? """#,
+            r#"lists "ETag", "Link""#,
+        ),
+        (r#"fetch({ url: "/" })"#, link, "This request lists none"),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Set-Cookie"] })"#,
+            "page.error ?? \"\"",
+            "Cookies and authentication headers stay with the server",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Link", "link"] })"#,
+            "page.error ?? \"\"",
+            "`link` is listed twice",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a" + "b"] })"#,
+            "page.error ?? \"\"",
+            "literal name",
+        ),
+        (
+            r#"fetchText({ url: "/", responseHeaders: ["Link"] })"#,
+            "page.error ?? \"\"",
+            "responseHeaders",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = compile(&page(request, read)) else {
+            panic!("{request} {read}")
+        };
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+    // The headers are not a value of their own that a row or an export holds.
+    let source = page(listed, "page.result?.headers").replace("{ out: string }", "{ out: object }");
+    assert!(matches!(compile(&source), CompileResponse::Rejected(_)));
+}
+
 const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
 interface Task { text:string; ready:boolean; version:number }
 interface State { tasks:Task[]; stamp:PerUser<string> }
