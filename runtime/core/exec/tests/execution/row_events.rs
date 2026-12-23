@@ -191,6 +191,57 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     assert!(failures(&send(&mut tasks).unwrap()).contains(&(202, bound)));
 }
 
+/// All rows together have the fuel of eight, however many labels there are.
+#[test]
+fn restricted_rows_share_the_fuel_that_the_common_ones_leave() {
+    let group = Label {
+        confidentiality: vec![vec![Atom::User("alice".into()), Atom::User("bob".into())]],
+        ..PUBLIC
+    };
+    for list in [PUBLIC, group] {
+        restricted_rows_come_last(list);
+    }
+}
+
+/// Runs a list with the label `list`, in which some rows have fewer readers.
+fn restricted_rows_come_last(list: Label) {
+    let mut tasks = Tasks::new(EACH);
+    let list = tasks.labels.intern(list).unwrap();
+    for label in tasks.world.existence.values_mut() {
+        label.clone_from(&list);
+    }
+    // Each restricted row has readers of its own and could use the whole fuel.
+    for id in 1..=20 {
+        tasks.insert(id, PUBLIC, &"long ".repeat(200), None);
+        let readers = vec![Atom::User("alice".into()), Atom::User(id.to_string())];
+        let label = Label {
+            confidentiality: vec![readers],
+            ..PUBLIC
+        };
+        let label = tasks.labels.intern(label).unwrap();
+        let mut rows = tasks.world.rows.iter_mut();
+        let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
+        row.existence = label;
+    }
+    for id in 21..=25 {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    let rule = tasks.plan.rules.values_mut().next().unwrap();
+    rule.budget.fuel = 400;
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!(sent.events.len(), 5);
+    let spent = failures(&sent)
+        .into_iter()
+        .map(|(_, failure)| match failure {
+            Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, spent) => spent,
+            failure => panic!("{failure:?}"),
+        });
+    let spent = Vec::from_iter(spent);
+    assert_eq!((spent.len(), spent[0]), (20, 400));
+    let common: u64 = 5 * 29;
+    assert_eq!(spent.iter().sum::<u64>(), 8 * 400 - common);
+}
+
 /// Leaving out a row needs a record, and a rule makes none.
 #[test]
 fn a_withheld_row_fails_also_in_a_list_that_would_leave_it_out() {

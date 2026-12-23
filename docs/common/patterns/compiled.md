@@ -521,8 +521,8 @@ the callback so that this does not stop the other rows:
   orders may do as much work as a call without a list. The orders of a longer
   list divide the work of eight equally. With 1,000 orders, each can put
   together a text of about 2,600 characters, and with 10,000 orders one of about
-  250. Orders that the readers of an order may not see do not count for it. An
-  order that needs more sends nothing, and the server's log names the call. Pass
+  250. Orders that not every reader of the list may see are done last, with the
+  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
 ## Review a saved copy

@@ -14,9 +14,9 @@ use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::Limit;
 use commonfabric_core_verify::VerifiedPlan;
 
-/// The rows of a list that is longer than this divide the fuel of this many. A
-/// rule whose events are held evaluates its list again every second, so one
-/// evaluation has to take less than that.
+/// The rows of a list have the fuel of this many rows together. A rule whose
+/// events are held evaluates its list again every second, so one evaluation has
+/// to take less than that.
 const LONG_LIST: u64 = 8;
 
 /// An event that a trigger query sends under a key that has no marker.
@@ -33,8 +33,9 @@ pub struct Event {
 pub struct Sent {
     /// The events in marker order.
     pub events: Vec<Event>,
-    /// The rows of the list that gave no events, each with the reason. The
-    /// other rows do not depend on them (VIEW-110).
+    /// The rows of the list that gave no events, each with the reason, in the
+    /// order of their identifiers. The other rows do not depend on them
+    /// (VIEW-110).
     pub failed: Vec<(Id, Failure)>,
 }
 
@@ -171,5 +172,6 @@ pub fn trigger(
     world.issues = None;
     result?;
     sent.events.sort_by_key(|event| event.marker);
+    sent.failed.sort_by_key(|(row, _)| *row);
     Ok(sent)
 }
