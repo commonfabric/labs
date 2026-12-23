@@ -670,7 +670,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Accepts path projections from verified guards, including unavailable values.
-    fn function_in(
+    pub(crate) fn function_in(
         &self,
         function: FunctionId,
         args: Vec<Datum>,

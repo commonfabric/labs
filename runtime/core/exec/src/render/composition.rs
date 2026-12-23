@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
     eval::{EvalCounters, Evaluator, QueryBindings},
+    runtime::ExecutionOrigin,
     subs::{Subscription, compose},
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -732,13 +733,10 @@ impl Evaluator<'_> {
                     })?,
             );
         }
-        if let Some(reason) = args.iter().find_map(Datum::reason) {
-            let label = args[0].joined_label(labels);
-            let label = label.map_err(|_| Refusal::Refused)?;
-            return Ok((Datum::new(Value::Reason(reason), label), 0));
-        }
-        let mut run = self
-            .function(function, args, labels, fuel)
+        // A failed field of the row matters only to an input that reads it.
+        let (mut run, _) = self
+            .as_view()
+            .function_in(function, args, &[], ExecutionOrigin::Pure, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;

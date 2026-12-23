@@ -4,7 +4,7 @@ use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{search, vector};
 
-use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
 // The compiled member loop pairs each handle with its exported fields.

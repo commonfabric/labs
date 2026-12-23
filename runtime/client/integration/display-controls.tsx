@@ -56,6 +56,10 @@ const untouched = (keys: number): string => {
   return "none";
 };
 
+const Tile = pattern((state: PatternState<{ text: string }>) => ({
+  [UI]: <p className="tile">Tile: {state.text}</p>,
+}));
+
 /** Shows display, keyboard and layout controls with a text for each event. */
 export const Controls = pattern((state: PatternState<State>) => ({
   [UI]: (
@@ -95,6 +99,7 @@ export const Controls = pattern((state: PatternState<State>) => ({
       <p id="guarded">
         {isUnavailable(untouched(state.keys)) ? "failed" : "fine"}
       </p>
+      <Tile text={untouched(state.keys)} />
       <cf-collapsible oncf-toggle={fold(state)}>
         <cf-text slot="trigger">More</cf-text>
         <p>Folded detail</p>

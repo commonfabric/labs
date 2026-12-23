@@ -2654,11 +2654,11 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             let frame = state
                 .snapshot(&decl, &actor(viewer), 0, Default::default(), &mut labels)
                 .unwrap();
-            let result = frame.query(
+            let result = frame.read_view(
                 &decl,
                 &identity,
                 &mut labels,
-                plan.views[&decl.output("content").unwrap()].query,
+                decl.output("content").unwrap(),
                 &mut Default::default(),
             );
             assert_eq!(

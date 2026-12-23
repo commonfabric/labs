@@ -298,7 +298,6 @@ impl Frame {
                 Some(crate::http::web_view(&provider.plan).is_some()),
             );
         }
-        let flag = |b| Datum::new(Value::Bool(b), label.clone());
         for (slot, value) in projected {
             let value = value.filter(|v| {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)

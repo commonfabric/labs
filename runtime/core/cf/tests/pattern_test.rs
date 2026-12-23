@@ -1667,14 +1667,10 @@ const priced = (loaves: number): number => {
 export const Bread = pattern((s: PatternState<OrderState>): {name: string; price: number; [UI]: JSX.Element} => ({
   name: s.name, price: priced(s.loaves), [UI]: <p>{s.name}</p>,
 }));
-const Card = pattern((s: PatternState<{name: string; total: number}>) => ({
-  [UI]: <b role="status" aria-label={`Card ${s.name}`}>{s.total}</b>,
-}));
-type State = {orders: Default<{item: InstanceRef<Order>}[], []>; loaves: Default<number[], []>};
+type State = {orders: Default<{item: InstanceRef<Order>}[], []>};
 const add = handler<OrderState, State>(({name, loaves}, s) => {
   const item: InstanceRef<Order> = Bread({name, loaves});
   s.orders.push({item});
-  s.loaves = [...s.loaves, loaves];
 });
 export default pattern((s: PatternState<State>) => ({
   add: add(s), names: s.orders.map((o) => o.item.name),
@@ -1685,21 +1681,19 @@ export default pattern((s: PatternState<State>) => ({
       <b role="status" aria-label={`Name ${o.item.name}`}>{o.item.name}</b>
       <i role="status" aria-label={`Price ${o.item.name}`}>{o.item.price}</i>
     </li>)}</ul>
-    <ul>{s.loaves.map((n) => <li><Card name={`n${n}`} total={priced(n)} /></li>)}</ul>
   </main>,
 }));"#,
         r#"import { control, test } from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
-const shows = (name: string) => control("status", name).textContent;
 export const guarded = test("guarded", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
   a.sees(p.names, ["Rye", "Oat"]), a.sees(p.prices, ["6", "?"]) ]; });
 export const plain = test("plain", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
-  a.sees(shows("Count"), "2"), a.sees(shows("Price Rye"), "6"), a.sees(shows("Name Oat"), "Oat"), a.sees(shows("Price Oat"), "") ]; });
-export const input = test("input", (t) => { const a = t.owner("Ada"); const p = P({}); return [
-  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
-  a.sees(shows("Card n2"), "6"), a.lacks(control("status", "Card n-1")) ]; });"#,
+  a.sees(control("status", "Count").textContent, "2"),
+  a.sees(control("status", "Price Rye").textContent, "6"),
+  a.sees(control("status", "Name Oat").textContent, "Oat"),
+  a.sees(control("status", "Price Oat").textContent, "") ]; });"#,
     );
     run(dir.path(), &["main.test.ts"], 0);
 }

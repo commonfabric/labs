@@ -1291,10 +1291,10 @@ impl<'p> Machine<'p, '_, '_> {
             &mut counters,
         );
         self.charge(counters.fuel_used)?;
-        if let Some(trace) = counters.observations {
+        if let Some(trace) = counters.observations.take() {
             self.overlay.reads.extend_reads(trace);
         }
-        if let Some(label) = counters.query_fault_label {
+        if let Some(label) = counters.query_fault_label.take() {
             self.operand(&label)?;
             self.branch_on()?;
         }

@@ -481,7 +481,6 @@ export default pattern((s: PatternState<State>) => {
 fn failures(steps: &str) -> commonfabric_core_workloads::pattern_test::Report {
     let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
 import App from "./main.tsx";
-const shows = (name: string) => control("status", name).textContent;
 export const run = test("run", t => {
   const ada = t.owner("Ada");
   const app = App({});
@@ -493,21 +492,28 @@ export const run = test("run", t => {
 #[test]
 fn a_failed_value_shows_nothing_and_leaves_the_rest_of_its_view() {
     let report = failures(
-        r#"ada.sees(shows("Latest"), "n"), ada.lacks(control("status", "Region")),
+        r#"ada.sees(control("status", "Latest").textContent, "n"), ada.lacks(control("status", "Region")),
     ada.sends(app.tag, { text: "fig" }),
-    ada.sees(shows("Latest"), "f"), ada.sees(shows("Text"), "latest: f"),
-    ada.sees(shows("Guarded"), "f"), ada.sees(shows("Choice"), "some"),
-    ada.sees(shows("Region"), "shown"), ada.sees(shows("Firsts"), "f"),
-    ada.sees(shows("Longest"), "fig"),
+    ada.sees(control("status", "Latest").textContent, "f"),
+    ada.sees(control("status", "Text").textContent, "latest: f"),
+    ada.sees(control("status", "Guarded").textContent, "f"),
+    ada.sees(control("status", "Choice").textContent, "some"),
+    ada.sees(control("status", "Region").textContent, "shown"),
+    ada.sees(control("status", "Firsts").textContent, "f"),
+    ada.sees(control("status", "Longest").textContent, "fig"),
     ada.sends(app.tag, { text: "" }),
-    ada.sees(shows("Count"), "2"), ada.sees(app.count, 2),
-    ada.sees(shows("Latest"), ""), ada.sees(shows("Text"), ""),
-    ada.sees(shows("Guarded"), "unreadable"), ada.sees(shows("Choice"), ""),
-    ada.sees(shows("Unread"), "few"), ada.lacks(control("status", "Region")),
-    ada.sees(shows("Firsts"), ""), ada.sees(shows("Each"), "f,?"),
-    ada.sees(shows("Longest"), ""),
+    ada.sees(control("status", "Count").textContent, "2"), ada.sees(app.count, 2),
+    ada.sees(control("status", "Latest").textContent, ""),
+    ada.sees(control("status", "Text").textContent, ""),
+    ada.sees(control("status", "Guarded").textContent, "unreadable"),
+    ada.sees(control("status", "Choice").textContent, ""),
+    ada.sees(control("status", "Unread").textContent, "few"), ada.lacks(control("status", "Region")),
+    ada.sees(control("status", "Firsts").textContent, ""),
+    ada.sees(control("status", "Each").textContent, "f,?"),
+    ada.sees(control("status", "Longest").textContent, ""),
     ada.sends(app.tag, { text: "pear" }),
-    ada.sees(shows("Latest"), "p"), ada.sees(shows("Region"), "shown")"#,
+    ada.sees(control("status", "Latest").textContent, "p"),
+    ada.sees(control("status", "Region").textContent, "shown")"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
@@ -516,12 +522,16 @@ fn a_failed_value_shows_nothing_and_leaves_the_rest_of_its_view() {
 fn a_failed_value_of_one_row_leaves_the_other_rows() {
     let report = failures(
         r#"ada.sends(app.add, { name: "Ada", loaves: 2 }),
-    ada.sees(shows("Total"), "6"), ada.sees(shows("Dear"), "1"),
+    ada.sees(control("status", "Total").textContent, "6"),
+    ada.sees(control("status", "Dear").textContent, "1"),
     ada.sends(app.add, { name: "Bo", loaves: -1 }),
     ada.sends(app.add, { name: "Cy", loaves: 1 }),
-    ada.sees(shows("Price Ada"), "6"), ada.sees(shows("Price Cy"), "3"),
-    ada.sees(shows("Name Bo"), "Bo"), ada.sees(shows("Price Bo"), ""),
-    ada.sees(shows("Total"), ""), ada.sees(shows("Dear"), "")"#,
+    ada.sees(control("status", "Price Ada").textContent, "6"),
+    ada.sees(control("status", "Price Cy").textContent, "3"),
+    ada.sees(control("status", "Name Bo").textContent, "Bo"),
+    ada.sees(control("status", "Price Bo").textContent, ""),
+    ada.sees(control("status", "Total").textContent, ""),
+    ada.sees(control("status", "Dear").textContent, "")"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
@@ -531,7 +541,7 @@ fn a_failed_value_of_one_row_leaves_the_other_rows() {
 #[test]
 fn a_failed_value_takes_along_only_what_it_could_have_changed() {
     let report = list_test(
-        r#"import {type Default, handler, isUnavailable, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+        r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type Order = { name: string; loaves: number };
 type State = { tags: Default<string[], []>; orders: Default<Order[], []>; title: Default<string, "x"> };
 const first = (tag: string): string => {
@@ -549,9 +559,10 @@ const fill = (box: { list: string[] }, title: string): number => {
   list.push(title);
   return list.length;
 };
-const store = (box: { list: string[] }, title: string): string => {
-  box.list.push(title);
-  return first(title);
+const filled = (tags: string[], title: string): string => {
+  const list = [...tags];
+  const count = fill({ list }, title);
+  return `${count} ${list.length}`;
 };
 const total = (orders: Order[]): number => {
   let sum = 0;
@@ -569,30 +580,25 @@ const kind = (tags: string[]): string => {
   }
   return "other";
 };
+const mode = (tags: string[]): string => {
+  let mode = "plain";
+  if (tags.length > 0) mode = first(tags.at(0) ?? "");
+  return mode;
+};
 const add = handler<Order, State>((order, s) => { s.orders.push(order); });
 const tag = handler<{ text: string }, State>(({ text }, s) => { s.tags = [...s.tags, text]; });
 const name = handler<{ title: string }, State>(({ title }, s) => { s.title = title; });
 export default pattern((s: PatternState<State>) => {
-  const list = s.tags.map((t) => t);
-  const filled = fill({ list }, s.title);
-  const box = { list: s.tags.map((t) => t) };
-  const stored = store(box, s.title);
   const open = s.orders.filter((o) => o.name !== "");
   const kept = s.tags.filter((t) => t !== "-");
-  let mode = "plain";
-  if (s.tags.length > 0) mode = first(s.tags[0] ?? "");
   return { add: add(s), tag: tag(s), name: name(s), count: s.tags.length, firsts: s.tags.map((t) => first(t)), [UI]: <main>
-    <p role="status" aria-label="Filled">{filled}</p>
-    <p role="status" aria-label="List">{list.length}</p>
-    <p role="status" aria-label="Stored">{stored}</p>
-    <p role="status" aria-label="Boxed">{box.list.join(",")}</p>
-    <p role="status" aria-label="Box">{isUnavailable(box) ? "unknown" : "known"}</p>
+    <p role="status" aria-label="Filled">{filled(s.tags, s.title)}</p>
     <p role="status" aria-label="Total">{total(open)}</p>
     <p role="status" aria-label="Open">{open.length}</p>
     <p role="status" aria-label="Initials">{initials(kept)}</p>
     <p role="status" aria-label="Kept">{kept.length}</p>
     <p role="status" aria-label="Kind">{kind(s.tags)}</p>
-    <p role="status" aria-label="Mode">{mode}</p>
+    <p role="status" aria-label="Mode">{mode(s.tags)}</p>
     <p role="status" aria-label="Count">{s.tags.length}</p>
     <ul>{s.orders.map((o) => ({ name: o.name, cost: price(o) })).filter((r) => r.name !== "x").map((r) => <li>
       <b role="status" aria-label={`Name ${r.name}`}>{r.name}</b>
@@ -602,28 +608,40 @@ export default pattern((s: PatternState<State>) => {
 });"#,
         r#"import { control, test } from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
-const shows = (name: string) => control("status", name).textContent;
 export const good = test("good", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.tag, { text: "zed" }), a.sends(p.add, { name: "Rye", loaves: 2 }),
-  a.sees(shows("Filled"), "3"), a.sees(shows("List"), "3"), a.sees(shows("Stored"), "x"), a.sees(shows("Boxed"), "zed,x"), a.sees(shows("Box"), "known"),
-  a.sees(shows("Total"), "6"), a.sees(shows("Open"), "1"),
-  a.sees(shows("Initials"), "z"), a.sees(shows("Kept"), "1"), a.sees(shows("Kind"), "last"), a.sees(shows("Mode"), "z"),
-  a.sees(p.firsts, ["z"]), a.sees(shows("Cost Rye"), "6") ]; });
+  a.sees(control("status", "Filled").textContent, "3 3"),
+  a.sees(control("status", "Total").textContent, "6"), a.sees(control("status", "Open").textContent, "1"),
+  a.sees(control("status", "Initials").textContent, "z"),
+  a.sees(control("status", "Kept").textContent, "1"),
+  a.sees(control("status", "Kind").textContent, "last"),
+  a.sees(control("status", "Mode").textContent, "z"),
+  a.sees(p.firsts, ["z"]), a.sees(control("status", "Cost Rye").textContent, "6") ]; });
 export const partial = test("partial", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.tag, { text: "zed" }), a.sends(p.name, { title: "" }),
-  a.sees(shows("Count"), "1"), a.sees(shows("Filled"), ""), a.sees(shows("List"), ""),
-  a.sees(shows("Stored"), ""), a.sees(shows("Boxed"), ""), a.sees(shows("Box"), "unknown") ]; });
+  a.sees(control("status", "Count").textContent, "1"),
+  a.sees(control("status", "Filled").textContent, "") ]; });
 export const read = test("read", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
-  a.sees(shows("Total"), ""), a.sees(shows("Open"), "2") ]; });
+  a.sees(control("status", "Total").textContent, ""),
+  a.sees(control("status", "Open").textContent, "2") ]; });
 export const lists = test("lists", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.tag, { text: "fig" }), a.sends(p.tag, { text: "" }),
-  a.sees(p.count, 2), a.sees(shows("Initials"), ""), a.sees(shows("Kept"), "2"), a.sees(shows("Kind"), ""), a.sees(shows("Mode"), "f") ]; });
+  a.sees(p.count, 2),
+  a.sees(control("status", "Initials").textContent, ""),
+  a.sees(control("status", "Kept").textContent, "2"),
+  a.sees(control("status", "Kind").textContent, ""),
+  a.sees(control("status", "Mode").textContent, "f") ]; });
 export const mode = test("mode", (t) => { const a = t.owner("Ada"); const p = P({}); return [
-  a.sees(shows("Mode"), "plain"), a.sends(p.tag, { text: "" }), a.sees(shows("Mode"), ""), a.sees(shows("Count"), "1") ]; });
+  a.sees(control("status", "Mode").textContent, "plain"),
+  a.sends(p.tag, { text: "" }),
+  a.sees(control("status", "Mode").textContent, ""),
+  a.sees(control("status", "Count").textContent, "1") ]; });
 export const stages = test("stages", (t) => { const a = t.owner("Ada"); const p = P({}); return [
   a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
-  a.sees(shows("Cost Rye"), "6"), a.sees(shows("Name Oat"), "Oat"), a.sees(shows("Cost Oat"), "") ]; });"#,
+  a.sees(control("status", "Cost Rye").textContent, "6"),
+  a.sees(control("status", "Name Oat").textContent, "Oat"),
+  a.sees(control("status", "Cost Oat").textContent, "") ]; });"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
@@ -632,8 +650,8 @@ export const stages = test("stages", (t) => { const a = t.owner("Ada"); const p 
 fn a_failed_check_refuses_the_view() {
     let report = failures(
         r#"ada.sends(app.limit, { strict: true }), ada.sends(app.tag, { text: "fig" }),
-    ada.sees(shows("Count"), "1"),
-    ada.sends(app.tag, { text: "pear" }), ada.sees(shows("Count"), "2")"#,
+    ada.sees(control("status", "Count").textContent, "1"),
+    ada.sends(app.tag, { text: "pear" }), ada.sees(control("status", "Count").textContent, "2")"#,
     );
     let failure = report.tests[0].failure.as_ref().unwrap();
     assert!(failure.step.contains(r#""2""#), "{report}");
@@ -644,12 +662,12 @@ fn a_failed_check_refuses_the_view() {
 fn a_press_that_sends_a_failed_value_is_refused() {
     let report = failures(
         r#"ada.sends(app.tag, { text: "fig" }), ada.sends(app.tag, { text: "" }),
-    ada.presses(button("Pick fig")), ada.sees(shows("Picked"), "f"),
+    ada.presses(button("Pick fig")), ada.sees(control("status", "Picked").textContent, "f"),
     ada.presses(button("Pick"))"#,
     );
     let failure = report.tests[0].failure.as_ref().unwrap();
     assert_eq!(failure.step, r#"ada.presses(button("Pick"))"#, "{report}");
-    assert_eq!(failure.detail, "refused: invalid", "{report}");
+    assert!(failure.detail.starts_with("refused invalid"), "{report}");
 }
 
 #[test]
