@@ -410,6 +410,7 @@ impl<'a> Frame<'a> {
             }
         }
         let output = evaluator
+            .as_view()
             .query(query, params, self.labels, self.fuel, self.counters)
             .map(Rc::new);
         if share && output.is_ok() {

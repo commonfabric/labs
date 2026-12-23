@@ -572,14 +572,16 @@ export default pattern((state: PatternState<Input>) => {
   compiled from its pinned source into the same binary, and the store
   registers it, the tokenizer, and the auxiliary function on each
   connection it opens. Loading an extension from a file is compiled out.
-  The versions of SQLite and of sqlite-vec are part of the execution
-  profile (CORE-3, CORE-63).
+  The versions of SQLite and of sqlite-vec are data versions of the build
+  (CORE-113).
 - **SEARCH-35.** Both extensions are in the server build only (STORE-69).
   The browser build has neither, and a search reaches a client as the rows
   of a window. A pending event does not change a search result: the hole
   keeps its confirmed value until the frame arrives (CLIENT-49).
 - **SEARCH-36.** An index whose format version differs from the pinned
   extension's is rebuilt from the rows, as SEARCH-17 rebuilds a new one. A
+  change to the tokenizer or to its Unicode tables raises the format version
+  of the text index. A
   change of either pinned version runs the extension's own tests and this
   module's tests before it merges.
 
@@ -674,8 +676,8 @@ design is known to risk, and the evidence column is empty.
   row leaves the search's hole at its confirmed value, and the row appears
   where the server placed it when the frame arrives.
 - **T-SEARCH-12. The build.** In the server binary, `load_extension` is not
-  a function, and the execution profile names the versions of SQLite and
-  of sqlite-vec.
+  a function, and the build states the versions of SQLite and of
+  sqlite-vec.
 - **T-SEARCH-13. Labels of a search.** A text search's scores carry the
   join of the counted classes, a strict search with a withheld searched
   field is refused, and a `skip` search writes its audit record.

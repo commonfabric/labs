@@ -2,7 +2,12 @@
 //! supplies credentials. HTTPS verifies the configured host against WebPKI roots.
 //! Fetch payloads are compact JSON metadata, LF, then the raw body bytes.
 
-use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri,
@@ -10,6 +15,7 @@ use axum::http::{
     uri::PathAndQuery,
 };
 use commonfabric_core_exec::outbox::{Failure, SinkId};
+use commonfabric_core_ir::http::refused_response_header;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -45,6 +51,13 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, String>,
     pub method: String,
     pub path: String,
+    /// The lowercase names of the response headers to return.
+    #[serde(
+        default,
+        rename = "responseHeaders",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub response_headers: BTreeSet<String>,
 }
 
 impl HttpRequest {
@@ -54,8 +67,8 @@ impl HttpRequest {
     }
 }
 
-/// Metadata retained with the response body. Redirects are returned as status
-/// codes and never followed.
+/// The status and the requested headers, retained with the response body.
+/// Redirects are returned as status codes and never followed.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpResponse {
@@ -68,12 +81,17 @@ impl HttpResponse {
     pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
         let (head, body) = decode::<Self>(bytes)?;
         ((200..=599).contains(&head.status)
-            && head
-                .headers
-                .iter()
-                .all(|(name, value)| response_header(name) && HeaderValue::from_str(value).is_ok()))
+            && head.headers.iter().all(|(name, value)| {
+                refused_response_header(name).is_none() && value.chars().all(is_header_character)
+            }))
         .then_some((head, body))
     }
+}
+
+/// Whether this can stand for a byte of a header value. As in the `Headers` of
+/// the Fetch standard, each byte is the character with the same number.
+fn is_header_character(c: char) -> bool {
+    matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}')
 }
 
 fn encode(head: &impl Serialize, body: &[u8]) -> Vec<u8> {
@@ -90,17 +108,15 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<(T, &[u8])> {
     (serde_json::to_vec(&head).ok()? == bytes[..at]).then_some((head, &bytes[at + 1..]))
 }
 
-fn response_header(name: &str) -> bool {
-    matches!(
-        name,
-        "content-type"
-            | "content-language"
-            | "content-encoding"
-            | "cache-control"
-            | "etag"
-            | "last-modified"
-    )
-}
+/// The response headers that a binding returns unless it lists others.
+const RESPONSE_HEADERS: [&str; 6] = [
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "etag",
+    "last-modified",
+];
 
 fn safe_target(path: &str) -> bool {
     path.starts_with('/')
@@ -111,10 +127,11 @@ fn safe_target(path: &str) -> bool {
         && !percent_encoding::percent_decode_str(path).any(|b| b.is_ascii_control() || b == b'\\')
 }
 
-/// A fetch binding with a fixed set of allowed methods.
+/// A fetch binding with a fixed set of allowed methods and response headers.
 pub struct HttpConnector {
     endpoint: Arc<Endpoint>,
     methods: Vec<Method>,
+    response_headers: BTreeSet<String>,
 }
 
 impl HttpConnector {
@@ -132,13 +149,45 @@ impl HttpConnector {
         Ok(Self {
             endpoint: Endpoint::new(config)?,
             methods,
+            response_headers: RESPONSE_HEADERS.map(String::from).into(),
         })
     }
 
-    fn request<'a>(&self, bytes: &'a [u8]) -> Option<Request<&'a [u8]>> {
+    /// Sets the response headers that a request can ask for.
+    pub fn with_response_headers(
+        mut self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<Self, String> {
+        self.response_headers.clear();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            if let Some(reason) = refused_response_header(&lower) {
+                return Err(format!(
+                    "A connector cannot return the response header {name:?}. {reason}"
+                ));
+            }
+            self.response_headers.insert(lower);
+        }
+        Ok(self)
+    }
+
+    /// Decodes a request and the names of the response headers it asks for.
+    fn request<'a>(&self, bytes: &'a [u8]) -> Option<(Request<&'a [u8]>, BTreeSet<String>)> {
         let (head, body) = decode::<HttpRequest>(bytes)?;
         let method = head.method.parse::<Method>().ok()?;
         if !self.methods.contains(&method) || !safe_target(&head.path) {
+            return None;
+        }
+        if let Some(name) = head
+            .response_headers
+            .difference(&self.response_headers)
+            .next()
+        {
+            eprintln!(
+                "A request asks the sink {} for the response header {name:?}, which its \
+                 `response_headers` do not list",
+                hex(&self.endpoint.config.sink_id)
+            );
             return None;
         }
         let mut request = Request::builder().method(method).uri(head.path);
@@ -161,7 +210,7 @@ impl HttpConnector {
             }
             request = request.header(name, value);
         }
-        request.body(body).ok()
+        Some((request.body(body).ok()?, head.response_headers))
     }
 }
 
@@ -175,12 +224,20 @@ impl Connector for HttpConnector {
     }
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        let request = self.request(delivery.bytes).map(|r| r.map(<[u8]>::to_vec));
-        self.endpoint.send(delivery, request, fetch)
+        let (request, headers) = self.request(delivery.bytes).unzip();
+        let request = request.map(|r| r.map(<[u8]>::to_vec));
+        let headers = headers.unwrap_or_default();
+        self.endpoint
+            .send(delivery, request, move |response| fetch(response, headers))
     }
 
     fn decodes(&self, bytes: &[u8]) -> bool {
-        self.endpoint.valid(bytes) && HttpResponse::decode(bytes).is_some()
+        self.endpoint.valid(bytes)
+            && HttpResponse::decode(bytes).is_some_and(|(head, _)| {
+                head.headers
+                    .keys()
+                    .all(|name| self.response_headers.contains(name))
+            })
     }
 
     fn complete_end_frame(&self) -> bool {
@@ -188,20 +245,25 @@ impl Connector for HttpConnector {
     }
 }
 
-async fn fetch(mut response: Response) -> Result<Vec<u8>, ExchangeFailure> {
+async fn fetch(
+    mut response: Response,
+    names: BTreeSet<String>,
+) -> Result<Vec<u8>, ExchangeFailure> {
     let mut head = HttpResponse {
         headers: BTreeMap::new(),
         status: response.status.as_u16(),
     };
-    for (name, value) in &response.headers {
-        if response_header(name.as_str()) {
-            head.headers.insert(
-                name.to_string(),
-                value
-                    .to_str()
-                    .map_err(|_| ExchangeFailure::DecodeError)?
-                    .to_owned(),
-            );
+    for name in names {
+        // A header that a server sends several times is one list, as in the
+        // `Headers` of the Fetch standard.
+        let values: Vec<String> = response
+            .headers
+            .get_all(&name)
+            .into_iter()
+            .map(|value| value.as_bytes().iter().map(|b| char::from(*b)).collect())
+            .collect();
+        if !values.is_empty() {
+            head.headers.insert(name, values.join(", "));
         }
     }
     let mut bytes = encode(&head, &[]);
@@ -310,7 +372,9 @@ impl Endpoint {
                 }
                 _ => raw,
             };
-            if secret.is_empty() {
+            // `valid` looks for the credential in encoded responses, where JSON
+            // writes these characters in another way.
+            if secret.is_empty() || secret.contains(['"', '\\']) {
                 return Err(Failure::Destination);
             }
             secrets.push(secret.as_bytes().to_vec());
@@ -337,7 +401,7 @@ impl Endpoint {
         self: &Arc<Self>,
         delivery: Delivery<'_>,
         request: Option<Request<Vec<u8>>>,
-        decode: fn(Response) -> Fut,
+        decode: impl FnOnce(Response) -> Fut + Send + 'static,
     ) -> Reply
     where
         Fut: Future<Output = Result<Vec<u8>, ExchangeFailure>> + Send + 'static,
@@ -414,6 +478,7 @@ impl Endpoint {
         let mut budget = 64 * 1024;
         let (status, headers) = loop {
             let line = line(&mut socket, &mut budget).await?;
+            let line = String::from_utf8_lossy(&line);
             let mut parts = line.split(' ');
             if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
                 return Err(ExchangeFailure::DecodeError);
@@ -484,7 +549,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 type Socket = BufReader<Box<dyn Io>>;
 
 /// Metadata has its own bound even when the body is empty.
-async fn line(socket: &mut Socket, budget: &mut usize) -> Result<String, ExchangeFailure> {
+async fn line(socket: &mut Socket, budget: &mut usize) -> Result<Vec<u8>, ExchangeFailure> {
     let mut bytes = Vec::new();
     let n = socket
         .take(*budget as u64)
@@ -499,7 +564,7 @@ async fn line(socket: &mut Socket, budget: &mut usize) -> Result<String, Exchang
         });
     }
     bytes.truncate(n - 2);
-    String::from_utf8(bytes).map_err(|_| ExchangeFailure::DecodeError)
+    Ok(bytes)
 }
 
 async fn headers(socket: &mut Socket, budget: &mut usize) -> Result<HeaderMap, ExchangeFailure> {
@@ -509,11 +574,19 @@ async fn headers(socket: &mut Socket, budget: &mut usize) -> Result<HeaderMap, E
         if field.is_empty() {
             return Ok(result);
         }
-        let (name, value) = field.split_once(':').ok_or(ExchangeFailure::DecodeError)?;
-        let name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| ExchangeFailure::DecodeError)?;
-        let value = HeaderValue::from_str(value.trim_matches([' ', '\t']))
-            .map_err(|_| ExchangeFailure::DecodeError)?;
+        let colon = field.iter().position(|b| *b == b':');
+        let (name, value) = field.split_at(colon.ok_or(ExchangeFailure::DecodeError)?);
+        let name = HeaderName::from_bytes(name).map_err(|_| ExchangeFailure::DecodeError)?;
+        // Only spaces and tabs may surround a value. `HeaderValue` refuses the
+        // other control characters.
+        let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+        let start = value.iter().skip(1).position(|byte| !blank(byte));
+        let end = value.iter().rposition(|byte| !blank(byte));
+        let value = match (start, end) {
+            (Some(start), Some(end)) => &value[start + 1..=end],
+            _ => &[],
+        };
+        let value = HeaderValue::from_bytes(value).map_err(|_| ExchangeFailure::DecodeError)?;
         if matches!(name, CONTENT_LENGTH | TRANSFER_ENCODING | CONTENT_TYPE)
             && result.contains_key(&name)
         {
@@ -553,6 +626,7 @@ impl Response {
         if let Framing::Chunked(0) = self.framing {
             let mut budget = 8192;
             let size = line(&mut self.socket, &mut budget).await?;
+            let size = String::from_utf8_lossy(&size);
             let digits = size.split(';').next().unwrap();
             if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(ExchangeFailure::DecodeError);

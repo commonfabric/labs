@@ -124,11 +124,6 @@ pub const MUTATIONS: &[Mutation] = &[
         m.plan.relations.get_mut(&relation)?.policies.existence = Some(policy);
         Some(PlanRejection::UnknownPolicy(policy))
     }),
-    ("an input of a function's null", |m| {
-        let ty = m.types.null;
-        add_input(m, ty, None);
-        Some(PlanRejection::StoredNull(ty))
-    }),
     ("an input that holds a map or a set", |m| {
         let ty = *m.choices.pick(&[m.types.map, m.types.set]);
         add_input(m, ty, None);

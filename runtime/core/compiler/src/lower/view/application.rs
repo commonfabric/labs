@@ -132,6 +132,23 @@ impl<'a> Lower<'a, '_> {
                     self.member(f, std::rc::Rc::unwrap_or_clone(v), &name, open.span)?
                 }
                 (Binding::Local(v), None) => std::rc::Rc::unwrap_or_clone(v),
+                (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
+                    if p.item =>
+                {
+                    let field = FieldId(
+                        *self.lock.fields[&rel.0]
+                            .active
+                            .get(&name)
+                            .ok_or_else(|| f.fail("missing pattern field"))?,
+                    );
+                    let def = self.plan.relations[&rel].fields[&field].clone();
+                    let ty = self.read_type(&def.ty);
+                    f.push(
+                        ty,
+                        Operation::RowGet { row, field },
+                        [self.influence(f, &name, open.span, def.floor, true)].into(),
+                    )
+                }
                 _ => return Err(f.fail("expected a pattern reference path")),
             };
             return self.reference_site(f, p, &path, value, args);
@@ -589,7 +606,11 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
                 let slot = &self.state[&source];
                 let relation = slot.relation;

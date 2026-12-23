@@ -86,7 +86,7 @@ suite that needs it at one target directory with one profile, so that their
 builds share what they can.
 
 A change reaches each of these as it reaches the Deno counterpart. A Deno test
-or a pattern test is reached by its own file, and a Rust test by the files it is
+or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
 written in: those of the module it is in, or of the nearest module around it
 that has files of its own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
 those from the target's root by the rules rustc follows, for the forms the
@@ -103,7 +103,11 @@ no tests, makes none of its tests mandatory. `cargo fmt` and clippy, like `deno
 fmt` and `deno lint`, are reached by no path. A check that builds crates, like
 the type check, is reached through the crates it builds and those they depend on
 by path, and the size budget and the ABI's two builds by the lockfile and the
-toolchain too. Beyond what a change reaches, each is chosen by its history, like
+toolchain too. Two tests of the pattern language start the compiler:
+`compare.test.ts` compares what it refuses with a record, and
+`table-parity.test.ts` compares its table with the declarations. A change to the
+compiler's crates, or to another file that `native.ts` names for the test,
+reaches them as well. Beyond what a change reaches, each is chosen by its history, like
 any other test. A package's own unit suite leaves out the files `native.ts`
 claims, so a member whose tests all run there has no Deno units to measure,
 independently of the coverage exclusion list.

@@ -140,7 +140,9 @@ each version twice. It compares each version's lowest time and lowest byte count
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
-the socket, which hardly vary between runs. The workflow only reports. Without
+the socket, which hardly vary between runs. Opening and reloading the board have
+a wider byte limit, because more than half of their bytes are the compiled app,
+which grows with its features. The workflow only reports. Without
 `--report-only`, the task repeats a comparison in which an action exceeds either
 limit, and fails when the same action exceeds the same limit again. A run that
 is cut off before the repeat ends does not succeed, but it leaves no finding, even
