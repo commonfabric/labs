@@ -933,7 +933,8 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
     }
     // The board gives `n` the label of its own space, which has less
     // protection. That is so even if the called handler ignores the value.
-    for name in ["addSaved", "addIfSaved", "touchSaved"] {
+    // That a second reference names the same board is data of the view.
+    for name in ["addSaved", "addIfSaved", "touchSaved", "addOther"] {
         let called = spaces.verb(name, []).await;
         assert_eq!(
             refused(&called),
@@ -944,7 +945,12 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
     spaces.count(0.0).await;
 
     spaces.restart(Spaces::open_view).await;
-    for (name, n) in [("addSaved", 5.0), ("addIfSaved", 6.0), ("touchSaved", 7.0)] {
+    for (name, n) in [
+        ("addSaved", 5.0),
+        ("addIfSaved", 6.0),
+        ("touchSaved", 7.0),
+        ("addOther", 15.0),
+    ] {
         let called = spaces.verb(name, []).await;
         assert_eq!(refused(&called), None, "{name}: {called:?}");
         spaces.count(n).await;
@@ -987,17 +993,6 @@ async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
         assert_eq!(refused(&called), expected, "{name}: {called:?}");
     }
     spaces.count(0.0).await;
-    spaces.stop().await;
-}
-
-#[tokio::test]
-async fn a_call_returns_data_of_the_board_that_another_reference_showed() {
-    let mut spaces = Spaces::with(&keeping(), &storing()).await;
-    for n in [1.0, 3.0] {
-        let called = spaces.verb("addOther", []).await;
-        assert_eq!(refused(&called), None, "{called:?}");
-        spaces.count(n).await;
-    }
     spaces.stop().await;
 }
 
