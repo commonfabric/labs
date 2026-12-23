@@ -19,6 +19,20 @@ pub(super) struct FirstRows {
     pub columns: Map<String, (u32, FieldType, Option<ConstantId>)>,
 }
 
+/// Whether a value of this type can hold a reference to a stored row. The
+/// creating pattern may have no collection of that row type, and the lowered
+/// type of the column then no longer shows the reference.
+fn names_row(ty: &Ty) -> bool {
+    match ty {
+        Ty::Row(..) | Ty::Ref(_) => true,
+        Ty::Record(fields) => fields.values().any(|field| names_row(&field.ty)),
+        Ty::Array(ty, _) | Ty::Set(ty) | Ty::Optional(ty) | Ty::Nullable(ty) => names_row(ty),
+        Ty::Map(key, value) => names_row(key) || names_row(value),
+        Ty::Tuple(items) | Ty::Union(items) | Ty::AnyOf(items) => items.iter().any(names_row),
+        _ => false,
+    }
+}
+
 /// Lists the collections that each pattern takes as inputs.
 pub(super) fn collections(patterns: &Map<String, Pattern>) -> Map<String, Vec<schema::Row>> {
     patterns
@@ -36,7 +50,8 @@ pub(super) fn collections(patterns: &Map<String, Pattern>) -> Map<String, Vec<sc
 impl<'a> Lower<'a, '_> {
     /// Passes a collection of the creating pattern by reference (LANG-59).
     /// Both plans then name one relation, so the new instance's input has to
-    /// declare the same row type and no default.
+    /// declare the same row type and no default. Only an `interface` gives a
+    /// list the same identity in two patterns.
     pub(super) fn lent_collection(
         &mut self,
         f: &mut Frame,
@@ -52,7 +67,7 @@ impl<'a> Lower<'a, '_> {
         });
         let problem = if !lends {
             format!(
-                "`{name}` keeps rows of its own. To share `{source}`, declare `{name}` without a default and with the row type of `{source}`"
+                "`{name}` keeps rows of its own. To share `{source}`, declare `{name}` without a default, as a list of the same `interface` as `{source}`"
             )
         } else if let Some(value) = f.slots.get(source) {
             return Ok(value.clone());
@@ -68,6 +83,7 @@ impl<'a> Lower<'a, '_> {
 
     /// A pattern reference can create an instance of a plan that its caller
     /// has never seen, so no call through it can name that plan's columns.
+    /// The inputs include those that `bind` has already supplied.
     pub(super) fn portable_inputs(
         &self,
         f: &Frame,
@@ -89,7 +105,7 @@ impl<'a> Lower<'a, '_> {
         Err(self.plan_error(
             &f.file,
             span,
-            format!("a pattern reference takes no rows. Leave `{name}` out of its inputs, and add the rows through a verb of the new instance."),
+            format!("a pattern reference cannot hold a list input, neither written out nor shared. Leave `{name}` out of its inputs, and add rows through a verb of the new instance."),
         ))
     }
 
@@ -196,7 +212,7 @@ impl<'a> Lower<'a, '_> {
                 Ty::Optional(ty) => (ty.as_ref(), true),
                 ty => (ty, false),
             };
-            let data = if matches!(ty, Ty::Text) {
+            let data = if matches!(ty, Ty::Text) || names_row(ty) {
                 None
             } else {
                 let ty = self.scalar(ty)?;

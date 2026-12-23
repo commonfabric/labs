@@ -11726,7 +11726,11 @@ interface Review { text: string }
 interface Sealed { text: Confidential<string, Own> }
 interface Visit { text: string; private: Confidential<string, Own> }
 interface Guest { visitor: InstanceRef<Shown> }
-type Inner = { name: string; reviews: LIST };
+interface Menu { title: string }
+interface Dish { text: string; menu?: Menu }
+interface Course { text: string; from?: { menus: Menu[] } }
+interface Reply { text: string; parent?: Reply }
+type Inner = { name: string; menus: Default<Menu[], []>; reviews: LIST };
 export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
 interface Kind { make: PatternRef<{ name: string; reviews: Review[] }, Shown> }
 type State = { bakeries: Default<{ bakery: InstanceRef<Shown> }[], []>; kinds: Default<Kind[], []>; mine: Default<Review[], []> };
@@ -11898,6 +11902,25 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "PLAN-61",
             format!("because `visitor` holds a reference, a file or collaborative text. {verb}"),
         ),
+        // The creating pattern has no collection of these row types.
+        (
+            "Default<Dish[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `menu` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Course[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `from` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Reply[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `parent` holds a reference, a file or collaborative text. {verb}"),
+        ),
         (
             "Default<Review[], []>",
             create("[...s.mine]"),
@@ -11922,7 +11945,7 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             "s.kinds.push({ make: Bakery.bind({}) });".into(),
             "PLAN-61",
-            "a pattern reference takes no rows. Leave `reviews` out of its inputs".into(),
+            "a pattern reference cannot hold a list input, neither written out nor shared. Leave `reviews` out".into(),
         ),
         (
             "Default<Review[], []>",
@@ -11933,7 +11956,7 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     ] {
         let diagnostic = refused(&bakery(list, &call), rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
-        assert_eq!(diagnostic.line, 13, "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 17, "{diagnostic:?}");
     }
 }
 

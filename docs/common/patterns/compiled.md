@@ -140,24 +140,34 @@ export default pattern((state: PatternState<State>) => ({
 A list that you write out for a collection holds the first rows of the new
 instance. They belong to it, and its own handlers change them. As with `push`,
 you can leave out a column that has a default. The list can also come from a
-constant, a conditional or a `map`. To copy rows of your own, name the columns,
-as in `state.drafts.map((draft) => ({ text: draft.text }))`.
+`const` in the handler, a conditional or a `map`. To copy rows of your own, name
+the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
 
 To share a collection instead, pass it by name, as in
-`Bakery({ name, reviews: state.reviews })`. Both instances then read and write
-the same rows. Neither pattern may give that collection a default, and both
-declare the same row type.
+`Bakery({ name, reviews: state.reviews })`. Both instances then read the same
+rows, also the ones that you add later. Only the instance that owns the
+collection can change them. The server refuses a change from the new instance
+with `policy`. Neither pattern may give that collection a default, and both
+declare it as a list of the same `interface`.
 
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value
   decides whether the instance is created, the event is refused with `policy`.
 - A collection takes no first rows when it has a policy, or when each person has
-  their own rows in it. The same holds when one of its columns has a policy, a
-  scope, a reference, a file or collaborative text. Leave the collection out,
-  and add the rows through a verb of the new instance in a later event.
+  their own rows in it, or when it is a list of statements. The same holds when
+  one of its columns has a policy, a scope, a reference, a file or collaborative
+  text. Leave the collection out, and add the rows through a verb of the new
+  instance in a later event.
+- A web address that a person typed opens as an outside link only from a row that
+  their event added with `push`. An address in an argument or a first row does
+  not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
+
+`cf test` shows the values of an instance that a handler created. It does not run
+the events of that instance, so a test cannot call its verbs, and its `once` and
+`agent` calls send nothing. Test the pattern on its own for those.
 
 ## Read another instance's rows
 

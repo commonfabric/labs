@@ -2106,6 +2106,12 @@ impl Runner<'_> {
         .map_err(|e| format!("commit: {e:?}"))?;
         if report.outcomes[0].1.applied() {
             if let Some(state) = created {
+                if instance.children.sends_events(&state) {
+                    self.rules.note(
+                        "`cf test` runs no event of an instance that a handler created, so its `once` and `agent` calls sent nothing"
+                            .into(),
+                    );
+                }
                 instance.children.insert(state);
             }
             let rows = instance.sessions.entry(actor).or_default();

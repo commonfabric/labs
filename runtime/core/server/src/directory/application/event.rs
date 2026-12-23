@@ -1346,6 +1346,12 @@ impl Live {
                                 &mut overlay.0,
                             )?;
                         }
+                        staged_issues |= self.stage_created_issues(
+                            &queued,
+                            Some(peer),
+                            &overlay.2,
+                            &mut overlay.0,
+                        )?;
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
                                 || message.handler == REQUESTS.verb("recordResult")

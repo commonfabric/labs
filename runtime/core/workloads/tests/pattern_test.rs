@@ -457,7 +457,7 @@ export const created=test("reads a created card",t=>{
 /// states what the shop then shows.
 fn bakery_test(edit: impl Fn(String) -> String, arguments: &str, steps: &str) -> String {
     let main = r#"import {pattern,handler,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
-interface Review {stars:Default<number,3>;by?:string;text:string}
+interface Review {stars:Default<number,3>;by?:string;text:string;at?:{place:string};tags?:string[]}
 type BakeryState={name:string;reviews:Default<Review[],[]>};
 export const Bakery=pattern((s:PatternState<BakeryState>)=>({
     line:`${s.name} ${s.reviews.length}: ${s.reviews.map(r=>`${r.text} ${r.stars} ${r.by??"-"}`).join(", ")}`,
@@ -545,6 +545,56 @@ ada.sends(main.share,{text:"After"}),ada.sees(main.lines,["Rye 2: Before 3 -, Af
     assert!(report.contains("PASS"), "{report}");
 }
 
+// Every row costs its event the work of a `push`, so a creation cannot write
+// more rows than one event may.
+#[test]
+fn the_limits_of_one_event_count_the_first_rows() {
+    for (words, accepted) in [(500, true), (20_000, false)] {
+        let text = "a ".repeat(words);
+        let outcome = if accepted {
+            ""
+        } else {
+            r#".refused("budget")"#
+        };
+        let shown = if accepted { "[500]" } else { "[]" };
+        let report = bakery_test(
+            |main| {
+                main.replace("line:string}>", "line:string;total:number}>")
+                    .replace("    line:`", "    total:s.reviews.length,\n    line:`")
+                    .replace("b=>b.bakery.line", "b=>b.bakery.total")
+            },
+            r#"name:"Rye",reviews:text.trim().split(" ").map(text=>({text}))"#,
+            &format!(
+                r#"ada.sends(main.open,{{text:"{text}"}}){outcome},ada.sees(main.lines,{shown})"#
+            ),
+        );
+        assert!(
+            report.contains("PASS"),
+            "{words}: {}",
+            &report[..report.len().min(2000)]
+        );
+    }
+}
+
+// The runner keeps a new instance as values and runs none of its events. A
+// failure that follows from this names the reason.
+#[test]
+fn a_failure_names_the_events_that_a_new_instance_did_not_send() {
+    let report = bakery_test(
+        |main| {
+            main.replace("import {pattern,", "import {once,pattern,")
+                .replace("reviews:Default<Review[],[]>};", "reviews:Default<Review[],[]>;seen:Default<number,0>};\nconst look=handler<{by:number},{seen:number}>(({by},s)=>{s.seen+=by;});")
+                .replace("(s:PatternState<BakeryState>)=>({", "(s:PatternState<BakeryState>)=>{const send=look(s);const sent=once(send,{by:1});return {send,")
+                .replace("    line:`${s.name} ", "    line:`${s.seen}${sent.pending} ")
+                .replace("[UI]:<p>{s.name}</p>,\n}));", "[UI]:<p>{s.name}</p>,\n};});")
+        },
+        r#"name:"Rye""#,
+        r#"ada.sends(main.open,{text:""}),ada.sees(main.lines,["1false 0: "])"#,
+    );
+    let note = "`cf test` runs no event of an instance that a handler created";
+    assert!(report.contains("FAIL") && report.contains(note), "{report}");
+}
+
 // A new instance has no label of its own, so a private value has no place in
 // its first rows. Nothing is written.
 #[test]
@@ -553,6 +603,8 @@ fn private_values_refuse_the_first_rows() {
         r#"name:"Rye",reviews:[{text:s.secret}]"#,
         r#"name:"Rye",reviews:[{text,by:s.secret===""?"Bo":"Cy"}]"#,
         r#"name:"Rye",reviews:s.secret===""?[]:[{text}]"#,
+        r#"name:"Rye",reviews:[{text,at:{place:s.secret}}]"#,
+        r#"name:"Rye",reviews:[{text,tags:[text,s.secret]}]"#,
     ] {
         let report = bakery_test(
             |main| main,

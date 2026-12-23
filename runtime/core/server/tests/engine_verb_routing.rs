@@ -1706,7 +1706,7 @@ async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
         assert_eq!(text(second, "text"), string("two"));
         assert_eq!(text(second, "done"), Some(Value::Bool(true)));
         assert_eq!(text(second, "by"), string("me"));
-        // A row that the same handler pushes has the same labels and writer.
+        // A row that the same handler pushes has the same labels, version and issuer.
         for line in own {
             assert_eq!(line.labels, mark.labels);
             assert_eq!(line.version, mark.version);
@@ -1751,6 +1751,123 @@ async fn a_refused_creation_leaves_no_rows_behind() {
     for column in ["piece", "text", "mark"] {
         assert_eq!(stored_rows(dir.path(), &lock, column).1, [], "{column}");
     }
+}
+
+/// Replaces the pattern whose instances `make` creates.
+fn notes_with(note: &str, make: &str) -> String {
+    let source = notes_with_lines(make);
+    let (before, rest) = source.split_once("export const Note = ").unwrap();
+    let (_, after) = rest.split_once("}));\n").unwrap();
+    format!("{before}{note}\n{after}")
+}
+
+// LANG-136. The commit that creates an instance can be the first one that
+// gives its `once` an event, from an argument or for each first row.
+#[tokio::test]
+async fn a_created_instance_sends_the_events_that_its_creation_gives_a_value() {
+    for body in [
+        r#"  const sent = once(send, s.title === "New" ? { by: 7 } : undefined);
+  return { send, pending: sent.pending, [UI]: <p>{s.lines.map(line => <i>{line.text}</i>)}</p> };"#,
+        r#"  return { send, [UI]: <p>{s.lines.map(line => {
+    const sent = once(send, { by: 7 });
+    return <i>{line.text}{sent.pending ? "..." : ""}</i>;
+  })}</p> };"#,
+    ] {
+        let note = format!(
+            r#"type Seen = NoteInput & {{ seen: Default<number, 0> }};
+const look = handler<{{ by: number }}, Pick<Seen, "seen">>(({{ by }}, s) => {{ s.seen += by; }});
+export const Note = pattern((s: PatternState<Seen>) => {{
+  const send = look(s);
+{body}
+}});"#
+        );
+        let source = notes_with(
+            &note,
+            r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
+  s.topics.push({ name: "New", piece });
+"#,
+        );
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let made = settle(&mut author, &make).await;
+        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+        // Neither a resent click nor a later one sends the event again.
+        assert_eq!(settle(&mut author, &make).await, made);
+        let add = click(&author, hash, &lock, "add", 2);
+        settle(&mut author, &add).await;
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "seen"), [number(7)], "{body}");
+    }
+}
+
+// LANG-59. A collection passed by name stays the creator's: its rows are not
+// copied, and the new instance reads the ones added later as well.
+// LANG-59 also lets the new instance write them, which the server refuses.
+#[tokio::test]
+async fn a_created_instance_reads_the_collection_that_its_creator_shares() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
+export const Note = pattern((s: PatternState<Shared>) => ({
+  total: s.entries.length,
+  texts: s.entries.map(entry => entry.text),
+  [UI]: <button onClick={append(s)}>Add</button>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  s.shared.push({ text: `entry ${s.count}` });"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    for (id, handler) in [(1, "add"), (2, "make"), (3, "add")] {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let piece = stored(dir.path(), &lock, "piece");
+    let [Value::Ref(piece)] = piece.as_slice() else {
+        panic!("{piece:?}")
+    };
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let list = lock.views.active["entry#Note.texts"];
+    let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let space = installed::id(7).to_vec();
+    let (mut page, first) = socket::subscription(page, space, piece.to_vec(), false, list).await;
+    assert!(contains(&first.rows, "entry 0"), "{first:?}");
+    assert!(contains(&first.rows, "entry 1"), "{first:?}");
+    let append = click(&page, child, &lock, "append", 4);
+    let refused = settle(&mut page, &append).await;
+    assert!(matches!(refused, Outcome::Refused { .. }), "{refused:?}");
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let texts = ["entry 0", "entry 1"].map(|text| Value::Text(text.into()));
+    assert_eq!(stored(dir.path(), &lock, "text"), texts);
 }
 
 #[tokio::test]

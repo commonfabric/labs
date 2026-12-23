@@ -2148,6 +2148,13 @@ impl Effects {
             && destination(self) == destination(other)
     }
 
+    /// The instance that this event creates, with its plan.
+    pub(super) fn created(&self) -> Option<([u8; 32], (&ExecutablePlan, PlanHash))> {
+        let child = self.child.as_ref()?;
+        let id = *child.instance.id.as_bytes();
+        Some((id, (&child.plan, child.instance.plan)))
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,
@@ -2395,7 +2402,9 @@ impl Child {
         Ok(())
     }
 
-    /// Registers the child’s input labels before the sequencer opens its transaction.
+    /// Registers the child’s tables and input labels before the sequencer
+    /// opens its transaction. If the commit is then refused, the tables stay
+    /// behind empty, and a later creation uses them.
     /// Returns the first rows of its lists for the creating event to write,
     /// so that the event's limits, history and indexes cover them.
     pub fn prepare(

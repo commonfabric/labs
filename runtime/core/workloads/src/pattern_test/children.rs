@@ -39,6 +39,13 @@ impl Children {
         self.committed.is_empty()
     }
 
+    /// Whether the new instance's plan has a rule that sends events.
+    pub(super) fn sends_events(&self, child: &Created) -> bool {
+        let plan = self.imports[child.provider].verified();
+        let mut rules = plan.rules.values();
+        rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+    }
+
     pub(super) fn insert(&mut self, child: Created) {
         self.committed.insert(child.state.id, child);
     }

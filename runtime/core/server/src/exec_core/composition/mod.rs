@@ -716,20 +716,20 @@ pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
 /// input only as `relation -> rows`, with permanent column IDs (DATA-32).
 ///
 /// The caller holds no label for a new instance, so a value that is not
-/// public has no place to go and refuses the creation.
+/// public has no place to go and refuses the creation. A row stores the
+/// integrity that a `push` keeps for ordinary values, which is none.
 pub fn first_rows(
     plan: &ExecutablePlan,
     arguments: &PlanTable<InputId, Datum>,
     labels: &LabelDictionary,
 ) -> HostResult<(PlanTable<InputId, Datum>, FirstRows)> {
-    let public = |label: &commonfabric_core_kernel::TimedLabel| -> HostResult<()> {
+    fn public(value: &Datum, labels: &LabelDictionary) -> HostResult<()> {
         // A join with the public label keeps every confidentiality clause.
-        if labels.resolve(label)?.join(&Default::default()) == Default::default() {
-            Ok(())
-        } else {
-            Err("Protected creation requires a labeled instance".into())
+        if labels.resolve(&value.label)?.join(&Default::default()) != Default::default() {
+            return Err("Protected creation requires a labeled instance".into());
         }
-    };
+        value.children().try_for_each(|value| public(value, labels))
+    }
     let mut bound = PlanTable::new();
     let mut lists = FirstRows::new();
     for (&input, argument) in arguments {
@@ -737,27 +737,23 @@ pub fn first_rows(
             bound.insert(input, argument.clone());
             continue;
         };
-        public(&argument.label)?;
+        public(argument, labels)?;
         for (&relation, list) in relations {
-            public(&list.label)?;
             let Value::Array(items) = &*list.value else {
                 return Err("Invalid first rows".into());
             };
             let mut rows = Vec::with_capacity(items.len());
             for item in items.iter() {
-                public(&item.label)?;
                 let Value::Record(columns) = &*item.value else {
                     return Err("Invalid first row".into());
                 };
                 let mut row = PlanTable::new();
                 for (&field, value) in columns {
-                    public(&value.label)?;
                     // A stored optional column holds its payload.
                     let stored = match &*value.value {
                         Value::Some(inner) => inner,
                         _ => value,
                     };
-                    public(&stored.label)?;
                     let mut stored = stored.clone();
                     stored.label = labels.public();
                     row.insert(FieldId(field), stored);
