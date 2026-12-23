@@ -124,17 +124,19 @@ With `--recover`:
 
 - [x] The process starts without a connection and writes a `ready` line.
       `connect` asks for a new connection.
-- [x] A lost connection is replaced once, at once. If that fails, the process
+- [x] A lost connection is replaced once, at once, if there is a follow to
+      reopen or a request to run again. Otherwise, or if that fails, the process
       waits for `connect` or the next request. It does not retry on a timer.
 - [x] A request runs again only if it could not have reached the server. For a
-      write, this means that its event is not in the journal. A reviewed call and
-      `read_row` never run again: the first needs a new decision, and the second
-      depends on a reference that the old session received.
+      write, this means that its event is not in the journal. A reviewed call,
+      `read_row` and `replay` never run again: the first needs a new decision, the
+      second depends on a reference that the old connection received, and the
+      event of the third may have arrived.
 - [x] A failed write says whether its event was journaled, so that the caller
       knows whether to query the outcome.
 - [x] A follow reports `interrupted`, then sends a new first window once the
-      connection is back. A refused session also interrupts it. It ends only when
-      the server ends the view.
+      connection is back. A server that refuses the new connection also interrupts
+      it. It ends only when the server refuses or ends the view.
 - [x] Every connection reads the key and delegation files again.
 
 The client crate ends a subscription whose queue fills, so test a slow reader

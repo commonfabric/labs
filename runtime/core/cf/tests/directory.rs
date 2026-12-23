@@ -3038,6 +3038,8 @@ struct Relay {
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Drops what clients send, so that a request is never delivered.
     discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Receives a message for each piece that was dropped.
+    discarded: std::sync::mpsc::Receiver<()>,
     streams: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
 }
 
@@ -3051,7 +3053,9 @@ impl Relay {
         config["dev_origins"] = json!([format!("http://{}", listener.local_addr().unwrap())]);
         fs::write(path, config.to_string()).unwrap();
         let s = Server::launch(dir, 9);
+        let (report, discarded) = std::sync::mpsc::channel();
         let relay = Self {
+            discarded,
             origin: format!("ws://{}", listener.local_addr().unwrap()),
             open: Default::default(),
             discarding: Default::default(),
@@ -3069,14 +3073,16 @@ impl Relay {
                 }
                 let server = std::net::TcpStream::connect(&target).unwrap();
                 for (from, to, sent) in [(&client, &server, true), (&server, &client, false)] {
-                    let discarding = discarding.clone();
+                    let (discarding, report) = (discarding.clone(), report.clone());
                     let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
                     std::thread::spawn(move || {
                         let mut bytes = [0; 8192];
                         while let Ok(n @ 1..) = from.read(&mut bytes) {
                             let dropped =
                                 sent && discarding.load(std::sync::atomic::Ordering::SeqCst);
-                            if !dropped && to.write_all(&bytes[..n]).is_err() {
+                            if dropped {
+                                let _ = report.send(());
+                            } else if to.write_all(&bytes[..n]).is_err() {
                                 break;
                             }
                         }
@@ -3291,7 +3297,22 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let connected = session.ask(json!({"id":3,"op":"connect"}));
     assert_eq!(connected["principal"], did(1), "{connected}");
     assert_eq!(connected["deployment"], did(9));
-    let first = session.ask(json!({"id":4,"op":"follow","address":count}));
+
+    // A follow that loses its connection before its first window is reopened
+    // without a request from the host.
+    relay.discard(true);
+    session.send(json!({"id":4,"op":"follow","address":count}));
+    relay
+        .discarded
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    relay.discard(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    let first = &line["reply"];
     assert_eq!(first["status"], "first", "{first}");
 
     // The connection comes back at once.

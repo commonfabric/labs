@@ -38,10 +38,10 @@ const WRITES: [&str; 6] = [
     "set_root",
 ];
 
-/// Operations that depend on what this connection already did: a review needs
-/// a new decision, and a row reference is known only to the session that
-/// received it.
-const UNREPEATABLE: [&str; 2] = ["call_reviewed", "read_row"];
+/// Operations that the session never runs again by itself: a review needs a new
+/// decision, a row reference is known only to the connection that received it,
+/// and a replayed event may have reached the deployment.
+const UNREPEATABLE: [&str; 3] = ["call_reviewed", "read_row", "replay"];
 
 fn write_line(line: Value) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -128,7 +128,9 @@ struct Session {
     lease: AsyncMutex<Option<Lease>>,
     /// The number of the newest connection.
     newest: watch::Sender<u64>,
-    /// Advances whenever the deployment is found reachable.
+    /// Advances whenever a request of the host finds the deployment reachable.
+    /// A follow that opens a connection does not advance it, since follows that
+    /// a server keeps dropping would then wake each other without end.
     reached: watch::Sender<u64>,
     /// The newest connection when an attempt to replace it last failed.
     unreplaced: Cell<Option<u64>>,
@@ -162,16 +164,18 @@ impl Session {
         };
         *slot = Some(lease.clone());
         self.newest.send_replace(lease.number);
-        self.reached();
         Ok(lease)
     }
 
+    /// The connection for a request of the host, opened if there is none.
     async fn lease(&self) -> Result<Lease> {
         let mut slot = self.lease.lock().await;
-        match &*slot {
-            Some(lease) => Ok(lease.clone()),
-            None => self.open(&mut slot).await,
+        if let Some(lease) = &*slot {
+            return Ok(lease.clone());
         }
+        let lease = self.open(&mut slot).await?;
+        self.reached();
+        Ok(lease)
     }
 
     /// The connection that replaces a lost one. `None` when an attempt to
@@ -213,6 +217,7 @@ impl Session {
                     return Err(usage("connect needs a session with --recover").into());
                 }
                 let client = self.open(&mut *self.lease.lock().await).await?.client;
+                self.reached();
                 return Ok(json!({
                     "status":"connected","principal":client.principal().as_str(),
                     "deployment":client.deployment().as_str()
@@ -423,11 +428,14 @@ impl Session {
         let mut newest = self.newest.subscribe();
         let mut reached = self.reached.subscribe();
         let mut interrupted = false;
+        // Whether the loss of a connection may still be made good at once.
+        let mut may_reopen = true;
         // The follow itself is a request, so it may open a connection.
         let mut lease = self.lease().await.map(Some);
         loop {
             reached.borrow_and_update();
             let delivered = Cell::new(false);
+            let connected = matches!(lease, Ok(Some(_)));
             let error = match lease {
                 Ok(None) => None,
                 Err(error) => Some(error),
@@ -460,10 +468,15 @@ impl Session {
                 send(id, json!({"status":"interrupted","error":failure(error)}))?;
                 interrupted = true;
             }
-            // Only a follow that made progress goes on at once. Otherwise a
-            // server that drops each one would keep it busy.
-            if !delivered.get() {
+            // Without progress, a follow goes on at once only one time.
+            // Otherwise a server that drops each one would keep it busy.
+            if delivered.get() {
+                may_reopen = true;
+            } else if connected && may_reopen {
+                may_reopen = false;
+            } else {
                 reached.changed().await?;
+                may_reopen = true;
             }
             lease = self.replacement().await;
         }

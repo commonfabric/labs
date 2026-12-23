@@ -601,7 +601,7 @@ can be sent back unchanged. The Rust client returns such text as
     `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
     a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
     Ignore any replies already in flight for that ID.
-    With `"labeled":true`, each edit also has its `row_label` and
+    With `"labeled":true`, each `update` edit also has its `row_label` and
     `field_labels`, and `view_labels` lists the labels of whole views. Labels
     and names cannot be combined. `"compact":true` leaves out the hex
     `projection`, `identifiers` and `labels`.
@@ -609,8 +609,8 @@ can be sent back unchanged. The Rust client returns such text as
     `address` that this connection has received. `lineage` and
     `initial_release` take a `space` and a `lineage`: the first returns the
     installed plan and revision, and the second checks the whole publication
-    history and returns the publisher with the newest release `number` that a
-    new installation can use, or `null`. `source` takes a `space` and a
+    history and returns the `publisher` with the `number` of the newest release
+    that a new installation can use. The `number` is `null` if there is none. `source` takes a `space` and a
     `plan_hash`. `preview` takes an `address`, an `invitation` and an optional
     hex `secret`.
   - `call` takes an `address`, an `args` record and an explicit hex event
@@ -625,7 +625,7 @@ can be sent back unchanged. The Rust client returns such text as
     sends the journaled request again. `probe` looks up a result without
     recording it here. `pending` lists the events with no recorded result, and
     `clear` deletes the entry of a settled `event`. With `"labeled":true`,
-    `call`, `redeem`, `outcome`, `replay` and `probe` also return
+    `call`, `call_reviewed`, `redeem`, `outcome`, `replay` and `probe` also return
     `result_references`.
   - `retire` gives up a `call`, `redeem` or `save` that the server never recorded,
     given its `event`. If the server
@@ -653,10 +653,12 @@ can be sent back unchanged. The Rust client returns such text as
     and the status `ready`. `connect` opens a new connection and returns its
     `principal` and `deployment`. Each connection reads the key and delegation
     files again.
-    After a loss, the session makes one attempt to connect. If that fails, it
-    waits for the next request or `connect`. It does not retry on a timer.
+    After a loss, the session makes one attempt to connect if there is a follow
+    to reopen or a request to run again. If that fails, or nothing needs the
+    connection, it waits for the next request or `connect`. It does not retry on
+    a timer.
     A read that was cut off runs once more, and so does a write that was not
-    journaled. `call_reviewed` and `read_row` do not. A follow sends the status
+    journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
     `interrupted`, then a new first window when the connection is back. The same
     happens when the host reads so slowly that a follow misses changes.
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
