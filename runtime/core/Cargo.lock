@@ -572,6 +572,7 @@ name = "commonfabric-core-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
  "commonfabric-core-abi",
  "commonfabric-core-address",
  "commonfabric-core-client",
