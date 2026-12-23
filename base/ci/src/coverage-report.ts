@@ -33,9 +33,9 @@ import { WORKSPACE_GROUP } from "./ci-check-lib.ts";
 import {
   collectGroupDebt,
   collectMeasuredSetDebt,
-  lcovKey,
+  readLcovReports,
 } from "./coverage-metrics.ts";
-import { addLcovReport, type LcovFileCoverage } from "./lcov.ts";
+import type { LcovFileCoverage } from "./lcov.ts";
 import { collectSetReports, recordInSpool } from "./coverage-gate.ts";
 import { appendSummary } from "./step-summary.ts";
 import type { CoverageSources, Repository } from "./repository.ts";
@@ -84,11 +84,7 @@ function reportsDirectory(options: ReportOptions): string {
 
 /** What the lanes' artifacts hold. */
 export interface LaneReports {
-  /**
-   * The line coverage of every LCOV report found, merged by source file.
-   * Read one report at a time, because a full run's reports joined are
-   * past the longest string a process can hold.
-   */
+  /** The line coverage of every LCOV report found, merged by source file. */
   coverage: Map<string, LcovFileCoverage>;
 
   /**
@@ -100,25 +96,22 @@ export interface LaneReports {
 }
 
 /**
- * Every LCOV report under a directory, keyed by {@linkcode lcovKey} against
- * `root` and read with `instrumented` saying which named records an
- * instrumenting producer wrote, and whether any lane recorded that a
- * capability made its coverage incomparable.
+ * Every LCOV report under a directory, read by
+ * {@linkcode readLcovReports} against `root` with `instrumented` saying
+ * which named records an instrumenting producer wrote, and whether any lane
+ * recorded that a capability made its coverage incomparable.
  */
 export async function collectReports(
   at: string,
   root: string,
   instrumented: CoverageSources["instrumented"],
 ): Promise<LaneReports> {
-  const coverage = new Map<string, LcovFileCoverage>();
+  const found: string[] = [];
   let incomparable = false;
   try {
     for await (const entry of walk(at, { includeDirs: false })) {
       if (path.extname(entry.path) === ".lcov") {
-        addLcovReport(coverage, await Deno.readTextFile(entry.path), {
-          instrumented,
-          mapPath: (sourcePath) => lcovKey(root, sourcePath),
-        });
+        found.push(entry.path);
       } else if (path.basename(entry.path) === COVERAGE_INCOMPARABLE_FILE) {
         incomparable = true;
       }
@@ -128,7 +121,10 @@ export async function collectReports(
     // reported nothing rather than as a run that covered nothing.
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
-  return { coverage, incomparable };
+  return {
+    coverage: await readLcovReports(found, root, instrumented),
+    incomparable,
+  };
 }
 
 /**
@@ -195,6 +191,7 @@ export async function measuredSetFigures(
 ): Promise<Map<string, number>> {
   const suites = await repository.topology(options.root);
   const members = await repository.coverage.members(options.root);
+  const { sources } = repository.coverage;
   const { reports, marked } = await collectSetReports(
     reportsDirectory(options),
   );
@@ -205,14 +202,16 @@ export async function measuredSetFigures(
     if (found === undefined || found.length === 0) continue;
     // A set's units are spread over as many lanes as the packer liked, so
     // its figure is the union of what each of them reached.
-    const lcov = (await Promise.all(found.map((at) => Deno.readTextFile(at))))
-      .join("\n");
     const debt = await collectMeasuredSetDebt({
       rootDir: options.root,
-      lcov,
+      coverage: await readLcovReports(
+        found,
+        options.root,
+        sources.instrumented,
+      ),
       member: ref.set.member,
       members,
-      sources: repository.coverage.sources,
+      sources,
     });
     // A report with a record for none of the member's files measured
     // nothing, whatever it says about the lines. Publishing it would

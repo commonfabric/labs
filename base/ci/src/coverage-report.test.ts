@@ -279,9 +279,9 @@ describe("coverage-report", () => {
     });
 
     it("merges what two lanes measured of one file, line by line", async () => {
-      // Each report is read into the merge as it is found rather than
-      // joined with the others: a full run's reports joined are past the
-      // longest string a process can hold.
+      // Each report is read into the merge on its own rather than joined
+      // with the others: a full run's reports joined are past the longest
+      // string a process can hold.
 
       const root = await directoryOf({
         "lane-1/lcov/sets/workspace-unit/packages_memory/coverage.lcov":
@@ -555,6 +555,32 @@ describe("coverage-report", () => {
       } finally {
         await Deno.remove(alone, { recursive: true });
         await Deno.remove(both, { recursive: true });
+        await Deno.remove(repository, { recursive: true });
+      }
+    });
+
+    it("returns a figure counting every line Deno's coverage names where each lane's report ends in an open test name", async () => {
+      // A test name no record follows says nothing about the next report,
+      // whose own record carries no name and so is Deno's.
+
+      const { root: repository, source } = await checkout();
+      const root = await directoryOf({
+        [reportPathIn("lane-1")]:
+          `SF:${source}\nDA:1,1\nDA:2,0\nend_of_record\nTN:oven\n`,
+        [reportPathIn("lane-2")]:
+          `SF:${source}\nDA:1,1\nDA:3,0\nend_of_record\nTN:oven\n`,
+      });
+      try {
+        const figures = await measuredSetFigures(optionsFor(repository, root), {
+          ...REPOSITORY,
+          coverage: {
+            ...REPOSITORY.coverage,
+            sources: { ...SOURCES, instrumented: (name) => name === "oven" },
+          },
+        });
+        expect(figures).toEqual(new Map([[`${SUITE}/${MEMBER}`, 2]]));
+      } finally {
+        await Deno.remove(root, { recursive: true });
         await Deno.remove(repository, { recursive: true });
       }
     });

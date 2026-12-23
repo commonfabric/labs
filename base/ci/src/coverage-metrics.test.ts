@@ -10,6 +10,7 @@ import {
   isCoverageIgnoredFile,
   main,
   parseLcov,
+  readLcovReports,
   sourceFilesUnder,
   trackedSourceLineNumbers,
 } from "./coverage-metrics.ts";
@@ -18,7 +19,7 @@ import { coverageMetricForGroup } from "./ci-check-lib.ts";
 import type { CoverageMember, CoverageSources } from "./repository.ts";
 import { testRepository } from "./test-selection/testing.ts";
 import { stub } from "@std/testing/mock";
-import { test } from "@commonfabric/test-support/test";
+import { describe, it, test } from "@commonfabric/test-support/test";
 
 /** The directories no file the fixture's figures count sits under. */
 const EXCLUDED_DIRECTORIES = new Set([
@@ -84,11 +85,16 @@ async function runMain(
   return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 }
 
+/** What the report `lcov` covers of the tree at `rootDir`, by {@linkcode SOURCES}. */
+function coverageOf(rootDir: string, lcov: string) {
+  return parseLcov(lcov, rootDir, SOURCES.instrumented);
+}
+
 /** The debt metrics of `lcov` over the tree at `rootDir`, by {@linkcode SOURCES}. */
 async function metricsOf(rootDir: string, lcov: string) {
   const debt = await collectGroupDebt({
     rootDir,
-    coverage: parseLcov(lcov, rootDir, SOURCES.instrumented),
+    coverage: coverageOf(rootDir, lcov),
     sources: SOURCES,
   });
   return [...debt].map(([group, uncoveredLines]) => ({
@@ -414,7 +420,7 @@ test("a statement Deno's coverage counts on fewer lines than the pattern instrum
     const setDebt = async (lcov: string) =>
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov,
+        coverage: coverageOf(rootDir, lcov),
         member: "patterns",
         members: [member("patterns")],
         sources: SOURCES,
@@ -488,7 +494,7 @@ test("collectMeasuredSetDebt counts only the member's own lines", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov,
+        coverage: coverageOf(rootDir, lcov),
         member: "runtime/bakery",
         members: [member("runtime/bakery"), member("runtime/cellar")],
         sources: SOURCES,
@@ -498,7 +504,7 @@ test("collectMeasuredSetDebt counts only the member's own lines", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "runtime/cellar",
         members: [member("runtime/bakery"), member("runtime/cellar")],
         sources: SOURCES,
@@ -516,7 +522,7 @@ test("collectMeasuredSetDebt charges a nested member to itself", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "runtime/bakery",
         members: [member("runtime/bakery"), member("runtime/bakery/cellar")],
         sources: SOURCES,
@@ -526,7 +532,7 @@ test("collectMeasuredSetDebt charges a nested member to itself", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "runtime/bakery/cellar",
         members: [member("runtime/bakery"), member("runtime/bakery/cellar")],
         sources: SOURCES,
@@ -555,7 +561,7 @@ test("collectMeasuredSetDebt gives a listed file to its member and not its direc
     const score = async (name: string) =>
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: name,
         members,
         sources: SOURCES,
@@ -566,7 +572,7 @@ test("collectMeasuredSetDebt gives a listed file to its member and not its direc
     expect(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "bakery",
         members: [members[0]!],
         sources: SOURCES,
@@ -598,7 +604,7 @@ test("collectMeasuredSetDebt gives each file to the longest listed path holding 
     const score = async (name: string) =>
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: name,
         members,
         sources: SOURCES,
@@ -623,7 +629,7 @@ test("collectMeasuredSetDebt gives the whole tree to a member listing it", async
       const score = async (name: string) =>
         (await collectMeasuredSetDebt({
           rootDir,
-          lcov: "",
+          coverage: new Map(),
           member: name,
           members,
           sources: SOURCES,
@@ -635,7 +641,7 @@ test("collectMeasuredSetDebt gives the whole tree to a member listing it", async
       () =>
         collectMeasuredSetDebt({
           rootDir,
-          lcov: "",
+          coverage: new Map(),
           member: "everything",
           members: [
             { name: "everything", scope: "bakery", sources: ["."] },
@@ -655,7 +661,7 @@ test("collectMeasuredSetDebt refuses a path two members list", async () => {
     const score = (other: string) =>
       collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "runtime/bakery",
         members: [
           member("runtime/bakery"),
@@ -681,7 +687,7 @@ test("collectMeasuredSetDebt refuses a listed file its sources do not count", as
     const score = (listed: string) =>
       collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "file",
         members: [{ name: "file", scope: "file", sources: [listed] }],
         sources: SOURCES,
@@ -699,7 +705,7 @@ test("collectMeasuredSetDebt charges a file no test loaded in full", async () =>
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: "runtime/bakery",
         members: [member("runtime/bakery")],
         sources: SOURCES,
@@ -722,7 +728,7 @@ test("collectMeasuredSetDebt fails on a missing record where its sources say eve
     const score = (lcov: string) =>
       collectMeasuredSetDebt({
         rootDir,
-        lcov,
+        coverage: coverageOf(rootDir, lcov),
         member: "runtime/bakery",
         members: [member("runtime/bakery")],
         sources: strict,
@@ -741,7 +747,7 @@ test("collectMeasuredSetDebt refuses a member with no tree", async () => {
       () =>
         collectMeasuredSetDebt({
           rootDir,
-          lcov: "",
+          coverage: new Map(),
           member: "runtime/nowhere",
           members: [member("runtime/bakery"), member("runtime/nowhere")],
           sources: SOURCES,
@@ -757,7 +763,7 @@ test("collectMeasuredSetDebt refuses a member it is not given", async () => {
     const score = (name: string) =>
       collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: new Map(),
         member: name,
         members: [member("runtime/bakery")],
         sources: SOURCES,
@@ -849,7 +855,7 @@ test("collectMeasuredSetDebt reads a record with no line as none at all", async 
     const bakery = path.join(rootDir, "runtime/bakery/src/main.ts");
     const measured = await collectMeasuredSetDebt({
       rootDir,
-      lcov: `SF:${bakery}\nend_of_record\n`,
+      coverage: coverageOf(rootDir, `SF:${bakery}\nend_of_record\n`),
       member: "runtime/bakery",
       members: [member("runtime/bakery")],
       sources: SOURCES,
@@ -872,7 +878,7 @@ test("collectMeasuredSetDebt counts the files the report named", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: lcovFor(bakery, 4, 1),
+        coverage: coverageOf(rootDir, lcovFor(bakery, 4, 1)),
         member: "runtime/bakery",
         members: [member("runtime/bakery")],
         sources: SOURCES,
@@ -884,13 +890,72 @@ test("collectMeasuredSetDebt counts the files the report named", async () => {
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov: "",
+        coverage: coverageOf(rootDir, ""),
         member: "runtime/bakery",
         members: [member("runtime/bakery")],
         sources: SOURCES,
       })).files,
       0,
     );
+  });
+});
+
+describe("readLcovReports()", () => {
+  it("returns coverage that scores a set as the reports' concatenation does", async () => {
+    // The reports divide one file's records between them, Deno's and the
+    // instrumentation's, and one report holds two records of it, so a line
+    // is covered here by a record in any of them.
+
+    await withMembers([
+      "runtime/bakery",
+      "runtime/cellar",
+    ], async (rootDir) => {
+      const bakery = path.join(rootDir, "runtime/bakery/src/main.ts");
+      const cellar = path.join(rootDir, "runtime/cellar/src/main.ts");
+      const reports = [
+        lcovFor(bakery, 4, 0) + lcovFor(cellar, 4, 2) + lcovFor(bakery, 4, 1),
+        `TN:pattern-runtime\nSF:${bakery}\nDA:2,1\nDA:9,0\nend_of_record\n`,
+        "",
+        `SF:runtime/bakery/src/main.ts\nDA:1,0\nDA:4,3\nend_of_record\n`,
+      ];
+      const paths = await Promise.all(reports.map(async (report, at) => {
+        const file = path.join(rootDir, `lane-${at}.lcov`);
+        await Deno.writeTextFile(file, report);
+        return file;
+      }));
+      const score = (coverage: ReturnType<typeof coverageOf>) =>
+        collectMeasuredSetDebt({
+          rootDir,
+          coverage,
+          member: "runtime/bakery",
+          members: [member("runtime/bakery"), member("runtime/cellar")],
+          sources: SOURCES,
+        });
+      const read = (paths: string[]) =>
+        readLcovReports(paths, rootDir, SOURCES.instrumented);
+
+      const separate = await score(await read(paths));
+      expect(separate).toEqual({ uncoveredLines: 1, files: 1 });
+      expect(separate).toEqual(
+        await score(coverageOf(rootDir, reports.join(""))),
+      );
+      expect(await score(await read(paths.toReversed()))).toEqual(separate);
+      // The first report alone leaves the lines the others cover uncovered.
+      expect(await score(await read(paths.slice(0, 1))))
+        .toEqual({ uncoveredLines: 3, files: 1 });
+    });
+  });
+
+  it("throws where a report cannot be read", async () => {
+    await withMembers(["runtime/bakery"], async (rootDir) => {
+      const report = path.join(rootDir, "lane.lcov");
+      await Deno.writeTextFile(report, "");
+      const read = (paths: string[]) =>
+        readLcovReports(paths, rootDir, SOURCES.instrumented);
+      expect(await read([report])).toEqual(new Map());
+      await expect(read([report, path.join(rootDir, "absent.lcov")])).rejects
+        .toThrow(Deno.errors.NotFound);
+    });
   });
 });
 
@@ -910,7 +975,7 @@ test("a measured set and its source group are two readings of one report", async
     assertEquals(
       (await collectMeasuredSetDebt({
         rootDir,
-        lcov,
+        coverage: coverageOf(rootDir, lcov),
         member: "runtime/cellar",
         members: [member("runtime/bakery"), member("runtime/cellar")],
         sources: SOURCES,
