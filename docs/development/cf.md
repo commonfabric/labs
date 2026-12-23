@@ -586,6 +586,29 @@ can be sent back unchanged. The Rust client returns such text as
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
+## Agent requests
+
+A pattern can ask the caller's agent harness for a run. Each such request is a
+row in the queue of the space where it was made, and the caller's home lists it
+with the queue's address. These commands show only the caller's own requests.
+
+- `cf agent ls` prints every request the home lists as `id`, `queue` and
+  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent show ID` adds the prompt, claimant, lease, progress and result.
+- `cf agent cancel ID` stops a pending or claimed request for good. A worker
+  that runs it stops when it reads the change. The pattern that asked receives
+  a `canceled` error. A request that has already ended is rejected (exit 24).
+- `cf agent remove ID` deletes a completed or canceled request with its prompt,
+  progress and result. Cancel an active request first.
+
+Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
+there is no home. `cancel` and `remove` print the receipt of the call with a
+`request` object that gives the status afterwards, `removed` once the row is
+gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
+requester can cancel or remove: another member and an owner of the space are
+refused. The person's own devices can use these commands. A session with an
+acts-for delegation cannot use any of them (exit 2).
+
 ## Recover a lost reply
 
 `--event-id HEX` selects a fresh 32-byte ID for a write. By default the
@@ -615,6 +638,9 @@ and retry once within the server's retry window.
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 `recover SPACE POSITION` requests reviewed recovery at a history position.
+Searches match the restored rows after either command. After `recover`, the
+server rebuilds a pattern's search indexes when someone next opens or writes
+to it, which takes longer for a large collection.
 
 ## Reviewed pattern actions
 
@@ -717,7 +743,9 @@ confirmation prevents submission.
 
 `delegation issue HOME DID --out FILE --expires MS [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
-private binary file before asking the home space to record it. Expiry is
+private binary file before asking the home space to record it. The link
+names the server the command is connected to, and no other server accepts it
+in a session. Issue one on each server that the key is to use. Expiry is
 Unix time in milliseconds. The default kind is `represents` and the default
 scope permits all. `--grant-scope` uses the same syntax as `--scope`.
 
@@ -725,9 +753,11 @@ For a new profile, use its key to create its home and run
 `delegation issue HOME PERSON_DID --out FILE --no-expiry`. This signs a
 profile control statement. The person can act as the profile with owner
 scope over every space and verb, including further delegation, until
-revocation. Use the statement first in the chain. The session acts only as
-the profile. Verify that the person can open the profile, then discard
-the profile key. The command does not delete your key file.
+revocation. The statement names no server and holds on each. Revoke it at
+the profile's home on every server that has one. Use the statement first in
+the chain. The session acts only as the profile. Verify that the person can
+open the profile, then discard the profile key. The command does not delete
+your key file.
 
 Use `--expires` for devices and agents. The server checks its lifetime
 limits on each finite link. To accommodate clock skew, the command sets
@@ -736,7 +766,10 @@ This margin counts toward the lifetime limit. Expiry must follow issuance. `--no
 and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate.
+signs a revocation for a link or delegate. Run it on the server that the
+link names. A profile control statement names none, so revoke it at the
+profile's home on every server that has one. Release statements that the
+delegate signed before the revocation stay valid.
 
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.

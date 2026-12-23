@@ -2,10 +2,18 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{search, vector};
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
+
+/// Operations of the library that decode their first argument. An event pays
+/// for that argument if it carries it (CORE-111).
+const DECODES: [u32; 3] = [
+    BootstrapLibraryOp::BytesFromBase64 as u32,
+    BootstrapLibraryOp::BytesFromHex as u32,
+    BootstrapLibraryOp::BytesFromText as u32,
+];
 
 // The compiled member loop pairs each handle with its exported fields.
 // It copies even unused columns. Forward a refused leaf through that copy
@@ -522,7 +530,9 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
+                if let Some(text) = arguments.first()
+                    && (*op == LibraryOpId::JSON_PARSE || DECODES.contains(&op.0))
+                {
                     self.parses(text);
                 }
                 for argument in &arguments {
@@ -543,6 +553,43 @@ impl Machine<'_, '_, '_> {
                     };
                     let handle = Self::handle(&arguments[0])?;
                     let world = self.environment.world;
+                    if kind == LibraryOpId::MEMBER_QUERY {
+                        #[cfg(target_arch = "wasm32")]
+                        return Err(Failure::read_refused());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let source = world
+                                .member_queries
+                                .get(&(handle, interface))
+                                .and_then(|sources| sources.get(&ExportQueryId(field.0)))
+                                .ok_or_else(Failure::read_refused)?;
+                            let contract = self
+                                .plan
+                                .interface
+                                .requires
+                                .get(&interface)
+                                .and_then(|c| c.queries.get(&ExportQueryId(field.0)))
+                                .ok_or_else(Failure::invalid_plan)?;
+                            let budget = self.fuel.remaining();
+                            let mut remaining = budget;
+                            let (value, bytes) = source
+                                .call(
+                                    self.environment,
+                                    contract,
+                                    &arguments[1],
+                                    self.labels,
+                                    &mut remaining,
+                                )
+                                .map_err(|err| match err {
+                                    crate::Refusal::Limit => Failure::limit(),
+                                    _ => Failure::read_refused(),
+                                })?;
+                            self.charge(budget - remaining)?;
+                            self.allocate(bytes)?;
+                            self.use_read_label(&value.label)?;
+                            return self.select(&arguments[0], &value);
+                        }
+                    }
                     if matches!(
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE

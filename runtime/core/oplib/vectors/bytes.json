@@ -125,6 +125,66 @@
     {
       "operation": "fromBase64",
       "inputs": [
+        "AA= =",
+        false
+      ],
+      "output": {
+        "bytes": "00"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AA= =",
+        true
+      ],
+      "output": {
+        "bytes": "00"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AA\t==",
+        false
+      ],
+      "output": {
+        "bytes": "00"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AA\t==",
+        true
+      ],
+      "output": {
+        "bytes": "00"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AA==\u000b",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AA==\u000b",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
         "9_",
         false
       ],

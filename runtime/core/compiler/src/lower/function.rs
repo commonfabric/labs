@@ -1245,6 +1245,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
+            .and_then(|value| self.narrow_null(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
@@ -1464,6 +1465,10 @@ impl<'a> Lower<'a, '_> {
                     self.library(f, Op::StringConcat, TypeDef::String, parts)
                 })
             }
+            Expression::NullLiteral(_) => {
+                let ty = self.null_type();
+                Ok(f.push(ty, Operation::Null, Trace::new()))
+            }
             Expression::StringLiteral(l) => Ok(self.literal(
                 f,
                 TypeDef::String,
@@ -1499,6 +1504,12 @@ impl<'a> Lower<'a, '_> {
             {
                 let v = self.expr(f, &b.left)?;
                 let ty = self.ty(TypeDef::Bool);
+                // A helper is compiled for the types of its arguments, so a
+                // parameter that may be absent can hold a type that never is.
+                if !matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. }) {
+                    let value = b.operator.as_str() == "!==";
+                    return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value }));
+                }
                 let some = f.push(ty, Operation::OptionalIsSome { value: v.id }, v.trace);
                 if b.operator.as_str() == "===" {
                     Ok(f.push(ty, Operation::Not { value: some.id }, some.trace))
@@ -1667,6 +1678,54 @@ impl<'a> Lower<'a, '_> {
                 self.library_call(f, c, false)
             }
             Expression::CallExpression(c) => {
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Function(..))
+                    && let Some(member) = c.callee.as_member_expression()
+                    && matches!(
+                        self.graph.checked(&f.file, member.object().span()),
+                        Ok(Ty::Instance(_))
+                    )
+                    && let Some((_, name)) = member.static_property_info()
+                {
+                    if !f.pure {
+                        return Err(f.fail("call a provider query in a derived view"));
+                    }
+                    let receiver = self.expr(f, member.object())?;
+                    let (receiver, interface) = self.instance(f, receiver)?;
+                    let (&query, contract) = self.plan.interface.requires[&interface]
+                        .queries
+                        .iter()
+                        .find(|(_, q)| q.name.current.index_key() == name.as_bytes())
+                        .ok_or_else(|| f.fail("unknown provider query"))?;
+                    let [arg] = c.arguments.as_slice() else {
+                        return Err(f.fail("expected one query argument"));
+                    };
+                    let ty = contract.row_type;
+                    let input = contract.parameters[0].ty;
+                    let argument = self.expected(
+                        f,
+                        arg.as_expression()
+                            .ok_or_else(|| f.fail("expected query argument"))?,
+                        input,
+                    )?;
+                    let op = LibraryOpId::member(
+                        LibraryOpId::MEMBER_QUERY,
+                        receiver.ty,
+                        ExportFieldId(query.0),
+                    )
+                    .ok_or_else(|| f.fail("query exceeds plan limits"))?;
+                    let mut trace = receiver.trace;
+                    trace.extend(argument.trace);
+                    trace.insert(self.influence(f, name, c.span, None, true));
+                    return Ok(f.push(
+                        ty,
+                        Operation::Library {
+                            op,
+                            arguments: vec![receiver.id, argument.id],
+                            regex: None,
+                        },
+                        trace,
+                    ));
+                }
                 if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
                     let e = c
                         .arguments
@@ -1824,17 +1883,21 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ConditionalExpression(c) => {
                 let condition = self.expr(f, &c.test)?;
-                self.choose(f, &c.test, condition, [&c.consequent, &c.alternate], s)
+                self.choose(
+                    f,
+                    &c.test,
+                    condition,
+                    [&c.consequent, &c.alternate],
+                    s,
+                    None,
+                )
             }
             Expression::LogicalExpression(l) => {
                 if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
                     let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
                     return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
                 }
-                if l.operator.as_str() != "&&"
-                    && (self.undefined(f, &l.left)
-                        || matches!(l.left.get_inner_expression(), Expression::NullLiteral(_)))
-                {
+                if l.operator.as_str() != "&&" && self.undefined(f, &l.left) {
                     return self.expr(f, &l.right);
                 }
                 let left = self.expr(f, &l.left)?;
@@ -1942,17 +2005,22 @@ impl<'a> Lower<'a, '_> {
         )
     }
 
-    fn choose(
+    /// Lowers a conditional expression. Where its context declares a type, both
+    /// branches have that type.
+    pub(super) fn choose(
         &mut self,
         f: &mut Frame,
         test: &'a Expression<'a>,
         condition: Value,
         branches: [&'a Expression<'a>; 2],
         span: Span,
+        declared: Option<TypeId>,
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
         let joined = self.graph.checked(&f.file, span)?;
-        let optional = if matches!(joined, Ty::Optional(_)) {
+        let optional = if declared.is_some() {
+            declared
+        } else if matches!(joined, Ty::Optional(_) | Ty::Nullable(_)) {
             Some(self.scalar(&joined.clone())?)
         } else {
             None
@@ -1982,6 +2050,8 @@ impl<'a> Lower<'a, '_> {
                 )
             {
                 self.request_value(&mut inner, call, &name, Some((f, &condition, index)))?
+            } else if let Some(ty) = declared {
+                self.expected(&mut inner, branch, ty)?
             } else if matches!(
                 branch.get_inner_expression(),
                 Expression::ObjectExpression(_)
@@ -2229,6 +2299,14 @@ impl<'a> Lower<'a, '_> {
         {
             return self.compare_optional(f, a, op, b);
         }
+        if self.admits_null(a.ty) || self.admits_null(b.ty) {
+            if matches!(op, "===" | "!==") {
+                return self.equal_null(f, a, op, b);
+            }
+            let a = self.present(f, a)?;
+            let b = self.present(f, b)?;
+            return self.binary(f, a, op, b);
+        }
         // Tags are comparable only within the same enum.
         let (a, b) = if a.ty == b.ty && matches!(op, "===" | "!==") {
             (a, b)
@@ -2328,6 +2406,10 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Bytes => Err(f.fail(
+                "bytes cannot be compared directly. Compare their text, as in \
+                 a.toHex() === b.toHex()",
+            )),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }
@@ -2444,6 +2526,11 @@ impl<'a> Lower<'a, '_> {
         };
         let key = self.graph.target(&f.file, id).ok_or_else(fail)?;
         let body = self.graph.helper(&key).ok_or_else(fail)?;
+        let signature = self.graph.operation(&f.file, c)?.clone();
+        let parameter = |index: usize| match &signature {
+            Ty::Function(parameters, ..) => parameters.get(index),
+            _ => None,
+        };
         let mut inner = self.helper_frame(f, &key, c.span)?;
         let mut values = vec![];
         for arg in &c.arguments {
@@ -2462,17 +2549,31 @@ impl<'a> Lower<'a, '_> {
                 {
                     values.push(Binding::Field(n))
                 }
-                Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
+                Some(Binding::Field(n))
+                    if matches!(parameter(values.len()), Some(Ty::Writable(_))) =>
+                {
                     values.push(Binding::Field(n))
                 }
                 _ => {
-                    let v = self.expr(f, arg)?;
+                    let nullable = parameter(values.len()).filter(|ty| {
+                        ty.admits_null()
+                            && self
+                                .graph
+                                .checked(&f.file, arg.get_inner_expression().span())
+                                .is_ok_and(Ty::admits_null)
+                    });
+                    let v = match nullable {
+                        Some(ty) => {
+                            let ty = self.scalar(ty)?;
+                            self.expected(f, arg, ty)?
+                        }
+                        None => self.expr(f, arg)?,
+                    };
                     values.push(self.helper_argument(f, v)?)
                 }
             }
         }
-        let ret = self.graph.operation(&f.file, c)?.clone();
-        self.invoke_helper(f, inner, key, body, values, &ret)
+        self.invoke_helper(f, inner, key, body, values, &signature)
     }
 
     // Resolve row references in the caller so the helper receives their origin.
@@ -2524,6 +2625,19 @@ impl<'a> Lower<'a, '_> {
         mut values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
+        // The helper's body can read a `null` as the declared type.
+        if let Ty::Function(params, ..) = signature {
+            for (value, declared) in values.iter_mut().zip(params.iter()) {
+                if let Binding::Local(v) = value
+                    && declared.admits_null()
+                    && self.admits_null(v.ty)
+                {
+                    let ty = self.scalar(declared)?;
+                    let v = Rc::unwrap_or_clone(v.clone());
+                    *value = Binding::Local(self.convert_value(f, v, ty)?.into());
+                }
+            }
+        }
         inner.take_call_heap(f);
         let call = inner.rows.call;
         let mut arguments = vec![];
@@ -2714,7 +2828,13 @@ impl<'a> Lower<'a, '_> {
                 {
                     self.action(f, &st.expression)?;
                 } else {
-                    let v = self.expr(f, &st.expression)?;
+                    let v = if let Some(ty) = f.returns
+                        && self.returns_null(ty, &st.expression)
+                    {
+                        self.expected(f, &st.expression, ty)?
+                    } else {
+                        self.expr(f, &st.expression)?
+                    };
                     f.block.exit = Exit::Return { value: Some(v.id) };
                     return Ok(Some(v));
                 }

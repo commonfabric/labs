@@ -341,7 +341,11 @@ State is declared by TypeScript types, and by nothing else.
   `undefined` element. In a record or array literal an expression that
   produces absence contributes no entry. A search result of absence
   followed by `??` evaluates its fallback. A result of `null` keeps
-  `null` and does not evaluate the fallback, even for decoded data.
+  `null` and does not evaluate the fallback, even for decoded data. The
+  type of `x ?? "a"` for `x?: string | null` is therefore
+  `string | null`, where TypeScript gives `string`. The compiler reports
+  the difference where a `string` is required. `note?.text` reads nothing
+  from an absent `note` or from `null`, and gives absence in both cases.
 - **LANG-97.** A decoder preserves a present JSON null where the declared
   type permits `null` and a missing key where the field is optional.
   It rejects either case where the declaration forbids it. An opaque
@@ -350,10 +354,10 @@ State is declared by TypeScript types, and by nothing else.
   nulls. Absence and `null` compare unequal. Filters, joins, grouping
   and distinct keys preserve these distinctions independently of SQL
   comparison rules.
-- **LANG-18.** The result of a lookup is narrowed before a field that may
-  itself hold no value is read through it. `mine?.note`, where `mine` may be
-  absent and `note` may hold no value, is a compile error, because its
-  result does not say which of the two was the case.
+- **LANG-18.** `mine?.note` gives absence when `mine` is absent and when
+  `note` holds no value. Where `note` holds `null`, the result is `null`
+  (LANG-96). An author who has to tell a missing row from a missing value
+  checks `mine` first, as in `mine === undefined ? "no row" : mine.note`.
 - **LANG-19.** Creation requires every field without a default unless
   the field is optional. A missing field with a default takes the
   default. An explicit `null` never selects the default. An update
@@ -1274,7 +1278,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   writer in the space scope and that user in the user scope
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
-  that holds a refusal's reason, and a refused event is not sent again. An
+  that holds a refusal's reason, and a refused event is not sent again. The
+  error carries the label of what the refusal depends on (LABEL-32), as the
+  result carries that of what the verb returned. An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.
@@ -1646,9 +1652,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   (LANG-106).
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
-  `as`. The type is built from booleans, numbers, strings, literals of these,
-  arrays, tuples, records, unions of scalars, and unions of records that a
-  field with a string literal type tells apart. A `bigint` is refused at
+  `as`. The type is built from booleans, numbers, strings, `null`, literals of
+  these, arrays, tuples, records, unions of scalars, and unions of records
+  that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
     value it is a fault, so the view that reads the value is unavailable. The
@@ -1667,8 +1673,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     A value of a row type is refused, because it can be a reference to a
     stored row. The author copies the fields into a record. A value that can
     be absent as a whole is refused, because the result would not be a string.
-  - A type that contains `null` is refused at compilation, for reading and for
-    writing.
+  - A JSON `null` is read where the declared type has `null`, and only there
+    (LANG-97). `null` for a field declared `note?: string` does not match.
   - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
     array or object, 32 levels of nesting, and 32 MiB of values. The message
     for a larger one names these limits. The work follows the length of the
@@ -1697,6 +1703,10 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - A text has at most 1,048,576 UTF-16 code units. So one base64 text holds
     786,432 bytes, and one hexadecimal text 524,288. A conversion to a longer
     text is refused with that limit. The work follows the length of the source.
+    An event that carries the source pays for decoding it (CORE-111), so a
+    handler can decode a text of the longest length. Further work on the bytes
+    comes out of the handler's own fuel, at up to about four units for each byte
+    that is converted and stored.
   - A field stores bytes in its row, and every reader of the field receives all
     of them. `BlobRef` (LANG-124) is the type for a file that a person picks.
 
@@ -1719,7 +1729,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
-| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
+| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
@@ -1863,8 +1873,9 @@ implementation plan sets out.
 - **T-LANG-5. Absence.** A lookup that finds nothing, a row whose optional
   field holds no value, a row whose field holds zero and the empty string,
   and an update that omits a field are four fixtures with four different
-  results, through an outer join as well as directly. `mine?.note` over a
-  possibly absent row and a possibly empty field fails to compile.
+  results, through an outer join as well as directly. `mine?.note` gives
+  absence for the first two, `null` for a `note` that holds it, and a check
+  of `mine` tells the first two apart.
 - **T-LANG-6. Identity.** No fixture can create a row under an identity it
   chose. Creating twice gives two rows. After a row is removed and another
   is created by the same handler, nothing that referred to the first refers

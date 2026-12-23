@@ -965,6 +965,9 @@ const base64Samples = [
   "\u00a0AA=",
   "\u0141A==",
   "AAAA\r\n\fAA",
+  "AA= =",
+  "AA\t==",
+  "AA==\u000b",
 ];
 const hexSamples = ["", "00fF", "0", "0g", "00 ff", "\uff100"];
 const utf8Samples = [[0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]];

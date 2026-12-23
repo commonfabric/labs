@@ -20,6 +20,11 @@ impl<'a> Lower<'a, '_> {
             Ty::Bytes => "Bytes",
             _ => return Ok(None),
         };
+        if matches!(owner, "TextEncoder" | "TextDecoder")
+            && !matches!(object.get_inner_expression(), Expression::NewExpression(_))
+        {
+            return Err(f.fail(CONVERTER));
+        }
         let (op, value, result, options) = match (owner, name, args) {
             ("Uint8Array", "fromBase64", [text, rest @ ..]) => (
                 Op::BytesFromBase64,
@@ -54,8 +59,7 @@ impl<'a> Lower<'a, '_> {
             ("Bytes", "toHex", []) => (Op::BytesToHex, object, TypeDef::String, Ok(vec![])),
             _ => return Ok(None),
         };
-        let value = self.expr(f, value)?;
-        let mut operands = vec![self.present(f, value)?];
+        let mut operands = vec![self.method_operand(f, value)?];
         for value in options.map_err(|message| f.fail(&message))? {
             operands.push(self.literal(f, TypeDef::Bool, Literal::Bool { value }));
         }

@@ -10,10 +10,30 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression()
-                        && matches!(self.expr(x, None)?.present(), T::Principal)
-                    {
+                    let Some(x) = e.expression.as_expression() else {
+                        continue;
+                    };
+                    let shown = self.expr(x, None)?;
+                    let value = shown.present();
+                    if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
+                    }
+                    if let T::Array(item, _) = &value
+                        && item.admits_null()
+                        && item.present().printable()
+                    {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a list that holds `null` yet. Write what to show \
+                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
+                        ));
+                    }
+                    if shown.admits_null() && !matches!(value, T::Null) && value.printable() {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a value that can be `null` yet. Write what to \
+                             show for `null`, as in x === null ? \"\" : x",
+                        ));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -311,6 +331,46 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if !tag.contains('-') {
+                for attr in &open.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    let JSXAttributeName::Identifier(id) = &a.name else {
+                        continue;
+                    };
+                    let name = id.name.as_str();
+                    let literal = literal_attribute(a);
+                    if name == "aria-hidden"
+                        && focusable(tag)
+                        && literal.as_deref() != Some("false")
+                    {
+                        return Err(c.error(
+                            a.span,
+                            &format!("`aria-hidden` cannot hide `{tag}`, which can take focus"),
+                        ));
+                    }
+                    if drawing(tag) && matches!(name, "aria-hidden" | "aria-label" | "role") {
+                        let Some(literal) = literal else {
+                            return Err(c.error(
+                                a.span,
+                                &format!("write `{name}` on `{tag}` as a literal"),
+                            ));
+                        };
+                        if name == "role"
+                            && !matches!(literal.as_str(), "img" | "none" | "presentation")
+                        {
+                            return Err(c.error(
+                                a.span,
+                                &format!("`{tag}` takes the role `img`, `none` or `presentation`"),
+                            ));
+                        }
+                    }
+                    if let Some(ty) = accessibility_type(tag, name) {
+                        props.insert(name.into(), Field::new(ty.optional()));
+                    }
+                }
+            }
             for key in [
                 "data-ui-pattern",
                 "data-ui-event-integrity",
@@ -364,7 +424,7 @@ impl<'a> Checker<'a, '_> {
             for &name in strings {
                 props.insert(name.into(), Field::new(T::String.optional()));
             }
-            if matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g") {
+            if drawing(tag) {
                 for name in [
                     "fill",
                     "stroke",
@@ -629,6 +689,110 @@ impl<'a> Checker<'a, '_> {
         c.children(&x.children)?;
         Ok(T::View)
     }
+}
+
+/// Reports whether an element belongs to static vector graphics.
+pub(crate) fn drawing(tag: &str) -> bool {
+    matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g")
+}
+
+/// Reads an attribute whose value is written as a string or a boolean. An
+/// attribute with no value is true.
+fn literal_attribute(attribute: &JSXAttribute) -> Option<String> {
+    let text = match &attribute.value {
+        None => "true",
+        Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
+        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+            match c.expression.as_expression()?.get_inner_expression() {
+                Expression::StringLiteral(s) => s.value.as_str(),
+                Expression::BooleanLiteral(b) if b.value => "true",
+                Expression::BooleanLiteral(_) => "false",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(text.into())
+}
+
+/// Reports whether the browser lets a person move the focus to this element.
+fn focusable(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "audio"
+            | "button"
+            | "details"
+            | "input"
+            | "select"
+            | "summary"
+            | "textarea"
+            | "video"
+    )
+}
+
+/// Types the language, direction and ARIA attributes of a native element. The
+/// verifier refuses the ARIA attributes that change how a screen reader
+/// presents elements outside this one, so they have no type:
+/// `aria-activedescendant`, `aria-flowto`, `aria-modal` and `aria-owns`. The
+/// deprecated `aria-dropeffect` and `aria-grabbed` have none either.
+fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
+    let words = |text: &str| -> Vec<Ty> { text.split('|').map(|w| T::Literal(w.into())).collect() };
+    let flag = |others: &[&str]| {
+        let mut types = vec![T::Bool];
+        types.extend(words("true|false"));
+        types.extend(others.iter().map(|&w| T::Literal(w.into())));
+        T::Union(types.into())
+    };
+    if drawing(tag) && name != "aria-hidden" {
+        return None;
+    }
+    Some(match name {
+        "lang"
+        | "aria-braillelabel"
+        | "aria-brailleroledescription"
+        | "aria-colindextext"
+        | "aria-controls"
+        | "aria-describedby"
+        | "aria-description"
+        | "aria-details"
+        | "aria-errormessage"
+        | "aria-keyshortcuts"
+        | "aria-labelledby"
+        | "aria-placeholder"
+        | "aria-roledescription"
+        | "aria-rowindextext"
+        | "aria-valuetext" => T::String,
+        "aria-colcount" | "aria-colindex" | "aria-colspan" | "aria-level" | "aria-posinset"
+        | "aria-rowcount" | "aria-rowindex" | "aria-rowspan" | "aria-setsize" | "aria-valuemax"
+        | "aria-valuemin" | "aria-valuenow" => T::Number,
+        "aria-atomic"
+        | "aria-busy"
+        | "aria-disabled"
+        | "aria-expanded"
+        | "aria-hidden"
+        | "aria-multiline"
+        | "aria-multiselectable"
+        | "aria-readonly"
+        | "aria-required"
+        | "aria-selected" => flag(&[]),
+        "aria-checked" | "aria-pressed" => flag(&["mixed"]),
+        "aria-current" => flag(&["page", "step", "location", "date", "time"]),
+        "aria-haspopup" => flag(&["menu", "listbox", "tree", "grid", "dialog"]),
+        "aria-invalid" => flag(&["grammar", "spelling"]),
+        "dir" => T::Union(words("ltr|rtl|auto").into()),
+        "aria-autocomplete" => T::Union(words("none|inline|list|both").into()),
+        "aria-live" => T::Union(words("off|assertive|polite").into()),
+        "aria-orientation" => T::Union(words("horizontal|vertical").into()),
+        "aria-relevant" => T::Union(
+            words(
+                "additions|additions removals|additions text|all|removals|removals additions\
+                 |removals text|text|text additions|text removals",
+            )
+            .into(),
+        ),
+        "aria-sort" => T::Union(words("none|ascending|descending|other").into()),
+        _ => return None,
+    })
 }
 
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
@@ -917,4 +1081,34 @@ pub(crate) fn verb_attribute(name: &str) -> String {
             .unwrap_or_default(),
         chars.as_str()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accessibility_type;
+
+    #[test]
+    fn a_native_element_takes_each_declared_aria_attribute_except_the_refused_ones() {
+        let declarations = include_str!("../../../../../base/pattern-language/src/dom.d.ts");
+        let mut refused: Vec<_> = declarations
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\"?:"))
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("aria-") && accessibility_type("p", name).is_none())
+            .filter(|&name| name != "aria-label")
+            .collect();
+        refused.sort_unstable();
+        refused.dedup();
+        assert_eq!(
+            refused,
+            [
+                "aria-activedescendant",
+                "aria-dropeffect",
+                "aria-flowto",
+                "aria-grabbed",
+                "aria-modal",
+                "aria-owns",
+            ]
+        );
+    }
 }

@@ -9,9 +9,9 @@ use crate::{
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
     directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
-    exec_core::ExecSpaceCore,
+    exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
+    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
 };
 use commonfabric_core_exec::{
@@ -751,8 +751,13 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    // RULING-PENDING(IDENT-4) The worker signs for the requester.
-                    || !q.workers.contains(&peer.session.session_signing_key)
+                    || if crate::connectors::ends_request(message.handler) {
+                        // An agent cannot end or erase the run it works for.
+                        peer.session.acts_for
+                    } else {
+                        // RULING-PENDING(IDENT-4) The worker signs for the requester.
+                        !q.workers.contains(&peer.session.session_signing_key)
+                    }
             })
         {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
@@ -1087,17 +1092,19 @@ impl Live {
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
-                    execution.request = registry.open_request(
+                    match registry.open_request(
                         self.core.store(),
                         actor,
                         bound.as_ref(),
                         instance,
                         message.handler,
                         &message.arguments,
-                    )?;
-                    if execution.request.is_none() {
-                        release(&mut self.application)?;
-                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                    )? {
+                        Ok(request) => execution.request = Some(request),
+                        Err(class) => {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(before_admission(class)), None));
+                        }
                     }
                 }
                 let notice = execution.request.as_ref().map(|q| *q.row.id.as_bytes());
@@ -1331,7 +1338,8 @@ impl Live {
                         }
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
-                                || message.handler == REQUESTS.verb("recordResult"))
+                                || message.handler == REQUESTS.verb("recordResult")
+                                || crate::connectors::ends_request(message.handler))
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
@@ -1958,6 +1966,7 @@ impl ExecSpaceCore {
         let Some(installed) = live.instance_plan(peer, instance, None) else {
             return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
         };
+        let mut refusal = rejected(ReasonClass::NotFound);
         let target = match invocation {
             Invocation::Action => {
                 // A stale click on an active mount needs a new view before
@@ -1965,9 +1974,11 @@ impl ExecSpaceCore {
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live.has_presentation(peer, 0, instance, &installed)
                 {
-                    return Ok((live, Some(Outcome::PlanChanged), None));
+                    refusal = Outcome::PlanChanged;
+                    None
+                } else {
+                    live.authorize_mount(peer, message, None, instance, installed)
                 }
-                live.authorize_mount(peer, message, None, instance, installed)
             }
             Invocation::Export(verb) => {
                 verb_access(peer, verb.0, &installed.plan, Some(&live.core))
@@ -1975,7 +1986,19 @@ impl ExecSpaceCore {
             }
         };
         let Some(target) = target else {
-            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            // STORE-15. An event that settled under an earlier plan or mount
+            // keeps its outcome, although neither would admit it again.
+            let key = Retry::from_message(peer.session.principal, message);
+            let mut live = live;
+            if let Some(key) = key
+                && let SettledState::Found(receipt) =
+                    live.application
+                        .receipts
+                        .query_in(live.core.store(), key, &peer.verified)?
+            {
+                refusal = Outcome::Receipt(Box::new(receipt));
+            }
+            return Ok((live, Some(refusal), None));
         };
         live.invoke_application(peer, message, policy, registry, None, target, true)
     }
@@ -2465,7 +2488,7 @@ impl Execution<'_> {
                         &verified,
                         (id, interface, &mut mark),
                         external.get(&id).copied(),
-                        &mut labels,
+                        (&mut labels, &mut Default::default()),
                     )
                     .ok_or(ReasonClass::NotFound)?;
                 }
@@ -2691,10 +2714,12 @@ impl Execution<'_> {
                 {
                     return Err(ReasonClass::Policy);
                 }
+                self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
                 trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
                     .ok_or(ReasonClass::Policy)?;
                 evaluator.trigger = Some(&trigger);
+                evaluator.used = Some(&self.used);
                 arg
             }
             Input::Member(id, key) => {
@@ -2804,7 +2829,7 @@ impl Execution<'_> {
             && run
                 .changes
                 .iter()
-                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) if key == &request.row))
+                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
             return Err(ReasonClass::Policy);
         }
@@ -2843,37 +2868,11 @@ impl Execution<'_> {
         }
         let mut effects = Effects::default();
         if let Input::Issue(_, rule, ..) = input
-            && let RulePrincipal::Writer {
-                agent: false,
-                output,
-                ..
-            } = plan.rules[&rule].principal
+            && let Some((value, label)) =
+                commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
         {
-            let TypeDef::Record { fields } = &plan.types[output.0 as usize] else {
-                return Err(ReasonClass::Invalid);
-            };
-            let ty = fields.get(&2).ok_or(ReasonClass::Invalid)?.ty;
-            let value = run.result.as_ref().map_err(|_| ReasonClass::Invalid)?;
-            let result = if matches!(plan.types[definition.result.0 as usize], TypeDef::Unit)
-                && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
-            {
-                commonfabric_core_store::schema::Value::Bool(true)
-            } else {
-                client::encode_field(plan, ty, value)?
-            };
-            let label = commonfabric_core_exec::outbox::native::disclosure(value, &mut labels)
-                .ok_or(ReasonClass::Policy)?;
-            let label = labels
-                .join_ids(&label, &run.branch_label)
-                .map_err(|_| ReasonClass::Policy)?;
-
-            effects.issue_result = Some((
-                result,
-                labels
-                    .resolve(&label)
-                    .map_err(|_| ReasonClass::Policy)?
-                    .clone(),
-            ));
+            let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            effects.issue_result = Some((value, label.clone()));
         }
 
         effects.external = external;
@@ -3580,29 +3579,14 @@ impl Execution<'_> {
         }
         // Include all versions and user partitions of an owner's markers in
         // the deletion batch, so undo and log replay restore them together.
-        if !overlay.deletes.is_empty() {
-            let owners = overlay
-                .deletes
-                .iter()
-                .map(|(_, id)| *id)
-                .collect::<std::collections::BTreeSet<_>>();
-            for (&rule, def) in &plan.rules {
-                if !matches!(def.principal, RulePrincipal::Writer { .. }) {
-                    continue;
-                }
-                let marker = relation_key(RelationId(rule.0));
-                let rows = self
-                    .reader
-                    .borrow_mut()
-                    .read(|s| s.scan_relation(marker))
-                    .map_err(|_| ReasonClass::Invalid)?;
-                overlay.deletes.extend(
-                    rows.into_iter()
-                        .filter(|m| owners.contains(&m.owner))
-                        .map(|m| (marker, m.id)),
-                );
-            }
-        }
+        let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
+        let markers = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
+            self.reader
+                .borrow_mut()
+                .read(|s| s.scan_relation(marker))
+                .map_err(|_| ReasonClass::Invalid)
+        })?;
+        overlay.deletes.extend(markers);
         if let Disposition::Committed {
             positions: next, ..
         } = &mut disposition
@@ -4390,9 +4374,7 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.refused_writer.clone(), None),
     };
-    if let Some(child) = &effects.child
-        && caller.is_some()
-    {
+    if let Some(child) = &effects.child {
         child.prepare(store, actor)?;
     }
     let mut text = ExecSpaceCore::directory_text(
@@ -4493,10 +4475,7 @@ fn commit_batch(
                     }
                     writer.record_provenance(ingress, &proof)?;
                 }
-                if caller.is_some() {
-                    effects.commit(writer, ingress, actor, creator_delegate)?;
-                }
-                Ok(())
+                effects.commit(writer, ingress, actor, creator_delegate)
             })),
             coarse_time_ms: time,
             ..Default::default()
@@ -4706,6 +4685,7 @@ impl super::Worker {
         );
         let execution = Execution {
             render_slice: Default::default(),
+            used: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,

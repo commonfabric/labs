@@ -43,9 +43,9 @@ the same pull request.
    _Done when_ a test drives a rule past its limit and reads the record as the
    operator, an unrelated write loads no rows for the rule, and a write to one
    row reads only that row.
-2. [ ] **Run rules in `cf test`.** The test runner sends no `once` event and
-   starts no `agent` run, so a test sends those events by hand and does not
-   check the rule. Fire both, and let `mock` answer an `agent` request.
+2. [x] **Run rules in `cf test`.** The test runner sends the events of `once`
+   and starts the runs of `agent`, and `mock` answers a run
+   ([LIFE-89](../specs/compiled-row-runtime/13-lifecycle-and-migration.md)).
    _Done when_ a test of a two-step pipeline passes without sending an internal
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
@@ -54,7 +54,9 @@ the same pull request.
    written `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.
-   A wake works in a space with nothing in memory (STORE-60). A wake that was
+   A wake works in a space with nothing in memory (STORE-60). It does not need
+   the session of the person whose authority the run has, and neither does an
+   event that waits for its allowance (VIEW-69). A wake that was
    missed while the server was down fires once. A firing by the clock is an
    event of the rule's principal (VIEW-63). The time and the event stay live, so
    a run sends what the data says at its time. It has the authority of the
@@ -100,9 +102,12 @@ the same pull request.
    `e.id`, a destructured parameter, a field of a stored row, or a reference
    reads every row. LANG-126 promises a lookup for each. Looking a row up and
    then writing it is also how a handler avoids duplicates (LANG-38), so an
-   import depends on this step.
-   _Done when_ each spelling reads only the rows it returns at 20,000 rows, and
-   an expression that cannot use an index produces a notice.
+   import depends on this step. A view reads every row for the same calls, and
+   for a `filter` on a stored reference. That costs about 300 units of fuel per
+   row, so a browser reaches its limit of 1,048,576 at about 3,500 rows.
+   _Done when_ each spelling reads only the rows it returns at 20,000 rows, in a
+   handler and in a view, and an expression that cannot use an index produces a
+   notice.
 
 ## Search
 
@@ -209,12 +214,12 @@ result on every target
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. The compiler refuses a `null` value in
-    a function, and a nullable field in a record, an event or stored state. The
-    verifier refuses a stored null. Most JSON from services holds nulls, such as
-    `"closed_at": null`. Accept null in functions first, then in stored fields,
-    with the comparisons of LANG-98 in filters, joins, grouping, distinct keys
-    and indexes.
+    in a function and in a stored field. Functions, local records and JSON can
+    hold a `null`. The compiler refuses a nullable field in an event, an output
+    or stored state, and the verifier refuses a stored null. Most JSON from
+    services holds nulls, such as `"closed_at": null`. Accept null in stored
+    fields, with the comparisons of LANG-98 in filters, joins, grouping,
+    distinct keys and indexes.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
@@ -243,13 +248,13 @@ result on every target
 
 ## Lists that show what a reader may see
 
-21. [ ] **Document `AllowListingSkip` and `listWithSkip` for authors.** A stored
+21. [x] **Let a list leave out withheld rows, and document it.** A stored
     collection of type `AllowListingSkip<T>` lets a list leave out the rows that
     a reader may not see, and `listWithSkip(rows)` asks for that (LABEL-40,
-    LABEL-91). The documentation for authors does not name either, and no
-    pattern under `patterns/` uses them. Without them, one row that a reader may
-    not see can make the whole list unavailable to that reader (LABEL-39).
-    _Done when_ the documentation for authors says when to use them, why counts
+    LABEL-91). Without them, one row that a reader may not see can make the
+    whole list unavailable to that reader (LABEL-39).
+    _Done when_ a compiled list omits those rows on the server and in `cf test`,
+    and the documentation for authors says when to use them, why counts
     and totals still need every row, and what the label of each row and of the
     whole list is, with an example that is compiled in continuous integration
     and tested with two members who see different rows. The skills for writing
@@ -301,6 +306,21 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Requests in sub-patterns.** Let a sub-pattern that is used as an element of
   a view make a request of its own. Until then the author makes it in the outer
   pattern and passes the answer in.
+- **The label of a row that copies a private field.** For
+  `s.tasks.map((t) => ({ v: t.text }))`, the evaluator gives the row the label
+  of `text`, and the reference interpreter labels only the field `v`. The
+  evaluator is the stricter one. The two have to agree (T-CORE-4).
+- **Totals on some pages.** The server drops the withheld rows of an
+  `AllowListingSkip` collection before it evaluates some pages: a page that waits
+  for a generated answer, a page that reads the exports of members, and a page of
+  an instance that does not run the current plan of its lineage. A total there
+  may be too small where LABEL-39 wants a refusal. This comes from reading
+  `directory/application/mod.rs` and still needs a test.
+- **Lists in a mounted pattern.** Let a pattern that is used as an element of a
+  view leave out withheld rows of a collection that it receives. Test it on the
+  server and in a browser.
+- **A lasting record of omitted rows.** The server prints how many rows a list
+  left out. LABEL-84 wants a record that is written with the read.
 
 ## Not in this plan
 

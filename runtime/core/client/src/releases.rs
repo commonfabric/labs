@@ -548,6 +548,7 @@ mod tests {
             Delegation::issue(
                 &root,
                 device.did().clone(),
+                Some(SigningKey::from_seed(&[99; 32]).did().clone()),
                 kind,
                 Scope::ALL,
                 now() - 1000,

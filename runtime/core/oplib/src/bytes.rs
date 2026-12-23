@@ -213,7 +213,7 @@ mod tests {
         }
     }
 
-    // The expected values of the four tables come from V8 14.
+    // `generate-vectors.ts` takes the expected values from JavaScript.
     #[test]
     fn conversions_match_the_vectors_from_javascript() {
         let bytes = |value: &Value| {
@@ -250,7 +250,7 @@ mod tests {
                 assert_eq!(result, Ok(data(expected)), "{case}");
             }
         }
-        assert_eq!((vectors.len(), refusals), (490, 194));
+        assert_eq!((vectors.len(), refusals), (496, 196));
     }
 
     #[test]

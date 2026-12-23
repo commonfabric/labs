@@ -4,8 +4,8 @@
 pub(crate) const NOTICE: u32 = u32::MAX - 1;
 pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
 mod harness;
-pub use harness::Harness;
-pub(crate) use harness::{AgentPayload, RequestWrite, agent_bytes, requests};
+pub use harness::{AgentPayload, Harness, agent_bytes};
+pub(crate) use harness::{RequestWrite, ends_request, requests};
 pub mod http;
 pub mod model;
 

@@ -219,7 +219,10 @@ export declare function including<T>(rows: readonly T[]): Included<T>;
 /** A test-space reference to UTF-8 content for exercising file handlers. */
 export declare function mockFile(mediaType: string, content: string): BlobRef;
 
-/** Supplies one queued reply, in connector wire order, to a test sink. */
+/**
+ * Supplies one queued reply, in connector wire order, to a test sink. An
+ * `agent` run asks the sink `harness`, and its reply is the result as JSON.
+ */
 export declare function mock(
   sink: string,
   response: { ok: string } | { error: string },

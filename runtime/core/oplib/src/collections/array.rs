@@ -124,7 +124,7 @@ pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<
             }
         }
         (Includes | IndexOf | LastIndexOf, [needle, position @ ..]) if position.len() <= 1 => {
-            if matches!(needle, Data::Array(_) | Data::Record(_)) {
+            if matches!(needle, Data::Array(_) | Data::Record(_) | Data::Bytes(_)) {
                 return Err(Error::InvalidOperands);
             }
             let mut found = None;
