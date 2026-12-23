@@ -586,6 +586,29 @@ can be sent back unchanged. The Rust client returns such text as
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
+## Agent requests
+
+A pattern can ask the caller's agent harness for a run. Each such request is a
+row in the queue of the space where it was made, and the caller's home lists it
+with the queue's address. These commands show only the caller's own requests.
+
+- `cf agent ls` prints every request the home lists as `id`, `queue` and
+  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent show ID` adds the prompt, claimant, lease, progress and result.
+- `cf agent cancel ID` stops a pending or claimed request for good. A worker
+  that runs it stops when it reads the change. The pattern that asked receives
+  a `canceled` error. A request that has already ended is rejected (exit 24).
+- `cf agent remove ID` deletes a completed or canceled request with its prompt,
+  progress and result. Cancel an active request first.
+
+Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
+there is no home. `cancel` and `remove` print the receipt of the call with a
+`request` object that gives the status afterwards, `removed` once the row is
+gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
+requester can cancel or remove: another member and an owner of the space are
+refused. The person's own devices can use these commands. A session with an
+acts-for delegation cannot use any of them (exit 2).
+
 ## Recover a lost reply
 
 `--event-id HEX` selects a fresh 32-byte ID for a write. By default the
