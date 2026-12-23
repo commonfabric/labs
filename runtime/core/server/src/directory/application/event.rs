@@ -3350,8 +3350,10 @@ impl Execution<'_> {
                         },
                         branch_label: class(&entry.label)?,
                         grant: binding.grant,
+                        // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
+                            .min(now() as i64)
                             .checked_add(binding.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
                         response_target: EventTarget {

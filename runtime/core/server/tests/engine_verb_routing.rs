@@ -1665,9 +1665,10 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
     drop(store);
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-    for id in 1..3 {
+    for id in 2..4 {
         let event = click(&page, hash, &lock, "make", id);
         let outcome = settle(&mut page, &event).await;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
