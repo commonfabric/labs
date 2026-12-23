@@ -565,7 +565,7 @@ const clear=handler<void,State>((_,s)=>{s.picture=undefined;});
 export const Cover=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s.picture, choose:choose(s), clear:clear(s), [UI]:<p>Cover</p>}));
 "#;
 
-const SHELF: &str = r#"
+const BOOKS: &str = r#"
 import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 type Cover={ picture?:BlobRef };
 type State={ books:Default<{cover:InstanceRef<Cover>}[],[]> };
@@ -574,12 +574,12 @@ export const Shelf=pattern((s:PatternState<State>)=>({add:add(s), shared:s.books
 "#;
 
 /// A cover that takes its picture from another cover.
-const ALBUM: &str = r#"
+const COPIES: &str = r#"
 import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 type Cover={ picture?:BlobRef };
 type State={ covers:Default<{cover:InstanceRef<Cover>}[],[]> };
 const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{s.covers.push({cover});});
-export const Album=pattern((s:PatternState<State>)=>({add:add(s), picture:s.covers.find(()=>true)?.cover.picture, shared:s.covers.map(c=>({file:c.cover.picture})), [UI]:<p>Album</p>}));
+export const Copies=pattern((s:PatternState<State>)=>({add:add(s), picture:s.covers.find(()=>true)?.cover.picture, shared:s.covers.map(c=>({file:c.cover.picture})), [UI]:<p>Copies</p>}));
 "#;
 
 /// Calls the page's `add` with the root of `other`, which the socket's session
@@ -619,10 +619,10 @@ async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
 #[tokio::test]
 async fn t_effect_20_a_file_can_come_through_a_third_space() {
     let dir = tempfile::tempdir().unwrap();
-    let (cover, album) = (gesture::compile(COVER), gesture::compile(ALBUM));
+    let (cover, album) = (gesture::compile(COVER), gesture::compile(COPIES));
     seed(dir.path(), 8, &cover);
     seed(dir.path(), 9, &album);
-    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(SHELF)).await;
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(BOOKS)).await;
     site.view = site.shared;
     let cover = Page::new(dir.path(), site.addr, 8, &cover);
     let album = Page::new(dir.path(), site.addr, 9, &album);
@@ -655,7 +655,7 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
         .set_member(Subject::Principal(PrincipalId(installed::id(2))), None)
         .unwrap();
     store.park().unwrap();
-    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(SHELF)).await;
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(BOOKS)).await;
     site.view = site.shared;
     let cover = Page::new(dir.path(), site.addr, 8, &cover);
     let (mut author, _) = add_picture(&cover, 1, "choose").await;
@@ -774,7 +774,7 @@ async fn t_effect_20_a_reference_gives_no_right_to_a_file_of_another_space() {
 #[tokio::test]
 async fn t_effect_20_a_files_label_keeps_its_page_and_bytes_from_other_readers() {
     let dir = tempfile::tempdir().unwrap();
-    let (shelf, cover) = (gesture::compile(SHELF), gesture::compile(COVER));
+    let (shelf, cover) = (gesture::compile(BOOKS), gesture::compile(COVER));
     seed(dir.path(), 8, &cover);
     let mut site = Site::install(dir.path(), 60_000, &shelf).await;
     site.view = site.shared;
