@@ -45,8 +45,7 @@ pub(super) fn resolve(
     registry: &Registry,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
-    resolve_site(&verified, instance, id, registry, time)
+    resolve_site(&installed.plan.verified(), instance, id, registry, time)
 }
 
 fn resolve_site(
@@ -252,8 +251,7 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Datum, ReasonClass> {
-        let verified = commonfabric_core_verify::verify_plan(&self.installed.plan)
-            .map_err(|_| ReasonClass::Invalid)?;
+        let verified = self.installed.plan.verified();
         let mut viewer = execution
             .project_for(
                 peer.session.principal,

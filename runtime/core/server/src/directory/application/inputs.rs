@@ -1012,8 +1012,10 @@ fn validate_target(
         .requires
         .get(&interface)
         .ok_or_else(invalid)?;
-    let assets =
-        crate::http::PlanAssets::from_store(consumer.core.store(), hash).map_err(|_| invalid())?;
+    let assets = consumer
+        .application
+        .assets(consumer.core.store(), hash)
+        .map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
         // A minimum can span several plans. Verify each field against the
@@ -1058,7 +1060,9 @@ fn validate_target(
         }
         return Ok(target.hash);
     }
-    let providers = crate::http::PlanAssets::from_store(live.core.store(), target.hash)
+    let providers = live
+        .application
+        .assets(live.core.store(), target.hash)
         .map_err(|_| invalid())?;
     let provider = providers
         .root(target.hash)

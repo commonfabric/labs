@@ -11,6 +11,7 @@ use crate::{
     directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
     exec_core::ExecSpaceCore,
     lifecycle::now,
+    plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
     queue::rejected,
 };
@@ -116,7 +117,7 @@ impl super::Worker {
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
-                self.assets.borrow().as_ref(),
+                Some(&self.plans),
             )?;
         }
         Ok(())
@@ -271,7 +272,7 @@ impl Live {
             })
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
-            || settings.requires_review(&installed, handler)
+            || settings.requires_review(installed.hash, &installed.plan, handler)
             || plan.interface.opened_handlers.contains(&handler)
             || plan
                 .relations
@@ -282,9 +283,8 @@ impl Live {
         {
             return Err(ReasonClass::Invalid);
         }
-        if !self
-            .application
-            .checked(&installed)
+        if !installed
+            .checked()
             .ok_or(ReasonClass::Invalid)?
             .verified()
             .speculative_setter(handler)
@@ -388,14 +388,9 @@ impl Live {
         origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
-        if let Some((generation, batch, version)) = application.asset_position.get()
-            && generation == report.durable.generation
-            && batch.checked_add(1) == Some(report.durable.batch)
-        {
-            application
-                .asset_position
-                .set(Some((generation, report.durable.batch, version)));
-        }
+        application
+            .plans
+            .advance(report.durable.generation, report.durable.batch);
         if !report.removed.is_empty()
             && let Some(directory) = application.directory.upgrade()
         {
@@ -522,7 +517,7 @@ impl Live {
                 .access(&self)
                 .is_none_or(|r| !r.can_write() || r < role)
                 || !self.core.admits_verb(actor, Some(role))
-                || settings.requires_review(&installed, handler)
+                || settings.requires_review(installed.hash, &installed.plan, handler)
             {
                 break;
             }
@@ -1051,7 +1046,13 @@ impl Live {
                             .executable_bytes(PlanHash(hash))
                             .ok()
                             .flatten()
-                            .and_then(|b| decode_executable(&b).ok())
+                            .and_then(|bytes| {
+                                self.application.plans.declared(
+                                    self.core.store(),
+                                    PlanHash(hash),
+                                    &bytes,
+                                )
+                            })
                             .is_some_and(|old| {
                                 crate::describe::same_call(
                                     &old,
@@ -1148,8 +1149,8 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence =
-                    message.evidence.is_none() && settings.requires_review(&installed, handler);
+                let missing_evidence = message.evidence.is_none()
+                    && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1357,7 +1358,7 @@ impl Live {
                             signed: signed.as_ref(),
                             replay: None,
                         });
-                        let plan = Some(&*installed.plan);
+                        let plan = Some(&**installed.plan);
                         // How much a handler wrote depends on what it read
                         // (LABEL-34). A caller who may not learn whether the
                         // event committed does not learn why it did not.
@@ -1502,7 +1503,7 @@ impl Live {
                     self.core = resume(store)?;
                 } else {
                     if creates_child {
-                        self.application.asset_position.set(None);
+                        self.application.plans.forget_roots();
                     }
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
@@ -2081,10 +2082,7 @@ impl Execution<'_> {
                 .installed
                 .verified()
         } else {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or(ReasonClass::Invalid)?;
+            checked = installed.checked().ok_or(ReasonClass::Invalid)?;
             checked.verified()
         };
         let actor = PrincipalId(event.principal);
@@ -3750,7 +3748,7 @@ impl Response {
             return Ok(None);
         }
         let hash = PlanHash(self.queued.plan_hash);
-        let Some(installed) = installation(&mut live.reader.borrow_mut(), id, actor, hash)? else {
+        let Some(installed) = live.installation(id, actor, hash)? else {
             return Ok(None);
         };
         if !installed.plan.effects.iter().any(|(&id, effect)| {
@@ -3768,9 +3766,29 @@ impl Response {
     }
 }
 
+impl Live {
+    fn installation(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        actor: PrincipalId,
+        hash: PlanHash,
+    ) -> HostResult<Option<InstancePlan>> {
+        installation(
+            &mut self.reader.borrow_mut(),
+            self.core.store(),
+            &self.application.plans,
+            id,
+            actor,
+            hash,
+        )
+    }
+}
+
 /// Resolves delayed inputs against the current instance, plan and clearance.
 fn installation(
     reader: &mut binding::Reader,
+    store: &Store,
+    plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
@@ -3791,8 +3809,13 @@ fn installation(
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
-    let plan = decode_executable(&bytes)?;
-    if plan.header.lineage != row.lineage || executable_hash(&plan)? != hash {
+    let Some(plan) = plans.plan(store, hash, &bytes) else {
+        // Nothing can run from an intact plan that does not pass the checks,
+        // for example because an import is missing.
+        declared(hash, &bytes).ok_or("Invalid application plan")?;
+        return Ok(None);
+    };
+    if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
     }
     let lock = reader
@@ -3801,7 +3824,7 @@ fn installation(
         .map(|f| f.lock);
     Ok(Some(InstancePlan {
         existence: Default::default(),
-        plan: plan.into(),
+        plan,
         ui: None,
         hash,
         lock,
@@ -3827,8 +3850,7 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let Some(installed) = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
-            else {
+            let Some(installed) = self.installation(id, actor, row.plan)? else {
                 continue;
             };
             let plan = &installed.plan;
@@ -4145,7 +4167,7 @@ impl Live {
                 &mut store,
                 &mut self.application.sequencing,
                 registry,
-                installed.as_ref().map(|p| p.plan.as_ref()),
+                installed.as_ref().map(|p| &**p.plan),
                 reply.queued,
                 prepared,
                 None,
@@ -4400,7 +4422,7 @@ fn commit_batch(
         effects
             .destination
             .as_ref()
-            .map(|(_, p)| p.plan.as_ref())
+            .map(|(_, p)| &**p.plan)
             .or(plan),
         effects
             .destination
@@ -4625,9 +4647,16 @@ impl super::Worker {
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
         let reader = std::cell::RefCell::new(store.reader()?);
-        let mut installed = installation(&mut reader.borrow_mut(), id, actor, hash)
-            .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
-            .ok_or(ReasonClass::NotFound)?;
+        let mut installed = installation(
+            &mut reader.borrow_mut(),
+            store,
+            &self.plans,
+            id,
+            actor,
+            hash,
+        )
+        .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
+        .ok_or(ReasonClass::NotFound)?;
         let (&number, owner) = verb.split_first_chunk::<4>().ok_or(ReasonClass::Invalid)?;
         let verb = u32::from_le_bytes(number);
         let owning_row = match owner {

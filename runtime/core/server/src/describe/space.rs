@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     auth::did,
     lifecycle::now,
+    plans::verified::declared,
     protocol::{ReadOptions, SubscribeMessage},
     resolve::{Resolver, space_instance},
 };
@@ -83,15 +84,13 @@ impl Resolver<'_> {
                 return None;
             }
             let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
-            let plan = decode_executable(&bytes).ok()?;
-            if plan.header.lineage != instance.lineage
-                || executable_hash(&plan).ok()? != instance.plan
-            {
+            let plan = declared(instance.plan, &bytes)?;
+            if plan.header.lineage != instance.lineage {
                 return None;
             }
             let lock = store.source_lock(instance.plan).ok()?;
             let described = describe_plan(member, access, instance.plan, &plan, lock.as_deref())?;
-            Some((std::sync::Arc::new(plan), described))
+            Some((plan, described))
         })
     }
 

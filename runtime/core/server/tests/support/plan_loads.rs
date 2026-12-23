@@ -28,6 +28,20 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+const LEDGER: &str = r#"
+import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {marks:Default<{text:string}[],[]>; noted:Default<number,0>};
+const mark = handler<void,State>((_,s)=>{s.marks.push({text:"mark"});});
+const note = handler<{text:string},State>((_,s)=>{s.noted=s.noted+1;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = note(s);
+    return {
+        mark:mark(s), send, [UI]:<p>{"noted " + s.noted}</p>,
+        marks:s.marks.map(mark=>({pending:once(send,{text:mark.text}).pending}))
+    };
+});
+"#;
+
 /// The counters belong to the process, so each test counts in a process that
 /// runs nothing else.
 fn alone() -> bool {
@@ -157,6 +171,27 @@ async fn an_event_between_two_patterns_loads_no_plan_once_both_have_run() {
         "without viewers, and with a viewer of each"
     );
     drop((caller, on_board, on_remote));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_event_that_sends_another_loads_no_plan_once_both_have_run() {
+    if !alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut socket, space) = setup(&server).await;
+    let ledger = pattern(&mut socket, space, LEDGER, 1).await;
+    let board = pattern(&mut socket, space, &PART.replace("NAME", "board"), 2).await;
+    let ledger_app = instance(&mut socket, space, &ledger, 3, &[]).await;
+    let board_app = instance(&mut socket, space, &board, 4, &[]).await;
+    let mut caller = Caller { socket, nonce: 10 };
+    let mark = caller.verb(ledger_app, "mark").await;
+    let turn = caller.verb(board_app, "turn").await;
+    let unwatched = loads(&mut caller, &mut [], &[mark, turn]).await;
+    assert_eq!(unwatched, Loads::default());
+    drop(caller);
     server.stop().await;
 }
 

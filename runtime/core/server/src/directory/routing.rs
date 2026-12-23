@@ -3633,15 +3633,21 @@ impl Shared {
                     && let Some(bytes) = live
                         .core
                         .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?
-                    && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+                    && let Some(old) = live.application.plans.declared(
+                        live.core.store(),
+                        commonfabric_core_ir::plan::PlanHash(previous),
+                        &bytes,
+                    )
                     && let Some(verb) = old
                         .handlers
                         .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
                         .and_then(|h| h.exported_verb)
                     && crate::describe::same_call(&old, &current.plan, verb)
-                    && !self
-                        .policy
-                        .requires_review(&current, current.plan.interface.verbs[&verb].handler)
+                    && !self.policy.requires_review(
+                        current.hash,
+                        &current.plan,
+                        current.plan.interface.verbs[&verb].handler,
+                    )
                     && !current
                         .plan
                         .interface
@@ -3828,7 +3834,7 @@ impl Shared {
                 {
                     crate::describe::descriptions(&mut d, text);
                 }
-                Some((p.plan, d))
+                Some((crate::plans::verified::Declared::Verified(p.plan), d))
             })
             .and_then(|d| {
                 let bytes = d.encode()?;

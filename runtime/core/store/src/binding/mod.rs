@@ -562,6 +562,18 @@ fn installation_key(lineage: LineageId) -> String {
     key
 }
 
+fn installed_lineage(key: &str) -> Option<LineageId> {
+    let hex = key.strip_prefix("installation/")?;
+    let mut lineage = [0; 32];
+    if hex.len() != 2 * lineage.len() || !hex.is_ascii() {
+        return None;
+    }
+    for (index, byte) in lineage.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..][..2], 16).ok()?;
+    }
+    Some(LineageId(lineage))
+}
+
 fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
@@ -1033,12 +1045,22 @@ impl Store {
         )
     }
 
-    /// Returns the stored keys and complete frames for comparison with verified plans.
-    pub fn retained_plan_bytes(&self) -> Result<Vec<(PlanHash, Vec<u8>)>> {
+    /// Names the plans in the store without reading their code.
+    pub fn retained_plan_hashes(&self) -> Result<Vec<PlanHash>> {
         self.db
-            .query("SELECT hash, executable FROM plans", [], |r| {
-                Ok((PlanHash(r.get(0)?), r.get(1)?))
-            })
+            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))
+    }
+
+    /// Names the lineages that have an installation descriptor.
+    pub fn installed_lineages(&self) -> Result<Vec<LineageId>> {
+        let keys = self.db.query(
+            "SELECT k FROM meta WHERE k GLOB 'installation/*' ORDER BY k",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        keys.iter()
+            .map(|key| installed_lineage(key).ok_or(Error::Format("Invalid installation key")))
+            .collect()
     }
 
     /// Checks the stored field shapes independently of plan-local type numbering.

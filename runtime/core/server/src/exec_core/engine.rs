@@ -577,7 +577,7 @@ impl ExecSpaceCore {
             return Ok(());
         }
         let assets = if descriptor.is_some() {
-            PlanAssets::directory(core, Some(root))
+            PlanAssets::directory(core, Some(root), &SpacePlans::default())
         } else {
             PlanAssets::from_store(store, root.plan)
         };
