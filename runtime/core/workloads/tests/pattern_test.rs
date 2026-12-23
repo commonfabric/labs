@@ -2272,13 +2272,17 @@ const editReview = handler<{ from: string; to: string }, State>(({ from, to }, s
   const review = s.reviews.find(r => r.text === from);
   if (review) review.text = to;
 });
+const removeReview = handler<{ text: string }, State>(({ text }, s) => {
+  const at = s.reviews.findIndex(r => r.text === text);
+  if (at >= 0) s.reviews.splice(at, 1);
+});
 const setTopic = handler<{ review: Review; topic: string }, State>(({ review, topic }) => {
   review.topic = topic;
 });
 export default pattern((s: PatternState<State>) => {
   const save = setTopic(s);
   return {
-    add: addReviews(s), edit: editReview(s), save, reviews: s.reviews,
+    add: addReviews(s), edit: editReview(s), remove: removeReview(s), save, reviews: s.reviews,
     waiting: s.reviews.map((review) => {
       const answer = generateText({ system: "Name the topic.", prompt: review.text });
       const topic = answer.error ? `error ${answer.error}` : answer.result;
@@ -2316,6 +2320,55 @@ fn a_rule_stores_the_reply_to_each_row_in_row_order() {
     ada.sends(app.edit, { from: "sweet", to: "large" }),
     wait(1),
     ada.sees(app.reviews, [{ topic: "price" }, { topic: "error Timeout" }, { topic: "size" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The reply that waits is for the row that is left, so the request of the
+/// removed row was canceled before it was sent.
+#[test]
+fn removing_a_row_cancels_its_request() {
+    let report = topics_test(
+        r#"ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    ada.sends(app.remove, { text: "cheap" }),
+    mock("model", { ok: "taste" }),
+    wait(1),
+    ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Both requests of a row get their replies before the ones of the next row.
+#[test]
+fn two_requests_of_each_row_get_their_replies_in_row_order() {
+    let report = list_test(
+        r#"import {generateText, handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Review { text: string }
+type State = { reviews: Default<Review[], []> };
+const addReviews = handler<{ texts: string[] }, State>(({ texts }, s) => {
+  for (const text of texts) s.reviews.push({ text });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: addReviews(s),
+  found: s.reviews.map((review) => ({
+    topic: generateText({ system: "Name the topic.", prompt: review.text }).result,
+    mood: generateText({ system: "Name the mood.", prompt: review.text }).result,
+  })),
+}));"#,
+        r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {
+  const ada = t.owner("Ada");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    ada.sees(app.found, [{}, {}]),
+    mock("model", { ok: "price" }), mock("model", { ok: "glad" }),
+    mock("model", { ok: "taste" }), mock("model", { ok: "calm" }),
+    wait(1),
+    ada.sees(app.found, [{ topic: "price", mood: "glad" }, { topic: "taste", mood: "calm" }]),
+  ];
+});"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

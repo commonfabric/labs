@@ -463,10 +463,14 @@ impl DerivedRequests {
         self.inputs.remove(&demand);
     }
 
-    /// Releases the demands of `consumer` for every row outside `rows`.
-    pub fn retain(&mut self, consumer: Consumer, rows: &BTreeSet<[u8; 32]>) {
+    /// Releases the demands of `consumer` for every row outside `rows`. The
+    /// result says whether there was one. The next firing cancels a request
+    /// that nothing demands anymore.
+    pub fn retain(&mut self, consumer: Consumer, rows: &BTreeSet<[u8; 32]>) -> bool {
+        let demands = self.inputs.len();
         self.inputs
             .retain(|demand, _| demand.consumer != consumer || rows.contains(&demand.row));
+        self.inputs.len() < demands
     }
 
     fn key(&self, input: &Input, now: u64) -> DerivedRequestKey {

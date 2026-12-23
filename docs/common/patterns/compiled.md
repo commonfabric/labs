@@ -395,7 +395,7 @@ export default pattern((s: PatternState<State>) => {
         system: "Name the topic of this review in one word.",
         prompt: review.text,
       });
-      const event = answer.result
+      const event = answer.result !== undefined
         ? { review, topic: answer.result }
         : undefined;
       return once(save, event, review.text).pending;
@@ -410,12 +410,13 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 - Adding a review sends one request. Rows with equal prompts share one
-  request and its answer.
+  request and its answer if the same people can read them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is not repeated. Store `answer.error` in the same way to
-  show it.
+- A failed request is sent again only when the text changes, when the time in
+  `freshness_interval_ms` has passed if you set it, or after the server has
+  removed the stored answer. Store `answer.error` in the same way to show it.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000

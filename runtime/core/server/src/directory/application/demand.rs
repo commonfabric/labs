@@ -81,6 +81,8 @@ pub(in crate::directory) struct Activation {
     installer: PrincipalId,
     binding: Binding,
     time: i64,
+    /// Whether one of the requests can pass in a later interval.
+    waits: Cell<bool>,
 }
 
 /// Binds the compiler's linked effect, receiver and relation together.
@@ -217,6 +219,7 @@ impl Subscription {
                 installer,
                 binding,
                 time,
+                waits: Cell::new(false),
             });
         }
         (!calls.is_empty()).then_some(calls)
@@ -227,27 +230,30 @@ fn budget_interval_ms(budget: &RuleBudget) -> u64 {
     budget.interval_seconds.saturating_mul(1000).max(1)
 }
 
-// Each live activation opens a fresh dispatcher. Recover the label class's
-// interval count from its durable request headers, including pending rows.
-fn sent(world: &World, site: &Site, budget: &RuleBudget, class: Option<u32>, time: i64) -> usize {
+// Each live activation opens a fresh dispatcher. Recover the interval count of
+// each label class from its durable request headers, including pending rows.
+fn sent(world: &World, site: &Site, budget: &RuleBudget, time: i64) -> BTreeMap<u32, usize> {
     let interval = budget_interval_ms(budget);
-    let current = |row: &commonfabric_core_exec::Row| {
+    let class = |row: &commonfabric_core_exec::Row| {
         let field = |n| row.fields.get(&FieldId(n)).map(|v| &*v.value);
-        let Some(Value::Int(start)) = field(6) else {
-            return false;
+        let (Some(Value::Int(start)), Some(Value::Int(class))) = (field(6), field(3)) else {
+            return None;
         };
-        *start >= 0
+        let current = *start >= 0
             && *start as u64 / interval == time as u64 / interval
             && matches!(field(0), Some(Value::Bytes(id)) if id.0 == site.instance)
-            && matches!(field(1), Some(Value::Bytes(id)) if id.0 == site.call_site.0)
-            && matches!(field(3), Some(Value::Int(c))
-                if class.is_none_or(|class| *c == i64::from(class)))
+            && matches!(field(1), Some(Value::Bytes(id)) if id.0 == site.call_site.0);
+        current.then(|| u32::try_from(*class).ok()).flatten()
     };
-    world
-        .rows
-        .iter()
-        .filter(|(key, row)| key.relation == site.relation.relation && current(row))
-        .count()
+    let mut counts = BTreeMap::new();
+    for (key, row) in &world.rows {
+        if key.relation == site.relation.relation
+            && let Some(class) = class(row)
+        {
+            *counts.entry(class).or_default() += 1;
+        }
+    }
+    counts
 }
 
 // Scalar bindings acquire their field addresses from the installed interface.
@@ -354,6 +360,7 @@ impl Activation {
                     .is_some_and(|role| role.can_write())
             },
         );
+        self.waits.set(false);
         let mut arguments = vec![];
         let mut refused = ReasonClass::Policy;
         for asked in &self.asked {
@@ -401,14 +408,15 @@ impl Activation {
                 Ok(argument) => arguments.push(argument),
                 // Only a request over the rate, or over the fuel that the ones
                 // before it left, can pass later.
-                Err(_) if refused == ReasonClass::Budget => {}
+                Err(ReasonClass::Budget) => self.waits.set(true),
                 Err(reason) => refused = reason,
             }
         }
-        if arguments.is_empty() {
-            return Err(refused);
+        match (arguments.is_empty(), self.waits.get()) {
+            (false, _) => Ok(arguments),
+            (true, true) => Err(ReasonClass::Budget),
+            (true, false) => Err(refused),
         }
-        Ok(arguments)
     }
 
     /// Checks the request tuple against the bound sink and freshness.
@@ -634,7 +642,7 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
-        let mut complete = !matches!(prepared, Err(ReasonClass::Budget));
+        let complete = !call.waits.get() && !matches!(prepared, Err(ReasonClass::Budget));
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
@@ -642,7 +650,6 @@ impl Live {
             && !requests.is_empty()
             && reader.reads()
         {
-            complete = requests.len() >= call.asked.len();
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = false;
             for request in requests {
@@ -744,7 +751,7 @@ pub(crate) struct Requests {
     viewer: Clearance,
     sponsors: BTreeMap<RuleId, Sponsor>,
     classes: Classes,
-    sent: RefCell<BTreeMap<(RuleId, u32), usize>>,
+    sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
     /// Whether a request over the rate reads as pending and not as an error.
     waits: Cell<bool>,
@@ -808,9 +815,9 @@ impl Requests {
             if let Some(interval) = sponsor.site.freshness_interval_ms {
                 expiry.include(bucket_expiry(self.time as u64, interval.get()));
             }
-            if sent(world, &sponsor.site, &sponsor.budget, None, self.time)
-                >= sponsor.budget.effects as usize
-            {
+            let sent = sent(world, &sponsor.site, &sponsor.budget, self.time);
+            let limit = sponsor.budget.effects as usize;
+            if sent.values().any(|&count| count >= limit) {
                 expiry.include(bucket_expiry(
                     self.time as u64,
                     budget_interval_ms(&sponsor.budget),
@@ -832,18 +839,12 @@ impl Requests {
         world: &World,
     ) -> Result<(), &'static str> {
         let sponsor = self.sponsors.get(&rule).ok_or("MissingPayer")?;
-        let mut sent_by_class = self.sent.borrow_mut();
-        let count = sent_by_class
-            .entry((rule, key.label_class))
-            .or_insert_with(|| {
-                sent(
-                    world,
-                    &sponsor.site,
-                    &sponsor.budget,
-                    Some(key.label_class),
-                    self.time,
-                )
-            });
+        let mut counts = self.sent.borrow_mut();
+        let count = counts
+            .entry(rule)
+            .or_insert_with(|| sent(world, &sponsor.site, &sponsor.budget, self.time))
+            .entry(key.label_class)
+            .or_default();
         if *count >= sponsor.budget.effects as usize {
             return Err("Budget");
         }

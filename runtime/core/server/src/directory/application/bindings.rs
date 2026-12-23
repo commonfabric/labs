@@ -1835,7 +1835,7 @@ mod tests {
             r#"
 import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
 export const Note=pattern((_s:PatternState<{}>)=>{
-    const reply=generateText({prompt:"Note",maxRequests:1});
+    const reply=generateText({prompt:"Note",maxRequests:2});
     return {status:reply.error??(reply.pending?"pending":"idle")};
 });
 "#,
@@ -1858,33 +1858,37 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         };
         let mut world =
             client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
-        // Another key used the only request in the interval starting at 10 s.
         let public = labels.public();
         let datum = |value| Datum::new(value, public.clone());
-        world.rows.insert(
-            RowKey {
-                relation: site.relation.relation,
-                id: Id::from_bytes([2; 32]),
-            },
-            Row {
-                existence: public.clone(),
-                fields: [
-                    (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
-                    (
-                        FieldId(1),
-                        datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
-                    ),
-                    (FieldId(3), datum(Data::Int(class.into()))),
-                    (FieldId(6), datum(Data::Int(10_000))),
-                ]
-                .into(),
-            },
-        );
-        // A request over the rate is kept with the start of the next interval.
-        for (time, status, end, held) in [
-            (10, "Budget", Some(10), Some(11_000)),
-            (11, "pending", None, None),
+        // Two other keys used requests in the interval starting at 10 s. Each
+        // label class has a rate of its own. A request over the rate is kept
+        // with the start of the next interval.
+        for (time, other, status, end, held) in [
+            (10, class, "Budget", Some(10), Some(11_000)),
+            (10, class + 1, "pending", None, None),
+            (11, class, "pending", None, None),
         ] {
+            for (id, class) in [(2, class), (3, other)] {
+                world.rows.insert(
+                    RowKey {
+                        relation: site.relation.relation,
+                        id: Id::from_bytes([id; 32]),
+                    },
+                    Row {
+                        existence: public.clone(),
+                        fields: [
+                            (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
+                            (
+                                FieldId(1),
+                                datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
+                            ),
+                            (FieldId(3), datum(Data::Int(class.into()))),
+                            (FieldId(6), datum(Data::Int(10_000))),
+                        ]
+                        .into(),
+                    },
+                );
+            }
             policy.time = time;
             let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
             let requests = std::rc::Rc::new(Requests::new(

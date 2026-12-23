@@ -217,7 +217,7 @@ impl Recorder<'_> {
                 self.observe(Payload, Source::Query(plan.rules[&rule].query))?;
                 self.aspects(
                     Source::Field(RelationId(rule.0), ExecutablePlan::REPLY),
-                    &[Slot, Absence],
+                    &[Slot, Payload, Absence],
                 )
             }
             TextSearch {
