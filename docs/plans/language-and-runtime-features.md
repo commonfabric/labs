@@ -241,13 +241,20 @@ result on every target
 
 ## Events of a shared list
 
-20. [x] **Events of a shared list are independent.** Send the `once` event of
+20. [ ] **Events of a shared list are independent.** Send the `once` event of
     each row of a shared list whatever the results of the other rows are. This
-    holds for a callback that reads its own row and single values (VIEW-110).
-    One that also reads a whole list for each row is still evaluated with all
-    rows together, because its cost is the product of the two lists.
+    holds for a callback that reads its own row and single values
+    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)).
+    Open: a callback that also reads another list, as in
+    `s.reviews.map((r) => once(classify, { text: r.text, topics: s.topics.map((t) => t.name).join() }))`.
+    It is evaluated with all rows together, because reading the second list
+    again for each row costs the product of both lists. The compiler can compute
+    the part that does not depend on the row once, before the rows, with a label
+    of its own. An event then has the label of its row and of that part. A
+    failure of that part stops all events, because all of them depend on it.
     _Done when_ each row's event is sent on a first run, after a change of a
-    single value, and on a retry. _Needs_ steps 1 and 2.
+    single value, and on a retry, also for a callback that reads another list.
+    _Needs_ steps 1 and 2.
 
 ## Lists that show what a reader may see
 
