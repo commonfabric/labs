@@ -3416,3 +3416,148 @@ export const List = pattern((s:PatternState<State>)=>{
     };
     timeout(LIMIT, sent).await.expect("the rule sent its event");
 }
+
+/// XSPACE-56. A handler reads another instance as the person who sent the
+/// event, also when a handler of a third instance asked for it.
+#[tokio::test]
+async fn a_handler_reads_the_current_members_of_an_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={count:number;items:{title:string}[]};
+type State={board:InstanceRef<Board>;count:Default<number,0>;titles:Default<string,"">;first:Default<string,"">};
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+const join=handler<{},State>((_,s)=>{
+    let titles="";
+    for(const item of s.board.items) titles+=item.title;
+    s.titles=titles;
+});
+const start=handler<{},State>((_,s)=>{s.first=s.board.items.slice(0,1).at(0)?.title ?? "none";});
+export const Page=pattern((s:PatternState<State>)=>({
+    copy:copy(s), join:join(s), start:start(s),
+    [UI]:<p>{`${s.count}/${s.titles}/${s.first}`}</p>
+}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{copy:Verb<{}>}>};
+const send=handler<{},State>((_,s)=>{s.reader.copy({});});
+export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let lock = pattern(&mut owner, space, COUNTED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 5).await;
+    let inputs = [("reader", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &lock, 6, &inputs).await;
+    for (n, (target, verb, expected)) in (7..).zip([
+        (app, "start", "0//none"),
+        (board, "add", "0//none"),
+        (app, "copy", "1//none"),
+        (app, "join", "1/a/none"),
+        (app, "start", "1/a/a"),
+        (board, "add", "1/a/a"),
+        (app, "join", "1/aa/a"),
+        (sender, "send", "2/aa/a"),
+    ]) {
+        invoke_unit(&mut owner, target, verb, n).await;
+        shows(open(&server, 1, app, &page).await, expected);
+    }
+    server.stop().await;
+}
+
+/// VIEW-84. Only another person can read the note. A handler that does not
+/// read it runs, also one that stores the reference (XSPACE-56).
+#[tokio::test]
+async fn a_handler_needs_only_the_members_that_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type State={text:Confidential<Default<string,"open">,Reader>;count:Default<number,3>};
+type Board={note:Confidential<string,Reader>;count:number};
+export const Page=pattern((s:PatternState<State>):Board=>({note:s.text, count:s.count}));
+"#
+    .replace("READER", &did(&id(2)));
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={note:string;count:number};
+type State={board:InstanceRef<Board>;count:Default<number,0>;kept:Default<{board:InstanceRef<Board>}[],[]>};
+const touch=handler<{},State>((_,s)=>{s.count+=1;});
+const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+const check=handler<{},State>((_,s)=>{if(s.board.note==="open") s.count=0;});
+export const Page=pattern((s:PatternState<State>)=>({
+    touch:touch(s), keep:keep(s), copy:copy(s), check:check(s),
+    [UI]:<p>{`${s.count}/${s.kept.length}`}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, &board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    for (n, (verb, expected)) in (5..).zip([("touch", "1/0"), ("keep", "1/1"), ("copy", "3/1")]) {
+        invoke_unit(&mut owner, app, verb, n).await;
+        shows(open(&server, 1, app, &page).await, expected);
+    }
+    let check = unit_event(&mut owner, app, "check", 8).await;
+    let reply = invoke(&mut owner, check).await;
+    assert_eq!(refusal(&reply), ReasonClass::NotFound);
+    server.stop().await;
+}
+
+/// The members of the board's space can read its count. The handler can use
+/// it, but cannot store it where the members of its own space read it.
+#[tokio::test]
+async fn a_handler_reads_an_instance_of_another_space() {
+    let (_dir, server, mut owner, [near, other, _]) = three_spaces().await;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{count:number}>;count:Default<number,0>};
+const read=handler<{},State>((_,s)=>s.board.count);
+const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s), count:s.count}));
+"#;
+    let lock = pattern(&mut owner, other, COUNTED, 1).await;
+    let board = instance(&mut owner, other, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, near, reader, 3).await;
+    let inputs = [("board", address(&server, board))];
+    let app = instance(&mut owner, near, &lock, 4, &inputs).await;
+    for (n, count) in [(5, 1f64), (7, 2f64)] {
+        invoke_unit(&mut owner, board, "add", n).await;
+        let read = unit_event(&mut owner, app, "read", n + 1).await;
+        let reply = invoke(&mut owner, read).await;
+        assert_eq!(result(&reply), &Value::Number(count.to_bits()));
+    }
+    let copy = unit_event(&mut owner, app, "copy", 9).await;
+    let reply = invoke(&mut owner, copy).await;
+    assert_eq!(refusal(&reply), ReasonClass::Policy);
+    server.stop().await;
+}
+
+fn refusal(frame: &FrameMessage) -> ReasonClass {
+    match &frame.replies[0].kind {
+        Outcome::Rejected { reason } => reason.class(),
+        Outcome::Receipt(receipt) => match &receipt.disposition {
+            Disposition::Refused { reason } => reason.class(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+const COUNTED: &str = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={rows:Default<{title:string}[],[]>};
+const add=handler<{},State>((_,s)=>{s.rows.push({title:"a"});});
+export const Page=pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.rows.length, items:s.rows.map(row=>({title:row.title}))
+}));
+"#;

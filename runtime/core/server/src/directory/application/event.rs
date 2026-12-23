@@ -3060,6 +3060,7 @@ impl Execution<'_> {
                 .session
                 .bind_session_key(peer.verified.signer().as_str().into());
             frame.origin = EventOrigin::Engine;
+            frame.bind_arguments(recipient.home_inputs);
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;

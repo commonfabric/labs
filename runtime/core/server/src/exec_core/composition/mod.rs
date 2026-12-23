@@ -552,6 +552,12 @@ impl Frame {
         &self.arguments
     }
 
+    /// Supplies state inputs that no row of the instance holds, such as the
+    /// members of an instance that one of its fields names.
+    pub(crate) fn bind_arguments(&mut self, inputs: BTreeMap<InputId, Datum>) {
+        self.arguments.extend(inputs);
+    }
+
     pub(crate) fn prepare(
         plan: &ExecutablePlan,
         world: &mut World,
