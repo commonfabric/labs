@@ -176,6 +176,19 @@ writing. Keep any role requirements on both.
 Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
+**Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
+`Private` value only when its edit handler writes that field and nothing else.
+If the handler also writes another field, the runtime withholds the value and
+the control goes blank while the person types. Derive the other values in the
+view. For example, a search box writes `s.query`, and the view passes
+`s.query` to `searchText`.
+
+When an edit must also change state that the view cannot derive, bind a second
+handler to `onInput`. It runs after the edit handler, receives no text, and
+leaves the private value in its editor. Every edit then sends two events. For
+example, the Topics board forgets which list the viewer chose when they edit
+the search text.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
@@ -440,6 +453,11 @@ without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
+
+The browser shows the result of some events before the server answers. For each
+event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
+notice, and the page shows the result only when the answer arrives. The notice
+is for information. It remains when the control shows a pending action.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
