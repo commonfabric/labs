@@ -1867,6 +1867,21 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
+test("the Topics comparison skips the upload of its finding only without one", async () => {
+  const { jobs } = await parsedWorkflow("topics-timing.yml");
+  const job = jobs["topics-timing"];
+  const look = job.steps!.find((step) => step.id === "slowdowns")!;
+  assertEquals(look.if, "always()");
+  assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
+  const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
+  assertEquals(
+    upload.if,
+    "always() && steps.slowdowns.outputs.none != 'true'",
+  );
+  assertEquals(upload.with?.name, "benchmark-finding");
+  assertEquals(upload.with?.["if-no-files-found"], "error");
+});
+
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const notify = await parsedWorkflow("notify-watershed.yml");
