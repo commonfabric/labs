@@ -144,6 +144,38 @@ pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
     targets
 }
 
+/// Component properties that only change what the viewer's own page shows, one
+/// component to a line. The component does not load, open or send the value,
+/// and no event returns it to the pattern. A property that is absent here
+/// takes public data only.
+const DRAWN: &str = "
+    cf-avatar alt name size
+    cf-badge color removable size variant
+    cf-button color disabled size variant
+    cf-cell-link label
+    cf-checkbox disabled
+    cf-chip color interactive label removable size
+    cf-collapsible disabled
+    cf-copy-button disabled iconOnly size variant
+    cf-heading level noMargin
+    cf-hstack align gap justify padding pb pl pr pt px py reverse wrap
+    cf-input disabled error placeholder readonly size
+    cf-list-item description disabled label
+    cf-message-input buttonText disabled placeholder size
+    cf-select disabled placeholder size
+    cf-submit-input buttonText disabled placeholder
+    cf-text block tone truncate variant
+    cf-textarea disabled error placeholder readonly rows size
+    cf-vstack align gap justify padding pb pl pr pt px py reverse wrap
+";
+
+fn drawn(tag: &[u8], name: &[u8]) -> bool {
+    DRAWN.lines().any(|line| {
+        let mut words = line.split_ascii_whitespace().map(str::as_bytes);
+        words.next() == Some(tag) && words.any(|word| word == name)
+    })
+}
+
 fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
     let (attributes, children) = match node {
         TemplateNode::Element {
@@ -195,9 +227,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                             // the `#` of the viewer's own address bar.
                             | (b"cf-url-param", b"value")
                             | (b"cf-markdown", b"content")
-                            | (b"cf-textarea", b"rows")
-                            | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
-                    )
+                    ) || drawn(tag, name)
                 };
                 if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;

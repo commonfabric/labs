@@ -140,6 +140,26 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             property("content"),
             ["first", "second"],
         ),
+        ("cf-avatar", "name", property("name"), ["Ada", "Ben"]),
+        ("cf-chip", "label", property("label"), ["Ada", "Ben"]),
+        (
+            "cf-badge",
+            "color",
+            property("color"),
+            ["success", "neutral"],
+        ),
+        (
+            "cf-list-item",
+            "description",
+            property("description"),
+            ["first", "second"],
+        ),
+        (
+            "cf-input",
+            "placeholder",
+            property("placeholder"),
+            ["first", "second"],
+        ),
         ("textarea", "rows", Attribute, ["3", "4"]),
         ("cf-textarea", "rows", property("rows"), ["3", "4"]),
         (
@@ -302,6 +322,24 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "content",
             SinkClass::ComponentProperty {
                 property: "content".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-copy-button",
+            "text",
+            SinkClass::ComponentProperty {
+                property: "text".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-map",
+            "center",
+            SinkClass::ComponentProperty {
+                property: "center".into(),
             },
             SinkKind::Property,
             "private",
