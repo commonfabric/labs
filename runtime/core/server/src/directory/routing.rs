@@ -142,6 +142,7 @@ pub(crate) struct Peer {
     pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     resolved: Mutex<crate::resolve::SessionIds>,
     retries: Mutex<std::collections::BTreeSet<Retry>>,
+    repeats: Mutex<BTreeMap<SpaceId, Repeat>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
     pub(super) registry: crate::lifecycle::Sessions,
@@ -186,6 +187,19 @@ impl Drop for Peer {
             let _ = signal.try_send(());
         }
     }
+}
+
+/// A queued event that its session has to send again, because it was answered
+/// `busy` in its turn.
+struct Repeat {
+    event: Vec<u8>,
+    /// When the session's later events stop waiting for it.
+    until: std::time::Instant,
+}
+
+impl Repeat {
+    /// Bounds the wait for a client that does not send the event again.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 }
 
 #[derive(Default)]
@@ -234,6 +248,7 @@ impl Peer {
                 creation_reviews: Mutex::default(),
                 resolved: Mutex::default(),
                 retries: Mutex::default(),
+                repeats: Mutex::default(),
                 ids: Mutex::default(),
                 session,
                 verified,
@@ -481,6 +496,37 @@ impl Peer {
     /// routed session, if any.
     pub(crate) fn router_identity(&self) -> Option<&str> {
         self.router_identity.get().and_then(Option::as_deref)
+    }
+
+    /// Makes the later events of this session in `space` wait until it sends
+    /// `event` again, so that they keep their order (SERVER-21). An event that
+    /// did not come from the queue does not return through it.
+    fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
+        if admission.aside.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut repeats = self.repeats.lock().unwrap();
+        repeats.retain(|_, repeat| now < repeat.until);
+        repeats.insert(
+            space,
+            Repeat {
+                event: event.to_vec(),
+                until: now + Repeat::WAIT,
+            },
+        );
+    }
+
+    /// Whether `event` has to wait for an earlier event of this session.
+    fn awaits_repeat(&self, space: SpaceId, event: &[u8]) -> bool {
+        let mut repeats = self.repeats.lock().unwrap();
+        let waits = repeats.get(&space).is_some_and(|repeat| {
+            repeat.event != event && std::time::Instant::now() < repeat.until
+        });
+        if !waits {
+            repeats.remove(&space);
+        }
+        waits
     }
 
     /// Answers a post-commit gate refusal without acknowledging `Committed`:
@@ -1337,11 +1383,22 @@ impl Pending {
 }
 
 impl Waiting {
-    /// Ends the event without settling it, so its sender can repeat it.
-    fn unavailable(self) {
+    fn event(&self) -> &EventMessage {
         let Request::View(ClientMessage::Event(m), _) = &self.request else {
             unreachable!()
         };
+        m
+    }
+
+    /// Asks the sender to repeat the event.
+    fn defer(self) {
+        self.peer.defer(&self.request);
+        let _ = self.done.send(Ok(()));
+    }
+
+    /// Ends the event without settling it, so its sender can repeat it.
+    fn unavailable(self) {
+        let m = self.event();
         let mut batch = frame();
         batch.outcomes.push(EventOutcome {
             client_event_id: m.client_event_id.clone(),
@@ -1577,8 +1634,7 @@ impl Shared {
             }
         }
         for item in deferred {
-            item.peer.defer(&item.request);
-            let _ = item.done.send(Ok(()));
+            item.defer();
         }
     }
 
@@ -1695,12 +1751,18 @@ impl Shared {
     ) -> Option<(Waiting, super::remote::Missing)> {
         let id = turn.id;
         let mut batch = Vec::new();
+        let mut deferred = Vec::new();
         {
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.get_mut(&id).unwrap();
             let limits = commonfabric_core_store::sequencer::BatchLimits::default();
             let mut remaining = limits.max_bytes;
             while let Some(item) = lane.queue.front() {
+                if item.peer.awaits_repeat(id, &item.event().client_event_id) {
+                    lane.bytes -= item.bytes;
+                    deferred.extend(lane.queue.pop_front());
+                    continue;
+                }
                 if !batch.is_empty() && (item.bytes > remaining || batch.len() >= limits.max_events)
                 {
                     break;
@@ -1710,9 +1772,12 @@ impl Shared {
                 batch.push(lane.queue.pop_front().unwrap());
             }
         }
+        for item in deferred {
+            item.defer();
+        }
         // The first event settles in this turn whichever way the batch goes,
         // and delivery of its effects can go on past it.
-        turn.permit = batch[0].permit.take();
+        turn.permit = batch.first_mut()?.permit.take();
         let mut committed = 0;
         let mut verdicts = Vec::new();
         if batch.len() > 1
@@ -1739,12 +1804,7 @@ impl Shared {
             let result = {
                 let calls = batch[..call_count]
                     .iter()
-                    .map(|w| {
-                        let Request::View(ClientMessage::Event(m), _) = &w.request else {
-                            unreachable!()
-                        };
-                        (&*w.peer, m)
-                    })
+                    .map(|w| (&*w.peer, w.event()))
                     .collect::<Vec<_>>();
                 turn.slot.update(|live| {
                     if recorded.is_some() {
@@ -2370,14 +2430,16 @@ impl Shared {
             {
                 if source.0 != id {
                     if let Err(error) = self.load_home(source.0) {
-                        if error
-                            .downcast_ref::<crate::interconnect::GateRefusal>()
-                            .is_some()
+                        if error.is::<crate::interconnect::GateRefusal>()
+                            || error.is::<super::create::Unavailable>()
                         {
                             // `source.0` is the principal's Home space, not the
                             // space this routed stream serves: answer this
                             // request with a retryable Busy refusal without
                             // tearing down the consumer's routed stream.
+                            if let Request::View(ClientMessage::Event(m), _) = &request {
+                                peer.await_repeat(&admission, id, &m.client_event_id);
+                            }
                             peer.defer(&request);
                             return Ok(());
                         }
@@ -4647,8 +4709,14 @@ impl Shared {
                             return Err(error);
                         }
                     };
-                if let crate::protocol::Outcome::Receipt(r) = &mut result {
-                    live.space_observation(peer, m.handler, r)?;
+                match &mut result {
+                    crate::protocol::Outcome::Receipt(r) => {
+                        live.space_observation(peer, m.handler, r)?;
+                    }
+                    crate::protocol::Outcome::Busy { .. } => {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
+                    _ => {}
                 }
                 let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
@@ -4888,6 +4956,9 @@ impl Shared {
                                 Some(crate::protocol::Outcome::Receipt(r))
                                     if matches!(r.disposition, call::Disposition::Committed { .. })
                             );
+                    if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
+                        peer.await_repeat(&admission, id, &m.client_event_id);
+                    }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
@@ -6454,6 +6525,83 @@ pub(super) mod tests {
             tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait()).await?;
         }
 
+        Ok(())
+    }
+
+    /// An event waits for a source that this host serves, even while its gate
+    /// is sealed, and for one that the host may open. Waiting does not help
+    /// once the source has left the host.
+    #[tokio::test]
+    async fn an_event_is_busy_only_while_the_host_can_serve_its_source() -> HostResult<()> {
+        use crate::{
+            interconnect::SpaceLocation,
+            protocol::{Outcome, ReasonClass},
+        };
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        let policy = super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        gate.table.open(&name(3), 1);
+        gate.table.open(&name(5), 1);
+        let (source, _) = create_seeded(&directory, &peer, 3)?;
+        let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+        let mut turn = directory.shared.turn(consumer).await?;
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.busy_sources.get_mut().insert(source);
+        let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
+
+        assert!(matches!(outcome(), Outcome::Busy { .. }));
+        gate.table.seal(&name(3));
+        assert!(matches!(outcome(), Outcome::Busy { .. }));
+        gate.table.forget(&name(3));
+        for location in [SpaceLocation::Here, SpaceLocation::Parked] {
+            gate.set_location(&name(3), location);
+            assert!(matches!(outcome(), Outcome::Busy { .. }), "{location:?}");
+        }
+        for location in [SpaceLocation::Elsewhere, SpaceLocation::Unknown] {
+            gate.set_location(&name(3), location);
+            assert!(
+                matches!(
+                    outcome(),
+                    Outcome::Rejected { reason } if reason.class() == ReasonClass::Unavailable
+                ),
+                "{location:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_event_waits_for_a_repeat_only_for_a_time() -> HostResult<()> {
+        use std::time::{Duration, Instant};
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let (space, other) = ([3; 32], [5; 32]);
+        let (first, later) = ([1; 32], [2; 32]);
+        let expect = |remaining: Duration| {
+            let repeat = Repeat {
+                event: first.to_vec(),
+                until: Instant::now() + remaining,
+            };
+            peer.repeats.lock().unwrap().insert(space, repeat);
+        };
+
+        expect(Duration::from_secs(60));
+        assert!(peer.awaits_repeat(space, &later));
+        assert!(!peer.awaits_repeat(other, &later));
+        assert!(!peer.awaits_repeat(space, &first));
+        assert!(!peer.awaits_repeat(space, &later));
+
+        expect(Duration::ZERO);
+        assert!(!peer.awaits_repeat(space, &later));
         Ok(())
     }
 

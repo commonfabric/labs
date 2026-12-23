@@ -30,7 +30,7 @@ use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
     exec_core::composition::{Frame, ReferenceSite, Unreadable},
-    interconnect::GateRefusal,
+    interconnect::{GateRefusal, SpaceLocation},
 };
 
 /// The position of a remote space that one image shows. A later cut orders
@@ -241,7 +241,7 @@ pub trait RemoteView: Send + Sync + 'static {
     fn attach(&self, _arrivals: Arrivals) {}
 
     /// Whether any remote space can be read. A directory whose view returns
-    /// `false` treats every space it does not host as busy.
+    /// `false` reads only the spaces it hosts.
     fn connected(&self) -> bool {
         true
     }
@@ -485,16 +485,29 @@ impl Pass {
 }
 
 impl Shared {
-    /// Whether `id` can only be read through the remote view. A space this
-    /// host has sealed is still its own.
+    /// Whether `id` can only be read through the remote view.
     pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
-        self.remote.connected()
-            && self.gate.as_ref().is_some_and(|gate| {
-                matches!(
-                    gate.check(&did(&id), 0),
-                    Err(GateRefusal::GateClosed { current: None })
-                )
-            })
+        self.remote.connected() && self.unserved(id)
+    }
+
+    /// Whether `id` can become readable here again without the remote view.
+    pub(super) fn returns(&self, id: SpaceId) -> bool {
+        !self.unserved(id)
+            || matches!(
+                self.space_location(id),
+                SpaceLocation::Here | SpaceLocation::Parked
+            )
+    }
+
+    /// Whether the gate has no view of `id`. A space this host has sealed is
+    /// still its own.
+    fn unserved(&self, id: SpaceId) -> bool {
+        self.gate.as_ref().is_some_and(|gate| {
+            matches!(
+                gate.check(&did(&id), 0),
+                Err(GateRefusal::GateClosed { current: None })
+            )
+        })
     }
 
     fn remote_changed(self: &Arc<Self>, space: SpaceId) {

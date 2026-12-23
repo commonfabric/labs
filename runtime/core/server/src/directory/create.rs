@@ -1951,7 +1951,7 @@ impl Shared {
         failure.map_or(Ok(count), Err)
     }
 
-    fn sweep(&self, idle: Duration) -> HostResult<usize> {
+    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
         let ids: Vec<_> = self
             .registry
             .lock()
@@ -2043,7 +2043,7 @@ impl Shared {
                     return Ok(());
                 }
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
-                Err(reason) => return Err(format!("Home writer: {reason}").into()),
+                Err(busy) => return Err(busy.into()),
             };
             turn.slot.discover(self, id)?;
             if turn.slot.home(id) {
