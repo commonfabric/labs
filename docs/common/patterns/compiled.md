@@ -804,9 +804,10 @@ any chain of `filter` and `map` over one, under these conditions:
   `o.shop === s.shop` or `o.baker === viewer` compares a value of the row with
   an input of the pattern or with the viewer. Join such terms with `&&`.
 
-A search is refused when the filter reads a value that the viewer may not
-read, even in a row that the filter leaves out. The terms run from left to
-right, so put the term that leaves such rows out first.
+A search is refused when a callback or a searched field reads a value that the
+viewer may not read. A `filter` runs for every row, so this includes rows that
+it leaves out. Its terms run from left to right. Put the term that leaves such
+rows out first.
 
 Any other search reads its whole input each time, and is refused when the input
 has more than 4,096 rows. The compiler then gives a notice that names the

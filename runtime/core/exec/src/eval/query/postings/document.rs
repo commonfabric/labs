@@ -136,13 +136,13 @@ impl Functions {
                 return Ok(None);
             }
             let fields = search_texts(&run.call(self.key)?.value, width)?;
-            let contribution = run.classes();
             // The search over the mapped collection fails with any of its
-            // rows. A mapped value itself is computed for the hits alone.
+            // rows, so it also depends on what the map reads. A mapped value
+            // itself is computed for the hits alone.
             if let Some(project) = self.project {
                 run.call(project)?;
             }
-            Ok(Some((fields, contribution)))
+            Ok(Some((fields, run.classes())))
         });
         let (part, (fields, contribution)) = match found {
             Ok(Some(found)) => (Part::Selected, found),

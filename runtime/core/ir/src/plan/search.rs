@@ -1,5 +1,6 @@
-//! Recognizes the text searches that a posting index over stored columns can
-//! answer, and the compiler's map over their rank entries. Verification
+//! Recognizes the text searches that a posting index over the stored, filtered
+//! or mapped rows of a collection can answer, and the compiler's map over their
+//! rank entries. Verification
 //! establishes types, but a custom function with the same signature can change
 //! the score, span coordinates, filtering or order.
 

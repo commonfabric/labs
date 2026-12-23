@@ -640,7 +640,16 @@ async fn t_addr_9_root_address_survives_a_real_upgrade() {
 }
 
 async fn search_view(server: &Deployment, app: Space, desc: &Described) -> (Socket, FirstMessage) {
-    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    search_view_of(server, app, desc, 1).await
+}
+
+async fn search_view_of(
+    server: &Deployment,
+    app: Space,
+    desc: &Described,
+    person: u8,
+) -> (Socket, FirstMessage) {
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), person).await;
     socket::subscription(
         browser,
         app.0.to_vec(),
@@ -952,10 +961,19 @@ async fn notes_found(
     app: Space,
     desc: &Described,
 ) -> [Vec<&'static str>; 2] {
+    notes_found_by(server, (s, 1), app, desc).await
+}
+
+async fn notes_found_by(
+    server: &Deployment,
+    (s, person): (&mut Socket, u8),
+    app: Space,
+    desc: &Described,
+) -> [Vec<&'static str>; 2] {
     let ServerMessage::First(first) = read(s, app, export(desc, "hits")).await else {
         panic!("no first message")
     };
-    let (_, shown) = search_view(server, app, desc).await;
+    let (_, shown) = search_view_of(server, app, desc, person).await;
     [first.rows, shown.rows].map(|rows| {
         let mut titles = vec!["one", "two", "three"];
         titles.retain(|title| {
@@ -1023,6 +1041,46 @@ async fn t_search_15_a_filtered_search_follows_its_rows_and_its_parameter() {
     assert_eq!(found, [["two"], ["two"]]);
     // The engine builds only the index that the open view reads.
     check_indexes(&db, &[3], &[3, 3]);
+}
+
+const OWN_NOTES: &str = r#"
+import {pattern,handler,UI,searchText,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+interface Note {title:string;by:Principal}
+interface State {needle:Default<string,"alpha">; notes:Default<Note[],[]>}
+const one=handler<{},State>((_,s,{issuer})=>{ s.notes.push({title:"alpha one",by:issuer}); });
+const two=handler<{},State>((_,s,{issuer})=>{ s.notes.push({title:"alpha two",by:issuer}); });
+export const List=pattern((s:PatternState<State>,{viewer})=>({
+    one:one(s), two:two(s),
+    hits:searchText(s.notes.filter(n=>n.by===viewer),s.needle,{
+        fields:n=>[n.title]
+    }).map(hit=>hit.row.title),
+    [UI]:<div>{searchText(s.notes.filter(n=>viewer===n.by),s.needle,{
+        fields:n=>[n.title]
+    }).slice(0,10).map(hit=><p>{hit.row.title}</p>)}</div>
+}));
+"#;
+
+/// SEARCH-39. Two people search one index at the same time.
+#[tokio::test]
+async fn t_search_15_a_search_compared_with_the_viewer_differs_between_people() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, _) = list_source(&mut owner, 10, OWN_NOTES.into()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 4, grant).await;
+    let mut other = server.connect(2).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "one")).await);
+    let theirs = describe(&mut other, app).await;
+    receipt(&invoke(&mut other, call(app, &theirs, 21, "two")).await);
+    for _ in 0..2 {
+        let found = notes_found_by(&server, (&mut owner, 1), app, &desc).await;
+        assert_eq!(found, [["one"], ["one"]]);
+        let found = notes_found_by(&server, (&mut other, 2), app, &theirs).await;
+        assert_eq!(found, [["two"], ["two"]]);
+    }
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    check_indexes(&db, &[2, 2], &[2, 2]);
 }
 
 /// SEARCH-17. Recovery restores a changed title and removes later rows.

@@ -495,7 +495,8 @@ export default pattern((state: PatternState<Input>) => {
   store keeps that it failed, and a search whose earlier comparisons hold for
   such a row runs on the recomputing evaluator, which gives the failure. A
   mapped value that neither the search nor a filter reads is computed only
-  for the rows that the filter admits.
+  for the rows that the filter admits. Because it can fail, the class of such
+  a row also joins the labels of the values that the map reads.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter

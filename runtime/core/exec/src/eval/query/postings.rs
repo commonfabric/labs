@@ -1,4 +1,5 @@
-//! Adapts a verified text search over stored columns to the native posting index.
+//! Adapts a verified text search over the stored, filtered or mapped rows of a
+//! collection to the native posting index.
 
 mod document;
 mod scan;

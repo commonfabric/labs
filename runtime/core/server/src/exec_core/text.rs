@@ -514,7 +514,7 @@ pub(super) fn root_writes(
                     if known.get(&id).is_none_or(|site| site.index.id != ordinal)
                         && let Some(site) = Site::new(plan, &plan.queries[&id], ordinal)
                     {
-                        known.insert(id, site);
+                        known.insert(id, site.with_plan(Some(&asset.installed)));
                     }
                 }
                 if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {

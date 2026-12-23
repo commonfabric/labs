@@ -31,6 +31,10 @@ const named = (title:string):string => {
     if (title==="") throw new Error("a note needs a title");
     return title;
 };
+const graded = (body:string):string => {
+    if (body==="") throw new Error("a note needs a body");
+    return body;
+};
 const topicOf = (n:Note):string|undefined => named(n.title)==="beta"?undefined:n.topic;
 export default pattern((s:PatternState<State>,{viewer})=>({
 SEARCHES
@@ -40,10 +44,17 @@ SEARCHES
 /// Each search by its name: the rows, the options and what it does with the
 /// hits. The compiler gives a slice of the rows no index, so the pattern has
 /// each search a second time as the search that the index has to match.
-const SEARCHES: [[&str; 4]; 10] = [
+const SEARCHES: [[&str; 4]; 11] = [
     [
         "named",
         "s.notes.filter(n=>n.room===s.room).map(n=>({text:named(n.title)}))",
+        "{fields:r=>[r.text]}",
+        ".map(h=>({score:h.score,text:h.row.text}))",
+    ],
+    // Neither the filter nor the search reads the body.
+    [
+        "graded",
+        "s.notes.filter(n=>n.room===s.room).map(n=>({text:n.title,grade:graded(n.body)}))",
         "{fields:r=>[r.text]}",
         ".map(h=>({score:h.score,text:h.row.text}))",
     ],
@@ -104,7 +115,7 @@ const SEARCHES: [[&str; 4]; 10] = [
 ];
 
 /// The searches of which a function can fail.
-const FAILING: [&str; 3] = ["named", "later", "optional"];
+const FAILING: [&str; 4] = ["named", "graded", "later", "optional"];
 
 /// The plan, the number of each field of the notes by its name, and the two
 /// queries of each search.
@@ -194,6 +205,16 @@ struct Fixture {
     rows: usize,
 }
 
+/// What the searches of one comparison did.
+#[derive(Default)]
+struct Compared {
+    refused: usize,
+    /// The searches that gave a hit.
+    found: BTreeSet<&'static str>,
+    /// The searches that read the rows because the function of a row failed.
+    scanned: usize,
+}
+
 type Hits = Vec<(commonfabric_core_ir::identity::Id, Option<Datum>)>;
 
 impl Fixture {
@@ -256,14 +277,16 @@ impl Fixture {
         if draw.below(4) == 0 {
             row.labels.derived = MINE;
         }
-        let names = ["title", "body", "room", "done", "rank", "kind", "topic"];
+        let names = [
+            "title", "body", "room", "done", "rank", "kind", "topic", "by",
+        ];
         if draw.below(3) == 0 {
             row.field_labels
-                .insert(self.fields[names[draw.below(7)]], MINE);
+                .insert(self.fields[names[draw.below(8)]], MINE);
         }
         if hidden {
             row.field_labels
-                .insert(self.fields[names[draw.below(7)]], OTHER);
+                .insert(self.fields[names[draw.below(8)]], OTHER);
         }
         row
     }
@@ -295,13 +318,11 @@ impl Fixture {
 
     /// Compares each search's hits and their labels from the index with those
     /// from the scan of a retired index and from the search that has no index.
-    /// Returns how many of the searches were refused, how many gave a hit,
-    /// and how many scanned the rows because the function of a row failed.
-    fn compare(&self, asked: Asked) -> [usize; 3] {
+    fn compare(&self, asked: Asked) -> Compared {
         let verified = self.plan.verified();
         let plan = verified.executable();
         let stored = key(plan, self.relation);
-        let mut totals = [0; 3];
+        let mut compared = Compared::default();
         self.store
             .reader()
             .unwrap()
@@ -393,7 +414,7 @@ impl Fixture {
                             && counters.rows_scanned > 0
                         {
                             assert!(output.is_err() && FAILING.contains(&name), "{name}");
-                            totals[2] += 1;
+                            compared.scanned += 1;
                         }
                         let output = output.ok()?;
                         // The record of an exported row names the export.
@@ -408,13 +429,16 @@ impl Fixture {
                         assert_eq!(read(again, None), expected, "scan of {name}");
                     }
                     assert_eq!(read(id, Some(&indexed)), expected, "index of {name}");
-                    totals[0] += usize::from(expected.is_none());
-                    totals[1] += usize::from(expected.is_some_and(|(hits, _)| !hits.is_empty()));
+                    match expected {
+                        Some((hits, _)) if hits.is_empty() => {}
+                        Some(_) => assert!(compared.found.insert(name)),
+                        None => compared.refused += 1,
+                    }
                 }
                 Ok(())
             })
             .unwrap();
-        totals
+        compared
     }
 }
 
@@ -435,9 +459,11 @@ fn t_search_15_a_filtered_search_of_100_000_rows_matches_the_scan() {
     for ids in ids.chunks(200) {
         let rows = ids.iter().map(|&id| {
             let mut row = fixture.note(&mut draw, id, false);
-            let title = row.fields.get_mut(&fixture.fields["title"]).unwrap();
-            if *title == Stored::text(&"".into()) {
-                *title = Stored::text(&"gamma".into());
+            for name in ["title", "body"] {
+                let text = row.fields.get_mut(&fixture.fields[name]).unwrap();
+                if *text == Stored::text(&"".into()) {
+                    *text = Stored::text(&"gamma".into());
+                }
             }
             (id, Some(row))
         });
@@ -457,7 +483,8 @@ fn t_search_15_a_filtered_search_of_100_000_rows_matches_the_scan() {
             kind: 0,
             private: false,
         });
-        assert_eq!(found, [0, SEARCHES.len(), 0], "{text}");
+        assert_eq!(found.found.len(), SEARCHES.len(), "{text}");
+        assert_eq!([found.refused, found.scanned], [0, 0], "{text}");
     }
 }
 
@@ -487,7 +514,7 @@ fn t_search_15_a_filtered_search_is_indexed_when_its_rows_exist_already() {
         .iter()
         .map(|(&id, site)| (id, site.clone().for_owners(owners.clone())))
         .collect();
-    let [_, found, _] = fixture.compare(Asked {
+    let found = fixture.compare(Asked {
         text: "alpha",
         room: "alpha",
         least: 0.0,
@@ -495,14 +522,15 @@ fn t_search_15_a_filtered_search_is_indexed_when_its_rows_exist_already() {
         kind: 0,
         private: false,
     });
-    assert!(found > 4, "{found} found");
+    assert!(found.found.len() > 4, "{:?} found", found.found);
 }
 
 #[test]
 fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
     let mut fixture = Fixture::new();
     let mut draw = Draw(0x5ea2_c400_0000_0015);
-    let [mut refused, mut found, mut scanned] = [0; 3];
+    let [mut refused, mut scanned] = [0; 2];
+    let mut found = BTreeMap::new();
     for step in 0..240 {
         let id = draw.below(20) as u32 + 1;
         // One row in some steps holds a value that Ada may not read. The
@@ -510,7 +538,7 @@ fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
         let hidden = step % 4 == 0;
         let row = (draw.below(5) != 0).then(|| fixture.note(&mut draw, id, hidden));
         fixture.put(&[(id, row)]);
-        let totals = fixture.compare(Asked {
+        let compared = fixture.compare(Asked {
             text: &draw.text(2),
             room: ROOMS[draw.below(4)],
             least: RANKS[draw.below(4)],
@@ -518,16 +546,24 @@ fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
             kind: draw.below(2) as u32,
             private: draw.below(4) == 0,
         });
-        refused += totals[0];
-        found += totals[1];
-        scanned += totals[2];
+        refused += compared.refused;
+        scanned += compared.scanned;
+        for name in compared.found {
+            *found.entry(name).or_insert(0) += 1;
+        }
         if hidden {
             fixture.put(&[(id, None)]);
         }
     }
     // The sequence reaches each outcome often enough to compare them.
     assert!(
-        refused > 40 && found > 200 && scanned > 20,
-        "{refused} refused, {found} found, {scanned} scanned"
+        refused > 40 && scanned > 20,
+        "{refused} refused, {scanned} scanned"
+    );
+    assert!(
+        SEARCHES
+            .iter()
+            .all(|[name, ..]| found.get(name).is_some_and(|&n: &i32| n > 3)),
+        "{found:?}"
     );
 }

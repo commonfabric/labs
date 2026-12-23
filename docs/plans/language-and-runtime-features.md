@@ -117,12 +117,14 @@ the same pull request.
 ## Search
 
 7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
-   reads an index for the filters and maps that [SEARCH-38 and
-   SEARCH-39](../specs/compiled-row-runtime/15-search.md) admit. A union
-   (SEARCH-42), withheld rows, and `nearest` over a filter or a map turn the
-   index off. A search without an index holds its input in an array, which the
-   operation library bounds at 4,096 elements. The store supports unions. The
-   compiler and the evaluator do not use them.
+   reads an index for the filters and maps of [SEARCH-38 and
+   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   compares with an input or the viewer. A comparison with the day or with a
+   field of a row that the query looked up, a union (SEARCH-42), withheld rows,
+   and `nearest` over a filter or a map turn the index off. A search without an
+   index holds its input in an array, which the operation library bounds at
+   4,096 elements. The store supports unions. The compiler and the evaluator do
+   not use them.
    _Done when_ each form that these rules admit, and a `listWithSkip` source
    (SEARCH-13), returns at 100,000 rows the results that the reference evaluator
    defines. Other forms give the notice of SEARCH-40.

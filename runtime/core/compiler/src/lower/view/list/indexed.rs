@@ -579,12 +579,16 @@ impl<'a> Lower<'a, '_> {
     /// The viewer as a parameter of the query, where an expression names it.
     fn viewer_argument(&self, pipe: &mut Pipeline, e: &'a Expression<'a>) -> Option<QueryArgument> {
         let ProjectionSnapshot { base, params, .. } = self.projection.as_ref()?;
-        let Some(Binding::Local(value)) = self.binding(base, e) else {
-            return None;
+        let value = match self.binding(base, e)? {
+            Binding::ContextField(name) => base.context.get(&name)?.id,
+            Binding::Local(value) => value.id,
+            _ => return None,
         };
-        let viewer = params.get(value.id.0 as usize)?;
+        let viewer = params.get(value.0 as usize)?;
         (viewer.source == ParameterSource::Viewer).then(|| {
             pipe.inputs.insert(ViewInput::Viewer);
+            pipe.trace
+                .insert(self.influence(base, "viewer", e.span(), None, true));
             pipe.parameter(viewer)
         })
     }
