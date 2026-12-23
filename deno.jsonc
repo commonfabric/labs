@@ -58,6 +58,7 @@
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
     "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
+    "bench-topics-guard": "deno run -A --frozen runtime/client/scripts/bench-topics-guard.ts",
     "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
     "check-bench-workflow": "deno run --allow-read ./tasks/check-bench-workflow.ts",
     "check-test-aliases": "deno run --allow-read --allow-run=git ./tasks/check-test-aliases.ts",
@@ -190,7 +191,6 @@
     "commonfabric": "./base/api/index.ts",
     "commonfabric/cfc": "./base/api/cfc-authoring.ts",
     "commonfabric/schema": "./base/api/schema.ts",
-    "@commonfabric/ports": "./ports.json",
     "@astral/astral": "jsr:@astral/astral@0.5.6",
     // Cliffy rolls as a set; see the "Cliffy" section in the dependency guide.
     "@cliffy/command": "jsr:@cliffy/command@1.0.0-rc.8",

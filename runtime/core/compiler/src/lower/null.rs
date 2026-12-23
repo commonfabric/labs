@@ -54,6 +54,43 @@ impl<'a> Lower<'a, '_> {
         self.is_null(ty) || self.nullable_payload(ty).is_some()
     }
 
+    /// Reports whether an arrow function's result needs its declared type,
+    /// because a `null` alone does not tell the other type.
+    pub(super) fn returns_null(&self, ty: TypeId, result: &Expression<'_>) -> bool {
+        fn literal(e: &Expression<'_>) -> bool {
+            match e.get_inner_expression() {
+                Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => true,
+                Expression::ConditionalExpression(c) => {
+                    literal(&c.consequent) || literal(&c.alternate)
+                }
+                _ => false,
+            }
+        }
+        if self.admits_null(ty) {
+            return true;
+        }
+        if !literal(result) {
+            return false;
+        }
+        let mut seen = Set::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match &self.plan.types[ty.0 as usize] {
+                _ if self.is_null(ty) => return true,
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Union { cases } => pending.extend(cases.values()),
+                TypeDef::Array { element: ty } | TypeDef::Optional { value: ty } => {
+                    pending.push(*ty)
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Runs one arm for `null` and one for the other type. Each arm yields a
     /// value of type `ty`, or ends the function.
     pub(super) fn match_null(

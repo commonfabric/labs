@@ -520,6 +520,20 @@ pub fn language() -> Table {
         },
     );
     components.insert(
+        "cf-url-param",
+        Component {
+            element: "CFUrlParam",
+            attributes: Names::from([
+                ("name", "string"),
+                ("value", "string"),
+                (
+                    "oncf-change",
+                    "(event: { detail: { value: string } }) => void",
+                ),
+            ]),
+        },
+    );
+    components.insert(
         "cf-input",
         Component {
             element: "CFInput",

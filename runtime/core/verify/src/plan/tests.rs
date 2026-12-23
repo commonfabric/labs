@@ -6699,7 +6699,14 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
         mutation(&plan, InvalidConstant, |plan| types_at(plan, id, def));
     }
     // A principal, a reference or a policy has no JSON form.
-    for def in [TypeDef::Principal, TypeDef::Opaque, TypeDef::Bytes] {
+    for def in [
+        TypeDef::Principal,
+        TypeDef::Opaque,
+        TypeDef::Bytes,
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+    ] {
         mutation(&plan, InvalidConstant, |plan| {
             plan.types.push(def);
             plan.constants.push(Constant::Json {
@@ -6743,4 +6750,160 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
     mutation(&plan, ResultType, |plan| {
         plan.functions[2].body.instructions[2].result = Some(NUMBER);
     });
+    // An absent value has no text.
+    mutation(&plan, OperandType, |plan| {
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Optional { value: record });
+        plan.constants.push(Constant::Json {
+            ty,
+            shape: JsonShape::Optional { value: shape(3) },
+        });
+        let last = ConstantId(plan.constants.len() as u32 - 1);
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(last)));
+        plan.functions[2].body.instructions[1].result = Some(ty);
+        operation(plan, 2, call(LibraryOpId::JSON_STRINGIFY, 1, Some(last)));
+    });
+}
+
+#[test]
+fn decimal_operations_state_the_scale_of_their_result() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let mills = ty(TypeDef::Decimal { scale: 3 });
+    let product = ty(TypeDef::Decimal { scale: 5 });
+    let signature = ty(TypeDef::Signature {
+        parameters: vec![cents, mills],
+        result: UNIT,
+    });
+    let arithmetic = |op, scale, rounding| Operation::DecimalArithmetic {
+        op,
+        left: ValueId(0),
+        right: ValueId(1),
+        scale,
+        rounding,
+    };
+    let half = || Some(Rounding::HalfEven);
+    plan.functions.push(Function {
+        body: Block {
+            instructions: vec![
+                instruction(Some(mills), arithmetic(Arithmetic::Add, 3, None)),
+                instruction(Some(product), arithmetic(Arithmetic::Multiply, 5, None)),
+                instruction(Some(cents), arithmetic(Arithmetic::Divide, 2, half())),
+                instruction(Some(cents), Operation::DecimalNegate { value: ValueId(0) }),
+                instruction(
+                    Some(BOOL),
+                    Operation::DecimalCompare {
+                        op: Comparison::Less,
+                        left: ValueId(0),
+                        right: ValueId(4),
+                    },
+                ),
+            ],
+            ..function(signature, vec![cents, mills], FunctionKind::Pure).body
+        },
+        ..function(signature, vec![cents, mills], FunctionKind::Pure)
+    });
+    let last = plan.functions.len() - 1;
+    for (index, scale, wrong) in [
+        (0, cents, arithmetic(Arithmetic::Add, 2, None)),
+        (0, mills, arithmetic(Arithmetic::Add, 3, half())),
+        (1, product, arithmetic(Arithmetic::Multiply, 5, half())),
+        (2, cents, arithmetic(Arithmetic::Divide, 2, None)),
+        (2, cents, arithmetic(Arithmetic::Remainder, 2, None)),
+    ] {
+        mutation(&plan, InvalidNumericOperation, |plan| {
+            plan.functions[last].body.instructions[index] = instruction(Some(scale), wrong);
+        });
+    }
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[last].body.instructions[3].result = Some(mills);
+    });
+}
+
+#[test]
+fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
+    let mut base = fixture();
+    let mut ty = |def| {
+        base.types.push(def);
+        TypeId(base.types.len() as u32 - 1)
+    };
+    let blob = ty(TypeDef::Blob);
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let maybe = ty(TypeDef::Optional { value: NUMBER });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, NUMBER), (1, STRING)]),
+    });
+    let (left, right) = (ValueId(0), ValueId(1));
+    let convert = |loss| Operation::Convert {
+        from: NumericType::Number,
+        to: NumericType::Decimal { scale: 2 },
+        value: left,
+        loss,
+    };
+    let round = || ConversionLoss::Round {
+        rounding: Rounding::HalfEven,
+    };
+    // Puts one operation in a function with two parameters of one type.
+    let plan = |operand, result, operation: &Operation| {
+        let mut plan = base.clone();
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![operand, operand],
+            result: UNIT,
+        });
+        let mut body = function(signature, vec![operand, operand], FunctionKind::Pure);
+        body.body.instructions = vec![instruction(Some(result), operation.clone())];
+        plan.functions.push(body);
+        verify_plan(&plan).map(|_| ())
+    };
+    for (operand, result, operation) in [
+        (BOOL, BOOL, Operation::Not { value: left }),
+        (BOOL, BOOL, Operation::BoolEq { left, right }),
+        (NUMBER, NUMBER, Operation::NumberNegate { value: left }),
+        (
+            NUMBER,
+            NUMBER,
+            Operation::NumberArithmetic {
+                op: Arithmetic::Power,
+                left,
+                right,
+            },
+        ),
+        (
+            NUMBER,
+            BOOL,
+            Operation::NumberCompare {
+                op: Comparison::Less,
+                left,
+                right,
+            },
+        ),
+        (INT, INT, Operation::IntNegate { value: left }),
+        (maybe, BOOL, Operation::OptionalIsSome { value: left }),
+        (either, INT, Operation::UnionTag { value: left }),
+        (blob, STRING, Operation::BlobType { value: left }),
+        (blob, NUMBER, Operation::BlobSize { value: left }),
+        (blob, BOOL, Operation::BlobEq { left, right }),
+        (NUMBER, cents, convert(round())),
+    ] {
+        assert_eq!(plan(operand, result, &operation), Ok(()), "{operation:?}");
+        // No operation reads a time of day or gives one here.
+        for (operand, result) in [(TIME, result), (operand, TIME)] {
+            assert!(
+                matches!(
+                    plan(operand, result, &operation),
+                    Err(OperandType | ResultType)
+                ),
+                "{operation:?}"
+            );
+        }
+    }
+    assert_eq!(
+        plan(NUMBER, cents, &convert(ConversionLoss::Saturate)),
+        Err(InvalidNumericOperation)
+    );
 }

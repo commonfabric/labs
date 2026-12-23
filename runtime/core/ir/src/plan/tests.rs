@@ -1904,6 +1904,184 @@ fn json_texts(values: impl IntoIterator<Item = String>) -> JsonShape {
     }
 }
 
+#[test]
+fn json_keeps_the_place_of_an_absent_element() {
+    let array = |element| JsonShape::Array {
+        element: ConstantId(element),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::Number,
+            TypeDef::Optional { value: TypeId(0) },
+            TypeDef::Array { element: TypeId(1) },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Optional {
+                    value: ConstantId(0),
+                },
+            ),
+            (2, array(1)),
+        ],
+    );
+    let mut fuel = Fuel::new(1_000_000);
+    let number = |value| Literal::Number {
+        value: Number::new(value),
+    };
+    let some = |value| Literal::Some {
+        value: Box::new(number(value)),
+    };
+    assert_eq!(
+        plan.parse_json(shape, &"[1]".into(), &mut fuel),
+        Ok(Literal::Array {
+            elements: vec![some(1.0)]
+        })
+    );
+    // A present element can come with or without its wrapper.
+    let elements = vec![some(1.0), Literal::None, number(2.0)];
+    assert_eq!(
+        plan.stringify_json(shape, Literal::Array { elements }, &mut fuel),
+        Ok("[1,null,2]".into())
+    );
+    assert_eq!(
+        json_refusal(&plan, shape, "[null]"),
+        "JSON.parse at [0]: expected a number, found null"
+    );
+}
+
+#[test]
+fn json_names_an_array_or_object_that_it_expected_or_found() {
+    let shapes = |last| {
+        json_shapes(
+            vec![
+                TypeDef::Bool,
+                TypeDef::Array { element: TypeId(0) },
+                TypeDef::Record {
+                    fields: PlanTable::new(),
+                },
+            ],
+            vec![
+                (0, JsonShape::Scalar),
+                (
+                    1,
+                    JsonShape::Array {
+                        element: ConstantId(0),
+                    },
+                ),
+                (2, JsonShape::Record { fields: vec![] }),
+            ][..=last]
+                .to_vec(),
+        )
+    };
+    for (last, source, message) in [
+        (0, "[]", "expected a boolean, found an array"),
+        (0, "{}", "expected a boolean, found an object"),
+        (1, "true", "expected an array, found a boolean"),
+        (1, "{}", "expected an array, found an object"),
+        (2, "[1]", "expected an object, found an array"),
+        (2, "2", "expected an object, found a number"),
+    ] {
+        let (plan, shape) = shapes(last);
+        assert_eq!(
+            json_refusal(&plan, shape, source),
+            format!("JSON.parse: {message}")
+        );
+    }
+}
+
+#[test]
+fn json_escapes_the_names_and_texts_in_its_message() {
+    let (plan, shape) = json_tagged("a\"b\n", vec!["\\ or \"c".into()]);
+    assert_eq!(
+        json_refusal(&plan, shape, "{}"),
+        r#"JSON.parse: expected an object with "a\"b\u000a" set to "\\ or \"c", found another object"#
+    );
+}
+
+#[test]
+fn json_refuses_a_shape_that_its_type_or_value_contradicts() {
+    let scalar = || JsonShape::Scalar;
+    let zero = || vec![ConstantId(0)];
+    let field = || JsonField {
+        name: "a".into(),
+        shape: ConstantId(0),
+    };
+    let tagged = |tag: &str| JsonShape::Tagged {
+        tag: tag.into(),
+        cases: zero(),
+    };
+    // The verifier refuses each of these plans. A caller that skips it gets an
+    // error and no value.
+    for (types, shapes, source) in [
+        (
+            vec![TypeDef::Number],
+            vec![
+                (0, scalar()),
+                (
+                    0,
+                    JsonShape::Record {
+                        fields: vec![field()],
+                    },
+                ),
+            ],
+            "{}",
+        ),
+        (
+            vec![TypeDef::Number],
+            vec![(0, scalar()), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, scalar()), (9, scalar())],
+            "true",
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, JsonShape::Record { fields: vec![] }), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+    ] {
+        let (plan, shape) = json_shapes(types, shapes);
+        let mut fuel = Fuel::new(1_000_000);
+        assert_eq!(
+            plan.parse_json(shape, &source.into(), &mut fuel),
+            Err(JsonError::Operation(Error::InvalidOperands)),
+            "{source}"
+        );
+    }
+    let (plan, shape) = json_plan();
+    let write = |shape, value| plan.stringify_json(shape, value, &mut Fuel::new(1_000_000));
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let wrong = Literal::Bool { value: true };
+    let record = Literal::Record {
+        fields: vec![LiteralField {
+            field: 9,
+            value: wrong.clone(),
+        }],
+    };
+    for (shape, value) in [
+        (shape, union(9, wrong.clone())),
+        (shape, union(0, record.clone())),
+        (shape, wrong.clone()),
+        (ConstantId(0), wrong),
+        // A tuple has no tenth element.
+        (ConstantId(8), record),
+        (ConstantId(99), Literal::None),
+    ] {
+        assert_eq!(
+            write(shape, value.clone()),
+            Err(Error::InvalidOperands),
+            "{value:?}"
+        );
+    }
+}
+
 /// Returns a union of records that one field tells apart.
 fn json_tagged(tag: &str, values: Vec<String>) -> (ExecutablePlan, ConstantId) {
     let count = values.len() as u32;
@@ -2208,5 +2386,146 @@ fn json_work_follows_the_length_of_the_text() {
             plan.parse_json(shape, &text, &mut Fuel::new(available)),
             Err(JsonError::Operation(Error::Fault(Fault::Fuel)))
         );
+    }
+}
+
+#[test]
+fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
+    const OPEN: PolicyId = PolicyId(0);
+    const CLAIMED: PolicyId = PolicyId(1);
+    const LINKED: PolicyId = PolicyId(2);
+    let atom = |kind| PolicyAtom {
+        kind,
+        parameters: vec![],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let policy = |kind| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [atom(kind)].into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let policies = PlanTable::from([
+        (OPEN, policy(0)),
+        (
+            CLAIMED,
+            PolicyDef {
+                integrity: IntegrityExpr::Atom { atom: atom(0) },
+                ..policy(0)
+            },
+        ),
+        (LINKED, policy(atom_kind::MODULE_POLICY)),
+    ]);
+    let field = |storage, floor| FieldDef {
+        ty: typed(0),
+        nested_path: None,
+        storage,
+        default: None,
+        floor,
+        write_ceiling: None,
+    };
+    let relation = |scope, fields: Vec<FieldDef>, declared_floor| RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope,
+        fields: (0..).map(FieldId).zip(fields).collect(),
+        owner_column: None,
+        policies: RelationPolicies {
+            declared_floor,
+            ..Default::default()
+        },
+        allow_skip: false,
+        indexes: PlanTable::new(),
+        source: RelationSource::Stored,
+    };
+    let packed = |floor| field(StorageClass::Packed, floor);
+    let presence = || field(StorageClass::Presence, None);
+    let ceiling = FieldDef {
+        write_ceiling: Some(OPEN),
+        ..packed(None)
+    };
+    let required = FieldDef {
+        ty: FieldType {
+            requires_integrity: Some(OPEN),
+            ..typed(0)
+        },
+        ..packed(None)
+    };
+    use Scope::{PerSession, PerSpace, PerUser};
+    for (relation, name, local) in [
+        (
+            relation(PerSpace, vec![packed(None)], None),
+            "PerSpace",
+            false,
+        ),
+        (
+            relation(PerUser, vec![packed(None)], None),
+            "PerUser",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        (relation(PerSession, vec![], None), "PerSession", true),
+        (
+            relation(PerSession, vec![presence()], None),
+            "Presence",
+            true,
+        ),
+        // One other field makes the relation an ordinary one.
+        (
+            relation(PerSession, vec![presence(), packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        // A rule on readers can be applied in the browser.
+        (
+            relation(PerSession, vec![packed(Some(OPEN))], Some(OPEN)),
+            "PerSession",
+            true,
+        ),
+        // A claim, a policy of a module and a rule on writers need the server.
+        (
+            relation(PerSession, vec![packed(Some(CLAIMED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], Some(CLAIMED)),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(LINKED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(PolicyId(9)))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![ceiling], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![required], None),
+            "PerSession",
+            false,
+        ),
+    ] {
+        assert_eq!(relation.scope_name(), name, "{relation:?}");
+        assert_eq!(relation.session_local(&policies), local, "{relation:?}");
     }
 }

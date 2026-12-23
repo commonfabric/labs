@@ -647,9 +647,23 @@ impl Message {
         Ok(())
     }
 
+    /// Writes the text as JSON does, so that it cannot be read as part of the
+    /// message.
     fn quote(&mut self, text: &Text, fuel: &mut Fuel) -> Result<(), Fault> {
         self.push("\"");
-        self.name(text, fuel)?;
+        if self.room > 0 {
+            fuel.charge(text.index_key().len() as u64 / 8)?;
+            for character in String::from_utf16_lossy(&text.to_utf16())
+                .chars()
+                .take(self.room)
+            {
+                match character {
+                    '"' | '\\' => self.push(&format!("\\{character}")),
+                    '\0'..='\x1f' => self.push(&format!("\\u{:04x}", character as u32)),
+                    _ => self.push(character.encode_utf8(&mut [0; 4])),
+                }
+            }
+        }
         self.push("\"");
         Ok(())
     }

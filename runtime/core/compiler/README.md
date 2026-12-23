@@ -313,12 +313,14 @@ mode. The checked-in Lunch Poll, Topics, Home and FabriChat fixture locks have
 different declarations. Check mode rejects them with PLAN-11. Migrating those
 declarations requires explicit decisions about identity and retirement.
 
-Run `compiler/tests/execution/run.sh` from `runtime/core` to execute the plans
-in the native evaluator. The tests supply an authenticated in-memory snapshot,
-apply admitted changes, and read back projections. Lunch Poll exercises profile
-integrity, host authorization, public write ceilings, vote authorship, tallies,
-and vote removal. Topics exercises tagged actions, comment counts, and text
-search. Topics UI files a batch, selects a topic, posts a reply, and filters the
+Run `cargo test -p commonfabric-core-workloads --test compiled_execution` from
+`runtime/core` to execute the plans in the native evaluator. The compiler does
+not depend on the evaluator, so the tests are in the `workloads` crate, which
+links both. The tests supply an authenticated in-memory snapshot, apply admitted
+changes, and read back projections. Lunch Poll exercises profile integrity, host
+authorization, public write ceilings, vote authorship, tallies, and vote
+removal. Topics exercises tagged actions, comment counts, and text search.
+Topics UI files a batch, selects a topic, posts a reply, and filters the
 displayed topics.
 
 The Topics `setSearch` handler changes a private query and a public mode

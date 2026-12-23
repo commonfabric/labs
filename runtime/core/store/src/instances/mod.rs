@@ -441,7 +441,7 @@ impl Writer<'_> {
 
     /// Replaces a checked input on an existing instance.
     pub fn rebind(&self, instance: Id, input: InputId, binding: &Binding) -> Result<()> {
-        if matches!(binding.source, Source::Instance(_) | Source::Verb(_)) {
+        if matches!(binding.source, Source::Verb(_)) {
             return Err(Error::Format("Handle rebinding requires a fresh capture"));
         }
         self.record_space_change(|| {
@@ -453,11 +453,23 @@ impl Writer<'_> {
                 params![instance.as_bytes(), input.0],
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
-            let previous: Binding = decode(
-                prior
-                    .first()
-                    .ok_or(Error::Format("Unknown instance input"))?,
-            )?;
+            let previous = prior.first().map(|bytes|decode::<Binding>(bytes)).transpose()?;
+            if let Source::Instance(edge) = &binding.source {
+                if previous.is_some_and(|b| !matches!(b.source, Source::Instance(_))) {
+                    return Err(Error::Format("Expected an instance input"));
+                }
+                let child = stored_instance(db,instance)?.ok_or(Error::Format("Unknown instance"))?;
+                if child.owner.is_some() || edge.input != input.0 {
+                    return Err(Error::Format("Expected a top-level instance input"));
+                }
+                handles::admit(db,child,input,&binding.source)?;
+                db.execute(
+                    "INSERT INTO bindings(instance,input,payload) VALUES(?,?,?) ON CONFLICT(instance,input) DO UPDATE SET payload=excluded.payload",
+                    params![instance.as_bytes(), input.0, encode(binding)?],
+                )?;
+                return Ok(());
+            }
+            let previous = previous.ok_or(Error::Format("Unknown instance input"))?;
             if matches!(previous.source, Source::Instance(_) | Source::Verb(_)) {
                 return Err(Error::Format("Captured input is immutable"));
             }
@@ -599,6 +611,23 @@ fn read_window<T>(
     Ok(rows)
 }
 
+fn stored_instance(db: &Database, id: Id) -> Result<Option<Instance>> {
+    Ok(db
+        .query(
+            "SELECT plan,owner,lineage FROM instances WHERE id=?",
+            [id.as_bytes()],
+            |row| {
+                Ok(Instance {
+                    id,
+                    plan: PlanHash(row.get(0)?),
+                    owner: row.get::<_, Option<[u8; 32]>>(1)?.map(Id::from_bytes),
+                    lineage: LineageId(row.get(2)?),
+                })
+            },
+        )?
+        .pop())
+}
+
 fn state(db: &Database, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id, Labeled>> {
     window(
         db,
@@ -652,21 +681,7 @@ impl Snapshot<'_> {
 
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
-        Ok(self
-            .db()
-            .query(
-                "SELECT plan,owner,lineage FROM instances WHERE id=?",
-                [id.as_bytes()],
-                |row| {
-                    Ok(Instance {
-                        id,
-                        plan: PlanHash(row.get(0)?),
-                        owner: row.get::<_, Option<[u8; 32]>>(1)?.map(Id::from_bytes),
-                        lineage: LineageId(row.get(2)?),
-                    })
-                },
-            )?
-            .pop())
+        stored_instance(self.db(), id)
     }
 
     /// Returns the physical owners sharing a schema, including retained rows

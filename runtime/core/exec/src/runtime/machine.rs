@@ -650,7 +650,7 @@ impl<'p> Machine<'p, '_, '_> {
             let bytes = units.index_key().len() as u64;
             let units = units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default();
             let paid = self.input.spend(text, bytes + units as u64);
-            self.fuel = Fuel::new(self.fuel.remaining() + paid);
+            self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
         }
     }
 
@@ -715,6 +715,13 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn immutable_result(&mut self, value: Value) -> Step<Option<Slot>> {
         self.result(value, false).map(Some)
+    }
+
+    /// Publishes the result of a library operation. An array is new, so the
+    /// function can change it.
+    fn library_result(&mut self, value: Value) -> Step<Option<Slot>> {
+        let mutable = matches!(value, Value::Array(_));
+        self.result(value, mutable).map(Some)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]

@@ -255,14 +255,21 @@ fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
         .unwrap();
     let public = app.labels.public();
     let raw = app.field("raw");
-    for (stored, shown) in [("", "none"), ("x", "some")] {
+    for stored in ["", "x"] {
         let row = app.world.rows.get_mut(&app.row).unwrap();
         let secret = Datum::new(Value::Text(stored.into()), private.clone());
         row.fields.insert(raw, secret);
-        for (handler, shown, label) in [("load", shown, &private), ("clear", "none", &public)] {
-            let (run, _) = app.send(handler, Value::Record(BTreeMap::new()), "alice");
-            let expected = Datum::new(Value::Text(shown.into()), label.clone());
-            assert_eq!(app.stored(&run, "out"), expected, "{stored:?} {handler}");
-        }
+        // `out` is public, so the choice cannot be written there.
+        let (run, _) = app.send("load", Value::Record(BTreeMap::new()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private, "{stored:?}");
+        // The same helper on a public text gives a public choice.
+        let (run, _) = app.send("clear", Value::Record(BTreeMap::new()), "alice");
+        let expected = Datum::new(Value::Text("none".into()), public.clone());
+        assert_eq!(app.stored(&run, "out"), expected, "{stored:?}");
     }
 }

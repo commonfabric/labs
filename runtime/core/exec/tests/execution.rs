@@ -1320,6 +1320,24 @@ fn review_disclosures_match_browser_scalar_strings() {
     use commonfabric_core_exec::cfc::disclosure_text;
     let public = LabelDictionary::new().public();
     let datum = |v| Datum::new(v, public.clone());
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let ty = |n| TypeId(first + n);
+    plan.types.extend([
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Enum {
+            cases: [(0, "green".into()), (7, "yellow".into())].into(),
+        },
+        TypeDef::Record {
+            fields: Default::default(),
+        },
+        TypeDef::Union {
+            cases: [(0, ty(0)), (1, ty(1)), (2, ty(2)), (3, ty(3))].into(),
+        },
+        TypeDef::Optional { value: ty(2) },
+        TypeDef::Optional { value: ty(4) },
+    ]);
     for (value, text) in [
         (Value::Int(42), "42"),
         (Value::Number(Number::new(-0.0)), "0"),
@@ -1328,9 +1346,80 @@ fn review_disclosures_match_browser_scalar_strings() {
         (Value::Bool(false), "false"),
     ] {
         let present = datum(Value::Some(datum(value)));
-        assert_eq!(disclosure_text(&present).as_deref(), Some(text));
+        assert_eq!(
+            disclosure_text(&plan, ty(0), &present).as_deref(),
+            Some(text)
+        );
     }
-    assert_eq!(disclosure_text(&datum(Value::Undefined)), None);
+    assert_eq!(
+        disclosure_text(&plan, ty(5), &datum(Value::Undefined)),
+        None
+    );
+
+    let union = |tag, value| {
+        datum(Value::Union {
+            tag,
+            payload: datum(value),
+        })
+    };
+    for (value, text) in [
+        (union(0, Value::Number(Number::new(3.0))), Some("3")),
+        (union(1, Value::Text("none".into())), Some("none")),
+        (union(2, Value::Enum(7)), Some("yellow")),
+        (union(3, Value::Record(Default::default())), None),
+        (union(9, Value::Text("none".into())), None),
+    ] {
+        assert_eq!(disclosure_text(&plan, ty(4), &value).as_deref(), text);
+        let present = datum(Value::Some(value));
+        assert_eq!(disclosure_text(&plan, ty(6), &present).as_deref(), text);
+    }
+    for (tag, text) in [(0, Some("green")), (7, Some("yellow")), (1, None)] {
+        let value = datum(Value::Enum(tag));
+        assert_eq!(disclosure_text(&plan, ty(2), &value).as_deref(), text);
+        let present = datum(Value::Some(value));
+        assert_eq!(disclosure_text(&plan, ty(5), &present).as_deref(), text);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn displayed_unions_keep_the_label_of_every_wrapper() {
+    use commonfabric_core_exec::render::displayed;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let mut plan = fixture();
+    let number = TypeId(plan.types.len() as u32);
+    let union = TypeId(number.0 + 1);
+    plan.types.extend([
+        TypeDef::Number,
+        TypeDef::Union {
+            cases: [(4, number)].into(),
+        },
+    ]);
+    let three = Datum::new(Value::Number(Number::new(3.0)), ada);
+    let case = Datum::new(
+        Value::Union {
+            tag: 4,
+            payload: three.clone(),
+        },
+        ben.clone(),
+    );
+    assert_eq!(
+        displayed(&plan, union, &Datum::new(Value::Some(case), public.clone())),
+        Some(Datum::new(
+            Value::Some(Datum::new(Value::Some(three), ben)),
+            public
+        ))
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]

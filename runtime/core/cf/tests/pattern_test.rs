@@ -681,6 +681,103 @@ export const theme = test("theme", (t) => {
 }
 
 #[test]
+fn views_show_union_values_in_text_names_and_reviews() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Color = "green" | "yellow";
+type State = {
+  on: Default<boolean, false>;
+  count: Default<number, 3>;
+  color: Default<Color, "green">;
+  spare?: Color;
+  limit?: number | string;
+  saved: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Card">;
+};
+const toggle = handler<void, State>((_, s) => {
+  s.on = !s.on;
+  s.color = "yellow";
+  s.spare = "green";
+  s.limit = s.on ? 1.5 : "few";
+});
+const save = handler<void, State>((_, s) => { s.saved = "saved"; });
+export default pattern((s: PatternState<State>) => {
+  const shown = s.on ? s.count : "none";
+  return {
+    saved: s.saved, toggle: toggle(s),
+    [UI]: <div>
+      <p>{shown}</p>
+      <i>{s.color}</i>
+      <b>{s.spare}</b>
+      <em>{s.limit}</em>
+      <button onClick={toggle(s)}>{s.color}</button>
+      <button aria-label={s.color}>Labeled color</button>
+      <button onClick={toggle(s)}>{shown}</button>
+      <select aria-label={s.spare} />
+      <cf-chip interactive label={s.color} onClick={toggle(s)} />
+      <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+        <button data-ui-action="Save" discloses={[shown, s.color]} onClick={save(s)}>Save</button>
+      </section>
+    </div>,
+  };
+});"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Card from "./main.tsx";
+export const scalars = test("number or string", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("p", "").textContent, "none"),
+    ada.presses(button("none")),
+    ada.sees(control("p", "").textContent, "3"),
+    ada.sees(control("em", "").textContent, "1.5"),
+    ada.presses(button("3")),
+    ada.sees(control("em", "").textContent, "few"),
+    ada.sees(card.saved, ""),
+  ];
+});
+export const optional = test("optional", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("b", "").textContent, ""),
+    ada.sees(control("em", "").textContent, ""),
+    ada.lacks(control("combobox", "green")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("b", "").textContent, "green"),
+    ada.sees(control("combobox", "green").textContent, ""),
+  ];
+});
+export const literals = test("string literals", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("i", "").textContent, "green"),
+    ada.sees(control("button", "green").all.textContent, ["green", "Labeled color", ""]),
+    ada.lacks(button("yellow")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("i", "").textContent, "yellow"),
+    ada.lacks(button("green")),
+  ];
+});
+export const review = test("review", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.presses(button("Save")),
+    ada.sees(card.saved, "saved"),
+  ];
+});"#,
+    );
+    let output = run(dir.path(), &["main.test.ts"], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS number or string\nPASS optional\nPASS string literals\nPASS review\n"
+    );
+}
+
+#[test]
 fn advances_the_shared_note_version() {
     let dir = scenario(
         include_str!("../../../../patterns/apps/shared-note/main.tsx"),

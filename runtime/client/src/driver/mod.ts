@@ -540,6 +540,24 @@ export class RowDriver {
     return true;
   }
 
+  /** Reads the invitation on ~space even when the issuer omitted its instance ID. */
+  previewInvitation(instance: string | undefined, parameters: Bytes) {
+    return this.#view({
+      kind: "subscribe",
+      space: this.#space,
+      instance,
+      view: 5,
+      once: true,
+      parameters,
+      subId: 0xffff_ffff - this.#transcript.request,
+      requestId: this.#nextRequest(),
+      window: { cursor: new Uint8Array(), count: 1 },
+      heldPlanHashes: [],
+      includeChanges: false,
+      ...(this.#connection.engine && { rows: true }),
+    });
+  }
+
   /** Subscribes from a baseline or resumes using retained positions. */
   async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<

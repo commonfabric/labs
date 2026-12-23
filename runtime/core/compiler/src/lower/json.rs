@@ -21,7 +21,7 @@ impl<'a> Lower<'a, '_> {
             (LibraryOpId::JSON_STRINGIFY, ty, string)
         };
         let value = self.expected(f, argument, operand)?;
-        Ok(f.push(
+        let result = f.push(
             result,
             Operation::Library {
                 op,
@@ -29,7 +29,8 @@ impl<'a> Lower<'a, '_> {
                 regex: Some(shape),
             },
             value.trace,
-        ))
+        );
+        Ok(self.fresh_array(f, result))
     }
 
     /// Lowers a call of `decode`, whose result the checker gives as a union of

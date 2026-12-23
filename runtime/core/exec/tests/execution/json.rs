@@ -153,7 +153,7 @@ impl App {
                 Edit::Set(_, id, value) if *id == field => Some(value.clone()),
                 _ => None,
             })
-            .unwrap()
+            .unwrap_or_else(|| panic!("nothing was written: {:?}", run.result))
     }
 }
 
@@ -298,8 +298,7 @@ fn json_text_leaves_out_an_absent_field_and_keeps_the_place_of_an_element() {
 #[test]
 fn json_keeps_null_apart_from_a_missing_field() {
     let body = r#"
-        type Order = { closed: string | null; note?: string | null; tag?: string };
-        const order: Order = JSON.parse(text);
+        const order: { closed: string | null; note?: string | null; tag?: string } = JSON.parse(text);
         const show = (x: string | null | undefined): string =>
             x === undefined ? "absent " : x === null ? "null " : "<" + x + "> ";
         s.out = show(order.closed) + show(order.note) + show(order.tag) + JSON.stringify(order);
@@ -506,6 +505,50 @@ fn json_writes_a_union_after_a_guard_leaves_some_cases() {
         ),
     ] {
         assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+}
+
+#[test]
+fn json_writes_a_guarded_union_that_a_name_declares_as_optional() {
+    let body = r#"
+        const mark: Mark = JSON.parse(text);
+        if (mark.kind === "round") { s.out = "round"; return; }
+        const left: { kind: "named"; name: string } | { kind: "bent"; name: string } | undefined = mark;
+        if (mark.kind === "bent") { s.out = JSON.stringify([left]); return; }
+        const one: { kind: "named"; name: string } | undefined = mark;
+        s.out = one === undefined ? "none" : one.name;
+    "#;
+    for (source, written) in [
+        (r#"{"kind":"named","name":"a"}"#, "a"),
+        (
+            r#"{"kind":"bent","name":"a"}"#,
+            r#"[{"kind":"bent","name":"a"}]"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+}
+
+#[test]
+fn a_handler_changes_the_array_that_json_parse_or_split_returns() {
+    for (body, source, written) in [
+        (
+            "const xs: number[] = JSON.parse(text); const same = xs; xs.push(3); same.push(4); s.out = JSON.stringify(xs);",
+            "[1,2]",
+            "[1,2,3,4]",
+        ),
+        (
+            "const xs: string[][] = JSON.parse(text); xs.push(['c']); s.out = JSON.stringify(xs.map((x) => x.length));",
+            r#"[["a","b"]]"#,
+            "[2,1]",
+        ),
+        (
+            "const xs = text.split(','); xs.push('c'); s.out = xs.join('');",
+            "a,b",
+            "abc",
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{body}");
     }
 }
 

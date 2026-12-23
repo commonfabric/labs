@@ -159,7 +159,7 @@ impl Machine<'_, '_, '_> {
                     self.inspect(argument, true)?;
                 }
                 let label = self.operation_label()?;
-                if op.is_json() {
+                let value = if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(RunFault::InvalidPlan.into());
                     };
@@ -179,7 +179,10 @@ impl Machine<'_, '_, '_> {
                         })
                         .transpose()?;
                     op.run(&arguments, regex, &label, &mut self.fuel)?
-                }
+                };
+                // An array is new, so the function can change it.
+                let mutable = matches!(value, Value::Array(_));
+                return self.result(value, mutable).map(Some);
             }
             RecordNew { fields } => {
                 Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)

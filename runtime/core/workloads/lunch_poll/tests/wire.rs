@@ -303,6 +303,10 @@ impl Subject {
         self.seed.reopen_after_seed = true;
         self
     }
+    pub fn restarting_wal(mut self) -> Self {
+        self.seed.restart_wal = true;
+        self
+    }
     fn release(&mut self) {
         let service = self.service.as_mut().unwrap();
         for (&viewer, sub) in &mut self.seed.subscribers {
