@@ -100,6 +100,55 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
 }
 
 #[tokio::test]
+async fn a_session_condition_hides_a_child_that_the_server_composes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI,
+} from "@commonfabric/pattern-language";
+interface State {
+  days: PerSpace<Default<{ day: number }[], []>>;
+  shown: PerSession<Default<boolean, true>>;
+}
+const plan = handler<void, State>((_, s) => { s.days.push({ day: 3 }); });
+const toggle = handler<void, State>((_, s) => { s.shown = !s.shown; });
+const Day = pattern((s: PatternState<{ day: number }>) => ({
+  [UI]: <p>{s.day}<a href="https://example.com/">Help</a></p>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={plan(s)}>Plan</button>
+    <button onClick={toggle(s)}>Toggle</button>
+    {s.shown ? <Day day={1} /> : null}
+    {s.days.map((d) => <section>{s.shown ? <Day day={d.day} /> : null}</section>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(0, click("Plan")).await;
+    let days = ["1Help", "3Help"];
+    let paragraphs = |app: &Harness, viewer| {
+        let elements = app.view(viewer).all("p");
+        elements.map(|e| e.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(paragraphs(&app, 0), days);
+    let hide = app.submit(0, click("Toggle"));
+    assert!(paragraphs(&app, 0).is_empty());
+    app.settle(hide).await;
+    assert!(paragraphs(&app, 0).is_empty());
+    assert_eq!(paragraphs(&app, 1), days);
+    app.fire(0, click("Toggle")).await;
+    assert_eq!(paragraphs(&app, 0), days);
+    // Both edits can be waiting when the server answers the first one.
+    let hide = app.submit(0, click("Toggle"));
+    let show = app.submit(0, click("Toggle"));
+    app.settle(hide).await;
+    app.settle(show).await;
+    for viewer in 0..2 {
+        assert_eq!(paragraphs(&app, viewer), days);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_array_input_renders_alongside_a_sorted_list() {
     let source = r#"
 import { handler, pattern, UI, type Default, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
