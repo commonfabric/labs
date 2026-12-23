@@ -61,7 +61,7 @@ impl Checkout {
                 .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         };
         let revision = git(&["rev-parse", "HEAD"]).unwrap_or_default();
-        let status = git(&["status", "--porcelain"]);
+        let status = git(&["--no-optional-locks", "status", "--porcelain"]);
         let dirty = revision.is_empty() || status.is_none_or(|status| !status.is_empty());
         Self { revision, dirty }
     }

@@ -11,7 +11,7 @@ import { createServer, request } from "node:http";
 // deno-lint-ignore no-external-import
 import { tmpdir } from "node:os";
 // deno-lint-ignore no-external-import
-import { join } from "node:path";
+import { basename, join } from "node:path";
 // deno-lint-ignore no-external-import
 import { createInterface } from "node:readline";
 // deno-lint-ignore no-external-import
@@ -389,20 +389,34 @@ function buildModule() {
     .flatMap((message) =>
       message.reason === "compiler-artifact" ? message.filenames : []
     )
-    .find((file) => file.endsWith("/commonfabric_core_floors.wasm"));
+    .find((file) => basename(file) === "commonfabric_core_floors.wasm");
   assert(wasmPath, "Cargo reported no floor Wasm module");
   return wasmPath;
+}
+
+/** The commit of this checkout, and whether it has changes or is unreadable. */
+function readCheckout() {
+  const git = (args) =>
+    spawnSync("git", args, {
+      cwd: new URL(".", import.meta.url),
+      encoding: "utf8",
+    });
+  const head = git(["rev-parse", "HEAD"]);
+  const status = git(["--no-optional-locks", "status", "--porcelain"]);
+  return {
+    revision: head.stdout.trim(),
+    dirty: head.status !== 0 || status.status !== 0 ||
+      status.stdout.length > 0,
+  };
 }
 
 async function drive(samples, chromium) {
   const resources = [];
   try {
+    const before = readCheckout();
     const wasmPath = buildModule();
-    const git = (args) =>
-      spawnSync("git", args, {
-        cwd: new URL(".", import.meta.url),
-        encoding: "utf8",
-      });
+    const build = readCheckout();
+    build.dirty ||= before.dirty || before.revision !== build.revision;
     const script = fileURLToPath(import.meta.url);
     const server = useChild(resources, process.execPath, [
       script,
@@ -411,13 +425,6 @@ async function drive(samples, chromium) {
     ], ["pipe", "pipe", "inherit"]);
     const readServer = lineReader(server.stdout);
     const { proxy } = JSON.parse(await readServer());
-    const checkout = git(["rev-parse", "HEAD"]);
-    const status = git(["status", "--porcelain"]);
-    const build = {
-      revision: checkout.stdout.trim(),
-      dirty: checkout.status !== 0 || status.status !== 0 ||
-        status.stdout.length > 0,
-    };
     const peer = useChild(resources, process.execPath, [
       script,
       "--peer",
