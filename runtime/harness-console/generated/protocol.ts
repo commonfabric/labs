@@ -430,6 +430,7 @@ export type IntegrityAtom =
   | { "external_ingest": ExternalIngest }
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
+  | { "authored_for": { "delegate": string; "principal": string } }
   | { "prompt_slot_influence": PromptSlotInfluence };
 
 export type SessionOpened = { "profile"?: ProfileName | null };

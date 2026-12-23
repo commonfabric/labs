@@ -545,6 +545,7 @@ fn run(plan: &ExecutablePlan, bit: i64, membership: bool) -> (Vec<u8>, Vec<u8>) 
     let reader = clearance(&[Atom::User("alice".into()), Atom::User("bob".into())]);
     let public = clearance(&[]);
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &world,
         clearance: &reader,
