@@ -893,13 +893,13 @@ export const kinds = test("each kind of value", (t) => {
         ada.sees(app.starts, ["one true false true", "two false true false"]),
         ada.sends(app.fill, { full: false }),
         ada.sees(app.seen, [{ only: true, count: "null", either: "null", list: [], record: "null", task: "null" }]),
-        ada.sends(app.empty),
+        ada.sends(app.empty, undefined),
         ada.sends(app.fill, { full: true }),
         ada.sees(app.seen, [
             { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
             { only: true, count: "0", either: "b", list: [false, true], record: "no note", task: "task" },
         ]),
-        ada.sends(app.empty),
+        ada.sends(app.empty, undefined),
         ada.sees(app.seen, [
             { only: true, count: "null", either: "null", list: [], record: "null", task: "null" },
             { only: true, count: "null", either: "b", list: [false, true], record: "null", task: "null" },
@@ -912,10 +912,10 @@ export const kinds = test("each kind of value", (t) => {
 
 #[test]
 fn a_response_can_hold_null() {
-    let main = r#"import {fetchJson, pattern} from "@commonfabric/pattern-language";
+    let main = r#"import {fetchJson, pattern, type PatternState} from "@commonfabric/pattern-language";
 type Issue = { title: string; closed_at?: string | null; owner: { name: string } | null; rank: number | "none" | null };
-export const App = pattern(() => {
-    const issues = fetchJson<Issue[]>({ url: "/issues" });
+export const App = pattern((s: PatternState<{ path: string }>) => {
+    const issues = fetchJson<Issue[]>({ url: s.path });
     return {
         seen: (issues.result ?? []).map((i) => ({
             closed: i.closed_at === undefined ? "absent" : i.closed_at === null ? "null" : i.closed_at,
@@ -929,7 +929,7 @@ export const App = pattern(() => {
 import {App} from "./main.tsx";
 export const response = test("null in a response", (t) => {
     const ada = t.owner("Ada");
-    const app = App({});
+    const app = App({ path: "/issues" });
     return [
         mock("http", { ok: '[{"title":"a","owner":null,"rank":null},{"title":"b","closed_at":null,"owner":{"name":"Bo"},"rank":2},{"title":"c","closed_at":"today","owner":null,"rank":"none"}]' }),
         ada.sees(app.seen, []),
@@ -1046,8 +1046,8 @@ export const stored = test("three values stay apart", (t) => {
         ]),
         ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at === null).length === 2),
         // The two guards leave a text in either order.
-        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at !== undefined && i.closed_at !== null && i.closed_at.length === 10).length === 1),
-        ada.sees(app.issues, (issues) => issues.filter((i) => i.closed_at !== null && i.closed_at !== undefined && i.closed_at.length === 10).length === 1),
+        ada.sees(app.issues, (issues) => issues.map((i) => i.closed_at).filter((date) => date !== undefined && date !== null && date.length === 10).length === 1),
+        ada.sees(app.issues, (issues) => issues.map((i) => i.closed_at).filter((date) => date !== null && date !== undefined && date.length === 10).length === 1),
         ada.sees(app.joined, [
             { title: "a", day: "never" },
             { title: "b", day: "open" },

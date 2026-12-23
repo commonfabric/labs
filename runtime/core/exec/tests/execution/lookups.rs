@@ -413,6 +413,11 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "name",
         ),
         (
+            "string | null",
+            "({ key }, s) => s.tasks.filter((t) => t.closed === key).length",
+            "null",
+        ),
+        (
             "Task",
             "({ key }, s) => s.tasks.filter((t) => t.level === key.level).length",
             "task",
@@ -442,6 +447,10 @@ fn key(lookup: &Lookup, kind: &str) -> Value {
         "record" => Value::Record([(0, Datum::new(name, lookup.labels.public()))].into()),
         "task" => lookup.reference("tasks", FOUND),
         "person" => lookup.reference("people", FOUND / 2),
+        "null" => Value::Union {
+            tag: 0,
+            payload: Datum::new(Value::Null, lookup.labels.public()),
+        },
         _ => panic!("{kind}"),
     }
 }

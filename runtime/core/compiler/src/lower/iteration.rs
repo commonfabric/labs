@@ -882,9 +882,9 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
             // The checker can know that a value is present although its
-            // declaration allows `undefined`.
+            // declaration allows `undefined`. A `null` is a value to look for.
             let read = self.expr(&mut candidate, value)?;
-            let mut bound = self.present(&mut candidate, read)?;
+            let mut bound = self.present_or(&mut candidate, read, None)?;
             let held = reads_held_values(&candidate.block.instructions[start..]);
             // The key of a field that can be `null` has the field's type.
             let (column, value) = match (self.nullable_payload(ty), &checked) {

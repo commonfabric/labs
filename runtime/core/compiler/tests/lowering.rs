@@ -5977,7 +5977,8 @@ fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
         }
     }
     let nullable = source.replace("title:string;", "title:string | null;");
-    let message = refused(&request(&nullable), "LANG-122").message;
+    let disclosed = nullable.replace("text:s.title", "text:\"\"");
+    let message = refused(&request(&disclosed), "LANG-122").message;
     assert!(message.contains("cannot be `null`"), "{message}");
     let text = nullable
         .replace(
