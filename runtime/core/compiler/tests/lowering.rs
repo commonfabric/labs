@@ -1775,6 +1775,48 @@ fn child_handler_keeps_the_parents_supplied_state() {
 }
 
 #[test]
+fn child_verb_accepts_an_absent_or_supplied_note_and_checks_each_field() {
+    let source = r#"
+        import {UI,pattern,handler,type PatternState,type Verb} from '@commonfabric/pattern-language';
+        type Change = { stepId:string; status:"open"|"done"; note?:string };
+        type State = { message:string };
+        const change = handler<Change,State>(({note},s)=>{s.message=note??"none";});
+        export const Controls = pattern((s:PatternState<{set:Verb<Change>;draft?:string}>)=>({
+            [UI]:<div>
+                <button onClick={()=>s.set({stepId:"s1",status:"open"})}>Open</button>
+                <button onClick={()=>s.set({stepId:"s2",status:"done",note:s.draft})}>Done</button>
+            </div>
+        }));
+        export const App = pattern((s:PatternState<State>)=>({
+            [UI]:<Controls set={change(s)} draft={s.message}/>
+        }));
+    "#;
+    linked(&request(source));
+    for invalid in [
+        source.replace(r#"stepId:"s1","#, ""),
+        source.replace("note:s.draft", "note:42"),
+    ] {
+        refused(&request(&invalid), "Type error");
+    }
+}
+
+#[test]
+fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
+    accepted(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+        type Board = {set:Verb<{id:string;note?:string}>};
+        type State = {board:InstanceRef<Board>; draft?:string};
+        const send = handler<void,State>((_,s)=>{s.board.set({id:"a",note:s.draft});});
+        export const App = pattern((s:PatternState<State>)=>({
+            send:send(s),
+            [UI]:<button onClick={()=>s.board.set({id:"a"})}>Clear</button>
+        }));
+    "#,
+    ));
+}
+
+#[test]
 fn child_verb_captures_only_the_compacted_handler_arguments() {
     use commonfabric_core_ir::plan::{Binding, InputId, ParameterId, TemplateNode};
     let (app, plan) = linked(&request(

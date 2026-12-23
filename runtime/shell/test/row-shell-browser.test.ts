@@ -325,6 +325,20 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  it("forwards a child event with and without a note to the parent", async () => {
+    await exerciseInstance(
+      new URL("./child-verb.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Done" }).click();
+        await page.locator('p:text-is("s2 done ok")').waitFor();
+        await page.getByRole("button", { name: "Open" }).click();
+        const message = page.locator('p:text-is("s1 open none")');
+        await message.waitFor();
+        await page.reload();
+        await message.waitFor();
+      },
+    );
+  });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
