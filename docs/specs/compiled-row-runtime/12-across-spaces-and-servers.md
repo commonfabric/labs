@@ -306,6 +306,24 @@ over authenticated peer connections as follows:
   `(acting_principal, Space(C))` takes the freshness fence against `(C,
   generation, grant_pos)` on $S_2$ before committing (XSPACE-33,
   XSPACE-34).
+- **XSPACE-66.** An event that needs an instance on another server, and
+  finds no current copy of it, commits nothing and is set aside. The server
+  asks for the copy without waiting for it, and gives up the space's turn
+  and the event's write admission, so a slow peer delays no other session
+  and no seal of the space (XSPACE-63). Later events of the same session in
+  that space wait behind it and keep their order. When an answer arrives,
+  the event is admitted again and runs from the start under the same event
+  identifier. An event asks at most three times and waits at most five
+  seconds in all. A session has at most eight such events in a space, and a
+  space has at most sixty-four. Past any of these bounds, or when the peer
+  cannot be reached, the event is refused as unavailable with nothing
+  recorded, and the client can send the same event again. A refusal by the
+  other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
+  and compare a reference to the instance. It is refused as unavailable,
+  again with nothing recorded, when it reads a value of the instance,
+  because a commit that depends on that value needs the fence of XSPACE-33.
+  A view does not wait. It shows the value as `syncing` and is updated when
+  the copy arrives.
 
 ### Writes across spaces
 
@@ -370,6 +388,23 @@ commits, and they run one after the other.
 - **XSPACE-19.** A message names the source space's generation
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
   receiver discards a message for a generation it no longer holds.
+
+`cf-peer/1` is the encoding of a viewer's reads. The
+[`abi` crate](../../../runtime/core/abi/README.md#peer-reads) specifies its
+messages. A consumer server opens a stream for one viewer in one space, and
+watches exports there. The source evaluates them, pushes each change and
+revocation, and confirms on request that the watches are current. The messages
+carry no lease, event or commit, and the source reads for the viewer as at most
+a reader.
+
+A stream forwards the evidence of the session its viewer opened. The source
+verifies the viewer's signature itself, so a consumer server cannot name a
+viewer who never opened a session. The evidence does not meet XSPACE-17: it
+names no consumer server and no export, and it has no expiry of its own, so
+the evidence of a session on the viewer's own key never ends. A
+source therefore accepts it only from servers of its own deployment. The
+statement that XSPACE-17 describes has a place in the messages, and a source
+refuses it until the last ruling [below](#rulings-needed) is made.
 
 ### Mirrors and leases
 
@@ -593,6 +628,7 @@ Label identifiers are local to a space
 | A multi-hop diamond across spaces emits an intermediate glitch frame, deadlocks or loops on a reference cycle, or loses a dynamic retarget or upstream revocation at hop 2 | XSPACE-57 to XSPACE-59, XSPACE-61 | T-XSPACE-16 | |
 | Catching up a woken multi-hop chain scans unchanged upstream relations, uses stale label translations after a restore, or wakes sibling parked spaces that no viewer opened | XSPACE-60, SERVER-62 | T-XSPACE-17 | |
 | A cross-server chain loops on a multi-server cycle, exceeds 16 hops across shared mirrors, stalls indefinitely on one slow diamond leg, drops a rule wake while the consumer space is parked or a peer socket reconnects, or leaks a remote space's roster or serves stale unleased membership for `Space(C)` | XSPACE-62 to XSPACE-65 | T-XSPACE-18 | |
+| An event that waits for a slow peer holds the space's turn or its write admission, runs out of order within its session, commits twice, or commits a value read from an unfenced copy | XSPACE-66 | T-XSPACE-19 | |
 
 ## Tests
 
@@ -760,6 +796,19 @@ Label identifiers are local to a space
      revocation or reaches lease expiry, restores on regrant with no row
      write, and refuses a dependent commit on $S_1$ when `C`'s role is
      revoked ahead of the freshness fence.
+- **T-XSPACE-19. An event that waits for another server.** With a peer
+  whose answers the test controls:
+  1. While the peer is silent, an event that names one of its instances
+     holds up no other session's commit and no seal of the space, and a
+     later event of the same session commits after it.
+  2. When the copy arrives, the event commits once, and an open view that
+     showed `syncing` shows the value.
+  3. An event past its deadline, past its three requests, or for a peer
+     that cannot be reached is refused as unavailable, and the same event
+     identifier commits when it is sent again. An instance the viewer
+     cannot read is refused as `NotFound`.
+  4. A handler that reads a value of the instance is refused as unavailable
+     and commits nothing, from a client call and from a browser action.
 
 ## Interfaces to other modules
 
@@ -797,7 +846,7 @@ milestone on two servers and the work on changes of access.
 | Statements read across issuers and partitions | §8.5 and §8.17 do not cover a set formed that way |
 | A fenced commit admitted as of a confirmed position | Whether a commit confirmed before a revocation and made durable after it is admitted |
 | Rows already derived from a source that is later revoked | XSPACE-51 relies on the stored label and retracts nothing |
-| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for the source to evaluate as that viewer |
+| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for the source to evaluate as that viewer, and which server the delegations behind it name, since a delegation counts only on the server it names ([IDENT-30](22-identity-and-delegation.md)) |
 
 ## Open questions
 

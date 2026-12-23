@@ -279,9 +279,11 @@ leaves from a handler's commit.
   (DATA-77). It is removed with its owner and returns with it on an undo or a
   recovery, and nothing else removes one, so no retention makes a key send
   twice. A marker whose key names a user is in that user's partition. A firing
-  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70),
-  and carries the label of what triggered it (VIEW-68), so the verb's handler
-  writes only where that label may flow.
+  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70).
+  A firing past the hop limit is refused, and so is one that its refusal
+  causes, until no call has an event left to send. Each firing carries the
+  label of what triggered it (VIEW-68), so the verb's handler writes only where
+  that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
@@ -739,7 +741,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request that waits. With `PerUser` around the result type, Ana and Ben each
   get a run on their own harness when each first opens the view, each result
   is in its owner's partition and is shown to its owner alone, and Cy, who
-  never opens it, has none.
+  never opens it, has none. Dee, who has no grant to send to the harness,
+  reads the call as pending and then as an error with the refusal's reason,
+  and no request row is written for Dee.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

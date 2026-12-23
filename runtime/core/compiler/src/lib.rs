@@ -88,14 +88,15 @@ pub struct CompileRequest {
     pub edits: BTreeMap<String, lock::Edits>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Severity {
     Error,
     Notice,
 }
 
-/// Lines and UTF-16 columns are one-based.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+/// Lines and UTF-16 columns are one-based. Diagnostics sort by their place in
+/// the source.
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub file: String,
     pub line: usize,
@@ -185,7 +186,8 @@ pub enum CompileResponse {
         bundle_hash: [u8; 32],
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
-        /// Source notices for the whole bundle, including type-only checks.
+        /// Notices for the whole bundle, each once. A type-only check has the
+        /// flow notices, and a build adds those about cost and prediction.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<Diagnostic>,
     },

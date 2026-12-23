@@ -116,6 +116,9 @@ pub use commonfabric_core_ir::plan::EventOrigin;
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// Receives the label of what a rule's handler used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub used: Option<&'a crate::firing::Used>,
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
@@ -192,6 +195,8 @@ impl<'a> Evaluator<'a> {
         Self {
             plan,
             trigger: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            used: None,
             origin: EventOrigin::default(),
             world,
             session,
@@ -566,7 +571,7 @@ impl<'a> Evaluator<'a> {
         }
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        execute(
+        let run = execute(
             self,
             &world,
             definition.function,
@@ -574,7 +579,12 @@ impl<'a> Evaluator<'a> {
             ExecutionOrigin::Event(ingress, handler),
             labels,
             budget,
-        )
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(used) = self.used {
+            used.record(&run.0, labels);
+        }
+        Ok(run)
     }
 
     /// Preserves observations of unavailable support without publishing partial writes.
@@ -758,6 +768,7 @@ impl<'a> Evaluator<'a> {
     /// Resolves a declared instance input against the current overlay.
     pub fn input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
+        self.world.withheld.read_input(&id);
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {

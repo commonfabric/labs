@@ -443,6 +443,7 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
+        let _display = live.application.display();
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;

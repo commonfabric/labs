@@ -11,6 +11,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod subscription;
@@ -81,6 +82,8 @@ pub(super) struct Worker {
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The rules that have no event left to send, and what can change that.
+    pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
@@ -101,6 +104,8 @@ pub(super) struct Worker {
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
     /// The edges the current read could not follow because of `held`.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The number of edges on the longest path the current read followed.
@@ -391,6 +396,7 @@ impl Worker {
             writer: Default::default(),
             issue_deadlines: Default::default(),
             failed_triggers: Default::default(),
+            settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
             changed: None,
@@ -410,6 +416,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
             held: Default::default(),
+            remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
             homes: Default::default(),
@@ -507,6 +514,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 struct Execution<'a> {
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
+    /// What the handler of a rule's event used, for the label of its refusal.
+    used: commonfabric_core_exec::firing::Used,
     render_positions: Option<Positions>,
     member_asset: Option<&'a crate::http::PlanAsset>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
@@ -623,6 +632,7 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             render_slice: Default::default(),
+            used: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
@@ -1201,8 +1211,13 @@ impl Execution<'_> {
                 },
             )
         };
+        let mut viewer_role = self.core.and_then(|c| c.role(actor));
+        // A reference shows the role its session may use in the other space.
+        if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
+            viewer_role = viewer_role.map(|role| role.min(peer.verified.cap()));
+        }
         let mut policy = BrowserPolicy {
-            viewer_role: self.core.and_then(|c| c.role(actor)),
+            viewer_role,
             instance,
             partition,
             time,
