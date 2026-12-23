@@ -4670,7 +4670,11 @@ export const Work=pattern((s:PatternState<State>)=>{{
             Value::Some(inner) | Value::Union { payload: inner, .. } => vec![inner],
             _ => vec![],
         };
-        pending.extend(inner.into_iter().map(|datum| (datum, own || private_outside)));
+        pending.extend(
+            inner
+                .into_iter()
+                .map(|datum| (datum, own || private_outside)),
+        );
     }
     found
 }
@@ -4691,8 +4695,18 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             Carol,
         ),
         ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
-        ("", "s.tasks.map(t=><<!t.ready?'none':t.text>>)", both, Carol),
-        ("", "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)", both, Carol),
+        (
+            "",
+            "s.tasks.map(t=><<!t.ready?'none':t.text>>)",
+            both,
+            Carol,
+        ),
+        (
+            "",
+            "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)",
+            both,
+            Carol,
+        ),
         ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
         // The condition decides whether there is an event, not its text.
         (
@@ -4701,7 +4715,12 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             both,
             CarolByEvent,
         ),
-        ("", "<<s.tasks.find(t=>t.ready)?.text??'none'>>", first, Carol),
+        (
+            "",
+            "<<s.tasks.find(t=>t.ready)?.text??'none'>>",
+            first,
+            Carol,
+        ),
         (
             "",
             "<<s.tasks.reduce((a,t)=>t.ready?t.text:a,'none')>>",

@@ -806,12 +806,16 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The authorship that a firing passes on with a value it stores (LABEL-108).
-    /// A person's own event writes under its own name instead.
-    fn passed_authorship(&self, value: &TimedLabel) -> Step<Vec<IntegrityAtom>> {
+    /// A person's own event writes under its own name instead. An optional field,
+    /// or one of several types, wraps the value that a person wrote.
+    fn passed_authorship(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
-        Ok(Self::resolve(self.labels, value)?
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
+        Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
             .filter(|atom| atom.is_authorship())
@@ -1058,7 +1062,7 @@ impl Machine<'_, '_, '_> {
                 .is_some_and(|h| self.plan.handlers[&h].function == site.function)
             && let Some(operation) = self.verified_operation(site.function)?
         {
-            let passed = self.passed_authorship(&value.label)?;
+            let passed = self.passed_authorship(value)?;
             value.label = self.labels.stamp(&value.label, inputs, &operation)?;
             self.add_evidence(value, passed)?;
         }
@@ -1308,7 +1312,7 @@ impl Machine<'_, '_, '_> {
     // Admission observes the whole batch. Preserve the local copy marker and
     // the value's authors across that join. Policy claims must pass through attest().
     fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
-        let mut kept = self.passed_authorship(&value.label)?;
+        let mut kept = self.passed_authorship(value)?;
         kept.extend(
             Self::resolve(self.labels, &value.label)?
                 .integrity()
@@ -1456,7 +1460,7 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        let mut kept = self.passed_authorship(&value.label)?;
+        let mut kept = self.passed_authorship(&value)?;
         kept.extend(marker);
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
@@ -1541,7 +1545,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
-            let mut kept = self.passed_authorship(&value.label)?;
+            let mut kept = self.passed_authorship(&value)?;
             kept.extend(marker);
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             self.add_evidence(&mut value, kept)?;

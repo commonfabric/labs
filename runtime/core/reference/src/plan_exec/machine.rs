@@ -412,8 +412,10 @@ impl<'p> Machine<'p, '_, '_> {
     /// Gives back a component of an operand, such as a field or an element.
     fn select(&mut self, value: &Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::of(value.clone());
+        // What the value's own label says did not lead to the choice.
+        let observation = self.operation_label()?;
         let label = self.datum(&slot)?.label;
-        slot.datum.label = self.passed(&label)?;
+        slot.datum.label = self.labels.observe(&label, &observation)?;
         Ok(Some(slot))
     }
 

@@ -158,7 +158,7 @@ impl Machine<'_, '_, '_> {
                     .get(policy)
                     .ok_or(RunFault::PolicyUnavailable)?;
                 let value = fields.get_mut(&field.0).ok_or(RunFault::InvalidValue)?;
-                value.label = self.labels.observe(&value.label, floor)?;
+                value.label = self.labels.declare(&value.label, floor)?;
                 self.use_read_label(floor)?;
             }
         }
@@ -451,11 +451,16 @@ impl Machine<'_, '_, '_> {
             }
             evidence.extend(claim);
         }
-        // LABEL-108. A firing passes on what its people wrote.
+        // LABEL-108. A firing passes on what its people wrote, also in an
+        // optional field or one of several types, which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
+            let mut written = value;
+            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+                written = inner;
+            }
             evidence.extend(
                 self.labels
-                    .resolve(&value.label)?
+                    .resolve(&written.label)?
                     .integrity()
                     .iter()
                     .filter(|atom| atom.is_authorship())

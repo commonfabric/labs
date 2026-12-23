@@ -300,18 +300,19 @@ Checks run in four places:
   an event carries no evidence of a gesture. For an upgrade under a follow
   the owner ruled this, and it is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of
-  that principal for every decision: its role, what it reads, its user
-  partition, and the integrity of what its handler writes (LABEL-46). It is
-  not that person's gesture and it states nothing new in their name. It
-  carries no evidence (LABEL-25), and it adds no authorship to a value. It
-  does not attest that a row represents that person, because the handler
-  chose which values the row holds. A value keeps the integrity it had: a
-  field a person authored keeps that authorship where a firing passes it on
-  unchanged (LABEL-116), and text that a handler composes has the integrity
-  of the handler's plan and no person's. A connector's response and a tool
-  call the engine makes for a model follow the same rule. A request to an
-  agent harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
+- **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of that
+  principal for every decision: its role, what it reads, its user partition,
+  and the integrity of what its handler writes (LABEL-46). It is not that
+  person's gesture and it states nothing new in their name. It carries no
+  evidence (LABEL-25), and it adds no authorship to a value. It does not attest
+  that a row represents that person, because the handler chose which values the
+  row holds. A value keeps the integrity it had: a field a person authored
+  keeps that authorship where a firing passes it on unchanged (LABEL-116), also
+  into an optional field or one of several types, and text that a handler
+  composes has the integrity of the handler's plan and no person's. A
+  connector's response and a tool call the engine makes for a model follow the
+  same rule. A request to an agent harness is judged by this
+  ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
@@ -623,22 +624,24 @@ timing the engine reports, and an audit record.
   the viewer, and each is checked as any hole is, the address under the label
   its reference carries (DATA-12). An outside link is an egress. Following it
   sends the URL to its destination: the site an `http` or `https` URL names,
-  the mail program and the addressee for `mailto`, and the dialer for `tel`.
-  An inside link whose target is on another deployment sends that deployment
-  the address, as the person ([ADDR-5](18-addresses.md#the-authority)). The
-  label kernel decides each as it decides any release: the value is sent to
-  the client only where its label flows to the destination under the release
+  the mail program and the addressee for `mailto`, and the dialer for `tel`. An
+  inside link whose target is on another deployment sends that deployment the
+  address, as the person ([ADDR-5](18-addresses.md#the-authority)). The label
+  kernel decides each as it decides any release: the value is sent to the
+  client only where its label flows to the destination under the release
   ceiling that applies, and it is refused otherwise. What admits a release is
   the integrity of where the URL came from, and the person's activation is the
   act that sends it. A URL that is a constant of the plan carries the plan's
   integrity and no data. A URL that carries a person's authorship and reached
-  the hole unchanged is that person's own (LABEL-46). A URL that code composed
-  from other values, a search location built from a query included, is
-  released only by an exchange rule whose guard is intent stated upstream,
-  such as the authored query it was built from. The rules are those §13.13 of
-  the specification gives an agent's browser session for a navigation, read
-  for a person's own browser. No surface of the host reviews a URL, and
-  nothing is sent before the person acts
+  the hole unchanged is that person's own (LABEL-46), also where the view chose
+  it from several (LABEL-116). The label of what led to the choice is added to
+  the URL's, so a choice that depends on data the destination may not have is
+  refused. A URL that code composed from other values, a search location built
+  from a query included, is released only by an exchange rule whose guard is
+  intent stated upstream, such as the authored query it was built from. The
+  rules are those §13.13 of the specification gives an agent's browser session
+  for a navigation, read for a person's own browser. No surface of the host
+  reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states

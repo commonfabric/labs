@@ -332,22 +332,41 @@ impl LabelDictionary {
         value: &TimedLabel,
         observation: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.restrict(value, observation, true)
+    }
+
+    /// Adds the label that a plan declares for the place of an unchanged value.
+    /// It depends on no data, so the value keeps all its integrity.
+    pub fn declare(
+        &mut self,
+        value: &TimedLabel,
+        declared: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        self.restrict(value, declared, false)
+    }
+
+    fn restrict(
+        &mut self,
+        value: &TimedLabel,
+        observation: &TimedLabel,
+        observed: bool,
+    ) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
         }
         let observation = self.resolve(observation)?;
-        let observed = original.join(observation);
+        let joined = original.join(observation);
         let mut integrity = original.integrity().to_vec();
-        if observation.has_module_policy() {
+        if observed && observation.has_module_policy() {
             integrity.retain(|atom| !matches!(atom, crate::IntegrityAtom::TransformedBy(_)));
         }
         self.intern(FactoredLabel::new(
             crate::Label {
-                confidentiality: observed.confidentiality().to_vec(),
+                confidentiality: joined.confidentiality().to_vec(),
                 integrity,
             },
-            observed.exchange_units().to_vec(),
+            joined.exchange_units().to_vec(),
         )?)
     }
 
@@ -637,6 +656,12 @@ mod tests {
             let observed = labels.resolve(&observed).unwrap();
             assert!(observed.integrity().contains(&author));
             assert_eq!(observed.integrity().contains(&evidence), kept);
+            // A plan declares the same label for everybody, whatever the data is.
+            let declared = labels.declare(&value, &observation).unwrap();
+            assert!(!labels.is_public(&declared));
+            let declared = labels.resolve(&declared).unwrap();
+            assert!(declared.integrity().contains(&author));
+            assert!(declared.integrity().contains(&evidence));
         }
         assert!(labels.is_public(&value));
     }

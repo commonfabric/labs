@@ -588,7 +588,7 @@ impl<'a> Evaluator<'a> {
                 let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
                 let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
                 value.label = labels
-                    .observe(&value.label, floor)
+                    .declare(&value.label, floor)
                     .map_err(|_| Refusal::Refused)?;
             }
         }
@@ -880,7 +880,6 @@ impl<'a> Evaluator<'a> {
             .field_labels
             .get(&(row.relation, *field))
             .ok_or(Refusal::Refused)?;
-        binding = cfc::observe(labels, &binding, declared)?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs
@@ -889,6 +888,7 @@ impl<'a> Evaluator<'a> {
         let mut value = value
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
+        value.label = cfc::declare(labels, &value.label, declared)?;
         value.label = cfc::observe(labels, &value.label, &binding)?;
         if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
             && !matches!(*value.value, Value::Some(_) | Value::Undefined)

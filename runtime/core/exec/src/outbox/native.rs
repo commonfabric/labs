@@ -694,7 +694,7 @@ fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
         };
         let label = labels.intern(label).unwrap();
         let field =
-            |text: &str, label: &TimedLabel| Datum::new(Value::text(&text.into()), label.clone());
+            |text: &str, label: &TimedLabel| Datum::new(Value::Text(text.into()), label.clone());
         let fields = [
             (0, field("/read", &label)),
             (1, field("GET", &public)),

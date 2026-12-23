@@ -13343,13 +13343,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 import {pattern,handler,once,type AuthoredByCurrentUser,type Confidential,type CurrentPrincipal,type PatternState,type Default,type PerUser,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
 type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Note {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}
-interface State {notes:Default<Note[],[]>; open:PerUser<Confidential<Default<boolean,false>,Own>>; kept:PerUser<Confidential<Default<string,"">,Own>>}
+interface State {notes:Default<Note[],[]>; seen:Default<{copy?:string}[],[]>; open:PerUser<Confidential<Default<boolean,false>,Own>>; kept:PerUser<Confidential<Default<string,"">,Own>>}
 const add=handler<void,State>((_,s)=>{s.notes.push({text:"note"});});
 const start=handler<void,State>((_,s)=>{s.open=true;});
 const keep=handler<{text:string},State>(({text},s)=>{s.kept=text;});
+const copy=handler<{text:string},State>(({text},s)=>{s.seen.push({copy:text});});
 export const Notes=pattern((s:PatternState<State>)=>{
  const send=keep(s);
- return {add:add(s),start:start(s),send,
+ const see=copy(s);
+ return {add:add(s),start:start(s),send,see,
+ copied:s.notes.map(note=>once(see,{text:note.text}).pending),
  saved:once<PerUser<boolean>>(send,s.open?{text:s.notes.at(0)?.text??""}:undefined).pending};
 });"#;
         let space = RuleSpace::install(&directory, &reader, code, |_| {}).await?;
@@ -13362,26 +13365,29 @@ export const Notes=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, space.id)?;
         space.submit(shared, &mut turn, 1, &author, "add")?;
         space.submit(shared, &mut turn, 2, &reader, "start")?;
-        let mut fields = space.lock.fields.iter();
-        let (&relation, names) = fields.find(|(_, f)| f.active.contains_key("kept")).unwrap();
-        let kept = names.active["kept"];
-        let store = turn.slot.live.as_ref().unwrap().core.store();
-        let rows = store.read(|s| s.scan_relation(space.key(relation)))?;
-        let stored = |row: &&commonfabric_core_store::binding::Row| {
-            row.fields.get(&kept) == Some(&Value::text(&"note".into()))
-        };
-        let [row] = rows.iter().filter(stored).collect::<Vec<_>>()[..] else {
-            panic!("{rows:?}")
-        };
-        let label = LabelStore::open(store)?;
-        let label = label.class_shape(row.field_labels[&kept]).unwrap();
         let user = Atom::User(crate::auth::did(&reader.session.principal.0));
-        assert_eq!(label.confidentiality(), [[user]]);
-        let written = IntegrityAtom::AuthoredBy {
-            sender: crate::auth::did(&author.session.principal.0),
-            message_id: None,
-        };
-        assert_eq!(label.integrity(), [written]);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        // The field of the shared list is optional.
+        for (name, readers) in [("kept", vec![vec![user]]), ("copy", vec![])] {
+            let mut fields = space.lock.fields.iter();
+            let (&relation, names) = fields.find(|(_, f)| f.active.contains_key(name)).unwrap();
+            let field = names.active[name];
+            let rows = store.read(|s| s.scan_relation(space.key(relation)))?;
+            let stored = |row: &&commonfabric_core_store::binding::Row| {
+                row.fields.get(&field) == Some(&Value::text(&"note".into()))
+            };
+            let [row] = rows.iter().filter(stored).collect::<Vec<_>>()[..] else {
+                panic!("{name}: {rows:?}")
+            };
+            let label = LabelStore::open(store)?;
+            let label = label.class_shape(row.field_labels[&field]).unwrap();
+            assert_eq!(label.confidentiality(), readers, "{name}");
+            let written = IntegrityAtom::AuthoredBy {
+                sender: crate::auth::did(&author.session.principal.0),
+                message_id: None,
+            };
+            assert_eq!(label.integrity(), [written], "{name}");
+        }
         Ok(())
     }
 
