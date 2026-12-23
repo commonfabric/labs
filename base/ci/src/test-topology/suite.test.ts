@@ -9,6 +9,7 @@ import {
   commandSuite,
   coverageMemberDirectory,
   denoTestCommand,
+  entryNames,
   fileSuite,
   type Invocation,
   pathSuite,
@@ -566,6 +567,13 @@ describe("what a change reaches a declaration by", () => {
     ).toBe(true);
     expect(reaches(["**", "!*.md"], "README.md")).toBe(false);
     expect(reaches(["**", "!*.md"], "docs/a.md")).toBe(true);
+  });
+
+  it("says whether one entry names a path, by the rules a change reaches it by", () => {
+    expect(entryNames("src/lib/", "src/lib/a/b.ts")).toBe(true);
+    expect(entryNames("src/lib/", "src/library.ts")).toBe(false);
+    expect(entryNames("src/**/test/", "src/a/test/c.ts")).toBe(true);
+    expect(entryNames("src/a.ts", "src/a.tsx")).toBe(false);
   });
 });
 

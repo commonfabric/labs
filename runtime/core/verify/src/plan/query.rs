@@ -545,6 +545,48 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// One function supplies every shared value of a projection. It takes the
+    /// arguments that stay the same for each row and returns one record.
+    fn shared_arguments(
+        &self,
+        sources: usize,
+        fixed: &[QueryArgument],
+        shared: &[QueryArgument],
+        inputs: &[TypeId],
+        values: &[TypeId],
+    ) -> Check {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let record = self.function(*function, inputs)?;
+        self.consumer_arguments(*function, &inputs[sources..], fixed)?;
+        let TypeDef::Record { fields } = self.schema.ty(record)? else {
+            return Err(FunctionSignature);
+        };
+        // The evaluator hands over the operands of the last instruction.
+        let body = &self.schema.plan.functions[function.0 as usize].body;
+        let results = body.instructions.iter().filter(|i| i.result.is_some());
+        let slots = (inputs.len() + results.count()) as u32;
+        require(
+            matches!(
+                body.instructions.last().map(|i| &i.operation),
+                Some(Operation::RecordNew { fields })
+                    if fields.iter().zip(0..).all(|(entry, field)| entry.field == field)
+            ) && matches!(body.exit, Exit::Return { value: Some(id) } if id.0.checked_add(1) == Some(slots)),
+            FunctionSignature,
+        )?;
+        for (argument, ty) in shared.iter().zip(values) {
+            require(
+                matches!(argument, QueryArgument::Shared { function: f, field }
+                if f == function && fields.get(field).is_some_and(|f| {
+                    f.ty == *ty && !f.optional && f.requires_integrity.is_none()
+                })),
+                FunctionSignature,
+            )?;
+        }
+        Ok(())
+    }
+
     fn consumer_argument(
         &self,
         function: FunctionId,
@@ -586,6 +628,8 @@ impl QueryCheck<'_, '_> {
         match argument {
             QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
             QueryArgument::GuardedParameter { .. } => Err(InvalidAvailability),
+            // Only a projection has the rows that share one of these values.
+            QueryArgument::Shared { .. } => Err(QueryOperatorType),
             QueryArgument::Constant { id } => self.schema.value_constant(*id),
             QueryArgument::Column { field } => {
                 let ty = self
@@ -1218,7 +1262,10 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 self.array_sources(index, sources, actual)?;
-                self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                self.consumer_arguments(*function, &actual[sources.len()..], fixed)?;
+                let (inputs, values) = actual.split_at(sources.len() + fixed.len());
+                self.shared_arguments(sources.len(), fixed, shared, inputs, values)?;
                 let source = edge(from)?;
                 require(actual.last() == Some(&source), FunctionSignature)?;
                 self.function_dependencies(*function)?;

@@ -659,6 +659,54 @@ fn a_loop_of_unknown_length_may_run_no_pass() {
     }
 }
 
+/// The result of a function that returns from a loop has the reads of its path.
+#[test]
+fn a_function_returns_from_a_loop() {
+    for (body, outcome) in [
+        (
+            "for(const n of [1,2]){return n;} return 1;",
+            Outcome::Allowed,
+        ),
+        (
+            "for(const n of [1,2]){if(s.gate){return s.secret;}} return 1;",
+            Outcome::Mixed,
+        ),
+        (
+            "for(const n of [1,2]){for(const m of [n]){if(s.gate){return s.secret;}}} return 1;",
+            Outcome::Mixed,
+        ),
+        (
+            "for(const n of s.items){if(n>1){return s.secret;}} return 1;",
+            Outcome::Runtime,
+        ),
+        (
+            "for(const n of [1,2]){return s.secret;} return 1;",
+            Outcome::Refused,
+        ),
+        (
+            "for(const n of [1,2]){if(s.secret>n){return n;}} return 1;",
+            Outcome::Refused,
+        ),
+        (
+            "while(true){if(s.gate){return s.secret;} return 1;} return 1;",
+            Outcome::Mixed,
+        ),
+        ("for(;;){if(s.gate){return 1;}} return 1;", Outcome::Runtime),
+    ] {
+        let mut req = request("s.visible=pick(s);");
+        let source = req.modules.get_mut("main.tsx").unwrap();
+        *source = source.replace("type State={", "type State={items:number[];");
+        *source = source.replace(
+            "const copy=",
+            &format!("function pick(s:State):number{{{body}}} const copy="),
+        );
+        let r = explain_flows(&req).unwrap().remove(0).body.unwrap();
+        assert_eq!(r.writes[0].outcome, outcome, "{body}");
+        let refused = matches!(compile_in_process(&req), CompileResponse::Rejected(_));
+        assert_eq!(refused, outcome == Outcome::Refused, "{body}");
+    }
+}
+
 /// One pass stands for all the later ones, so it can prove a refusal but not
 /// that a write is allowed.
 #[test]
