@@ -1449,8 +1449,8 @@ mod tests {
         assert!(table.into_iter().eq([(1, 2), (3, 1)]));
     }
 
-    #[test]
-    fn a_refused_call_names_a_limit_of_the_page_once() {
+    /// Returns a page that has just refused more plans than it can hold.
+    fn overfull() -> Core {
         let plan = |i: u8| PlanBytes {
             hash: PlanHash([i; 32]),
             bytes: vec![],
@@ -1479,11 +1479,26 @@ mod tests {
             plans: (0..33).map(plan).collect(),
         });
         assert_eq!(refused, Err(Refusal::Limit));
+        core
+    }
+
+    #[test]
+    fn a_refused_call_names_a_limit_of_the_page_once() {
+        let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
             Writer::error("limit_exceeded", "plans 32")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+    }
+
+    #[test]
+    fn a_call_that_fails_for_another_reason_names_no_limit() {
+        for call in [Core::deliver, Core::submit, Core::tick] {
+            let mut core = overfull();
+            assert_eq!(call(&mut core, &[]), Error::Version.reply());
+            assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+        }
     }
 
     #[test]
