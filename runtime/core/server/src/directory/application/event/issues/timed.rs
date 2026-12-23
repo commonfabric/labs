@@ -321,7 +321,7 @@ impl Live {
                 self.evaluate_issues(person, place, None, (Some(&mut scan), None), settings)?;
             renewed = renewed.into_iter().chain(retry.map(|at| at as i64)).min();
             if changed {
-                self.publish_response(instance)?;
+                self.publish_unasked(instance, user)?;
             }
         }
         let later = self.core.store().next_due_event(time)?;

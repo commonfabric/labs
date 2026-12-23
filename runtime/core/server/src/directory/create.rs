@@ -192,7 +192,12 @@ impl Live {
         }
     }
 
-    fn park(self) -> HostResult<bool> {
+    /// Closes the space and returns whether it has work that a restart recovers.
+    /// The catalog wakes it for the instances that are not evaluated yet.
+    fn park(self, catalog: &Catalog) -> HostResult<bool> {
+        if let Some(at) = self.instances_due()? {
+            catalog.wake_by(self.core.space_id(), at.try_into()?)?;
+        }
         // A deployment can reopen a space with its connectors disabled.
         // Keep the recovery mark until an enabled dispatcher has settled it.
         let dirty = self.application.pending
@@ -351,7 +356,7 @@ impl SpaceSlot {
                 head.park_home(homes);
             }
             self.readers.lock().unwrap().take();
-            if !self.live.take().unwrap().park()? {
+            if !self.live.take().unwrap().park(catalog)? {
                 catalog.parked(id)?;
             }
             return Ok(true);
@@ -1403,7 +1408,7 @@ fn reconcile(
             if let Some(live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 let live = live.drain_issues(None, policy)?.0;
-                let (live, later) = live.evaluate_instances(policy)?;
+                let live = live.evaluate_instances(policy)?.0;
                 if !live.core.store().list_follows()?.is_empty() {
                     catalog.replace_follows(id, &super::follow::index(&live)?)?;
                     checkpoint(root, id, live.core.store())?;
@@ -1420,13 +1425,11 @@ fn reconcile(
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
                 // The server can stop after a commit and before it armed the wake.
-                let later = later.map(i64::try_from).transpose()?;
-                let due = live.core.store().next_due_event(i64::MIN)?;
-                for at in due.into_iter().chain(later) {
+                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
                     catalog.wake_by(id, at)?;
                 }
                 let pending = live.application.pending;
-                let dirty = live.park()?;
+                let dirty = live.park(catalog)?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
                 }
@@ -2037,10 +2040,9 @@ impl Shared {
         let mut next = None;
         let sent = {
             let _use = self.authority.read().expect("authority turn");
-            turn.slot.update(|live| {
-                let (mut live, at) = live.send_due_events(now, &self.policy)?;
+            self.update_unasked(&mut turn, |live| {
+                let (live, at) = live.send_due_events(now, &self.policy)?;
                 next = at;
-                self.finish_sources(&mut live)?;
                 Ok(live)
             })
         };
@@ -2740,7 +2742,7 @@ impl Shared {
                     .replace_follows(id, &super::follow::index(&live)?)?;
             }
             // Undelivered effects keep the recovery mark, as at an exit.
-            if !live.park()? {
+            if !live.park(&self.catalog)? {
                 self.catalog.parked(id)?;
             }
         } else {

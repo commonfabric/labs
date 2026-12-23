@@ -2471,6 +2471,7 @@ impl Shared {
         }
         if let Some(live) = slot.live.as_mut() {
             self.finish_sources(live)?;
+            live.start_instances()?;
         }
         if let Some(kind) = recorded
             && let Some(live) = slot.live.as_ref()
@@ -3525,22 +3526,14 @@ impl Shared {
                         return Err("Directory stopped".into());
                     }
                     let mut next = None;
-                    turn.slot.update(|live| {
-                        let before = live.application.changed.as_ref().map(|c| c.0);
-                        let mut live = live.drive_connectors(
+                    shared.update_unasked(&mut turn, |live| {
+                        live.drive_connectors(
                             &shared.policy,
                             &mut suspended,
                             &waker,
                             &mut next,
                             &mut deadline,
-                        )?;
-                        shared.finish_sources(&mut live)?;
-                        let writer = live.application.response_writer.take();
-                        if before != live.application.changed.as_ref().map(|c| c.0) {
-                            let cause = writer.map(|writer| RuleCause { writer, peer: None });
-                            shared.invalidate_from(id, cause)?;
-                        }
-                        Ok(live)
+                        )
                     })?;
                     if turn.slot.live.as_ref().unwrap().application.pending
                         && shared.waves.lock().unwrap().reserved.contains_key(&id)
@@ -3753,12 +3746,15 @@ impl Shared {
         }
         let ingress = match (held, reader) {
             (HeldBy::Instances, _) => {
+                // The space can be deleted before this turn.
+                if turn.slot.live.is_none() {
+                    return Ok(HeldRetry::Done);
+                }
                 let _use = self.authority.read().expect("authority turn");
                 let mut next = None;
-                turn.slot.update(|live| {
-                    let (mut live, at) = live.evaluate_instances(&self.policy)?;
+                self.update_unasked(turn, |live| {
+                    let (live, at) = live.evaluate_instances(&self.policy)?;
                     next = at;
-                    self.finish_sources(&mut live)?;
                     Ok(live)
                 })?;
                 return Ok(next.map_or(HeldRetry::Done, HeldRetry::At));
@@ -3775,15 +3771,35 @@ impl Shared {
             return Ok(HeldRetry::Done);
         }
         let _use = self.authority.read().expect("authority turn");
-        turn.slot.update(|mut live| {
+        self.update_unasked(turn, |mut live| {
             live.application.writer = session.clone();
             let (mut live, _) =
                 live.drain_issue_scan(Some(ingress), peer.as_deref(), &self.policy)?;
             live.application.writer = Weak::new();
-            self.finish_sources(&mut live)?;
             Ok(live)
         })?;
         Ok(HeldRetry::Done)
+    }
+
+    /// Updates the space for something that no session's request asked for, and
+    /// tells the spaces that read it what changed.
+    pub(super) fn update_unasked(
+        self: &Arc<Self>,
+        turn: &mut Turn,
+        update: impl FnOnce(Live) -> HostResult<Live>,
+    ) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.update(|live| {
+            let before = live.application.changed.as_ref().map(|c| c.0);
+            let mut live = update(live)?;
+            self.finish_sources(&mut live)?;
+            let writer = live.application.response_writer.take();
+            if before != live.application.changed.as_ref().map(|c| c.0) {
+                let cause = writer.map(|writer| RuleCause { writer, peer: None });
+                self.invalidate_from(id, cause)?;
+            }
+            Ok(live)
+        })
     }
 
     fn schedule_worker(self: &Arc<Self>, id: SpaceId, deadline: Option<i64>) {

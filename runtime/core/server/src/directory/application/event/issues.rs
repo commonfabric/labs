@@ -56,6 +56,17 @@ fn comparable(
     Ok((events, sent.failed.clone()))
 }
 
+/// What the space knows of the instances whose calls still have to be evaluated.
+/// The store notes them, so it is lost with the space's memory without harm.
+#[derive(Default)]
+pub(in crate::directory) struct Unevaluated {
+    /// Whether a turn follows that evaluates them.
+    scheduled: bool,
+    /// The instances with an event over its allowance: the count of changes
+    /// that the last evaluation saw, and when the allowance renews.
+    held: BTreeMap<[u8; 32], (i64, u64)>,
+}
+
 struct LocalScan {
     /// The commit that caused the scan. A wake has none.
     batch: Option<u64>,
@@ -525,32 +536,63 @@ impl Live {
         )
     }
 
-    /// Has the calls evaluated of the instances that were made or changed by
-    /// something else than their own events, in a turn that follows this one.
+    /// Returns when to evaluate the instances that were made or changed by
+    /// something else than their own events, if there are any.
+    pub(in crate::directory) fn instances_due(&self) -> HostResult<Option<u64>> {
+        let store = self.core.store();
+        if !store.has_unevaluated()? {
+            return Ok(None);
+        }
+        let held = &self.application.unevaluated.held;
+        let notes = store.unevaluated_instances()?.into_iter();
+        Ok(notes
+            .map(|(id, changes)| match held.get(&id) {
+                Some((seen, at)) if *seen == changes => *at,
+                _ => now(),
+            })
+            .min())
+    }
+
+    /// Has the calls of those instances evaluated in a turn that follows this one.
     pub(in crate::directory) fn start_instances(&mut self) -> HostResult<()> {
-        if self.application.instances_wait || !self.core.store().has_unevaluated()? {
+        if self.application.unevaluated.scheduled
+            || self.instances_due()?.is_none_or(|at| at > now())
+        {
             return Ok(());
         }
-        // Without a runtime for the tasks, the next turn or start does this.
+        // Without a runtime for the tasks, the space is woken again for this.
         if let Some(directory) = self.application.directory.upgrade()
             && tokio::runtime::Handle::try_current().is_ok()
         {
-            self.application.instances_wait = true;
+            self.application.unevaluated.scheduled = true;
             let space = self.core.space_id();
             directory.schedule_issue(space, HeldBy::Instances, now(), Default::default());
         }
         Ok(())
     }
 
-    /// Evaluates the calls of those instances. No person's act starts this, so
-    /// a call that runs as a person waits for one. Returns when to go on, where
-    /// the allowance of a rule was used up.
+    /// Evaluates the calls of those instances, or of a portion of them. No
+    /// person's act starts this, so a call that runs as a person waits for one.
+    /// Returns when to go on with those where the allowance of a rule was used up.
     pub(in crate::directory) fn evaluate_instances(
         mut self,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<u64>)> {
+        // A change of the members can note many instances.
+        const PORTION: usize = 32;
+        let time = now();
+        let unevaluated = &mut self.application.unevaluated;
+        unevaluated.scheduled = false;
+        let waits = |(id, changes): &([u8; 32], i64)| {
+            let held = unevaluated.held.get(id);
+            held.is_some_and(|(seen, at)| seen == changes && *at > time)
+        };
+        let mut notes = self.core.store().unevaluated_instances()?;
+        notes.retain(|note| !waits(note));
+        notes.truncate(PORTION);
+        let mut done = Vec::new();
         let mut next = None;
-        for (instance, changes) in self.core.store().unevaluated_instances()? {
+        for (instance, changes) in notes {
             let id = Id::from_bytes(instance);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
@@ -564,18 +606,38 @@ impl Live {
                 (self, changed, retry) =
                     self.evaluate_issues(None, place, None, (None, None), settings)?;
                 if changed {
-                    self.publish_response(instance)?;
+                    self.publish_unasked(instance, None)?;
                 }
             }
-            if retry.is_none() {
-                self = self.change_store(settings, |store| {
-                    Ok(store.evaluated_instance(instance, changes)?)
-                })?;
+            let held = &mut self.application.unevaluated.held;
+            match retry {
+                Some(at) => {
+                    held.insert(instance, (changes, at));
+                }
+                None => {
+                    held.remove(&instance);
+                    done.push((instance, changes));
+                }
             }
             next = next.into_iter().chain(retry).min();
         }
-        self.application.instances_wait = next.is_some();
+        if !done.is_empty() {
+            self = self.change_store(settings, |store| Ok(store.evaluated_instances(&done)?))?;
+        }
         Ok((self, next))
+    }
+
+    /// Publishes what an event changed that no session sent. In other spaces it
+    /// counts as a change of `person`, or of the creator of the instance.
+    fn publish_unasked(
+        &mut self,
+        instance: [u8; 32],
+        person: Option<PrincipalId>,
+    ) -> HostResult<()> {
+        let creator = self.core.instance_creator(Id::from_bytes(instance));
+        let person = person.or(creator).unwrap_or(PrincipalId(instance));
+        self.application.response_writer = Some(RuleWriter::new(person, None));
+        self.publish_response(instance)
     }
 
     /// Tells the operator that a rule, or some rows of its list, did not run for

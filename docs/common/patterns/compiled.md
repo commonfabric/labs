@@ -909,7 +909,8 @@ Write the callback so that this does not stop the other rows:
   and `s.greeting`, which is one stored value. Each row is then evaluated on
   its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event.
+  read and its text computed, the next change by a verb of the same instance
+  sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
@@ -980,11 +981,14 @@ export default pattern((s: PatternState<State>) => {
   after the reminder sends another one.
 - **It runs as the creator of the instance**, as a call without a time does,
   whoever set the time. If the creator may no longer write in the space, the
-  event is not sent, and after the next change in the space the call reads as
-  the error `creator-lost-access`.
+  event is not sent, and after the next change by a verb of the instance the
+  call reads as the error `creator-lost-access`.
 - **A call that reads the date starts with the next change.** A call whose event
-  depends on today's date is evaluated after a change in the space, and not at
-  midnight. To look at the date by itself, use `every`.
+  depends on today's date is evaluated after a change by a verb of the instance,
+  and not at midnight. To look at the date by itself, use `every`.
+- **A changed row of another instance waits for the next change too.** Where the
+  time or the event comes from an instance that the pattern was given, a change
+  there is seen after the next change by a verb of the pattern's own instance.
 
 `every(period, verb, event)` sends an event again and again. This pattern counts
 the open orders once an hour:

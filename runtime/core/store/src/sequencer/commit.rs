@@ -638,6 +638,9 @@ fn write_event(
                 "Ingress is already committed or belongs to a different event",
             ));
         }
+        if event.outcome.applied() {
+            crate::binding::event_sent(db, &event.target, retry_key)?;
+        }
         Ok(())
     })
 }

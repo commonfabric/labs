@@ -717,7 +717,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   an upgrade, another input, a change of the space's members, and a change that
   was undone or rewound. The store notes the instance in the transaction of
   that act and removes the note once its issues were evaluated, so a restart in
-  between loses none of them. In the second, third, and fourth cases the server
+  between loses none of them. A commit has the issues evaluated of the instance
+  of its event, of the instance that the event sends to, and of one that it
+  creates. An issue that reads the rows of another instance in the same space
+  is evaluated with the next of these acts for its own instance, and not after
+  the change of those rows. In the second, third, and fourth cases the server
   host submits the firing as an event of the rule's principal, and the
   subscription or the tick itself writes nothing. No caller hands the engine a
   change and asks it to fire, and a change to a relation the trigger does not
@@ -884,19 +888,19 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   to is not part of the event. The handler reads it as it is when the firing
   runs, and each value in it keeps the integrity of whoever wrote it
   (LABEL-108). The row of an issue is removed in the transaction that writes
-  the marker, so a restart repeats nothing. A period has one marker, which
-  holds its latest event, and admits an event once for each of its times. Its
-  row is moved to the next time after the event is recorded, or after the query
-  failed or had no event. Where the query of another issue fails, or the
-  principal may not write to the space at the time, the row stays. It is tried
-  again after the next commit in the space, which refuses the event of a
-  creator without access (VIEW-90), after a change of the space's members, or
-  the next time the space opens (VIEW-95). An upgrade that gives a call another
-  handler keeps the time and sends the event to that handler. The row of a call
-  that an upgrade removed, or moved to another scope, is removed. When its
-  space parks, that time and the spaces its trigger watches are written to the
-  directory of parked spaces (STORE-60), so the rule fires in a space that has
-  nothing in memory.
+  the marker, so a restart loses and repeats nothing, also where the event is
+  refused. A period has one marker, which holds its latest event, and admits an
+  event once for each of its times. Its row is moved to the next time after the
+  event is recorded, or after the query failed or had no event. Where the query
+  of another issue fails, or the principal may not write to the space at the
+  time, the row stays. It is tried again after the next commit of an event of
+  its instance, which refuses the event of a creator without access (VIEW-90),
+  after a change of the space's members, or the next time the space opens
+  (VIEW-95). An upgrade that gives a call another handler keeps the time and
+  sends the event to that handler. The row of a call that an upgrade removed,
+  or moved to another scope, is removed. When its space parks, that time and
+  the spaces its trigger watches are written to the directory of parked spaces
+  (STORE-60), so the rule fires in a space that has nothing in memory.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 

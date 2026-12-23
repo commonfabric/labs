@@ -77,7 +77,8 @@ impl Reminders {
             submitted: Default::default(),
         };
         this.set_role(&this.second, Some(Role::Writer))?;
-        this.open_space().await?;
+        // The space was parked before the calls of its instance were evaluated.
+        this.wake(crate::lifecycle::now()).await?;
         Ok(this)
     }
 
@@ -116,6 +117,34 @@ impl Reminders {
         self.space
             .submit(shared, &mut turn, self.submitted.get(), peer, verb)?;
         drop(turn);
+        self.settle().await
+    }
+
+    /// Calls a verb of the space as the first person, as a request does.
+    async fn request(
+        &self,
+        verb: SpaceVerbId,
+        arguments: BTreeMap<u32, crate::protocol::call::Value>,
+    ) -> HostResult<()> {
+        let shared = &self.directory().shared;
+        self.submitted.set(self.submitted.get() + 1);
+        let mut turn = shared.turn(self.space.id).await.unwrap();
+        turn.slot.wake(shared, self.space.id)?;
+        let message = crate::protocol::EventMessage {
+            space: self.space.id.to_vec(),
+            instance: turn.slot.live.as_ref().unwrap().instance.to_vec(),
+            handler: verb as u32,
+            arguments: commonfabric_core_abi::space::arguments(&arguments).unwrap(),
+            ..setter_message(self.submitted.get(), "")
+        };
+        shared.dispatch(
+            Some(turn),
+            Default::default(),
+            &self.first,
+            Request::View(ClientMessage::Event(message), Default::default()),
+            Default::default(),
+            Default::default(),
+        )?;
         self.settle().await
     }
 
@@ -452,10 +481,7 @@ async fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() ->
     Ok(())
 }
 
-/// The calls of a new instance are evaluated without a commit of a person.
-#[tokio::test]
-async fn an_event_that_an_instance_has_from_the_start_is_sent_once() -> HostResult<()> {
-    let code = r#"
+const GREETS: &str = r#"
 import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {told:Default<{note:string}[],[]>}
 const greet=handler<{},State>((_,s)=>{s.told.push({note:"hello"});});
@@ -463,12 +489,69 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  const send=greet(s);
  return {send,sent:once(send,{}).pending};
 });"#;
-    let r = Reminders::with(code).await?;
+
+/// The calls of a new instance are evaluated without a commit of a person.
+#[tokio::test]
+async fn an_event_that_an_instance_has_from_the_start_is_sent_once() -> HostResult<()> {
+    let r = Reminders::with(GREETS).await?;
     assert_eq!(r.told()?, ["hello"]);
     let first = r.first.session.principal.0.to_vec();
     assert_eq!(r.sent_by()?, [(first, false)]);
     r.open_space().await?;
     assert_eq!(r.told()?.len(), 1);
+    Ok(())
+}
+
+/// A request can make an instance in a space that stays open.
+#[tokio::test]
+async fn an_event_of_an_instance_that_a_request_made_is_sent_at_once() -> HostResult<()> {
+    use crate::protocol::call::Value;
+    let r = Reminders::with(GREETS).await?;
+    let lineage = r.space.plan.header.lineage.0.to_vec();
+    let arguments = [
+        (1, Value::Bytes(lineage)),
+        (2, Value::Record(Default::default())),
+        (3, Value::Bool(false)),
+    ];
+    r.request(SpaceVerbId::Instantiate, arguments.into())
+        .await?;
+    // Nothing woke the space in between.
+    assert_eq!(r.earliest()?, None);
+    assert_eq!(r.told()?, ["hello", "hello"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_space_that_was_deleted_before_the_evaluation_is_left_alone() -> HostResult<()> {
+    use crate::protocol::call::Value;
+    let r = Reminders::with(GREETS).await?;
+    let space = Value::Bytes(r.space.id.to_vec());
+    r.request(SpaceVerbId::Delete, [(1, space)].into()).await?;
+    let shared = &r.directory().shared;
+    let mut turn = shared.available(r.space.id).unwrap();
+    let retry = shared.send_held(&mut turn, r.space.id, HeldBy::Instances, &Weak::new(), 0)?;
+    assert!(matches!(retry, HeldRetry::Done));
+    assert!(!turn.slot.fenced());
+    Ok(())
+}
+
+/// A failed handler reads as an error, and nothing sends its event again.
+#[tokio::test]
+async fn an_event_that_is_refused_at_its_time_is_not_sent_again() -> HostResult<()> {
+    let code = REMINDERS.replace(
+        r#"s.told.push({note:list+" "+task.text});"#,
+        r#"s.told.push({note:list+" "+task.text}); throw new Error("no");"#,
+    );
+    let r = Reminders::with(&code).await?;
+    r.call(&r.first, "add").await?;
+    r.wake(AT).await?;
+    assert!(r.told()?.is_empty());
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.sent_by()?, [(first, true)]);
+    let store = Store::open(r.path())?;
+    assert_eq!(store.next_due_event(i64::MIN)?, None);
+    drop(store);
+    assert_eq!(r.earliest()?, None);
     Ok(())
 }
 

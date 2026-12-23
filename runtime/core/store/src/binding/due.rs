@@ -46,7 +46,7 @@ impl DueEvent {
 impl Store {
     /// Removes the due times of `gone` and then stores those in `set`, in as
     /// many transactions as the write-ahead log needs. Sending an event removes
-    /// its due time as well.
+    /// its due time as well (`event_sent`).
     pub fn set_due_events(&mut self, set: &[DueEvent], gone: &[EventTarget]) -> Result<()> {
         let gone = gone.iter().map(|target| (*target, None));
         let set = set.iter().map(|due| (due.target, Some(due)));
@@ -112,14 +112,16 @@ impl Store {
         self.db.query(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
-    /// Records that the calls of `instance` were evaluated after `changes`. A
-    /// change since then keeps the note.
-    pub fn evaluated_instance(&mut self, instance: [u8; 32], changes: i64) -> Result<()> {
+    /// Records that the calls of these instances were evaluated, each after the
+    /// count of changes beside it. A change since then keeps the note.
+    pub fn evaluated_instances(&mut self, instances: &[([u8; 32], i64)]) -> Result<()> {
         self.transact(|db, _| {
-            db.execute(
-                "DELETE FROM unevaluated_instances WHERE id=? AND changes=?",
-                params![instance, changes],
-            )?;
+            for (instance, changes) in instances {
+                db.execute(
+                    "DELETE FROM unevaluated_instances WHERE id=? AND changes=?",
+                    params![instance, changes],
+                )?;
+            }
             Ok(())
         })
     }
@@ -175,6 +177,18 @@ pub(crate) fn note_calls(db: &Database, hash: PlanHash, plan: &ExecutablePlan) -
     Ok(())
 }
 
+/// Removes the time of an event in the transaction that sends it, so a restart
+/// neither loses nor repeats it. The retry key of a call's event is its marker,
+/// which a refused event does not have yet. An event with a period has a retry key
+/// for each of its times, and the server moves its time after sending it.
+pub(crate) fn event_sent(db: &Database, target: &[u8], retry_key: Option<&[u8]>) -> Result<()> {
+    if target.len() == 68 && retry_key == Some(&target[36..]) && installed(db)? {
+        let sql = "DELETE FROM due_events WHERE target=? AND period IS NULL";
+        db.execute(sql, [target])?;
+    }
+    Ok(())
+}
+
 impl Writer<'_> {
     /// Notes every instance with calls, where an undo, a rewind or a merge
     /// writes rows that no event of the instance wrote.
@@ -221,12 +235,8 @@ pub(super) fn install(db: &Database) -> Result<()> {
     note_all(db)
 }
 
-/// The trigger removes a due time in the transaction that sends its event, so
-/// a restart neither loses nor repeats it. An event with a period has a retry
-/// key for each of its times, and the server moves its time after sending it.
-///
-/// A commit leaves a scan for its own instance only. The other triggers note, in
-/// the transaction of the change, each instance that something else can give an
+/// A commit leaves a scan for its own instance only. The triggers note, in the
+/// transaction of the change, each instance that something else can give an
 /// event: the act that made it, an upgrade, or another input. Where the members
 /// change, a creator can have the access again that a call needs.
 /// `Writer::note_restored` does this for the operations on the history. The count
@@ -238,10 +248,6 @@ const DUE_EVENTS: &str = "
         at INTEGER NOT NULL,period INTEGER,class INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS due_event_rules ON due_events(instance,rule);
       CREATE INDEX IF NOT EXISTS due_event_times ON due_events(at);
-      CREATE TRIGGER IF NOT EXISTS consume_due_event AFTER INSERT ON events
-      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN DELETE FROM due_events
-        WHERE target=NEW.target AND period IS NULL; END;
       CREATE TABLE IF NOT EXISTS issue_plans(hash BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS unevaluated_instances(
         id BLOB PRIMARY KEY, changes INTEGER NOT NULL) WITHOUT ROWID;
@@ -269,11 +275,10 @@ const DUE_EVENTS: &str = "
         ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;";
 
 /// The names of the tables, indexes and triggers above.
-pub(super) const DUE_NAMES: [&str; 11] = [
+pub(super) const DUE_NAMES: [&str; 10] = [
     "due_events",
     "due_event_rules",
     "due_event_times",
-    "consume_due_event",
     "issue_plans",
     "unevaluated_instances",
     "evaluate_made_instance",
@@ -333,17 +338,53 @@ mod tests {
         store.install_origins()?;
         store.set_due_events(&[due(1, 50), due(2, 50)], &[])?;
         let target = due(1, 50).target;
-        let insert = "INSERT INTO events(ingress,principal,target,retry_key,batch,outcome)
-            VALUES(1,?,?,?,1,NULL)";
-        let sent = params![[9u8; 32], target.encode(), [1u8; 32]];
+        let target = target.encode();
         let stopped: Result<()> = store.transact(|db, _| {
-            db.execute(insert, sent)?;
+            event_sent(db, &target, Some(&[1; 32]))?;
             Err(super::super::Error::WalBudgetExceeded)
         });
         assert!(stopped.is_err());
         assert_eq!(store.due_events([1; 32], 3)?.len(), 2);
-        store.transact(|db, _| db.execute(insert, sent))?;
+        store.transact(|db, _| event_sent(db, &target, Some(&[2; 32])))?;
+        assert_eq!(store.due_events([1; 32], 3)?.len(), 2);
+        store.transact(|db, _| event_sent(db, &target, Some(&[1; 32])))?;
         assert_eq!(store.due_events([1; 32], 3)?, [due(2, 50)]);
+        Ok(())
+    }
+
+    /// A refused event gets its marker in a later transaction. A restart before
+    /// that finds the time and refuses the event again.
+    #[test]
+    fn a_refused_event_keeps_its_time_until_the_refusal_is_recorded() -> Result<()> {
+        use crate::{
+            log::{EventOutcome, RefusalReason},
+            sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+        };
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        store.set_due_events(&[due(1, 50)], &[])?;
+        let refused = EventOutcome::Refused(RefusalReason::CommitPages);
+        for (ingress, outcome, left) in [(1, refused, 1), (2, EventOutcome::Accepted(vec![]), 0)] {
+            let event = QueuedEvent {
+                ingress,
+                principal: crate::events::PrincipalId([9; 32]),
+                target: due(1, 50).target.encode(),
+                retry_key: Some(vec![1; 32]),
+                plan_hash: [2; 32],
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 0,
+                random_seed: [4; 32],
+            };
+            Sequencer::open(&mut store, Default::default())?.submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    Ok(EventOverlay::new(outcome.clone()))
+                },
+                BatchOptions::default(),
+            )?;
+            assert_eq!(store.due_events([1; 32], 3)?.len(), left);
+        }
         Ok(())
     }
 
@@ -388,10 +429,8 @@ mod tests {
     }
 
     fn evaluated(store: &mut Store) -> Result<()> {
-        for (instance, changes) in store.unevaluated_instances()? {
-            store.evaluated_instance(instance, changes)?;
-        }
-        Ok(())
+        let noted = store.unevaluated_instances()?;
+        store.evaluated_instances(&noted)
     }
 
     #[test]
@@ -426,7 +465,7 @@ mod tests {
         store.write(|w| w.note_restored())?;
         assert_eq!(store.unevaluated_instances()?, [([1; 32], 2)]);
         // The first change was evaluated before the second was made.
-        store.evaluated_instance([1; 32], 1)?;
+        store.evaluated_instances(&[([1; 32], 1)])?;
         assert!(store.has_unevaluated()?);
         store.park()?;
         assert_eq!(next_due_at(&file)?, Some(0));
