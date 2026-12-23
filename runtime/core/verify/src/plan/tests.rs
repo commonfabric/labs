@@ -6168,47 +6168,45 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
     }
     let constant = ConstantId(plan.constants.len() as u32);
-    for (points, valid) in [
-        ("0,1 -2.5,3e2", true),
-        ("", false),
-        ("0,1 2", false),
-        ("0,1 2,1e309", false),
-        ("0,1 2,x", false),
+    // The client's test reads the same list.
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../vectors/svg.json")).unwrap();
+    for (name, values) in vectors.as_object().unwrap() {
+        for (valid, text) in ["accepted", "refused"]
+            .iter()
+            .flat_map(|key| values[key].as_array().unwrap().iter().map(|v| (*key, v)))
+        {
+            let text = text.as_str().unwrap();
+            plan.constants.truncate(constant.0 as usize);
+            plan.constants.push(Constant::Value {
+                ty: STRING,
+                value: Literal::String { value: text.into() },
+            });
+            let mut shape = element("polygon", vec![]);
+            let TemplateNode::Element { attributes, .. } = &mut shape else {
+                unreachable!()
+            };
+            attributes.insert(
+                name.as_str().into(),
+                Attribute::Constant { value: constant },
+            );
+            plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![shape]);
+            assert_eq!(
+                verify_plan(&plan).is_ok(),
+                valid == "accepted",
+                "{name}={text:?}"
+            );
+        }
+    }
+    for (name, valid) in [
+        ("aria-hidden", true),
+        ("aria-label", false),
+        ("fill", false),
     ] {
         plan.constants.truncate(constant.0 as usize);
         plan.constants.push(Constant::Value {
-            ty: STRING,
-            value: Literal::String {
-                value: points.into(),
-            },
-        });
-        let mut polygon = element("polygon", vec![]);
-        let TemplateNode::Element { attributes, .. } = &mut polygon else {
-            unreachable!()
-        };
-        attributes.insert("points".into(), Attribute::Constant { value: constant });
-        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
-    }
-    for (name, ty, value, valid) in [
-        ("role", STRING, "img".into(), true),
-        ("role", STRING, "presentation".into(), true),
-        ("role", STRING, "button".into(), false),
-        ("aria-label", STRING, "Full moon".into(), true),
-        ("aria-hidden", STRING, "true".into(), true),
-        ("aria-hidden", STRING, "yes".into(), false),
-        ("aria-expanded", STRING, "true".into(), false),
-    ]
-    .map(|(name, ty, value, valid): (_, _, Text, _)| (name, ty, Literal::String { value }, valid))
-    .into_iter()
-    .chain([
-        ("aria-hidden", BOOL, Literal::Bool { value: true }, true),
-        ("fill", BOOL, Literal::Bool { value: true }, false),
-    ]) {
-        plan.constants.truncate(constant.0 as usize);
-        plan.constants.push(Constant::Value {
-            ty,
-            value: value.clone(),
+            ty: BOOL,
+            value: Literal::Bool { value: true },
         });
         let mut svg = element("svg", vec![]);
         let TemplateNode::Element { attributes, .. } = &mut svg else {
@@ -6216,7 +6214,7 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         };
         attributes.insert(name.into(), Attribute::Constant { value: constant });
         plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {value:?}");
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
     }
 }
 
