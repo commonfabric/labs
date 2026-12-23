@@ -63,7 +63,7 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{safe_preview_url, safe_property, safe_url, url_parameter};
+pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
 

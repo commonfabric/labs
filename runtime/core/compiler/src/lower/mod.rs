@@ -23,6 +23,7 @@ mod interface;
 mod issue;
 mod iteration;
 mod json;
+mod null;
 mod query;
 mod removal;
 mod schema;
@@ -89,6 +90,8 @@ struct Lower<'a, 'b> {
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
+    /// The names that hold a copy of a stored collection's rows.
+    copies: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -98,6 +101,7 @@ struct Lower<'a, 'b> {
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
     regions: Map<(String, u32), Vec<[String; 2]>>,
     extra_arms: Option<view::ExtraArms>,
+    style_work: usize,
 }
 
 struct Slot {
@@ -337,6 +341,7 @@ pub(crate) fn build(
     let mut passed = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut style_work = view::STYLE_WORK;
     for root in sequence.into_iter().rev() {
         let Pattern {
             origin,
@@ -385,6 +390,7 @@ pub(crate) fn build(
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
+            copies: Set::new(),
             sites,
             regions,
             lists,
@@ -394,6 +400,7 @@ pub(crate) fn build(
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
+            style_work,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -590,6 +597,7 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        style_work = l.style_work;
         l.notices.sort();
         l.notices.dedup();
         lowered.push((root, l.plan, l.pending, flows, l.notices));
