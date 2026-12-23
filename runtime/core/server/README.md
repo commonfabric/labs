@@ -428,8 +428,8 @@ there is one. It logs at most 32 for each client session.
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
 whenever the gate reports a change for the space, so an idle stream is refused
-too. A refused stream receives the refusal and ends; other streams on the
-connection carry on.
+too. A refused stream receives the refusal, or the `closing` of a revoked
+delegation in its place, and ends; other streams on the connection carry on.
 
 Every other path to a space answers to the same gate, at whatever epoch the host
 serves the space: the session socket, uploads and downloads, followers'

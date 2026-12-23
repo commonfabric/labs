@@ -2098,6 +2098,14 @@ pub(super) async fn routed(
             .then(|| closing(Closing::Authority));
         last?.encode().map(HostMsg::Crab)
     };
+    let log_refused = |reason: &str| {
+        let router = router_identity.as_deref().unwrap_or("unknown");
+        let space = crate::auth::redacted_space(&scope.space.digest());
+        crate::auth::log_error(
+            "Refused routed interconnect stream",
+            format!("router={router} space={space} reason={reason} (authority={authority:?})"),
+        );
+    };
     // Subscribe between two checks, so that a refusal on either side of the
     // subscription is seen, and an unknown space gains no subscription.
     let admitted = scope.check().and_then(|()| {
@@ -2107,7 +2115,13 @@ pub(super) async fn routed(
     let changes = match admitted {
         Ok(changes) => changes,
         Err(refusal) => {
-            let last = revocation().unwrap_or(HostMsg::Refused(refusal));
+            let last = match revocation() {
+                Some(last) => {
+                    log_refused("delegation revoked");
+                    last
+                }
+                None => HostMsg::Refused(refusal),
+            };
             let _ = write_frame(&mut send, &last.encode()).await;
             let _ = send.finish();
             let _ = recv.stop(refused);
@@ -2149,16 +2163,10 @@ pub(super) async fn routed(
         });
     let Some((lease, routing)) = opened else {
         let last = revocation();
-        let reason = match last {
+        log_refused(match last {
             Some(_) => "delegation revoked",
             None => "failed to open or register routed session",
-        };
-        let router = router_identity.as_deref().unwrap_or("unknown");
-        let space = crate::auth::redacted_space(&scope.space.digest());
-        crate::auth::log_error(
-            "Refused routed interconnect stream",
-            format!("router={router} space={space} reason={reason} (authority={authority:?})"),
-        );
+        });
         let told = match last {
             Some(last) => write_frame(&mut send, &last.encode()).await.is_ok(),
             None => false,
