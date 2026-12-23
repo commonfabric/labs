@@ -14,6 +14,7 @@
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
+    "A freshness interval of less than one minute is refused.",
     "Counts and tests of stored collections are queries beside computed values.",
 ];
 

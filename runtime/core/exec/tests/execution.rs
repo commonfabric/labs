@@ -3418,6 +3418,9 @@ fn tick_composed_removes_only_the_expired_child() {
     ]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
+    // A renderer without slots refuses the frame and leaves all of it for
+    // the composed one.
+    assert!(matches!(core.tick(1999.), Err(Refusal::Missing)));
     let before = core.tick_composed(1999.).unwrap();
     assert!(
         before
@@ -3524,6 +3527,32 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
+fn a_page_is_due_when_a_row_expires_or_a_period_ends_that_its_view_reads() {
+    let due = |inputs: &[ViewInput], now_ms| {
+        let mut plan = fixture();
+        let view = plan.views.get_mut(&VIEW).unwrap();
+        view.inputs.extend(inputs.iter().cloned());
+        let mut first = baseline(&plan);
+        first.policy.time = 1;
+        first.rows[0].row.expiry = Some(2);
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        core.next_deadline(now_ms)
+    };
+    let date = ViewInput::CurrentDate;
+    let bucket = ViewInput::TimeBucket { seconds: 90 };
+    let both = [date.clone(), bucket.clone()];
+    // The row is current through second 2.
+    assert_eq!(due(&both, 1000.), Some(3));
+    assert_eq!(due(&both, 3000.), Some(90));
+    // A new period starts at the second that ends the one before.
+    assert_eq!(due(&[bucket], 90_000.), Some(180));
+    assert_eq!(due(&both, 86_399_000.), Some(86_400));
+    assert_eq!(due(&[date], 86_400_000.), Some(2 * 86_400));
+    assert_eq!(due(&[], 3000.), None);
 }
 
 fn mounted_siblings() -> (BrowserCore, First, First) {
