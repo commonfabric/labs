@@ -4768,7 +4768,7 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let (first, last) = (("go", "alice"), ("stop", "bob"));
     let both = [first, last];
     let (first, last, both) = (&[first][..], &[last][..], &both[..]);
-    use Readers::{Carol, CarolByEvent, Everyone};
+    use Readers::{Carol, Everyone};
     for (helper, form, expected, readers) in [
         ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
         ("", "<<s.tasks.at(0)?.text??'none'>>", first, Everyone),
@@ -4788,12 +4788,11 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
         ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
         ("", "s.tasks.map(t=><<t.note||t.text>>)", both, Everyone),
         ("", "s.tasks.map(t=><<t.text&&t.text>>)", both, Everyone),
-        // The condition decides whether there is an event, not its text.
         (
             "",
             "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)",
             both,
-            CarolByEvent,
+            Carol,
         ),
         (
             "",

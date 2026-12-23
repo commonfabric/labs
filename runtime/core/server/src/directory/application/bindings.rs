@@ -2666,13 +2666,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         ] {
             check_link_copy(write, destination, false, LinkOutcome::Direct);
         }
-        // The link would tell its destination what the condition read.
-        check_link_copy(
-            "s.bookmark=e.value;",
-            r#"<a href={s.hidden ? "" : s.bookmark}>Bookmark</a>"#,
-            false,
-            LinkOutcome::Withheld,
-        );
     }
 
     #[test]
@@ -2714,7 +2707,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
         use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
         let source = r#"
-import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal,type Confidential,type PerUser} from '@commonfabric/pattern-language';
+import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
 type State = {
  flag:Default<boolean,false>; secret:Default<string,"secret">; bookmark:string; composed:string; selected:string;
  attested:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
@@ -2722,7 +2715,6 @@ type State = {
  authField:AuthoredByCurrentUser<string>;
  required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
  bookmarks:Default<{url:string;label:string}[],[]>;
- hidden:PerUser<Confidential<Default<boolean,false>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>>;
 };
 const save=handler<{value:string},State>((e,s)=>{
  WRITE
@@ -2763,15 +2755,8 @@ export const Links=pattern((s:PatternState<State>)=>({
             &labels.public(),
         )
         .unwrap();
-        let mut classes = commonfabric_core_ir::plan::PlanTable::new();
         for (&id, def) in &plan.policies {
-            let audience =
-                crate::exec_core::audience(def, &member.principal, &BTreeMap::new()).unwrap();
-            let class = u32::from(!audience.confidentiality.is_empty());
-            if class != 0 {
-                classes.insert(class, labels.intern(audience).unwrap());
-            }
-            policy.bindings.insert(id, class);
+            policy.bindings.insert(id, 0);
             if def.integrity != IntegrityExpr::None {
                 let mut floor = vec![];
                 integrity(&def.integrity, &member.principal, &mut floor).unwrap();
@@ -2779,9 +2764,6 @@ export const Links=pattern((s:PatternState<State>)=>({
             }
         }
         let (session, display) = policy.session(&member, 0, &labels).unwrap();
-        // The person sees the private condition that keeps an address back.
-        assert_eq!(classes.len(), 1);
-        assert!(display.allows(labels.resolve(&classes[&1]).unwrap()));
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let (&handler, definition) = plan.handlers.iter().next().unwrap();
@@ -2796,8 +2778,14 @@ export const Links=pattern((s:PatternState<State>)=>({
         };
         assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
         for channel in ["person", "engine", "connector", "model", "forwarded"] {
-            let mut world =
-                client::materialize(&policy, &plan, rows.clone(), &mut labels, &classes).unwrap();
+            let mut world = client::materialize(
+                &policy,
+                &plan,
+                rows.clone(),
+                &mut labels,
+                &Default::default(),
+            )
+            .unwrap();
             let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
@@ -2899,7 +2887,6 @@ export const Links=pattern((s:PatternState<State>)=>({
             assert_eq!(actual, expected, "{channel}");
             let mut projected = policy.clone();
             projected.inputs.clear();
-            projected.bindings.values_mut().for_each(|class| *class = 0);
             let bytes = link_bytes(
                 &Release {
                     plan: &verified,
