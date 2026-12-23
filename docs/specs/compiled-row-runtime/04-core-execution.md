@@ -267,6 +267,9 @@ source.
   which is possible because every control-flow merge in the representation
   states the types of the values that enter it. The verifier iterates to no
   fixed point and recurses to no depth that input sets.
+  The checks count their work and refuse a plan that needs more than 1,048,576
+  units, with the reason `SizeLimit`. A unit is one entry of the plan that a
+  check follows or looks up, or 32 entries or bytes that it scans.
 
 **Types inside a function**
 
