@@ -9,9 +9,9 @@ use crate::{
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
     directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
-    exec_core::ExecSpaceCore,
+    exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
+    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
 };
 use commonfabric_core_exec::{
@@ -751,8 +751,13 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    // RULING-PENDING(IDENT-4) The worker signs for the requester.
-                    || !q.workers.contains(&peer.session.session_signing_key)
+                    || if crate::connectors::ends_request(message.handler) {
+                        // An agent cannot end or erase the run it works for.
+                        peer.session.acts_for
+                    } else {
+                        // RULING-PENDING(IDENT-4) The worker signs for the requester.
+                        !q.workers.contains(&peer.session.session_signing_key)
+                    }
             })
         {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
@@ -1087,17 +1092,19 @@ impl Live {
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
-                    execution.request = registry.open_request(
+                    match registry.open_request(
                         self.core.store(),
                         actor,
                         bound.as_ref(),
                         instance,
                         message.handler,
                         &message.arguments,
-                    )?;
-                    if execution.request.is_none() {
-                        release(&mut self.application)?;
-                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                    )? {
+                        Ok(request) => execution.request = Some(request),
+                        Err(class) => {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(before_admission(class)), None));
+                        }
                     }
                 }
                 let notice = execution.request.as_ref().map(|q| *q.row.id.as_bytes());
@@ -1331,7 +1338,8 @@ impl Live {
                         }
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
-                                || message.handler == REQUESTS.verb("recordResult"))
+                                || message.handler == REQUESTS.verb("recordResult")
+                                || crate::connectors::ends_request(message.handler))
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
@@ -1958,6 +1966,7 @@ impl ExecSpaceCore {
         let Some(installed) = live.instance_plan(peer, instance, None) else {
             return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
         };
+        let mut refusal = rejected(ReasonClass::NotFound);
         let target = match invocation {
             Invocation::Action => {
                 // A stale click on an active mount needs a new view before
@@ -1965,9 +1974,11 @@ impl ExecSpaceCore {
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live.has_presentation(peer, 0, instance, &installed)
                 {
-                    return Ok((live, Some(Outcome::PlanChanged), None));
+                    refusal = Outcome::PlanChanged;
+                    None
+                } else {
+                    live.authorize_mount(peer, message, None, instance, installed)
                 }
-                live.authorize_mount(peer, message, None, instance, installed)
             }
             Invocation::Export(verb) => {
                 verb_access(peer, verb.0, &installed.plan, Some(&live.core))
@@ -1975,7 +1986,19 @@ impl ExecSpaceCore {
             }
         };
         let Some(target) = target else {
-            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            // STORE-15. An event that settled under an earlier plan or mount
+            // keeps its outcome, although neither would admit it again.
+            let key = Retry::from_message(peer.session.principal, message);
+            let mut live = live;
+            if let Some(key) = key
+                && let SettledState::Found(receipt) =
+                    live.application
+                        .receipts
+                        .query_in(live.core.store(), key, &peer.verified)?
+            {
+                refusal = Outcome::Receipt(Box::new(receipt));
+            }
+            return Ok((live, Some(refusal), None));
         };
         live.invoke_application(peer, message, policy, registry, None, target, true)
     }
@@ -2806,7 +2829,7 @@ impl Execution<'_> {
             && run
                 .changes
                 .iter()
-                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) if key == &request.row))
+                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) | Change::Remove(key) if key == &request.row))
         {
             return Err(ReasonClass::Policy);
         }

@@ -256,7 +256,7 @@ impl Block {
         })
     }
 
-    pub fn contains_op(&self, test: impl Fn(&Operation) -> bool) -> bool {
+    pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {

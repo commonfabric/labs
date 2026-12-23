@@ -51,6 +51,7 @@ mod derivations;
 mod editors;
 pub use editors::TextEditor;
 mod effects;
+mod facts;
 mod flows;
 mod imports;
 mod member_query;
@@ -705,8 +706,7 @@ fn check_sections(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget)?;
-    schema.predecessor = predecessor;
+    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
