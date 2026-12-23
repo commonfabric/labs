@@ -277,10 +277,14 @@ async fn exercise() {
     let row = client::session_key(reader.instance, RelationId(relation), partition);
     let (_, deltas) = submit(&mut reader, hash, client::views::REFRESH, 9000, |event| {
         event.target = Some(client::Target::Refresh);
-        event.session_values.insert(
-            (row.clone(), FieldId(fields["query"])),
-            datum(Value::Text("1234".into())),
-        );
+        for (name, value) in [
+            ("mode", Value::Enum(1)),
+            ("needle", Value::Text("1234".into())),
+        ] {
+            event
+                .session_values
+                .insert((row.clone(), FieldId(fields[name])), datum(value));
+        }
     })
     .await;
     let hit = "Title [1234]"
