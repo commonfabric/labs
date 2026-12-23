@@ -858,7 +858,9 @@ the server and in the browser.
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
-  diagnostics, and error text.
+  diagnostics, and error text. A component property that stays in the
+  viewer's page is a display sink, whose audience is the viewer (CFC
+  section 8.10.6). Every other property takes public data only.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

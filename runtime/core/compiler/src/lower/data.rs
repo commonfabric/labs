@@ -359,6 +359,15 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
+    /// Whether `ty` names a row or an instance, which can be absent.
+    pub(super) fn refers(&self, ty: TypeId) -> bool {
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        matches!(self.plan.types[ty.0 as usize], TypeDef::Reference { .. })
+    }
+
     /// Converts a tagged union to the cases that a guard left. `checked` is the
     /// narrower type at the expression. Gives nothing when no guard ran, because
     /// a value of any case can arrive then. The declared type `target` can be

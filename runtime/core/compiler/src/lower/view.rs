@@ -1609,6 +1609,20 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        // `value` can be an editor's own field, which stays with
+                        // the viewer who types into it.
+                        if component
+                            && key != "value"
+                            && matches!(sink, SinkClass::ComponentProperty { .. })
+                            && !commonfabric_core_verify::viewer_property(tag, key)
+                            && !self.refers(value.ty)
+                        {
+                            self.public_properties.push(flow::PublicProperty {
+                                name: format!("{tag} {key}"),
+                                at: self.graph.error(&f.file, a.span, "D18", ""),
+                                value: value.trace.clone(),
+                            });
+                        }
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {

@@ -146,7 +146,7 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             "cf-badge",
             "color",
             property("color"),
-            ["success", "neutral"],
+            ["danger", "neutral"],
         ),
         (
             "cf-list-item",

@@ -1694,7 +1694,7 @@ impl Schema<'_> {
                     )?;
                     self.cfc_component(template, tag.index_key(), attributes, children)?;
                 }
-                let public_properties = cfc
+                let properties_only = cfc
                     || [
                         b"cf-empty-state".as_slice(),
                         b"cf-link-preview",
@@ -1741,10 +1741,9 @@ impl Schema<'_> {
                                 )?;
                                 self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
                             }
-                            // These components receive public properties. An attribute
-                            // hole would check only the viewer's display clearance.
-                            if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
-                            {
+                            // These components receive every value as a property. An
+                            // attribute hole would skip the property's own check.
+                            if properties_only && !name.index_key().eq_ignore_ascii_case(b"style") {
                                 require(
                                     !native
                                         && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property == name),

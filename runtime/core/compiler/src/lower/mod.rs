@@ -70,6 +70,7 @@ struct Lower<'a, 'b> {
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
+    public_properties: Vec<flow::PublicProperty>,
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
@@ -361,6 +362,7 @@ pub(crate) fn build(
             member_handlers: Map::new(),
             sinks: vec![],
             guest_writes: vec![],
+            public_properties: vec![],
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
@@ -536,6 +538,7 @@ pub(crate) fn build(
             &Map::new(),
             l.graph.budget,
         )?;
+        flow::check_public(&policies, l.public_properties, &inputs, l.graph.budget)?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
