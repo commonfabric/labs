@@ -15,12 +15,6 @@ pub enum Source {
     Field(FieldUse),
 }
 
-impl Source {
-    pub(super) fn is_event(&self) -> bool {
-        matches!(self, Self::Event(_))
-    }
-}
-
 /// Returns every place that `handler` can take the instance it calls from.
 /// The set is empty if the handler calls none.
 pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> {
@@ -57,7 +51,7 @@ pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<So
         .iter()
         .filter_map(|(parameter, fields)| {
             let &input = def.state.get(parameter)?;
-            let relation = written_relation(plan, input)?;
+            let relation = &plan.relations[&written_field(plan, input)?.relation];
             fields
                 .iter()
                 .any(|&field| holds_instance(relation, field, plan))
@@ -75,17 +69,21 @@ pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<So
     events.chain(inputs).chain(columns).chain(fields).collect()
 }
 
-/// The relation behind an input that names a writable field.
-pub(super) fn written_relation(plan: &ExecutablePlan, input: InputId) -> Option<&RelationDef> {
+/// The field that an input names a writable reference to.
+pub(super) fn written_field(plan: &ExecutablePlan, input: InputId) -> Option<FieldUse> {
     let ty = plan.inputs.get(&input)?.ty;
     let TypeDef::Reference {
-        kind: RefKind::Writable { row_type, .. },
+        kind: RefKind::Writable { row_type, field },
     } = plan.types.get(ty.0 as usize)?
     else {
         return None;
     };
-    let mut relations = plan.relations.values();
-    relations.find(|relation| relation.row_type == *row_type)
+    let mut relations = plan.relations.iter();
+    let (&relation, _) = relations.find(|(_, relation)| relation.row_type == *row_type)?;
+    Some(FieldUse {
+        relation,
+        field: *field,
+    })
 }
 
 fn holds_instance(relation: &RelationDef, field: FieldId, plan: &ExecutablePlan) -> bool {

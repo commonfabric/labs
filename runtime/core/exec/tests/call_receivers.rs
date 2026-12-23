@@ -79,20 +79,24 @@ fn a_button_receives_the_instance_with_its_event() {
 
 #[test]
 fn a_handler_takes_the_instance_from_its_state() {
-    let sources = body("s.board?.add({by:s.saved});");
+    let sources = body("if (s.board!==undefined) s.board.add({by:s.saved});");
     assert_eq!(sources.len(), 1, "{sources:?}");
     assert!(!matches!(sources[0], Source::Event(_)), "{sources:?}");
 }
 
 #[test]
 fn a_handler_can_take_instances_from_several_places() {
-    let sources = body("if (s.saved===3) s.board?.add({by:1}); else s.other?.add({by:1});");
+    let sources = body(
+        "if (s.saved===3 && s.board!==undefined) s.board.add({by:1});
+        if (s.other!==undefined) s.other.add({by:1});",
+    );
     assert_eq!(sources.len(), 2, "{sources:?}");
 }
 
 #[test]
 fn a_handler_can_take_the_instance_from_a_list() {
-    let sources = body("s.entries.at(0)?.board.add({by:1});");
+    let sources =
+        body("const first=s.entries.at(0); if (first!==undefined) first.board.add({by:1});");
     assert_eq!(sources.len(), 1, "{sources:?}");
 }
 

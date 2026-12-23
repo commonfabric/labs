@@ -707,8 +707,8 @@ async fn a_view_calls_a_board_that_the_persons_home_names() {
     let view = BUTTON_VIEW
         .replace("type Verb,UI", "type Verb,type Wish,UI")
         .replace(
-            "board?:Board;",
-            r#"board?:Board; wished?:Wish<Board,"home","board">;"#,
+            "board?:Board}",
+            r#"board?:Board;wished?:Wish<Board,"home","board">}"#,
         )
         .replace("const {board}=s;", "const board=s.wished;")
         .replace(
@@ -1034,12 +1034,12 @@ async fn a_button_sends_stored_data_with_its_label() {
     }
 }
 
-/// Neither an effect of the pattern nor a creation by the called handler
-/// depends on where the call comes from.
+/// What the called handler does in its own space does not depend on where the
+/// call comes from.
 #[tokio::test]
-async fn a_called_verb_can_have_effects_and_create_an_instance() {
+async fn a_called_verb_can_create_an_instance() {
     let board = BOARD
-        .replace("{pattern,", "{pattern,fetchText,type InstanceRef,")
+        .replace("{pattern,", "{pattern,type InstanceRef,")
         .replace(
             "type State = {",
             r#"interface Shown {}
@@ -1047,7 +1047,7 @@ async fn a_called_verb_can_have_effects_and_create_an_instance() {
             export const Note = pattern<NoteState,Shown>((s:PatternState<NoteState>)=>({
                 [UI]:<p>{s.title}</p>
             }));
-            type State = {path?:string;notes:Default<{note:InstanceRef<Shown>}[],[]>;"#,
+            type State = {notes:Default<{note:InstanceRef<Shown>}[],[]>;"#,
         )
         .replace(
             "s.n=s.n+by;",
@@ -1055,14 +1055,7 @@ async fn a_called_verb_can_have_effects_and_create_an_instance() {
             const note: InstanceRef<Shown> = Note({title:"Added"});
             s.notes.push({note});"#,
         )
-        .replace(
-            "=>({\n    n:s.n,",
-            "=>{
-            const page = fetchText({url:s.path});
-            return {n:s.n,made:s.notes.length,page:page.result,",
-        )
-        .replace("[UI]:<p>{s.n}</p>\n}));", "[UI]:<p>{s.n}</p>};\n});");
-    assert!(board.contains("made:"), "{board}");
+        .replace("n:s.n,", "n:s.n,made:s.notes.length,");
     let mut spaces = Spaces::with(&board, VIEW).await;
     for n in [1.0, 2.0] {
         let called = spaces.verb("addOne", []).await;
@@ -1072,6 +1065,29 @@ async fn a_called_verb_can_have_effects_and_create_an_instance() {
             .board_shows("made", Value::Number(f64::to_bits(n)))
             .await;
     }
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_can_belong_to_a_pattern_with_effects() {
+    let board = BOARD
+        .replace("{pattern,", "{pattern,fetchText,")
+        .replace("type State = {", "type State = {path?:string;")
+        .replace(
+            "=>({\n    n:s.n,",
+            "=>{
+            const page = fetchText({url:s.path});
+            return {n:s.n,",
+        )
+        .replace(
+            "[UI]:<p>{s.n}</p>\n}));",
+            "[UI]:<p>{s.n}{page.result}</p>};\n});",
+        );
+    assert!(board.contains("return {n:s.n"), "{board}");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
     spaces.stop().await;
 }
 
@@ -1150,8 +1166,9 @@ const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
 const note = handler<{n:number},State>(({n},s)=>{s.seen=n;});
 export const Watcher = pattern((s:PatternState<State>)=>{
     const {board}=s;
-    const sent = once(note(s), board!==undefined && board.n>0 ? {n:board.n} : undefined);
-    return {connect:connect(s),seen:s.seen,pending:sent.pending,[UI]:<p>{s.seen}</p>};
+    const send = note(s);
+    const sent = once(send, board!==undefined && board.n>0 ? {n:board.n} : undefined);
+    return {connect:connect(s),send,seen:s.seen,pending:sent.pending,[UI]:<p>{s.seen}</p>};
 });
 "#;
     let mut spaces = Spaces::new(VIEW).await;

@@ -729,9 +729,9 @@ impl Live {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
                             let (field, plain) =
                                 exports.fields.get(name).ok_or("Uncached member")?;
-                            let value = field.restore(schema, ty, labels).map_err(|error| {
-                                format!("Invalid cached projection: {error:?}")
-                            })?;
+                            let value = field
+                                .restore(schema, ty, labels)
+                                .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
                             Ok(Ok(Exported {
                                 value,
                                 plain: *plain,

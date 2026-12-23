@@ -1,86 +1,120 @@
 //! What a page can send to a handler, by the source of its pattern.
 #![cfg(not(target_arch = "wasm32"))]
 
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_exec::across::page::{Page, Supply, page};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
+use commonfabric_core_exec::across::page::{Inputs, Page, page};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::InstalledPlan;
 
 const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
     type PerSession,UI} from "@commonfabric/pattern-language";
-type Board = InstanceRef<{n:number;title:string;page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
+type Room = InstanceRef<{n:number;join:Verb<{by:number}>}>;
+type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:Room[];
+    page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
 type State = {
     board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
-    note:Default<string,"">; items:Default<number[],[]>;
-    draft:PerSession<Default<string,"">>;
+    note:Default<string,"">; items:Default<number[],[]>; boards:Default<{board:Board}[],[]>;
+    draft:PerSession<Default<string,"">>; tab:PerSession<Default<string,"a">>;
 };
 "#;
 
-/// Compiles a view with the given handlers and markup, and returns what its
-/// page can send to its only handler that calls another instance.
-fn sent(handlers: &str, markup: &str) -> Page {
-    let plan = view("", handlers, markup);
-    page(&plan, caller(&plan), [])
+struct View {
+    plan: ExecutablePlan,
+    lock: PlanLock,
+    inputs: Inputs,
 }
 
-fn argument(handlers: &str, markup: &str) -> Supply {
-    sent(handlers, markup).argument
-}
-
-/// Whether the session's fields can hold data of the view's space.
-fn session_stored(handlers: &str, markup: &str) -> bool {
-    sent(handlers, markup).session_stored
-}
-
-fn stored() -> Supply {
-    Supply {
-        stored: true,
-        ..Default::default()
-    }
-}
-
-fn view(state: &str, declarations: &str, markup: &str) -> ExecutablePlan {
-    let source = format!(
-        "{}{declarations}
+impl View {
+    /// Compiles a view with the given handlers and markup.
+    fn new(declarations: &str, markup: &str) -> Self {
+        let source = format!(
+            "{DECLARATIONS}{declarations}
 export const View = pattern((s:PatternState<State>)=>{{
     const {{board,other}}=s;
     return {{[UI]:<div>{markup}</div>}};
-}});",
-        DECLARATIONS.replace("board?:Board;", &format!("board?:Board; {state}"))
-    );
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source)].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    let mut nested = vec![];
-    for link in &compiled.links {
-        let hash = PlanHash(link.plan_hash);
-        let plan = InstalledPlan::install_with_imports(
-            &link.plan_bytes,
-            hash,
-            &nested.iter().collect::<Vec<_>>(),
+}});"
         );
-        nested.push(plan.unwrap());
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let mut nested = vec![];
+        for link in &compiled.links {
+            let hash = PlanHash(link.plan_hash);
+            let imports: Vec<_> = nested.iter().collect();
+            let plan = InstalledPlan::install_with_imports(&link.plan_bytes, hash, &imports);
+            nested.push(plan.unwrap());
+        }
+        let hash = PlanHash(compiled.plan_hash);
+        let imports: Vec<_> = nested.iter().collect();
+        let plan = InstalledPlan::install_with_imports(&compiled.plan_bytes, hash, &imports);
+        let plan = plan.unwrap().verified().executable().clone();
+        let lock = compiled.updated_lock;
+        let exports = lock.exports.active.iter();
+        let owners = Inputs::owners(exports.map(|(path, &id)| (path.as_str(), id)));
+        let mut view = Self {
+            plan,
+            lock,
+            inputs: Inputs {
+                owners,
+                ..Default::default()
+            },
+        };
+        for name in ["board", "other", "saved", "note", "draft", "tab"] {
+            let (input, place) = (view.input(name), view.field(name));
+            view.inputs.places.insert(input, place);
+        }
+        view
     }
-    let hash = PlanHash(compiled.plan_hash);
-    let imports: Vec<_> = nested.iter().collect();
-    InstalledPlan::install_with_imports(&compiled.plan_bytes, hash, &imports)
-        .unwrap()
-        .verified()
-        .executable()
-        .clone()
+
+    fn input(&self, name: &str) -> InputId {
+        InputId(self.lock.exports.active[&format!("input:entry#View.{name}")])
+    }
+
+    /// The field that holds a part of the state.
+    fn field(&self, name: &str) -> FieldUse {
+        let relations = self.lock.relations.active.iter();
+        let mut relations = relations.filter(|(path, _)| path.starts_with("entry#View/"));
+        relations
+            .find_map(|(_, &relation)| {
+                let &field = self.lock.fields.get(&relation)?.active.get(name)?;
+                Some(FieldUse {
+                    relation: RelationId(relation),
+                    field: FieldId(field),
+                })
+            })
+            .unwrap_or_else(|| panic!("no field for {name}"))
+    }
+
+    /// What the page can send to the only handler that calls an instance.
+    fn page(&self) -> Page {
+        page(&self.plan, &self.inputs, caller(&self.plan))
+    }
+}
+
+/// Whether the event's argument can hold data of the view's space.
+fn argument(handlers: &str, markup: &str) -> bool {
+    View::new(handlers, markup).page().argument
+}
+
+/// Whether the draft can hold data of the view's space.
+fn draft(handlers: &str, markup: &str) -> bool {
+    let view = View::new(handlers, markup);
+    view.page().session.contains(&view.field("draft"))
 }
 
 /// The plan's only handler that calls another instance.
@@ -102,18 +136,12 @@ fn caller(plan: &ExecutablePlan) -> HandlerId {
     *caller
 }
 
-/// The argument of a button that calls the board itself.
-fn button(argument: &str) -> Supply {
+/// Whether a button that calls the board itself can send data of its space.
+fn button(argument: &str) -> bool {
     self::argument(
         "",
         &format!("{{board!==undefined && <button onClick={{()=>board.{argument}}}>Go</button>}}"),
     )
-}
-
-/// How many instances' exports the argument can hold, if it has no other data.
-fn exports(supply: Supply) -> usize {
-    assert!(!supply.stored, "{supply:?}");
-    supply.exports.len()
 }
 
 /// A handler that calls the board with a constant.
@@ -132,12 +160,22 @@ const SEND: &str = r#"const send = handler<void,State>((_,s)=>{
     s.board.post({text:s.draft});
     s.draft="";
 });"#;
+/// A control for the draft and a button that sends it.
+const DRAFT: &str = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+    <button onClick={send(s)}>Send</button>";
 
 #[test]
-fn a_button_sends_constants_and_exports() {
-    assert_eq!(button("add({by:1})"), Supply::default());
-    assert_eq!(exports(button("add({by:board.n})")), 1);
-    assert_eq!(exports(button("add({by:board.n+1})")), 1);
+fn a_button_sends_constants_and_exports_of_the_called_instance() {
+    for argument in [
+        "add({by:1})",
+        "add({by:board.n})",
+        "add({by:board.n+1})",
+        "post({text:board.title})",
+        "add({by:board.page({at:1}).size})",
+        "add({by:board.items.length})",
+    ] {
+        assert!(!button(argument), "{argument}");
+    }
 }
 
 #[test]
@@ -148,35 +186,50 @@ fn a_button_sends_stored_data() {
         "add({by:s.items.length})",
         "post({text:s.note})",
         "add({by:board.n+s.saved})",
+        // The answer to a query depends on the question the view asked.
+        "add({by:board.page({at:s.saved}).size})",
+        "add({by:board.items.filter(i=>i.id>s.saved).length})",
     ] {
-        assert!(button(argument).stored, "{argument}");
+        assert!(button(argument), "{argument}");
     }
 }
 
 #[test]
 fn a_button_sends_stored_data_through_a_handler_of_the_view() {
-    let press = |by: &str| {
+    for (by, stored) in [("1", false), ("board?.n ?? 0", false), ("s.saved", true)] {
         let markup = format!("<button onClick={{()=>pass(s)({{by:{by}}})}}>Go</button>");
-        argument(PASS, &markup)
+        assert_eq!(argument(PASS, &markup), stored, "{by}");
+    }
+}
+
+/// Which instance a second reference names is data of the view's space.
+#[test]
+fn an_export_of_another_instance_counts_as_stored_data() {
+    let markup = "{board!==undefined && other!==undefined &&
+        <button onClick={()=>board.add({by:other.n+board.n})}>Go</button>}";
+    assert!(argument("", markup));
+}
+
+#[test]
+fn a_button_beside_each_row_of_the_called_instance_sends_its_exports() {
+    let list = |list: &str, call: &str| {
+        let markup = format!(
+            "{{board!==undefined && {list}.map(i=><button onClick={{()=>{call}}}>Go</button>)}}"
+        );
+        argument("", &markup)
     };
-    assert_eq!(press("1"), Supply::default());
-    assert_eq!(press("s.saved"), stored());
+    assert!(!list("board.items", "board.add({by:i.id})"));
+    assert!(!list("board.items", "board.add({by:1})"));
+    assert!(list("board.items", "board.add({by:i.id+s.saved})"));
+    assert!(list("s.items", "board.add({by:i})"));
+    assert!(!list("board.rooms", "i.join({by:i.n})"));
+    assert!(list("board.rooms", "i.join({by:s.saved})"));
 }
 
 #[test]
-fn a_button_tells_the_exports_of_each_instance_apart() {
-    let supply = argument(
-        "",
-        "{board!==undefined && other!==undefined &&
-            <button onClick={()=>board.add({by:other.n+board.n})}>Go</button>}",
-    );
-    assert_eq!(exports(supply), 2);
-}
-
-/// The answer to a query depends on the question the view asked.
-#[test]
-fn the_answer_to_a_query_counts_as_stored_data() {
-    assert!(button("add({by:board.page({at:s.saved}).size})").stored);
+fn a_button_beside_each_stored_reference_can_send_a_constant() {
+    let markup = "{s.boards.map(e=><button onClick={()=>e.board.add({by:1})}>Go</button>)}";
+    assert!(!argument("", markup));
 }
 
 #[test]
@@ -184,7 +237,7 @@ fn a_condition_that_only_shows_the_button_does_not_count() {
     for condition in ["board!==undefined && s.open", "s.open && board!==undefined"] {
         let markup =
             format!("{{{condition} && <button onClick={{()=>board.add({{by:1}})}}>Go</button>}}");
-        assert_eq!(argument("", &markup), Supply::default(), "{condition}");
+        assert!(!argument("", &markup), "{condition}");
     }
 }
 
@@ -196,19 +249,30 @@ fn a_button_in_either_branch_sends_the_boards_exports() {
         format!("s.open ? <b>Open</b> : {button}"),
     ] {
         let markup = format!("{{board!==undefined && ({branches})}}");
-        assert_eq!(exports(argument("", &markup)), 1, "{branches}");
+        assert!(!argument("", &markup), "{branches}");
     }
 }
 
 /// The host sees the handler of an event, but not which button sent it.
 #[test]
 fn one_button_with_stored_data_counts_for_every_button_of_the_verb() {
-    let supply = argument(
-        "",
-        "{board!==undefined && <button onClick={()=>board.add({by:1})}>One</button>}
-         {board!==undefined && <button onClick={()=>board.add({by:s.saved})}>Saved</button>}",
-    );
-    assert!(supply.stored);
+    let markup = "{board!==undefined && <button onClick={()=>board.add({by:1})}>One</button>}
+        {board!==undefined && <button onClick={()=>board.add({by:s.saved})}>Saved</button>}";
+    assert!(argument("", markup));
+}
+
+#[test]
+fn buttons_can_send_different_instances_their_own_exports() {
+    let markup = "{board!==undefined && <button onClick={()=>board.add({by:board.n})}>One</button>}
+        {other!==undefined && <button onClick={()=>other.add({by:other.n})}>Other</button>}";
+    assert!(!argument("", markup));
+}
+
+#[test]
+fn a_button_that_calls_one_of_two_instances_cannot_send_the_exports_of_one() {
+    let markup = "{board!==undefined && other!==undefined &&
+        <button onClick={()=>(s.open?board:other).add({by:other.n})}>Go</button>}";
+    assert!(argument("", markup));
 }
 
 #[test]
@@ -218,7 +282,80 @@ fn an_event_shows_which_references_are_stored() {
         s.board.add({by:e.other===undefined?1:2});
     });"#;
     let markup = "<button onClick={()=>go(s)({other})}>Go</button>";
-    assert_eq!(argument(go, markup), stored());
+    assert!(argument(go, markup));
+}
+
+/// Twelve steps make a value with thousands of parts.
+#[test]
+fn a_value_with_many_parts_counts_as_a_whole() {
+    let mut steps = "const a0={l:s.saved,r:1};".to_owned();
+    for step in 0..12 {
+        steps += &format!("const a{}={{l:a{step},r:a{step}}};", step + 1);
+    }
+    let press = |by: &str| {
+        let pass = PASS.replace("const pass", "const call");
+        let markup = format!(
+            "{{(()=>{{{steps} return <button onClick={{()=>call(s)({{by:{by}}})}}>Go</button>;}})()}}"
+        );
+        argument(&pass, &markup)
+    };
+    assert!(press("a12.l.r.l.r.l.r.l.r.l.r.l.r.l"));
+}
+
+#[test]
+fn a_typed_draft_is_supplied() {
+    assert!(!draft(&format!("{EDIT}{SEND}"), DRAFT));
+    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
+        {board!==undefined && <button onClick={()=>board.post({text:s.draft})}>Send</button>}";
+    assert!(!argument(EDIT, markup));
+}
+
+#[test]
+fn a_draft_that_can_hold_stored_data_is_not_supplied() {
+    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.note;});";
+    let handlers = format!("{EDIT}{SEND}{copy}");
+    let markup = format!("{DRAFT}<button onClick={{copy(s)}}>Copy</button>");
+    assert!(
+        draft(&handlers, &markup),
+        "another handler copies stored data into the draft"
+    );
+    let direct = markup.replace(
+        "<button onClick={send(s)}>Send</button>",
+        "{board!==undefined && <button onClick={()=>board.post({text:s.draft})}>Send</button>}",
+    );
+    assert!(argument(&format!("{EDIT}{copy}"), &direct));
+    let shown = DRAFT.replace("value={s.draft}", "value={s.note}");
+    assert!(
+        draft(&format!("{EDIT}{SEND}"), &shown),
+        "the control starts with stored data"
+    );
+}
+
+#[test]
+fn stored_data_in_one_field_of_the_session_does_not_count_for_another() {
+    let show = "const show = handler<void,State>((_,s)=>{s.tab=s.note;});";
+    let markup = format!("{DRAFT}<button onClick={{show(s)}}>Show</button>");
+    let view = View::new(&format!("{EDIT}{SEND}{show}"), &markup);
+    assert_eq!(view.page().session, [view.field("tab")].into());
+    // The draft can then come from the other field.
+    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.tab;});";
+    let markup = format!("{markup}<button onClick={{copy(s)}}>Copy</button>");
+    assert!(draft(&format!("{EDIT}{SEND}{show}{copy}"), &markup));
+}
+
+#[test]
+fn a_draft_can_start_with_an_export_of_the_called_instance() {
+    for (name, stored) in [("board", false), ("other", true)] {
+        let start = format!(
+            r#"const start = handler<void,State>((_,s)=>{{
+                if (s.{name}===undefined) throw new Error("Not connected.");
+                s.draft=s.{name}.title;
+            }});"#
+        );
+        let markup = format!("{DRAFT}<button onClick={{start(s)}}>Edit</button>");
+        let handlers = format!("{EDIT}{SEND}{start}");
+        assert_eq!(draft(&handlers, &markup), stored, "{name}");
+    }
 }
 
 #[test]
@@ -226,43 +363,8 @@ fn a_draft_does_not_hide_which_references_are_stored() {
     let mark = r#"const mark = handler<void,State>((_,s)=>{
         s.draft=s.other===undefined?"":"set";
     });"#;
-    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={mark(s)}>Mark</button>
-        <button onClick={send(s)}>Send</button>";
-    assert!(session_stored(&format!("{EDIT}{SEND}{mark}"), markup));
-}
-
-#[test]
-fn a_typed_draft_is_supplied() {
-    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={send(s)}>Send</button>";
-    assert!(!session_stored(&format!("{EDIT}{SEND}"), markup));
-    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
-        {board!==undefined && <button onClick={()=>board.post({text:s.draft})}>Send</button>}";
-    assert_eq!(argument(EDIT, markup), Supply::default());
-}
-
-#[test]
-fn a_draft_that_can_hold_stored_data_is_not_supplied() {
-    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.note;});";
-    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={copy(s)}>Copy</button>
-        <button onClick={send(s)}>Send</button>";
-    assert!(
-        session_stored(&format!("{EDIT}{SEND}{copy}"), markup),
-        "another handler copies stored data into the draft"
-    );
-    let direct = markup.replace(
-        "<button onClick={send(s)}>Send</button>",
-        "{board!==undefined && <button onClick={()=>board.post({text:s.draft})}>Send</button>}",
-    );
-    assert_eq!(argument(&format!("{EDIT}{copy}"), &direct), stored());
-    let markup = "<cf-input value={s.note} oncf-input={edit(s)}/>
-        <button onClick={send(s)}>Send</button>";
-    assert!(
-        session_stored(&format!("{EDIT}{SEND}"), markup),
-        "the control starts with stored data"
-    );
+    let markup = format!("{DRAFT}<button onClick={{mark(s)}}>Mark</button>");
+    assert!(draft(&format!("{EDIT}{SEND}{mark}"), &markup));
 }
 
 /// The nested component decides itself what it sends to the verb.
@@ -272,7 +374,7 @@ fn a_verb_that_a_nested_component_receives_can_get_stored_data() {
         [UI]:<button onClick={()=>s.act({by:s.size})}>Go</button>
     }));"#;
     let markup = "<Child size={s.saved} act={pass(s)}/>";
-    assert_eq!(argument(&format!("{PASS}{child}"), markup), stored());
+    assert!(argument(&format!("{PASS}{child}"), markup));
 }
 
 #[test]
@@ -280,25 +382,23 @@ fn a_nested_component_does_not_change_what_the_view_sends() {
     let child = "const Child = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{s.size}</p>}));";
     let markup = "<Child size={s.saved}/>
         {board!==undefined && <button onClick={()=>board.add({by:1})}>Go</button>}";
-    assert_eq!(argument(child, markup), Supply::default());
-    let markup = "<Child size={s.saved}/>
-        <cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={send(s)}>Send</button>";
-    assert!(!session_stored(&format!("{EDIT}{SEND}{child}"), markup));
+    assert!(!argument(child, markup));
+    let markup = format!("<Child size={{s.saved}}/>{DRAFT}");
+    assert!(!draft(&format!("{EDIT}{SEND}{child}"), &markup));
 }
 
 /// The created instance decides itself what it sends to the verb.
 #[test]
 fn a_verb_that_a_created_instance_receives_can_get_stored_data() {
     let markup = "<button onClick={()=>pass(s)({by:1})}>Add</button>";
-    let mut plan = view("", PASS, markup);
-    let handler = caller(&plan);
-    assert_eq!(page(&plan, handler, []).argument, Supply::default());
+    let mut view = View::new(PASS, markup);
+    assert!(!view.page().argument);
+    let handler = caller(&view.plan);
     let input = InputId(0);
     let capture = VerbCapture { handler, input };
-    let created = plan.interface.verb_captures.entry(SubPlanUseId(0));
+    let created = view.plan.interface.verb_captures.entry(SubPlanUseId(0));
     created.or_default().insert(input, capture);
-    assert_eq!(page(&plan, handler, []).argument, stored());
+    assert!(view.page().argument);
 }
 
 #[test]
@@ -308,21 +408,19 @@ fn an_event_without_a_value_sends_nothing() {
         "<cf-vscroll snapToBottom oncf-scroll={add(s)}><p>{s.note}</p></cf-vscroll>",
         "<cf-input value={s.note} oncf-focus={add(s)}/>",
     ] {
-        assert_eq!(argument(ADD, control), Supply::default(), "{control}");
+        assert!(!argument(ADD, control), "{control}");
     }
 }
 
 #[test]
 fn a_draft_stays_typed_in_a_view_with_tabs() {
     let choose = "const choose = handler<{value:string},State>(({value},s)=>{s.tab=value;});";
-    let markup = r#"<cf-tabs value={s.tab} oncf-change={choose(s)}>
+    let markup = format!(
+        r#"<cf-tabs value={{s.tab}} oncf-change={{choose(s)}}>
             <cf-tab-list><cf-tab value="a">A</cf-tab><cf-tab value="b">B</cf-tab></cf-tab-list>
-        </cf-tabs>
-        <cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={send(s)}>Send</button>"#;
-    let state = r#"tab:PerSession<Default<string,"a">>;"#;
-    let plan = view(state, &format!("{EDIT}{SEND}{choose}"), markup);
-    assert!(!page(&plan, caller(&plan), []).session_stored);
+        </cf-tabs>{DRAFT}"#
+    );
+    assert!(!draft(&format!("{EDIT}{SEND}{choose}"), &markup));
 }
 
 /// A link that the view shows can put stored data into its own address.
@@ -330,28 +428,15 @@ fn a_draft_stays_typed_in_a_view_with_tabs() {
 fn a_draft_from_the_address_of_the_page_is_not_supplied() {
     let markup = r#"<cf-url-param name="note" value={s.draft} oncf-change={edit(s)}/>
         <button onClick={send(s)}>Send</button>"#;
-    assert!(session_stored(&format!("{EDIT}{SEND}"), markup));
+    assert!(draft(&format!("{EDIT}{SEND}"), markup));
 }
 
 /// Whoever creates an instance chooses the values of its inputs.
 #[test]
 fn a_draft_that_the_instance_was_created_with_is_not_supplied() {
-    let markup = "<cf-input value={s.draft} oncf-input={edit(s)}/>
-        <button onClick={send(s)}>Send</button>";
-    let plan = view("", &format!("{EDIT}{SEND}"), markup);
-    let inputs = |scope| {
-        let of_scope = plan
-            .inputs
-            .iter()
-            .filter(move |(_, def)| def.scope == scope);
-        of_scope.map(|(&input, _)| input).collect::<Vec<_>>()
-    };
-    let session = inputs(Some(Scope::PerSession));
-    assert!(!session.is_empty());
-    for input in session {
-        assert!(page(&plan, caller(&plan), [input]).session_stored);
+    let mut view = View::new(&format!("{EDIT}{SEND}"), DRAFT);
+    for (name, stored) in [("saved", vec![]), ("draft", vec![view.field("draft")])] {
+        view.inputs.bound = [view.input(name)].into();
+        assert_eq!(view.page().session, stored.into_iter().collect(), "{name}");
     }
-    let others = inputs(None);
-    assert!(!others.is_empty());
-    assert!(!page(&plan, caller(&plan), others).session_stored);
 }

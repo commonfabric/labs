@@ -17,10 +17,11 @@ use crate::{
     interconnect::GateRefusal,
     persistence,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     RowKey, World,
     across::{
-        page::page,
+        page::{Inputs, page},
         receiver::{Source, receivers},
     },
     client::views::Field,
@@ -419,29 +420,26 @@ impl Execution<'_> {
             .borrow_mut()
             .read(|s| s.bindings(Id::from_bytes(instance)))
             .map_err(unavailable)?;
-        let page = page(plan, handler, bound.into_keys());
-        let mut stored = reads.stored(space)
-            || page.argument.stored
-            || page.session_stored && reads.session(plan);
-        // The page can show the exports of other instances and send them. Which
-        // instance an input names is data of this space, unless it is the
-        // called one.
-        let mut shown = BTreeSet::new();
-        for &input in &page.argument.exports {
-            let named = live
-                .named_instances(peer, message, instance, installed, Source::Input(input))
-                .ok_or(ReasonClass::Unavailable)?;
-            if named != [handle] {
-                stored = true;
-                shown.extend(named.into_iter().filter_map(space));
-            }
-        }
-        shown.remove(&to.space);
-        let mut added = Vec::with_capacity(shown.len() + 1);
-        for at in shown {
-            added.push(live.audience(at).ok_or(ReasonClass::Unavailable)?);
-        }
-        added.extend(stored.then(|| members_label(live)));
+        let lock = installed.lock.as_deref();
+        let lock = lock.and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
+        let exports = lock.iter().flat_map(|lock| lock.exports.active.iter());
+        let places = world.inputs.iter().map(|(&input, (row, field))| {
+            let relation = row.relation;
+            let field = *field;
+            (input, FieldUse { relation, field })
+        });
+        let inputs = Inputs {
+            places: places.collect(),
+            owners: Inputs::owners(exports.map(|(path, &id)| (path.as_str(), id))),
+            bound: bound.into_keys().collect(),
+        };
+        let page = page(plan, &inputs, handler);
+        // The page can also show the exports of other instances and send them.
+        // Which instance an input names is data of this space, unless it is
+        // the called one.
+        let stored =
+            reads.stored(space) || page.argument || !reads.session(plan).is_disjoint(&page.session);
+        let added = stored.then(|| members_label(live));
 
         // An export that goes back to its space needs no label of that space.
         // Any other label with the same readers stays.
@@ -456,7 +454,7 @@ impl Execution<'_> {
             let audience = labels.resolve(&audience).map_err(|_| ReasonClass::Policy)?;
             returned.extend_from_slice(audience.confidentiality());
             returned.retain(|clause| {
-                !holds(world, given, |label| {
+                !holds(world, &reads, |label| {
                     let label = labels.resolve(label);
                     label.map_or(true, |label| label.confidentiality().contains(clause))
                 })
@@ -466,7 +464,7 @@ impl Execution<'_> {
             label
                 .confidentiality
                 .retain(|clause| !returned.contains(clause));
-            for space in &added {
+            if let Some(space) = &added {
                 label.confidentiality =
                     join_confidentiality(&label.confidentiality, &space.confidentiality);
             }
@@ -505,11 +503,23 @@ impl Execution<'_> {
     }
 }
 
-/// Whether a label meets `test` in what a handler could read of its own space.
-/// The exports of other instances do not count.
-fn holds(world: &World, given: &Given, test: impl Fn(&TimedLabel) -> bool) -> bool {
+/// Whether a label meets `test` in what a handler can have read of its own
+/// space. The exports of other instances do not count.
+fn holds(world: &World, reads: &Reads<'_>, test: impl Fn(&TimedLabel) -> bool) -> bool {
     fn within(value: &Datum, test: &impl Fn(&TimedLabel) -> bool) -> bool {
         test(&value.label) || value.children().any(|child| within(child, test))
+    }
+    let mut fields = reads.observed.fields.iter();
+    if reads.given.values.iter().any(|value| within(value, &test))
+        || fields.any(|((row, field), value)| {
+            let declared = world.field_labels.get(&(row.relation, *field));
+            within(value, &test) || declared.is_some_and(&test)
+        })
+    {
+        return true;
+    }
+    if !reads.observed.stored {
+        return false;
     }
     let mut rows = world.rows.values();
     rows.any(|row| test(&row.existence) || row.fields.values().any(|value| within(value, &test)))
@@ -520,7 +530,6 @@ fn holds(world: &World, given: &Given, test: impl Fn(&TimedLabel) -> bool) -> bo
         || world.field_labels.values().any(&test)
         || world.policies.values().any(&test)
         || world.context.values().any(|value| within(value, &test))
-        || given.values.iter().any(|value| within(value, &test))
 }
 
 /// Where a handler found a reference: a stored field, or an input without one.
@@ -531,8 +540,8 @@ type Place = Result<(RowKey, FieldId), InputId>;
 pub(super) struct Given {
     /// Whether an input holds data that the space stores.
     stored: bool,
-    /// Whether an input holds what the session sent.
-    supplied: bool,
+    /// The fields of the inputs that hold what the session sent.
+    session: BTreeSet<FieldUse>,
     instances: BTreeSet<(Place, Id)>,
     values: Vec<Datum>,
 }
@@ -562,8 +571,13 @@ impl Given {
                     let place = place.cloned().ok_or(input);
                     self.instances.insert((place, id));
                 }
-                None if supplied => self.supplied = true,
-                None => self.stored = true,
+                None => match place.filter(|_| supplied) {
+                    Some((row, field)) => drop(self.session.insert(FieldUse {
+                        relation: row.relation,
+                        field: *field,
+                    })),
+                    None => self.stored = true,
+                },
             },
         }
     }
@@ -597,13 +611,18 @@ impl Reads<'_> {
             || self.observed.members.keys().any(|&id| space(id).is_none())
     }
 
-    /// Whether the handler read a field of its session.
-    fn session(&self, plan: &ExecutablePlan) -> bool {
-        self.given.supplied
-            || self.observed.fields.keys().any(|(row, _)| {
-                let relation = plan.relations.get(&row.relation);
-                relation.is_none_or(|relation| relation.scope == Scope::PerSession)
-            })
+    /// The fields of its session that the handler read.
+    fn session(&self, plan: &ExecutablePlan) -> BTreeSet<FieldUse> {
+        let fields = self.observed.fields.keys();
+        let fields = fields.filter(|(row, _)| {
+            let relation = plan.relations.get(&row.relation);
+            relation.is_none_or(|relation| relation.scope == Scope::PerSession)
+        });
+        let fields = fields.map(|(row, field)| FieldUse {
+            relation: row.relation,
+            field: *field,
+        });
+        fields.chain(self.given.session.iter().cloned()).collect()
     }
 
     /// Whether the handler read exports, all of them from `to`, and none with
@@ -1048,12 +1067,13 @@ impl Live {
     /// Runs a call that another space recorded, under the access its caller
     /// has here now. [`Self::settled_call`] has found no earlier outcome.
     /// `charge` takes a place in this space's queue if the caller's rate here,
-    /// at most that of the given role, admits one more event. The call keeps
-    /// the place until it has run.
+    /// at most that of the given role, admits one more event. `admitted` holds
+    /// the place, and an earlier attempt of the same call can have taken it.
     pub(in crate::directory) fn receive_call(
         mut self,
         delivery: &Delivery,
         settings: &CreationPolicy,
+        admitted: &mut Option<QueueSlot>,
         charge: impl FnOnce(Role) -> Result<QueueSlot, Busy>,
     ) -> HostResult<(Self, Delivered)> {
         let call = &delivery.call;
@@ -1129,9 +1149,12 @@ impl Live {
             return Ok((self, Delivered::refused(class)));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
-        let Ok(_slot) = charge(cap) else {
-            return Ok((self, Delivered::Full));
-        };
+        if admitted.is_none() {
+            let Ok(slot) = charge(cap) else {
+                return Ok((self, Delivered::Full));
+            };
+            *admitted = Some(slot);
+        }
         let interface = &installed.plan.interface;
         if settings.requires_review(&installed, handler)
             || interface.trusted_actions.contains_key(&handler)

@@ -11,7 +11,7 @@ use super::{
     create::{Shared, Turn, Unavailable},
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::{Busy, PrincipalId};
+use commonfabric_core_exec::space_instance::{Busy, PrincipalId, QueueSlot};
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -114,6 +114,9 @@ impl Shared {
             person,
         } = route;
         let mut waited = false;
+        // An attempt that has to wait for another space keeps its place, so
+        // the person's rate counts the call once.
+        let mut admitted = None;
         loop {
             let next = move |shared: &Arc<Self>, turn: &mut Turn| {
                 let delivery = match turn.slot.live.as_ref() {
@@ -129,14 +132,18 @@ impl Shared {
             let Some(delivery) = self.call_turn(route, source, next).await? else {
                 return Ok(());
             };
-            let receive = |shared: &Arc<Self>, turn: &mut Turn| {
-                let delivered = shared.receive_call(turn, &delivery)?;
-                Ok((delivery, delivered))
+            let mut slot = admitted.take();
+            let receive = move |shared: &Arc<Self>, turn: &mut Turn| {
+                let delivered = shared.receive_call(turn, &delivery, &mut slot)?;
+                Ok((delivery, delivered, slot))
             };
-            let (delivery, delivered) = self.call_turn(route, destination, receive).await?;
+            let (delivery, delivered, slot) = self.call_turn(route, destination, receive).await?;
             let answer = match delivered {
                 Delivered::Answered(answer) => answer,
-                Delivered::Needs(space) if self.open_source(route, space).await? => continue,
+                Delivered::Needs(space) if self.open_source(route, space).await? => {
+                    admitted = slot;
+                    continue;
+                }
                 Delivered::Needs(_) => Answer::refused(ReasonClass::Unavailable),
                 // A rate counts the events of one second.
                 Delivered::Full if !waited => {
@@ -239,6 +246,7 @@ impl Shared {
         self: &Arc<Self>,
         turn: &mut Turn,
         delivery: &Delivery,
+        admitted: &mut Option<QueueSlot>,
     ) -> HostResult<Delivered> {
         // An earlier delivery can have run before the space was deleted.
         let Some(live) = turn.slot.live.as_mut() else {
@@ -271,7 +279,7 @@ impl Shared {
         let mut delivered = None;
         let updated = turn.slot.update(|live| {
             let before = live.application.changed.as_ref().map(|c| c.0);
-            let (mut live, reply) = live.receive_call(delivery, &self.policy, charge)?;
+            let (mut live, reply) = live.receive_call(delivery, &self.policy, admitted, charge)?;
             self.finish_sources(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
                 self.invalidate_from(id, Some(delivery.cause(session.as_ref())))?;

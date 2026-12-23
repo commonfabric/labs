@@ -4,73 +4,102 @@
 //! labels of the data that they are made from. A call takes data to another
 //! space with its label, so the host has to know whether the page can have
 //! put data of its own space there. The analysis follows the templates and the
-//! function of each view. It counts every form that it does not model as such
-//! data, so a label can be added without need but is never missing.
+//! queries and functions of each view. It counts every form that it does not
+//! model as such data, so a label can be added without need but is never
+//! missing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use commonfabric_core_ir::plan::*;
 
-use super::receiver::{Source, references, used_inputs, written_relation};
+use super::receiver::{Source, references, used_inputs, written_field};
 
-/// What an event's argument can hold besides constants, values that the acting
-/// person supplied, their identity and the event's time.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Supply {
-    /// Data that the page's own space stores.
-    pub stored: bool,
-    /// The inputs that name the instances whose exports it can hold, or whose
-    /// presence it can depend on.
-    pub exports: BTreeSet<InputId>,
+/// The most values that the analysis follows inside one record or array. A
+/// larger one counts as a whole.
+const MAX_PARTS: u32 = 256;
+/// The most values that the analysis visits. What it did not visit counts as
+/// stored data.
+const MAX_STEPS: u32 = 1_000_000;
+
+/// What the plan alone does not say about the inputs of an instance.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    /// The field that holds the value of each input.
+    pub places: BTreeMap<InputId, FieldUse>,
+    /// The input that names the instance, for each input that holds one of its
+    /// exports.
+    pub owners: BTreeMap<InputId, InputId>,
+    /// The inputs whose values the instance was created with.
+    pub bound: BTreeSet<InputId>,
 }
 
-/// The parts of an event that a page sends to a handler.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Page {
-    pub argument: Supply,
-    /// Whether the session's fields can hold anything but supplied values.
-    pub session_stored: bool,
-}
-
-/// Returns what a page can send to `handler`. `bound` names the inputs whose
-/// values the instance was created with.
-pub fn page(
-    plan: &ExecutablePlan,
-    handler: HandlerId,
-    bound: impl IntoIterator<Item = InputId>,
-) -> Page {
-    let conditions = conditions(plan);
-    let analysis = |session| Analysis {
-        plan,
-        conditions: &conditions,
-        session,
-    };
-    let Some(def) = plan.handlers.get(&handler) else {
-        return Page {
-            argument: Supply::stored(),
-            session_stored: true,
+impl Inputs {
+    /// Finds the owners in the names that the compiler gave a plan's inputs.
+    pub fn owners<'a>(
+        exports: impl Iterator<Item = (&'a str, u32)> + Clone,
+    ) -> BTreeMap<InputId, InputId> {
+        let inputs: BTreeMap<_, _> = exports
+            .clone()
+            .filter_map(|(path, id)| Some((path.strip_prefix("input:")?, InputId(id))))
+            .collect();
+        // A name with a dot can leave open which input an export belongs to.
+        let owner = |path: &str| {
+            let ends = path.match_indices('.').map(|(end, _)| &path[..end]);
+            let mut owners = ends.filter_map(|path| inputs.get(path).copied());
+            owners.next().filter(|_| owners.next().is_none())
         };
-    };
-    // A session field holds only supplied values if the instance was created
-    // without one, and every handler that writes one stores only supplied
-    // values, assuming the same of what it reads. Which stored references are
-    // set is data of the space, except for the one that the call itself names.
-    let given = bound.into_iter().any(|input| {
-        let input = plan.inputs.get(&input);
-        input.is_none_or(|input| input.scope == Some(Scope::PerSession))
-    });
-    let called = references(plan, def);
-    let one = called.len() <= 1;
-    let session = !given && one && analysis(true).supplies_session(&called);
-    let mut argument = analysis(session).argument(handler, def);
-    argument.stored |= !one && called.iter().any(Source::is_event);
-    Page {
-        argument,
-        session_stored: !session,
+        exports
+            .filter_map(|(path, id)| Some((InputId(id), owner(path.strip_prefix("member:")?)?)))
+            .collect()
     }
 }
 
-impl Supply {
+/// What a page can send to a handler besides constants, values that the acting
+/// person supplied, their identity, the event's time, and exports of the
+/// instance that the handler calls.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Page {
+    /// Whether the event's argument can hold such data.
+    pub argument: bool,
+    /// The session's fields that can hold such data.
+    pub session: BTreeSet<FieldUse>,
+}
+
+/// Returns what a page can send to `handler`.
+pub fn page(plan: &ExecutablePlan, inputs: &Inputs, handler: HandlerId) -> Page {
+    let analysis = Analysis {
+        plan,
+        inputs,
+        conditions: conditions(plan),
+        rows: Default::default(),
+        steps: Cell::new(MAX_STEPS),
+    };
+    let Some(def) = plan.handlers.get(&handler) else {
+        return Page {
+            argument: true,
+            session: analysis.session_fields(|_, _| true),
+        };
+    };
+    analysis.page(handler, def)
+}
+
+/// What a value can be made from.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Contents {
+    /// Whether it can hold data that the page's own space stores.
+    stored: bool,
+    /// The fields of the session that it can come from.
+    session: BTreeSet<FieldUse>,
+    /// The inputs that name the instances whose exports it can hold. A
+    /// reference to an instance counts as one too.
+    exports: BTreeSet<InputId>,
+}
+
+impl Contents {
     fn stored() -> Self {
         Self {
             stored: true,
@@ -78,8 +107,31 @@ impl Supply {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        !self.stored && self.exports.is_empty()
+    fn session(field: FieldUse) -> Self {
+        Self {
+            session: [field].into(),
+            ..Self::default()
+        }
+    }
+
+    fn exports(input: InputId) -> Self {
+        Self {
+            exports: [input].into(),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.stored |= other.stored;
+        self.session.extend(other.session.iter().cloned());
+        self.exports.extend(&other.exports);
+    }
+
+    /// Whether this holds data of the page's space if `session` names the
+    /// session's fields that can. Which instance an input names is such data
+    /// too, except for those in `called`: the call itself names them.
+    fn holds_stored(&self, session: &BTreeSet<FieldUse>, called: &BTreeSet<InputId>) -> bool {
+        self.stored || !self.exports.is_subset(called) || !self.session.is_disjoint(session)
     }
 }
 
@@ -89,24 +141,26 @@ type Conditions = BTreeMap<TemplateId, Vec<(FieldId, u32)>>;
 /// The position of an instruction in a function's nested blocks.
 type Site = Vec<u32>;
 
+/// The arms that a template's regions chose, by the site of each condition.
+type Known = BTreeMap<Site, u32>;
+
 struct Analysis<'a> {
     plan: &'a ExecutablePlan,
-    conditions: &'a Conditions,
-    /// Whether every session field holds only supplied values.
-    session: bool,
+    inputs: &'a Inputs,
+    conditions: Conditions,
+    rows: RefCell<BTreeMap<(ViewId, Known), Rc<Origin>>>,
+    steps: Cell<u32>,
 }
 
-/// Where a value in a view's function can come from.
+/// What a value in a view's function can come from.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Origin {
-    saved: bool,
-    /// The inputs whose instances supplied an export or decided the value.
-    exports: BTreeSet<InputId>,
-    /// The inputs this value can be an instance reference from.
-    handles: BTreeSet<InputId>,
+    contents: Contents,
     /// The instruction that produced the value, if it has only one.
     site: Option<Site>,
     parts: Parts,
+    /// The number of values inside this one.
+    size: u32,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -118,29 +172,59 @@ enum Parts {
     Single(Box<Origin>),
 }
 
-impl Origin {
-    fn saved() -> Self {
+impl From<Contents> for Origin {
+    fn from(contents: Contents) -> Self {
         Self {
-            saved: true,
+            contents,
             ..Self::default()
         }
     }
+}
 
-    /// Adds what a value computed from `other` depends on.
-    fn depend(&mut self, other: &Self) {
-        self.saved |= other.saved || !other.handles.is_empty();
-        self.exports.extend(&other.exports);
-        match &other.parts {
-            Parts::Whole => {}
-            Parts::Record(fields) => fields.values().for_each(|f| self.depend(f)),
-            Parts::Single(element) => self.depend(element),
+impl From<Parts> for Origin {
+    fn from(parts: Parts) -> Self {
+        let mut origin = Self {
+            parts,
+            ..Self::default()
+        };
+        origin.size = match &origin.parts {
+            Parts::Whole => 0,
+            Parts::Record(fields) => fields
+                .values()
+                .fold(0, |size, field| size.saturating_add(field.size + 1)),
+            Parts::Single(element) => element.size + 1,
+        };
+        if origin.size > MAX_PARTS {
+            return origin.all().into();
         }
+        origin
+    }
+}
+
+impl Origin {
+    fn stored() -> Self {
+        Contents::stored().into()
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Self> {
+        let (fields, element) = match &self.parts {
+            Parts::Whole => (None, None),
+            Parts::Record(fields) => (Some(fields.values()), None),
+            Parts::Single(element) => (None, Some(&**element)),
+        };
+        fields.into_iter().flatten().chain(element)
+    }
+
+    /// What a value computed from every part of this one depends on.
+    fn all(&self) -> Contents {
+        let mut all = self.contents.clone();
+        self.parts().for_each(|part| all.add(&part.all()));
+        all
     }
 
     /// Marks every part of a value that a condition selected.
-    fn select(&mut self, condition: &Self) {
-        self.saved |= condition.saved || !condition.handles.is_empty();
-        self.exports.extend(&condition.exports);
+    fn select(&mut self, condition: &Contents) {
+        self.contents.add(condition);
         match &mut self.parts {
             Parts::Whole => {}
             Parts::Record(fields) => fields.values_mut().for_each(|f| f.select(condition)),
@@ -149,41 +233,45 @@ impl Origin {
     }
 
     /// Combines the values that two paths produce.
-    fn merge(self, other: Self) -> Self {
-        let parts = match (self.parts, other.parts) {
-            (Parts::Whole, Parts::Whole) => Parts::Whole,
-            (Parts::Record(mut left), Parts::Record(right)) if left.keys().eq(right.keys()) => {
-                for (key, value) in right {
-                    let field = left.remove(&key).expect("equal keys");
-                    left.insert(key, field.merge(value));
+    fn merge(mut self, other: Self) -> Self {
+        self.site = None;
+        match (&mut self.parts, other.parts) {
+            // A whole stands for each of its parts.
+            (_, Parts::Whole) => self.select(&other.contents),
+            (Parts::Whole, parts) => {
+                let contents = std::mem::take(&mut self.contents);
+                self = Self {
+                    parts,
+                    site: None,
+                    ..other
+                };
+                self.select(&contents);
+            }
+            (Parts::Record(left), Parts::Record(right)) if left.keys().eq(right.keys()) => {
+                for (field, other) in left.values_mut().zip(right.into_values()) {
+                    *field = std::mem::take(field).merge(other);
                 }
-                Parts::Record(left)
+                self.contents.add(&other.contents);
             }
-            (Parts::Single(left), Parts::Single(right)) => {
-                Parts::Single(Box::new(left.merge(*right)))
+            (Parts::Single(element), Parts::Single(other_element)) => {
+                **element = std::mem::take(&mut **element).merge(*other_element);
+                self.contents.add(&other.contents);
             }
-            _ => return Self::saved(),
-        };
-        let mut exports = self.exports;
-        exports.extend(other.exports);
-        let mut handles = self.handles;
-        handles.extend(other.handles);
-        Self {
-            saved: self.saved || other.saved,
-            exports,
-            handles,
-            site: None,
-            parts,
+            (_, parts) => {
+                let mut all = self.all();
+                all.add(&other.contents);
+                all.add(&Self::from(parts).all());
+                return all.into();
+            }
         }
+        self
     }
 
     fn field(&self, field: u32) -> Self {
         match &self.parts {
-            Parts::Record(fields) => fields.get(&field).cloned().unwrap_or_else(Self::saved),
-            Parts::Whole if !self.saved && self.exports.is_empty() && self.handles.is_empty() => {
-                Self::default()
-            }
-            _ => Self::saved(),
+            Parts::Whole => self.contents.clone().into(),
+            Parts::Record(fields) => fields.get(&field).cloned().unwrap_or_else(Self::stored),
+            Parts::Single(_) => self.all().into(),
         }
     }
 }
@@ -250,69 +338,240 @@ fn conditions(plan: &ExecutablePlan) -> Conditions {
 
 /// Whether the value that an event of a control sends can only come from what
 /// the control shows and what the person enters. Others can also take it from
-/// the page's address or from a guest's code.
+/// the page's address, from a guest's code or from a list elsewhere in the page.
 fn enters(node: &TemplateNode, event: &Text) -> bool {
-    let (TemplateNode::Element { tag, .. } | TemplateNode::Component { component: tag, .. }) = node
+    let (TemplateNode::Element {
+        tag, attributes, ..
+    }
+    | TemplateNode::Component {
+        component: tag,
+        properties: attributes,
+        ..
+    }) = node
     else {
         return false;
     };
-    matches!(
-        (tag.index_key(), event.index_key()),
-        (_, b"click")
-            | (b"input" | b"textarea" | b"select", b"input" | b"change")
-            | (b"form" | b"cf-submit-input", b"submit")
-            | (
-                b"cf-input" | b"cf-textarea",
-                b"cf-input" | b"cf-change" | b"cf-keydown" | b"cf-submit"
-            )
-            | (b"cf-checkbox", b"cf-change")
-            | (b"cf-select", b"cf-change" | b"change")
-            | (b"cf-message-input", b"cf-send")
-            | (b"cf-tabs", b"cf-change")
-            | (b"cf-collapsible", b"cf-toggle")
-    )
+    !attributes.contains_key(&Text::from("list"))
+        && matches!(
+            (tag.index_key(), event.index_key()),
+            (_, b"click")
+                | (b"input" | b"textarea" | b"select", b"input" | b"change")
+                | (b"form" | b"cf-submit-input", b"submit")
+                | (
+                    b"cf-input" | b"cf-textarea",
+                    b"cf-input" | b"cf-change" | b"cf-keydown" | b"cf-submit"
+                )
+                | (b"cf-checkbox", b"cf-change")
+                | (b"cf-select", b"cf-change" | b"change")
+                | (b"cf-message-input", b"cf-send")
+                | (b"cf-tabs", b"cf-change")
+                | (b"cf-collapsible", b"cf-toggle")
+        )
+}
+
+/// An event that a page can send, with what each field of its argument holds.
+type Sent = BTreeMap<FieldId, Origin>;
+
+/// A handler or a control that writes fields of the session.
+struct Writer {
+    fields: BTreeSet<FieldUse>,
+    contents: Contents,
 }
 
 impl Analysis<'_> {
-    /// Whether a handler stores only supplied values, whatever it writes.
-    fn supplies(&self, id: HandlerId, def: &HandlerDef) -> bool {
-        !self.internal(id) && self.reads_supplied(def) && self.argument(id, def).is_empty()
+    fn page(&self, id: HandlerId, def: &HandlerDef) -> Page {
+        let mut called = references(self.plan, def).into_iter();
+        let called = match (called.next(), called.next()) {
+            (Some(source), None) => Some(source),
+            _ => None,
+        };
+        // An event that names the called instance does so for that event alone.
+        let receiver = match &called {
+            Some(Source::Event(field)) => Some(*field),
+            _ => None,
+        };
+        let named = match &called {
+            Some(Source::Input(input)) => [self.name(*input)].into(),
+            Some(Source::Field(field)) => self.named(field).into_iter().collect(),
+            _ => BTreeSet::new(),
+        };
+        let (sent, unknown) = self.sent(id, def);
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|fields| {
+                let mut named = match receiver.and_then(|field| fields.get(&field)) {
+                    Some(origin) => origin.all().exports,
+                    None => named.clone(),
+                };
+                // An event that can call one of several does not say which.
+                if named.len() > 1 {
+                    named.clear();
+                }
+                let mut contents = Contents::default();
+                let fields = fields.iter().filter(|(field, _)| Some(**field) != receiver);
+                fields.for_each(|(_, origin)| contents.add(&origin.all()));
+                (contents, named)
+            })
+            .collect();
+        // One handler can run for buttons that call different instances.
+        let common = sent
+            .iter()
+            .map(|(_, named)| named.clone())
+            .reduce(|left, right| &left & &right)
+            .unwrap_or(named);
+        let session = self.stored_session(&common);
+        Page {
+            argument: unknown
+                || sent
+                    .iter()
+                    .any(|(contents, named)| contents.holds_stored(&session, named)),
+            session,
+        }
     }
 
-    /// Whether everything the handler reads, apart from its event, is supplied.
-    fn reads_supplied(&self, def: &HandlerDef) -> bool {
+    /// Returns the session's fields that can hold data of the page's space, for
+    /// a call to the instance that the inputs in `called` name.
+    fn stored_session(&self, called: &BTreeSet<InputId>) -> BTreeSet<FieldUse> {
+        // Other tabs write the fields of a room.
+        let mut stored = self.session_fields(|_, relation| relation.presence());
+        for input in &self.inputs.bound {
+            let session = |def: &InputDef| def.scope == Some(Scope::PerSession);
+            match self.inputs.places.get(input) {
+                Some(place) if self.in_session(place.relation) => {
+                    stored.insert(place.clone());
+                }
+                None if self.plan.inputs.get(input).is_none_or(session) => {
+                    return self.session_fields(|_, _| true);
+                }
+                _ => {}
+            }
+        }
+        stored.extend(self.lent_session());
+        let writers = self.writers();
+        while let Some(writer) = writers.iter().find(|writer| {
+            writer.contents.holds_stored(&stored, called) && !writer.fields.is_subset(&stored)
+        }) {
+            stored.extend(writer.fields.iter().cloned());
+        }
+        stored
+    }
+
+    /// The session's fields in the relations that meet `test`.
+    fn session_fields(
+        &self,
+        test: impl Fn(RelationId, &RelationDef) -> bool,
+    ) -> BTreeSet<FieldUse> {
+        let relations = self.plan.relations.iter();
+        relations
+            .filter(|(id, def)| def.scope == Scope::PerSession && test(**id, def))
+            .flat_map(|(&relation, def)| {
+                let fields = def.fields.keys();
+                fields.map(move |&field| FieldUse { relation, field })
+            })
+            .collect()
+    }
+
+    fn in_session(&self, relation: RelationId) -> bool {
+        let relation = self.plan.relations.get(&relation);
+        relation.is_some_and(|relation| relation.scope == Scope::PerSession)
+    }
+
+    /// Everything in the plan that writes a value into the session. A
+    /// reference is never such a value, so a field that holds one does not
+    /// count.
+    fn writers(&self) -> Vec<Writer> {
+        let plan = self.plan;
+        let mut writers = vec![];
+        for (&id, def) in &plan.handlers {
+            let effects = &def.effects;
+            let mut fields: BTreeSet<_> = effects.writes.iter().cloned().collect();
+            for (parameter, written) in effects.writes_through_parameters.iter() {
+                let input = def.state.get(parameter);
+                if let Some(place) = input.and_then(|&input| written_field(plan, input)) {
+                    fields.extend(written.iter().map(|&field| FieldUse {
+                        relation: place.relation,
+                        field,
+                    }));
+                }
+            }
+            fields.retain(|field| self.in_session(field.relation) && !self.holds_instance(field));
+            fields.extend(self.session_fields(|id, _| effects.creates.contains(&id)));
+            if fields.is_empty() {
+                continue;
+            }
+            let mut contents = self.reads(def);
+            let (sent, unknown) = self.sent(id, def);
+            contents.stored |= unknown || self.internal(id);
+            let values = sent.iter().flat_map(BTreeMap::values);
+            values.for_each(|origin| contents.add(&origin.all()));
+            writers.push(Writer { fields, contents });
+        }
+        self.bindings(&mut |template, node, event, binding| {
+            let EventBindingTarget::FieldRef { reference } = &binding.target else {
+                return;
+            };
+            let place = match reference {
+                Binding::Input { input } => written_field(plan, *input),
+                _ => None,
+            };
+            let fields = match place {
+                Some(place) if self.in_session(place.relation) => [place].into(),
+                Some(_) => return,
+                None => self.session_fields(|_, _| true),
+            };
+            let mut contents = Contents::default();
+            for origin in self.arguments(template, node, event, binding).values() {
+                contents.add(&origin.all());
+            }
+            writers.push(Writer { fields, contents });
+        });
+        writers
+    }
+
+    /// Everything that a handler reads, apart from its event.
+    fn reads(&self, def: &HandlerDef) -> Contents {
         let effects = &def.effects;
         let reads = &effects.reads;
-        let state = |parameter, field| {
-            def.state
-                .get(parameter)
-                .is_some_and(|input| self.supplied_input(*input, field))
-        };
+        let context =
+            |c: &ContextValue| matches!(c, ContextValue::Owner | ContextValue::SessionKey);
         // The body can use an input's value without a declared read.
-        let Some(inputs) = used_inputs(self.plan, def) else {
-            return false;
+        let Some(used) = used_inputs(self.plan, def) else {
+            return Contents::stored();
         };
         if !reads.relations.is_empty()
             || !reads.queries.is_empty()
-            || !reads.fields.iter().all(|f| self.session_field(f.relation))
-            || !reads
-                .inputs
-                .iter()
-                .copied()
-                .chain(inputs)
-                .all(|input| self.supplied_state(input))
-            || !reads
-                .through_parameters
-                .iter()
-                .all(|(parameter, fields)| fields.iter().all(|&f| state(parameter, Some(f))))
-            || effects
-                .context
-                .iter()
-                .any(|c| matches!(c, ContextValue::Owner | ContextValue::SessionKey))
+            || effects.context.iter().any(context)
+            || !self.runs_on_reads(def.function)
         {
-            return false;
+            return Contents::stored();
         }
-        let mut functions = vec![def.function];
+        let mut contents = Contents::default();
+        for &input in reads.inputs.iter().chain(&used) {
+            // The declared reads cover the fields behind a writable reference.
+            if written_field(self.plan, input).is_none() {
+                contents.add(&self.input(input));
+            }
+        }
+        for (parameter, fields) in reads.through_parameters.iter() {
+            let input = def.state.get(parameter);
+            let place = input.and_then(|&input| written_field(self.plan, input));
+            match place {
+                Some(FieldUse { relation, .. }) => fields.iter().for_each(|&field| {
+                    contents.add(&self.place(&FieldUse { relation, field }));
+                }),
+                None => contents.stored = true,
+            }
+        }
+        for field in &reads.fields {
+            contents.add(&self.place(field));
+        }
+        contents
+    }
+
+    /// Whether a handler's functions use only their arguments and the reads
+    /// that the handler declares.
+    fn runs_on_reads(&self, function: FunctionId) -> bool {
+        let mut functions = vec![function];
         let mut seen = BTreeSet::new();
         while let Some(id) = functions.pop() {
             if !seen.insert(id) {
@@ -324,7 +583,7 @@ impl Analysis<'_> {
             functions.extend(function.calls.iter().copied());
             if function.body.contains_op(|op| match op {
                 Operation::MyRole { .. } | Operation::ReasonOf { .. } => true,
-                Operation::Library { op, .. } => !is_pure(*op),
+                Operation::Library { op, .. } => !is_pure(*op) && op.member_parts().is_none(),
                 _ => false,
             }) {
                 return false;
@@ -333,16 +592,65 @@ impl Analysis<'_> {
         true
     }
 
-    /// Whether the value a handler receives for an input is not saved data.
-    /// [`references`] covers an instance, and the declared reads cover the
-    /// fields behind a writable reference.
-    fn supplied_state(&self, input: InputId) -> bool {
-        self.plan
-            .inputs
-            .get(&input)
-            .is_some_and(|def| self.is_instance(def.ty))
-            || written_relation(self.plan, input).is_some()
-            || self.supplied_input(input, None)
+    /// The first of the inputs whose value is in this field.
+    fn named(&self, field: &FieldUse) -> Option<InputId> {
+        let mut places = self.inputs.places.iter();
+        places.find(|(_, place)| *place == field).map(|(&id, _)| id)
+    }
+
+    /// One input for all that take their value from the same field.
+    fn name(&self, input: InputId) -> InputId {
+        let place = self.inputs.places.get(&input).cloned();
+        let place = place.or_else(|| written_field(self.plan, input));
+        place.and_then(|place| self.named(&place)).unwrap_or(input)
+    }
+
+    fn is_instance(&self, ty: TypeId) -> bool {
+        match self.plan.types.get(ty.0 as usize) {
+            Some(TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            }) => true,
+            Some(TypeDef::Optional { value }) => self.is_instance(*value),
+            _ => false,
+        }
+    }
+
+    /// What the value of an input is made from.
+    fn input(&self, input: InputId) -> Contents {
+        if let Some(&owner) = self.inputs.owners.get(&input) {
+            return Contents::exports(self.name(owner));
+        }
+        let Some(def) = self.plan.inputs.get(&input) else {
+            return Contents::stored();
+        };
+        if self.is_instance(def.ty) {
+            return Contents::exports(self.name(input));
+        }
+        let place = written_field(self.plan, input).or_else(|| {
+            let value = def.kind == InputKind::Value && def.wish.is_none();
+            let place = self.inputs.places.get(&input).filter(|_| value);
+            place.cloned()
+        });
+        place.map_or_else(Contents::stored, |place| self.place(&place))
+    }
+
+    /// What the value of a field is made from.
+    fn place(&self, field: &FieldUse) -> Contents {
+        if self.holds_instance(field) {
+            let named = self.named(field);
+            return named.map_or_else(Contents::stored, Contents::exports);
+        }
+        if self.in_session(field.relation) {
+            Contents::session(field.clone())
+        } else {
+            Contents::stored()
+        }
+    }
+
+    fn holds_instance(&self, field: &FieldUse) -> bool {
+        let relation = self.plan.relations.get(&field.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&field.field));
+        field.is_some_and(|field| self.is_instance(field.ty.ty))
     }
 
     /// Whether the plan itself sends the handler events, besides a page.
@@ -358,45 +666,38 @@ impl Analysis<'_> {
             })
     }
 
-    /// What the plan's templates can put in the argument of a page's event
-    /// for `id`. A session that sends the event otherwise supplies it.
-    fn argument(&self, id: HandlerId, def: &HandlerDef) -> Supply {
-        let Some(TypeDef::Row { fields }) = self.plan.types.get(def.argument_row_type.0 as usize)
-        else {
-            return Supply::stored();
+    /// The events that the plan's templates can send to `id`, and whether
+    /// something else decides what a page sends to it. A session that sends the
+    /// event otherwise supplies the argument.
+    fn sent(&self, id: HandlerId, def: &HandlerDef) -> (Vec<Sent>, bool) {
+        let fields = match self.plan.types.get(def.argument_row_type.0 as usize) {
+            Some(TypeDef::Row { fields }) if fields.is_empty() => return (vec![], false),
+            Some(TypeDef::Row { fields }) => fields,
+            _ => return (vec![], true),
         };
-        // [`page`] covers the instances that an argument names.
-        let values: Vec<_> = fields
-            .iter()
-            .filter(|(_, field)| !self.is_instance(field.ty))
-            .map(|(&field, _)| field)
-            .collect();
-        if values.is_empty() {
-            return Supply::default();
-        }
-        if self.lends(id) {
-            return Supply::stored();
-        }
-        let mut supply = Supply::default();
-        self.bindings(&mut |template, node, event, binding| {
-            let found = match &binding.target {
+        let mut sent = vec![];
+        // An event that only names the called instance holds no other data.
+        let mut types = fields.values().map(|field| field.ty);
+        let named = types.len() == 1 && types.all(|ty| self.is_instance(ty));
+        let mut unknown = !named && self.lends(id);
+        self.bindings(
+            &mut |template, node, event, binding| match &binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. }
                     if *handler == id =>
                 {
-                    self.binding(template, node, event, binding, &values)
+                    sent.push(self.arguments(template, node, event, binding));
                 }
                 // The template's context can resolve this to any handler.
                 EventBindingTarget::VerbRef { .. } => {
-                    let values: Vec<_> = binding.arguments.keys().copied().collect();
-                    self.binding(template, node, event, binding, &values)
+                    let arguments = self.arguments(template, node, event, binding);
+                    let mut values = arguments.values();
+                    unknown |= values.any(|origin| origin.all() != Contents::default());
                 }
-                _ => return,
-            };
-            supply.stored |= found.stored;
-            supply.exports.extend(found.exports);
-        });
-        supply
+                _ => {}
+            },
+        );
+        (sent, unknown)
     }
 
     /// Whether the plan passes a verb for `id` to a nested component or to an
@@ -414,17 +715,14 @@ impl Analysis<'_> {
             }
         }
         let mut captures = self.plan.interface.verb_captures.values();
-        captures.any(|captures| captures.values().any(|c| c.handler == id))
-            || self.passes(&|binding| names(binding, id))
+        let mut lent = captures.any(|captures| captures.values().any(|c| c.handler == id));
+        self.passed(&mut |binding| lent |= names(binding, id));
+        lent
     }
 
-    /// Whether the plan passes a session field to a nested component that can
-    /// write it.
-    fn lends_session(&self) -> bool {
+    /// The session's fields that a nested component can write.
+    fn lent_session(&self) -> BTreeSet<FieldUse> {
         let plan = self.plan;
-        let session = |relation: Option<&RelationDef>| {
-            relation.is_none_or(|relation| relation.scope == Scope::PerSession)
-        };
         let writable = |ty: TypeId| {
             let ty = match plan.types.get(ty.0 as usize) {
                 Some(TypeDef::Optional { value }) => plan.types.get(value.0 as usize),
@@ -447,38 +745,49 @@ impl Analysis<'_> {
                     _ => true,
                 })
         });
-        self.passes(&|binding| match binding {
-            Binding::Input { input } => match written_relation(plan, *input) {
-                Some(relation) => session(Some(relation)),
-                None => plan.inputs.get(input).is_none_or(|def| writable(def.ty)),
+        let mut lent = BTreeSet::new();
+        let mut unknown = false;
+        self.passed(&mut |binding| match binding {
+            Binding::Input { input } => match written_field(plan, *input) {
+                Some(place) if self.in_session(place.relation) => {
+                    lent.insert(place);
+                }
+                Some(_) => {}
+                None => {
+                    let def = plan.inputs.get(input);
+                    unknown |= def.is_none_or(|def| writable(def.ty));
+                }
             },
-            Binding::Collection { relation } => session(plan.relations.get(relation)),
-            Binding::FieldRef { .. } => true,
-            Binding::Column { .. } => *column,
+            Binding::Collection { relation } => unknown |= self.in_session(*relation),
+            Binding::FieldRef { .. } => unknown = true,
+            Binding::Column { .. } => unknown |= *column,
             Binding::Compute { function } => {
                 let function = plan.functions.get(function.0 as usize);
                 let signature = function.and_then(|f| plan.types.get(f.signature.0 as usize));
-                match signature {
+                unknown |= match signature {
                     Some(TypeDef::Signature { result, .. }) => writable(*result),
                     _ => true,
-                }
+                };
             }
             // A lent verb writes its own plan's fields.
             Binding::Verb { .. }
             | Binding::Constant { .. }
             | Binding::Query { .. }
-            | Binding::Output { .. } => false,
-        })
+            | Binding::Output { .. } => {}
+        });
+        if unknown {
+            return self.session_fields(|_, _| true);
+        }
+        lent
     }
 
-    /// Whether the plan passes a binding that meets `test` to a nested
-    /// component.
-    fn passes(&self, test: &dyn Fn(&Binding) -> bool) -> bool {
+    /// Visits every binding that the plan passes to a nested component.
+    fn passed(&self, visit: &mut dyn FnMut(&Binding)) {
         let mut pending: Vec<_> = self.plan.templates.values().map(|t| &t.root).collect();
         while let Some(node) = pending.pop() {
             match node {
-                TemplateNode::Application { bindings, .. } if bindings.values().any(test) => {
-                    return true;
+                TemplateNode::Application { bindings, .. } => {
+                    bindings.values().for_each(&mut *visit);
                 }
                 TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. }
@@ -486,8 +795,9 @@ impl Analysis<'_> {
                 _ => {}
             }
         }
-        let mut sites = self.plan.sub_plans.values();
-        sites.any(|site| site.bindings.values().any(test))
+        for site in self.plan.sub_plans.values() {
+            site.bindings.values().for_each(&mut *visit);
+        }
     }
 
     /// Visits every event that a template of this plan can send.
@@ -514,48 +824,41 @@ impl Analysis<'_> {
         }
     }
 
-    fn binding(
+    /// What each field of an event's argument holds, apart from constants.
+    fn arguments(
         &self,
         id: TemplateId,
         node: &TemplateNode,
         event: &Text,
         binding: &EventBinding,
-        values: &[FieldId],
-    ) -> Supply {
-        let row = std::cell::OnceCell::new();
-        let row = || row.get_or_init(|| self.row(id));
-        let mut value = Origin::default();
-        for field in values {
-            let origin = match binding.arguments.get(field) {
-                None | Some(EventArgument::Constant { .. }) => continue,
-                Some(EventArgument::Column { field }) => row().field(field.0),
-                Some(EventArgument::Payload { .. }) if enters(node, event) => {
-                    self.payload(id, node, row())
-                }
-                Some(
-                    EventArgument::Payload { .. }
-                    | EventArgument::Compute { .. }
-                    | EventArgument::Handle { .. }
-                    | EventArgument::GuestRow { .. },
-                ) => Origin::saved(),
-            };
-            value.depend(&origin);
-        }
-        Supply {
-            stored: value.saved,
-            exports: value.exports,
-        }
+    ) -> Sent {
+        let origin = |argument: &EventArgument| match argument {
+            EventArgument::Constant { .. } => None,
+            EventArgument::Column { field } => Some(self.row(id).field(field.0)),
+            EventArgument::Payload { .. } if enters(node, event) => {
+                Some(self.shown(id, node).into())
+            }
+            EventArgument::Payload { .. }
+            | EventArgument::Compute { .. }
+            | EventArgument::Handle { .. }
+            | EventArgument::GuestRow { .. } => Some(Origin::stored()),
+        };
+        let arguments = binding.arguments.iter();
+        arguments
+            .filter_map(|(&field, argument)| Some((field, origin(argument)?)))
+            .collect()
     }
 
-    /// An event can return whatever its control displays, so a control that
-    /// shows saved data does not supply a value.
-    fn payload(&self, id: TemplateId, node: &TemplateNode, row: &Origin) -> Origin {
-        let mut shown = Origin::default();
+    /// What a control displays. Its event can return any of that.
+    fn shown(&self, id: TemplateId, node: &TemplateNode) -> Contents {
+        let mut shown = Contents::default();
         let mut pending = vec![node];
-        let template = &self.plan.templates[&id];
+        let Some(template) = self.plan.templates.get(&id) else {
+            return Contents::stored();
+        };
         let mut show = |hole: HoleId| match template.holes.get(&hole) {
-            Some(hole) => shown.depend(&row.field(hole.field.0)),
-            None => shown.saved = true,
+            Some(hole) => shown.add(&self.row(id).field(hole.field.0).all()),
+            None => shown.stored = true,
         };
         while let Some(node) = pending.pop() {
             match node {
@@ -578,249 +881,229 @@ impl Analysis<'_> {
                     pending.extend(children);
                 }
                 TemplateNode::Fragment { children } => pending.extend(children),
-                _ => return Origin::saved(),
+                _ => return Contents::stored(),
             }
         }
         shown
     }
 
-    /// Whether every write of a session field stores only supplied values, and
-    /// depends on no stored reference except those in `called`.
-    fn supplies_session(&self, called: &BTreeSet<Source>) -> bool {
-        let plan = self.plan;
-        if self.lends_session() || plan.relations.values().any(RelationDef::presence) {
-            return false;
-        }
-        // A reference is never a supplied value, so a field that holds one
-        // needs no check of what writes it.
-        let value = |relation: Option<&RelationDef>, field: &FieldId| {
-            relation.is_none_or(|relation| {
-                relation.scope == Scope::PerSession && !self.holds_instance(relation, *field)
-            })
-        };
-        let writes = |def: &HandlerDef| {
-            let effects = &def.effects;
-            effects
-                .writes
-                .iter()
-                .any(|f| value(plan.relations.get(&f.relation), &f.field))
-                || effects.creates.iter().any(|relation| {
-                    plan.relations
-                        .get(relation)
-                        .is_none_or(|r| r.scope == Scope::PerSession)
-                })
-                || effects
-                    .writes_through_parameters
-                    .iter()
-                    .any(|(parameter, fields)| {
-                        let input = def.state.get(parameter);
-                        let relation = input.and_then(|&input| written_relation(plan, input));
-                        fields.iter().any(|field| value(relation, field))
-                    })
-        };
-        let known = |def| {
-            let mut found = references(plan, def).into_iter();
-            found.all(|source| !source.is_event() && called.contains(&source))
-        };
-        let mut supplied = plan
-            .handlers
-            .iter()
-            .filter(|(_, def)| writes(def))
-            .all(|(&id, def)| known(def) && self.supplies(id, def));
-        self.bindings(&mut |template, node, event, binding| {
-            if matches!(binding.target, EventBindingTarget::FieldRef { .. }) {
-                let values: Vec<_> = binding.arguments.keys().copied().collect();
-                supplied &= self
-                    .binding(template, node, event, binding, &values)
-                    .is_empty();
-            }
-        });
-        supplied
-    }
-
-    fn session_field(&self, relation: RelationId) -> bool {
-        self.session
-            && self
-                .plan
-                .relations
-                .get(&relation)
-                .is_some_and(|r| r.scope == Scope::PerSession)
-    }
-
-    /// Whether an input holds a supplied session value. A `field` read through
-    /// a reference can also hold an instance, which a call never carries.
-    fn supplied_input(&self, input: InputId, field: Option<FieldId>) -> bool {
-        let Some(def) = self.plan.inputs.get(&input) else {
-            return false;
-        };
-        if def.wish.is_some() {
-            return false;
-        }
-        if let Some(relation) = written_relation(self.plan, input) {
-            return field.is_some_and(|field| self.holds_instance(relation, field))
-                || self.session && relation.scope == Scope::PerSession;
-        }
-        self.session && def.kind == InputKind::Value && def.scope == Some(Scope::PerSession)
-    }
-
-    fn holds_instance(&self, relation: &RelationDef, field: FieldId) -> bool {
-        let field = relation.fields.get(&field);
-        field.is_some_and(|field| self.is_instance(field.ty.ty))
-    }
-
-    fn is_instance(&self, ty: TypeId) -> bool {
-        match self.plan.types.get(ty.0 as usize) {
-            Some(TypeDef::Reference {
-                kind: RefKind::Instance { .. },
-            }) => true,
-            Some(TypeDef::Optional { value }) => self.is_instance(*value),
-            _ => false,
-        }
-    }
-
     /// Traces the row of the view that `template` displays.
-    fn row(&self, template: TemplateId) -> Origin {
-        let Some(view) = self
-            .plan
-            .templates
-            .get(&template)
-            .and_then(|t| self.plan.views.get(&t.view))
-        else {
-            return Origin::saved();
+    fn row(&self, template: TemplateId) -> Rc<Origin> {
+        let Some(view) = self.plan.templates.get(&template).map(|t| t.view) else {
+            return Rc::new(Origin::stored());
         };
-        let mut known = BTreeMap::new();
-        let trace = |known: &BTreeMap<Site, u32>| {
-            self.view(view, known)
-                .map_or_else(Origin::saved, |origin| match origin.parts {
-                    Parts::Single(row) if !origin.saved => *row,
-                    _ => origin,
-                })
-        };
+        let mut known = Known::new();
         // The outer regions come first. Each one can expose the site of the
         // next selector.
         for (selector, arm) in self.conditions.get(&template).into_iter().flatten() {
-            if let Some(site) = trace(&known).field(selector.0).site {
+            if let Some(site) = self.view(view, &known).field(selector.0).site {
                 known.insert(site, *arm);
             }
         }
-        trace(&known)
+        self.view(view, &known)
     }
 
-    fn view(&self, view: &ViewDef, known: &BTreeMap<Site, u32>) -> Option<Origin> {
-        let query = self.plan.queries.get(&view.query)?;
-        let argument = |argument: &QueryArgument| match argument {
-            QueryArgument::Constant { .. } => Origin::default(),
-            QueryArgument::Parameter { id } => query
-                .parameters
-                .iter()
-                .find(|p| p.id == *id)
-                .map_or_else(Origin::saved, |p| self.parameter(p)),
-            _ => Origin::saved(),
-        };
-        let mut node = query.output.node;
-        loop {
-            let (function, parameters) = match &query.nodes.get(node.0 as usize)?.operator {
+    /// Traces the rows of a view. All of them have the same origin.
+    fn view(&self, id: ViewId, known: &Known) -> Rc<Origin> {
+        let key = (id, known.clone());
+        if let Some(row) = self.rows.borrow().get(&key) {
+            return row.clone();
+        }
+        let query = self.plan.views.get(&id).map(|view| view.query);
+        let query = query.and_then(|query| self.plan.queries.get(&query));
+        let row = query.map_or_else(Origin::stored, |query| {
+            // Which rows a page shows, and in what order, is not a part of what
+            // a control in one of them sends.
+            let mut node = query.output.node;
+            while let Some(
                 Operator::Window { from, .. }
                 | Operator::Sort { from, .. }
-                | Operator::Filter { from, .. } => {
-                    node = from.node;
-                    continue;
+                | Operator::Filter { from, .. },
+            ) = query.nodes.get(node.0 as usize).map(|node| &node.operator)
+                && self.charge(1)
+            {
+                node = from.node;
+            }
+            let origin = self.node(query, node, known);
+            match origin.parts {
+                Parts::Single(row) => {
+                    let mut row = *row;
+                    row.select(&origin.contents);
+                    row
                 }
-                Operator::ApplyWithArguments {
-                    sources,
-                    arguments,
-                    function,
-                    ..
-                } => (
-                    *function,
-                    sources
-                        .iter()
-                        .map(|_| Origin::saved())
-                        .chain(arguments.iter().map(argument))
-                        .collect(),
-                ),
-                Operator::Map {
-                    function,
-                    sub_key: None,
-                    ..
-                } => (*function, vec![Origin::saved()]),
-                _ => return None,
-            };
-            return self.call(function, parameters, known);
+                _ => origin,
+            }
+        });
+        let row = Rc::new(row);
+        self.rows.borrow_mut().insert(key, row.clone());
+        row
+    }
+
+    /// Traces the rows that a node of a query returns.
+    fn node(&self, query: &QueryDef, id: NodeId, known: &Known) -> Origin {
+        let Some(node) = query.nodes.get(id.0 as usize).filter(|_| self.charge(1)) else {
+            return Origin::stored();
+        };
+        let argument = |argument: &QueryArgument| self.query_argument(query, argument);
+        let from = |edge: &QueryEdge| self.node(query, edge.node, known);
+        // An operator that chooses or orders rows adds what it decides by.
+        let chosen = |edge: &QueryEdge, functions: &[FunctionId]| {
+            let mut origin = from(edge);
+            if !functions.iter().all(|&f| self.plan.reads_nothing(f)) {
+                return Origin::stored();
+            }
+            let all = origin.all();
+            origin.select(&all);
+            origin
+        };
+        match &node.operator {
+            Operator::Input { input, arguments } => {
+                let mut origin = Origin::from(self.input(*input));
+                for value in arguments.values() {
+                    origin.select(&argument(value).all());
+                }
+                origin
+            }
+            Operator::Members { from: edge, .. } => from(edge).all().into(),
+            Operator::Filter {
+                from: edge,
+                predicate,
+            } => chosen(edge, &[*predicate]),
+            Operator::Sort {
+                from: edge,
+                compare,
+            } => chosen(edge, &[*compare]),
+            Operator::Window { from: edge, spec } => {
+                let mut origin = chosen(edge, &[]);
+                let anchor = match &spec.anchor {
+                    WindowAnchor::Cursor { value } => Some(value),
+                    WindowAnchor::Start | WindowAnchor::End | WindowAnchor::Slice => None,
+                };
+                for value in anchor.into_iter().chain(&spec.offset).chain([&spec.count]) {
+                    origin.select(&argument(value).all());
+                }
+                origin
+            }
+            Operator::Map {
+                from: edge,
+                function,
+                sub_key: None,
+            } => self.call(*function, vec![from(edge)], known),
+            Operator::Apply { sources, function } => {
+                self.call(*function, sources.iter().map(from).collect(), known)
+            }
+            Operator::ApplyWithArguments {
+                sources,
+                arguments,
+                function,
+                ..
+            } => {
+                let sources = sources.iter().map(from);
+                let parameters = sources.chain(arguments.iter().map(argument));
+                self.call(*function, parameters.collect(), known)
+            }
+            Operator::Project {
+                from: edge,
+                sources,
+                arguments,
+                function,
+                ..
+            } => {
+                let sources = [edge].into_iter().chain(sources).map(from);
+                let parameters = sources.chain(arguments.iter().map(argument));
+                self.call(*function, parameters.collect(), known)
+            }
+            _ => Origin::stored(),
         }
     }
 
-    fn parameter(&self, parameter: &Parameter) -> Origin {
+    fn query_argument(&self, query: &QueryDef, argument: &QueryArgument) -> Origin {
+        let parameter = |id: &ParameterId| {
+            let parameter = query.parameters.iter().find(|p| p.id == *id);
+            parameter.map_or_else(Origin::stored, |p| self.parameter(p).into())
+        };
+        match argument {
+            QueryArgument::Constant { .. } => Origin::default(),
+            QueryArgument::Parameter { id } | QueryArgument::GuardedParameter { id, .. } => {
+                parameter(id)
+            }
+            _ => Origin::stored(),
+        }
+    }
+
+    fn parameter(&self, parameter: &Parameter) -> Contents {
         match parameter.source {
             ParameterSource::Viewer
             | ParameterSource::CurrentDate
-            | ParameterSource::TimeBucket { .. } => Origin::default(),
-            ParameterSource::Input { input }
-                if self.is_instance(parameter.ty)
-                    && self
-                        .plan
-                        .inputs
-                        .get(&input)
-                        .is_some_and(|def| def.wish.is_none()) =>
-            {
-                Origin {
-                    handles: [input].into(),
-                    ..Default::default()
-                }
-            }
-            ParameterSource::Input { input } if self.supplied_input(input, None) => {
-                Origin::default()
-            }
-            _ => Origin::saved(),
+            | ParameterSource::TimeBucket { .. } => Contents::default(),
+            ParameterSource::Input { input } => self.input(input),
+            _ => Contents::stored(),
         }
     }
 
-    /// Traces the result of a function that returns only at its end.
-    fn call(
-        &self,
-        function: FunctionId,
-        parameters: Vec<Origin>,
-        known: &BTreeMap<Site, u32>,
-    ) -> Option<Origin> {
-        let body = &self.plan.functions.get(function.0 as usize)?.body;
-        if body.parameters.len() != parameters.len() {
-            return None;
-        }
-        let parameters = parameters
-            .into_iter()
-            .enumerate()
-            .map(|(index, origin)| Origin {
-                site: Some(vec![u32::MAX, index as u32]),
+    /// Counts `values` more steps. Returns false once none are left.
+    fn charge(&self, values: u32) -> bool {
+        let left = self.steps.get().saturating_sub(values);
+        self.steps.set(left);
+        left > 0
+    }
+
+    /// Traces the result of a function. A form that is not modeled makes the
+    /// result depend on every parameter.
+    fn call(&self, function: FunctionId, parameters: Vec<Origin>, known: &Known) -> Origin {
+        let Some(def) = self.plan.functions.get(function.0 as usize) else {
+            return Origin::stored();
+        };
+        let mut all = Contents::default();
+        parameters.iter().for_each(|p| all.add(&p.all()));
+        if def.body.parameters.len() == parameters.len() {
+            let parameters = (0..).zip(parameters).map(|(index, origin)| Origin {
+                site: Some(vec![u32::MAX, index]),
                 ..origin
-            })
-            .collect();
-        self.block(body, parameters, &mut vec![], known, true)?.1
+            });
+            let result = self.block(&def.body, parameters.collect(), &mut vec![], known, true);
+            if let Some(Some(origin)) = result {
+                return origin;
+            }
+        }
+        if self.plan.reads_nothing(function) {
+            all.into()
+        } else {
+            Origin::stored()
+        }
+    }
+
+    fn value(&self, values: &[Origin], id: &ValueId) -> Origin {
+        match values.get(id.0 as usize) {
+            Some(value) if self.charge(value.size) => value.clone(),
+            _ => Origin::stored(),
+        }
     }
 
     /// Traces a block. The result is `None` for a form that is not modeled,
-    /// and its value is `None` if the block ends in a fault.
+    /// and `Some(None)` if the block ends in a fault.
     fn block(
         &self,
         block: &Block,
         mut values: Vec<Origin>,
         site: &mut Site,
-        known: &BTreeMap<Site, u32>,
+        known: &Known,
         outer: bool,
-    ) -> Option<(bool, Option<Origin>)> {
+    ) -> Option<Option<Origin>> {
         for (index, instruction) in block.instructions.iter().enumerate() {
             site.push(index as u32);
             let result = self.operation(&instruction.operation, &values, site, known);
             site.pop();
-            let result = result?;
-            if instruction.result.is_some() {
-                values.push(result);
+            match result {
+                Some(result) if instruction.result.is_some() => values.push(result),
+                Some(_) => {}
+                None => return Some(None),
             }
         }
-        let value = |id: &ValueId| values.get(id.0 as usize).cloned();
         match &block.exit {
-            Exit::Yield { value: Some(id) } if !outer => Some((true, Some(value(id)?))),
-            Exit::Return { value: Some(id) } if outer => Some((true, Some(value(id)?))),
-            Exit::Fault { .. } | Exit::InvalidValue => Some((false, None)),
+            Exit::Yield { value: Some(id) } if !outer => Some(Some(self.value(&values, id))),
+            Exit::Return { value: Some(id) } if outer => Some(Some(self.value(&values, id))),
+            Exit::Fault { .. } | Exit::InvalidValue => Some(None),
             _ => None,
         }
     }
@@ -831,129 +1114,178 @@ impl Analysis<'_> {
         index: u32,
         values: &[Origin],
         site: &mut Site,
-        known: &BTreeMap<Site, u32>,
+        known: &Known,
     ) -> Option<Option<Origin>> {
-        let arguments = arm
-            .arguments
-            .iter()
-            .map(|id| values.get(id.0 as usize).cloned())
-            .collect::<Option<Vec<_>>>()?;
+        let arguments = arm.arguments.iter().map(|id| self.value(values, id));
         site.push(index);
-        let result = self.block(&arm.body, arguments, site, known, false);
+        let result = self.block(&arm.body, arguments.collect(), site, known, false);
         site.pop();
-        Some(result?.1)
+        result
     }
 
+    /// Traces an operation. The result is `None` if it always ends in a fault.
     fn operation(
         &self,
         operation: &Operation,
         values: &[Origin],
         site: &mut Site,
-        known: &BTreeMap<Site, u32>,
+        known: &Known,
     ) -> Option<Origin> {
         use Operation::*;
-        let value = |id: &ValueId| values.get(id.0 as usize);
-        let combine = |ids: &[ValueId]| {
-            let mut result = Origin::default();
-            for id in ids {
-                result.depend(value(id)?);
-            }
-            Some(result)
-        };
+        if !self.charge(1) {
+            return Some(Origin::stored());
+        }
+        let value = |id: &ValueId| self.value(values, id);
         let mut result = match operation {
-            Constant { .. } | OptionalNone | Null => Origin::default(),
             Copy { value: id } | OptionalSome { value: id } | OptionalGet { value: id } => {
-                return value(id).cloned();
+                return Some(value(id));
             }
-            // The host knows which instance is present.
-            OptionalIsSome { value: id } => {
-                let source = value(id)?;
-                Origin {
-                    saved: source.saved,
-                    exports: source.exports.union(&source.handles).copied().collect(),
-                    ..Default::default()
-                }
+            ArrayNew { elements } if elements.len() == 1 => {
+                Parts::Single(Box::new(value(&elements[0]))).into()
             }
-            Library {
-                op,
-                arguments,
-                regex,
-            } => {
-                if op.member_parts().is_some() {
-                    let [handle] = arguments.as_slice() else {
-                        return Some(Origin::saved());
-                    };
-                    let handle = value(handle)?;
-                    Origin {
-                        saved: handle.saved || handle.handles.is_empty(),
-                        exports: handle.exports.union(&handle.handles).copied().collect(),
-                        ..Default::default()
-                    }
-                } else if is_pure(*op) || regex.is_some() {
-                    combine(arguments)?
-                } else {
-                    Origin::saved()
-                }
+            RecordNew { fields } => {
+                let fields = fields.iter();
+                let fields = fields.map(|entry| (entry.field, value(&entry.value)));
+                Parts::Record(fields.collect()).into()
             }
-            Not { value }
-            | NumberNegate { value }
-            | IntNegate { value }
-            | DecimalNegate { value }
-            | Convert { value, .. }
-            | UnionNew { value, .. }
-            | UnionTag { value }
-            | ArrayLen { array: value } => combine(&[*value])?,
-            BoolEq { left, right }
-            | NumberArithmetic { left, right, .. }
-            | IntArithmetic { left, right, .. }
-            | DecimalArithmetic { left, right, .. }
-            | NumberCompare { left, right, .. }
-            | IntCompare { left, right, .. }
-            | DecimalCompare { left, right, .. }
-            | EnumEq { left, right } => combine(&[*left, *right])?,
-            ArrayNew { elements } => match elements.as_slice() {
-                [element] => Origin {
-                    parts: Parts::Single(Box::new(value(element)?.clone())),
-                    ..Default::default()
-                },
-                elements => combine(elements)?,
+            RecordGet { record, field } => return Some(value(record).field(*field)),
+            RowGet { row, field } => return Some(value(row).field(field.0)),
+            Block { arm } => match self.arm(arm, 0, values, site, known) {
+                Some(result) => return result,
+                None => self.computed(operation, values),
             },
-            RecordNew { fields } => Origin {
-                parts: Parts::Record(
-                    fields
-                        .iter()
-                        .map(|entry| Some((entry.field, value(&entry.value)?.clone())))
-                        .collect::<Option<_>>()?,
-                ),
-                ..Default::default()
-            },
-            RecordGet { record, field } => return Some(value(record)?.field(*field)),
-            RowGet { row, field } => return Some(value(row)?.field(field.0)),
-            Block { arm } => return self.arm(arm, 0, values, site, known)?,
             If { condition, yes, no } => {
-                let condition = value(condition)?;
+                let condition = value(condition);
                 let chosen = condition.site.as_ref().and_then(|site| known.get(site));
-                if let Some(&chosen) = chosen {
-                    let arm = if chosen == 0 { no } else { yes };
-                    return self.arm(arm, chosen, values, site, known)?;
-                }
-                let yes = self.arm(yes, 1, values, site, known)?;
-                let no = self.arm(no, 0, values, site, known)?;
-                match (yes, no) {
-                    (Some(yes), Some(no)) => {
+                let arms = [(1, yes), (0, no)].map(|(index, arm)| {
+                    if chosen.is_some_and(|&chosen| (chosen != 0) != (index != 0)) {
+                        return Some(None);
+                    }
+                    self.arm(arm, index, values, site, known)
+                });
+                match arms {
+                    [Some(Some(yes)), Some(Some(no))] => {
                         let mut merged = yes.merge(no);
-                        merged.select(condition);
+                        merged.select(&condition.all());
                         merged
                     }
                     // A fault shows no control, so nothing can be sent.
-                    (value, None) | (None, value) => return value,
+                    [Some(None), Some(value)] | [Some(value), Some(None)] => return value,
+                    _ => self.computed(operation, values),
                 }
             }
-            _ => Origin::saved(),
+            operation => self.computed(operation, values),
         };
         result.site = Some(site.clone());
         Some(result)
     }
+
+    /// The result of an operation that depends on all of its operands.
+    fn computed(&self, operation: &Operation, values: &[Origin]) -> Origin {
+        if !self.follows_operands(operation) {
+            return Origin::stored();
+        }
+        let mut contents = Contents::default();
+        operation
+            .clone()
+            .visit_operands(|id| contents.add(&self.value(values, id).all()));
+        contents.into()
+    }
+
+    /// Whether the result of an operation follows from its operands alone. An
+    /// export counts as part of the reference that it is read through.
+    fn follows_operands(&self, operation: &Operation) -> bool {
+        use Operation::*;
+        let mut pending = vec![];
+        let mut next = Some(operation);
+        while let Some(operation) = next {
+            let follows = match operation {
+                Library { op, .. } => is_pure(*op) || op.member_parts().is_some(),
+                Call { function, .. }
+                | ArraySort {
+                    compare: function, ..
+                } => self.plan.reads_nothing(*function),
+                operation => is_computation(operation),
+            };
+            if !follows || !self.charge(1) {
+                return false;
+            }
+            let mut blocks = vec![];
+            operation.push_blocks(&mut blocks);
+            let inner = blocks.iter().flat_map(|block| &block.instructions);
+            pending.extend(inner.map(|instruction| &instruction.operation));
+            next = pending.pop();
+        }
+        true
+    }
+}
+
+/// Whether an operation without a function of its own reads nothing besides
+/// its operands and has no effect.
+fn is_computation(operation: &Operation) -> bool {
+    use Operation::*;
+    matches!(
+        operation,
+        Constant { .. }
+            | Not { .. }
+            | BoolEq { .. }
+            | NumberArithmetic { .. }
+            | IntArithmetic { .. }
+            | DecimalArithmetic { .. }
+            | NumberCompare { .. }
+            | IntCompare { .. }
+            | DecimalCompare { .. }
+            | NumberNegate { .. }
+            | IntNegate { .. }
+            | DecimalNegate { .. }
+            | Convert { .. }
+            | RecordNew { .. }
+            | RecordGet { .. }
+            | RecordWith { .. }
+            | OptionalNone
+            | OptionalSome { .. }
+            | OptionalIsSome { .. }
+            | OptionalGet { .. }
+            | UnionNew { .. }
+            | UnionTag { .. }
+            | UnionGet { .. }
+            | EnumEq { .. }
+            | ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArrayConcat { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySplice { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. }
+            | RefEq { .. }
+            | RowGet { .. }
+            | Block { .. }
+            | If { .. }
+            | Switch { .. }
+            | Loop { .. }
+            | Copy { .. }
+            | Null
+    )
 }
 
 /// Whether a library operation depends on its arguments alone.

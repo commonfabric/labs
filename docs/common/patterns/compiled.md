@@ -824,7 +824,8 @@ to the board with the label of your view's space. A field of the board admits
 it if everybody can read your view's space, or if the field declares
 confidentiality for people who can read it. Any other field refuses it, and the
 person sees `policy`. What the person typed, constants, and the board's own
-exports do not add this label.
+exports do not add this label. An export of another board does, because which
+boards your view names is data of its space.
 
 The server receives the value of a press, but not which button sent it. If one
 button passes saved data to `board.add`, the values of every button in the view

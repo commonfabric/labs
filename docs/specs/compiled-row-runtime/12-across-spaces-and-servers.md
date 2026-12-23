@@ -367,10 +367,18 @@ over authenticated peer connections as follows:
      the label of its space (SPACE-10). The label of a session's own input is
      the one that its event gives it. The event of a page holds values without
      their origin, so the server reads the origin from the verified plan. A
-     value that a control can take from stored data has the label of the space,
-     and one that it can take from an instance's exports has the label of that
-     instance's space. An event names its handler and not the control that sent
-     it, so the plan's answer covers all controls that send to the handler.
+     value that a control, or a field of the session, can take from stored data
+     has the label of the calling space. So has one that it can take from
+     another instance than the called one, because which instance a view names
+     is data of its space. A form that the server does not model counts as
+     stored data. An event names its handler and not the control that sent it,
+     so the plan's answer covers all controls that send to the handler. A
+     constant has no label, also if stored data decides which control the page
+     shows.
+
+     The label that a stored value or an export declares does not reach the
+     event of a page that shows it. That is so for every event of a page, and
+     also inside one space. The runtime does not support this yet.
   2. The field that receives a value decides whether it admits the label, as
      for any other write. A field without declared confidentiality admits
      public data. Data of a space that everyone can read is public.
@@ -404,7 +412,9 @@ over authenticated peer connections as follows:
   the grant. If the session ends, the server restarts, or the calling space is
   opened again after a failure, before the call runs, the call is refused as
   `unavailable`. A rule in another space that runs because of what the call
-  changed has the limits of the same session (VIEW-90).
+  changed has the limits of the same session (VIEW-90). A session that has all
+  of the person's access adds no limit to a call. The call then depends on the
+  person's access when it runs, and not on that session or its key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed

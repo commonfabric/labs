@@ -1531,12 +1531,20 @@ impl Machine<'_, '_, '_> {
     ) -> Step<()> {
         let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
         let mut value = self.prepare_write(value)?;
+        let stored = self.overlay.reads.stored;
         let mut row = self.existence(key, link)?.clone();
-        let field_info = self
+        let relation = self
             .plan
             .relations
             .get(&key.relation)
-            .and_then(|r| r.fields.get(&field))
+            .ok_or_else(Failure::invalid_plan)?;
+        // The space does not store the rows of a session.
+        if relation.scope == Scope::PerSession {
+            self.overlay.reads.stored = stored;
+        }
+        let field_info = relation
+            .fields
+            .get(&field)
             .ok_or_else(Failure::invalid_plan)?;
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
