@@ -290,6 +290,104 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
+## Show each reader the rows they may read
+
+Members of a space can share one list in which some rows are for some of
+them only. Suppose customers of a bakery leave reviews, and each review is
+for its author and the baker. A list reads every row of its collection, so
+one review that a customer may not read refuses that customer the whole
+page. Two declarations let a list leave such rows out. The stored collection
+permits it with `AllowListingSkip`, and a list on the page asks for it with
+`listWithSkip`.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type AllowListingSkip,
+  type AnyOf,
+  type Confidential,
+  type CurrentPrincipal,
+  type Default,
+  handler,
+  listWithSkip,
+  pattern,
+  type PatternState,
+  type Principal,
+  UI,
+  type UserRole,
+} from "@commonfabric/pattern-language";
+
+type Readers = readonly [
+  AnyOf<
+    readonly [
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: CurrentPrincipal;
+      },
+      UserRole<"baker">,
+    ]
+  >,
+];
+
+interface Review {
+  text: string;
+}
+
+interface State {
+  baker: Principal;
+  reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>>;
+}
+
+const add = handler<{ text: Confidential<string, Readers> }, State>(
+  ({ text }, s) => {
+    s.reviews.push({ text });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  add: add(s),
+  [UI]: (
+    <ul>
+      {listWithSkip(s.reviews).map((review) => <li>{review.text}</li>)}
+    </ul>
+  ),
+}));
+```
+
+The [bakery reviews example](../../../patterns/examples/bakery-reviews/main.tsx)
+adds a form and a total for the baker. Its test checks the page of two
+customers and of the baker.
+
+- **Label the values where they enter.** A row gets its readers from the values
+  that are written into it. The label on the event's field is therefore what
+  keeps a review private. Give a draft of the text the same label, and check
+  the page of a second member in the test.
+- **Each row keeps its label.** The list as a whole has the labels of the rows
+  it shows, and of no others. A reader is not told that rows are missing, so
+  choose a heading such as "Your reviews" over "All reviews".
+- **Counts and totals need every row.** `s.reviews.length` and a sum with
+  `reduce` are refused to a reader who may not read all the rows, even when
+  the collection has the permission. This also holds inside the list's own
+  callback. A smaller number would look like the real one. Compute them only
+  for somebody who may read every row, as in
+  `{viewer === s.baker && <p>{s.reviews.length}</p>}`.
+- **Whole rows are left out, not single fields.** When a reader may read a row
+  but not one of the fields that the list shows, the page is refused.
+- **Filter, sort and shorten afterwards.** `listWithSkip(s.reviews).slice(-20)`
+  shows the last twenty reviews that the reader may read.
+  `listWithSkip(s.reviews.slice(-20))` needs every review to find the last
+  twenty, so one withheld review refuses it.
+- **Write it in the list on the page.** Call `listWithSkip` in the expression
+  that is mapped to elements. A constant or an export cannot hold its result.
+  Keep the list in the pattern that owns the collection. A pattern that is
+  mounted in another one cannot leave out rows yet.
+- **Permit it on the collections that the callback reads.** A callback that
+  looks up a name in `s.people`, or reads `review.by.name` from a reference,
+  needs `AllowListingSkip` on `people` too. A lookup still needs every row of
+  `people`.
+- **Prefer a personal partition when nobody else reads the rows.** `PerUser`
+  needs neither declaration.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,
@@ -426,6 +524,39 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Describe a view to a screen reader
+
+A native element takes `lang`, `dir` and the ARIA attributes, with a literal or
+a computed value. State the language of text that is not in the language of the
+page around it, so that a screen reader pronounces it correctly:
+
+```tsx
+<section lang="pl" aria-label="Pralnia">
+  <h1>Dzień dobry</h1>
+  <span aria-hidden="true">🧺</span>
+</section>;
+```
+
+Of these, a component such as `cf-text` takes only `role`, `aria-label` and
+`aria-pressed`. Put `lang` on a native element around it.
+
+The compiler refuses `aria-hidden` on an element that can take focus, such as a
+button. Do not put such an element inside a hidden one either: a person could
+reach it with the keyboard and hear nothing. `cf test` finds no control there.
+
+An attribute that refers to another element, such as `aria-describedby`, takes
+the `id` of that element. An `id` is shared by the whole page, so two instances
+of a pattern that write the same `id` refer to the first one. Prefer
+`aria-label` in a pattern that is shown more than once.
+
+`aria-activedescendant`, `aria-flowto`, `aria-modal` and `aria-owns` are refused,
+because they change how a screen reader presents elements outside the view.
+`aria-dropeffect` and `aria-grabbed` are deprecated and refused too.
+
+In `cf test`, a control's name comes from its `aria-label`, or else from the
+text inside it and the `aria-label` of each `svg` inside it. The labels of other
+elements inside it and `aria-labelledby` are not read.
+
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
@@ -435,6 +566,11 @@ For example, a dot can be drawn with
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
 a native button with an accessible name. Keep handlers and changing values
 outside the SVG.
+
+Give a drawing that carries information a name, as in
+`<svg role="img" aria-label="Full moon" viewBox="0 0 12 12">`. Put
+`aria-hidden="true"` on one that repeats the text beside it. Both take literals
+only.
 
 ## Guest frames
 
