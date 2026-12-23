@@ -1614,6 +1614,8 @@ impl BrowserCore {
 
     /// The second at which the current subscriptions next change with no message:
     /// a row or label expires, or a period ends that a view reads (T-VIEW-20).
+    /// A plan that no subscription shows any more still counts. The wake then
+    /// paints nothing.
     pub fn next_deadline(&self, now_ms: f64) -> Option<i64> {
         let now = seconds(now_ms).ok()?;
         let mut periods = PlanSet::new();

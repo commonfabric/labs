@@ -1059,8 +1059,11 @@ impl Execution<'_> {
                 },
             )
         } else {
-            loaded = named.and_then(|named| {
-                let peer = peer?;
+            let granted = peer.is_some_and(|p| p.verified.has_read_grant());
+            loaded = named.and_then(|mut named| {
+                if peer.is_none() {
+                    named = named.scanning();
+                }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1075,13 +1078,11 @@ impl Execution<'_> {
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
-                    && peer.verified.has_read_grant()
+                    && granted
                 {
                     return None;
                 }
-                if !cursor::bounded(peer.verified.has_read_grant(), || {
-                    cursor::admits_every_class(&store, peer)
-                }) {
+                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
@@ -1308,8 +1309,10 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
-        // Skip queries operate on the visible set before windowing. Keep
-        // exact queries and invocation inputs intact for their release check.
+        // Skip queries operate on the visible set before windowing. The rows
+        // left out here still refuse a query that needs the whole collection.
+        // Keep exact queries and invocation inputs intact for their release check.
+        let mut withheld = Vec::new();
         if skip {
             let mut visible = Vec::new();
             for row in rows {
@@ -1324,6 +1327,12 @@ impl Execution<'_> {
                     })
                 {
                     visible.push(row);
+                } else if !row.expired(time) {
+                    let key = commonfabric_core_exec::RowKey {
+                        relation: row.relation,
+                        id: Id::from_bytes(row.row.id),
+                    };
+                    withheld.push((key, ()));
                 }
             }
             rows = visible;
@@ -1730,6 +1739,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none())
@@ -1764,6 +1774,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && pending_search.is_none()
             && mounted.sites.is_empty()
             && plan.interface.requires.is_empty()
@@ -1808,6 +1819,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
+            *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {

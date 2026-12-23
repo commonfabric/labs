@@ -622,7 +622,6 @@ impl Subscription {
             self.missing_requests = std::mem::take(&mut rendered.missing_requests);
         }
         self.mounted_membership = rendered.mounted_membership;
-        self.expiry = rendered.expiry;
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
@@ -685,6 +684,7 @@ impl Subscription {
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             let peer = peer.clone();
             let request_id = demand.request;
@@ -733,6 +733,7 @@ impl Subscription {
                 delta,
             )?;
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             self.unchanged = browser.unchanged;
             if let Some(rooms) = &mut self.presence {
@@ -759,6 +760,7 @@ impl Subscription {
             }
             return Some(Released::Ready(bytes));
         }
+        let expiry = rendered.expiry;
         let (bytes, positions, unchanged) = live
             .with_space_engine(|engine| {
                 Ok(self.window.release_rows(
@@ -777,6 +779,7 @@ impl Subscription {
             .ok()??;
         self.dependencies = dependencies;
         self.positions = positions;
+        self.expiry = expiry;
         self.unchanged = unchanged;
         #[cfg(feature = "measure")]
         if let Ok(Some(meter)) =

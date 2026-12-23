@@ -221,17 +221,18 @@ therefore issues a demanded request again when its freshness interval ends, or
 when the date that its query reads ends. A page that reconnects after the end of
 a period gets its whole window again instead of the changes. So does every page
 whose pattern demands a request. The browser evaluates its own views again at
-the end of a period. For a page whose views it evaluates alone, the server keeps
-no timer.
+the end of a period. If it evaluates every view of a page, the server keeps no
+timer for that page.
 
-Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
-with a full load of the instance. The server panics if the two evaluations
-disagree on rows, labels, positions, dependencies, or bounds. It also evaluates
-each rule that a commit skips because nothing that its query reads has changed,
-and panics if that rule has an event to send. The comparison deliberately scans
-relations and disables page reuse. Leave it unset when measuring indexed read
-costs. It does not apply to projections over already resident inputs. The server
-reads the setting once at startup. It has no field in the configuration file.
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
+the rows loaded for a rule with a full load of the instance. The server panics
+if the two evaluations disagree on rows, labels, positions, dependencies,
+bounds, or the events of the rule. It also evaluates each rule that a commit
+skips because nothing that its query reads has changed, and panics if that rule
+has an event to send. The comparison deliberately scans relations and disables
+page reuse. Leave it unset when measuring indexed read costs. It does not apply
+to projections over already resident inputs. The server reads the setting once
+at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
