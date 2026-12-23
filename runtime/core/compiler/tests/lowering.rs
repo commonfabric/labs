@@ -3026,6 +3026,32 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
     assert!(plan.queries.values().any(|q| !q.guards.is_empty()));
 }
 
+#[test]
+fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument};
+    let (_, plan) = accepted(&request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Item { n:number }
+interface Input { xs:Wish<Item[],"home","items">; parts:Item[] }
+export const App=pattern((s:PatternState<Input>)=>{
+    const sizes=s.parts.map(p=>p.n+1);
+    return {[UI]:<ul>{isReady(s.xs)&&s.xs.map(x=>
+        <li>{sizes.filter(size=>size>x.n).length}</li>)}</ul>};
+});"#,
+    ));
+    let guarded = plan.queries.values().any(|query| {
+        query.nodes.iter().any(|node| {
+            let Operator::Project { arguments, .. } = &node.operator else {
+                return false;
+            };
+            QueryArgument::shared_function(arguments)
+                .is_some_and(|shared| query.guards.iter().any(|guard| guard.consumer == shared))
+        })
+    });
+    assert!(guarded);
+}
+
 #[path = "fixtures/v2.rs"]
 mod v2;
 
@@ -11402,4 +11428,162 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
             .delegate
             .is_some()
     );
+}
+
+#[test]
+fn a_wished_instance_list_rechecks_the_parent_guard() {
+    let source = r#"import {pattern,UI,isReady,type PatternState,type Wish,type InstanceRef} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{items:{title:string}[]}>;
+type State = {board:Wish<Board,"home","board">};
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+    {isReady(s.board) && s.board.items.map(row=><p>{row.title}</p>)}
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    let list = plan
+        .queries
+        .values()
+        .find(|q| {
+            q.nodes.iter().any(|n| {
+                matches!(
+                    n.operator,
+                    commonfabric_core_ir::plan::Operator::Input { .. }
+                )
+            })
+        })
+        .unwrap();
+    assert!(!list.guards.is_empty());
+}
+
+#[test]
+fn a_narrowed_instance_array_can_supply_a_list() {
+    let source = r#"import {pattern,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{items?:{title:string}[]}>;
+export default pattern((s:PatternState<{board:Board}>)=>({[UI]:<div>
+    {s.board.items !== undefined && s.board.items.map(row=><p>{row.title}</p>)}
+</div>}));"#;
+    accepted(&request(source));
+}
+
+// The engine binds a child's member inputs from the plan alone, so the plan
+// has to name an instance input and an export of its contract.
+#[test]
+fn a_childs_member_inputs_match_its_instance_contract() {
+    use commonfabric_core_ir::plan::{ExportFieldId, InputId, MemberInput};
+    let source = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[],title:string,note?:string};
+const Child = pattern((s:PatternState<{label:string,source:InstanceRef<Board>}>)=>({
+    [UI]: <div>{s.label}{s.source.title}{s.source.items.map(row=><p>{row.title}</p>)}</div>
+}));
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <div>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}<Child label="one" source={s.board}/></div>
+}));
+export default Page;
+"#;
+    let (app, parent) = linked(&request(source));
+    assert!(parent.interface.member_inputs.is_empty());
+    let (&interface, contract) = parent.interface.requires.iter().next().unwrap();
+    for &field in contract.outputs.keys() {
+        assert!(!parent.window_only(interface, field));
+    }
+    let child = child_plan(&app, "Child");
+    let instance = InputId(app.updated_lock.exports.active["input:entry#Child.source"]);
+    let label = InputId(app.updated_lock.exports.active["input:entry#Child.label"]);
+    let members = &child.interface.member_inputs;
+    assert_eq!(members.len(), 3);
+    assert!(members.values().all(|m| m.instance == instance));
+    let exports: Vec<_> = members.iter().map(|(&id, m)| (id, m.export)).collect();
+    let verify = |id: InputId, instance: InputId, export: ExportFieldId| {
+        let mut forged = child.clone();
+        let member = MemberInput { instance, export };
+        forged.interface.member_inputs.insert(id, member);
+        verify_plan(&forged).is_ok()
+    };
+    for (i, &(id, export)) in exports.iter().enumerate() {
+        assert!(verify(id, instance, export));
+        assert!(!verify(id, instance, exports[(i + 1) % 3].1));
+        assert!(!verify(id, instance, ExportFieldId(u32::MAX)));
+        assert!(!verify(id, label, export));
+        assert!(!verify(InputId(u32::MAX), instance, export));
+    }
+    let mut forged = child.clone();
+    let contracts = std::mem::take(&mut forged.interface.requires);
+    forged.interface.provides.extend(contracts);
+    assert!(verify_plan(&forged).is_err());
+}
+
+// The child reads the whole list through the instance it receives, so the
+// parent has to transfer more than its own window.
+#[test]
+fn a_record_can_pass_an_instance_to_a_child() {
+    let source = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+type Pair={board:InstanceRef<Board>};
+const Child = pattern((s:PatternState<{pair:Pair}>)=>({
+    [UI]: <p>{s.pair.board.items.map(row=>row.title).join(",")}</p>
+}));
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>,pair:Pair}>)=>({
+    [UI]: <div>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}<Child pair={PASS}/></div>
+}));
+export default Page;
+"#;
+    for pass in ["s.pair", "{board:s.board}"] {
+        let (_, plan) = linked(&request(&source.replace("PASS", pass)));
+        let (&interface, contract) = plan.interface.requires.iter().next().unwrap();
+        for &field in contract.outputs.keys() {
+            assert!(!plan.window_only(interface, field), "{pass}");
+        }
+    }
+}
+
+#[test]
+fn a_plain_instance_window_has_a_provider_source() {
+    let (_, consumer) = accepted(&request(
+        r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <p>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}</p>
+}));
+"#,
+    ));
+    let (_, provider) = accepted(&request(
+        r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
+    items:s.items.map(row=>({title:row.title})), [UI]: <div>{s.items.map(item=><p>{item.title}</p>)}</div>
+}));
+"#,
+    ));
+    let reader = verify_plan(&consumer).unwrap();
+    let source = verify_plan(&provider).unwrap();
+    let (&interface, contract) = consumer.interface.requires.iter().next().unwrap();
+    let (&field, required) = contract.outputs.iter().next().unwrap();
+
+    assert!(consumer.window_only(interface, field));
+    assert!(reader.array_result(required, &source).is_some());
+    assert!(reader.accepts_minimum(contract, &source));
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    for bad in [-1, 4097] {
+        let mut altered = consumer.clone();
+        let constant = altered
+            .constants
+            .iter_mut()
+            .find(|c| {
+                matches!(
+                    c,
+                    Constant::Value {
+                        value: Literal::Int { value: 1 },
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let Constant::Value { value, .. } = constant else {
+            unreachable!()
+        };
+        *value = Literal::Int { value: bad };
+        assert!(verify_plan(&altered).is_err());
+    }
 }

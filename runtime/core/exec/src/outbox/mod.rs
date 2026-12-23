@@ -42,7 +42,8 @@ pub struct SinkSpec {
     pub idempotent: bool,
     pub max_retries: u32,
 
-    /// Maximum encoded response size across all chunks, including the final frame.
+    /// Maximum size of the encoded response. Chunks that only preview it have
+    /// the same limit of their own.
     pub max_response_bytes: usize,
 }
 
