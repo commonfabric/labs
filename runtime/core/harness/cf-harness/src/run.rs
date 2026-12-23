@@ -50,6 +50,15 @@ pub(crate) enum Stopped {
     Interrupted,
 }
 
+/// How `run` ends with a terminal report.
+#[derive(Debug)]
+pub(crate) struct Ended {
+    pub(crate) report: SentReport,
+    /// What went wrong once the turn had ended, while the command closed its
+    /// session or stopped the harness.
+    pub(crate) problem: Option<String>,
+}
+
 impl From<String> for Stopped {
     fn from(problem: String) -> Self {
         Self::Failed(problem)
@@ -230,14 +239,14 @@ async fn connected(
     Ok((Client::new(Box::new(near)), Some(service)))
 }
 
-/// Runs one turn and returns its terminal report. Where the store of a harness
+/// Runs one turn and returns how it ended. Where the store of a harness
 /// in this process fails, the run stays in flight and a later process resumes
 /// it (AGENT-47).
 pub(crate) async fn run(
     home: &Home,
     configuration: &Configuration,
     options: Options,
-) -> Result<SentReport, Stopped> {
+) -> Result<Ended, Stopped> {
     // Until the process listens, an interrupt ends it and leaves the run in
     // flight.
     let mut interrupts = signal(SignalKind::interrupt())
@@ -259,9 +268,9 @@ pub(crate) async fn run(
     };
     let stopped = service.stop().await;
     // What became of the turn is said first.
-    let report = turn?;
-    stopped?;
-    Ok(report)
+    let mut ended = turn?;
+    ended.problem = ended.problem.or(stopped.err());
+    Ok(ended)
 }
 
 /// Opens or finds the session, runs its turn, and closes it where the
@@ -271,7 +280,7 @@ async fn one_turn(
     options: &Options,
     line: Option<&CommandLine>,
     interrupts: &mut Signal,
-) -> Result<SentReport, Stopped> {
+) -> Result<Ended, Stopped> {
     let closes = options.session.is_none() && !options.keep_open;
     let (opened, interrupted) = {
         let opening = session(client, options);
@@ -306,29 +315,35 @@ async fn one_turn(
         }
     };
     let turn = turn(client, &state, options, line, interrupts).await;
-    if closes {
-        let closed = close(client, state.session).await;
-        // What became of the turn is said first.
-        if turn.is_ok() {
-            closed?;
-        }
-    }
-    turn
+    let closed = if closes {
+        close(client, state.session).await
+    } else {
+        Ok(())
+    };
+    // What became of the turn is said first.
+    Ok(Ended {
+        report: turn?,
+        problem: closed.err(),
+    })
 }
 
 /// Closes the session the command opened. A harness that does not respond
 /// within the bound is not waited for.
-async fn close(client: &mut Client, session: SessionId) -> Result<(), Stopped> {
+async fn close(client: &mut Client, session: SessionId) -> Result<(), String> {
     let close = Call::SessionClose(SessionParams {
         resume: None,
         session,
     });
     let closed = client.request::<SessionResult>(&close);
     match tokio::time::timeout(CLOSE_WAIT, closed).await {
-        Ok(closed) => closed.map(|_| ()),
-        Err(_) => Err(Stopped::Failed(
-            "The harness did not close the session in time.".into(),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(Stopped::Refused(refused))) => Err(format!(
+            "The session could not be closed: {}",
+            refused.message
         )),
+        Ok(Err(Stopped::Failed(problem))) => Err(problem),
+        Ok(Err(Stopped::Interrupted)) => Err("The session's close was interrupted.".into()),
+        Err(_) => Err("The harness did not close the session in time.".into()),
     }
 }
 
@@ -557,7 +572,7 @@ mod tests {
 
         /// Runs the command in a runtime of its own, whose end lets go of the
         /// store, and fails where the command does not end.
-        fn run(&self, options: Options) -> Result<SentReport, Stopped> {
+        fn run(&self, options: Options) -> Result<Ended, Stopped> {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             runtime.block_on(async {
                 tokio::time::timeout(LIMIT, run(&self.home, &self.configuration, options))
@@ -607,12 +622,12 @@ mod tests {
         next.block_on(async {
             let (mut client, service) = connected(home, configuration, &options).await.unwrap();
             let mut interrupts = signal(SignalKind::interrupt()).unwrap();
-            let report = one_turn(&mut client, &options, None, &mut interrupts)
+            let ended = one_turn(&mut client, &options, None, &mut interrupts)
                 .await
                 .unwrap();
-            assert_eq!(report.run, started);
+            assert_eq!(ended.report.run, started);
             assert!(matches!(
-                report.outcome,
+                ended.report.outcome,
                 SentRunOutcome::Completed { message: Some(message), .. } if message == "Hello."
             ));
             service.unwrap().stop().await.unwrap();

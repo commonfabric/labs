@@ -434,10 +434,33 @@ fn run_25_run_ends_when_the_store_fails_and_the_next_command_resumes_the_run() {
         errors.contains("stays in flight") && errors.contains("refused response"),
         "{errors}"
     );
+    assert!(errors.contains(session.as_str()), "{errors}");
 
     store.execute_batch("DROP TRIGGER refuse_response").unwrap();
     let ended = resumed(&world, session.as_str());
     assert_eq!(text(&ended.stdout), "Hello.\n", "{}", text(&ended.stderr));
+}
+
+#[test]
+fn run_23_run_reports_its_run_where_the_session_cannot_be_closed() {
+    let world = World::new(vec![says("Hello."), says("Hello.")], json!({}));
+    let say = || world.output("run", &["--profile", "main", "Say hello."]);
+    assert_eq!(say().status.code(), Some(0));
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_close BEFORE INSERT ON event
+             WHEN NEW.kind = 'session-closed' BEGIN
+                 SELECT RAISE(ABORT, 'refused close');
+             END;",
+        )
+        .unwrap();
+
+    let ended = say();
+    let errors = text(&ended.stderr);
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{errors}");
+    assert_eq!(ended.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("could not be closed"), "{errors}");
 }
 
 /// Relays `front` to `address` until `silent` is set. Each connection after

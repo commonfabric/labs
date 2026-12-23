@@ -334,7 +334,9 @@ run is not canceled.
 Where the store fails while the run is in flight, for example because the disk
 is full, the command says why, names the session, and ends with the status 1.
 The run stays in flight, and `run --session SESSION` resumes it once the store
-can be written.
+can be written. Where the run has ended and its session cannot be closed or the
+store cannot be synced, the command prints how the run ended, says what went
+wrong, and ends with the status 1.
 
 | Status | Means                                                                                                             |
 | ------ | ----------------------------------------------------------------------------------------------------------------- |
