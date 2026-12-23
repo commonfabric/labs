@@ -231,13 +231,13 @@ impl Viewer<'_, '_> {
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         labels: &LabelStore,
-        wanted: impl Fn(RelationId) -> bool,
-        rows: &mut Vec<ConfirmedRow>,
-    ) -> HostResult<()> {
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
         let Some((host, _, _)) = self.access else {
-            return Ok(());
+            return Ok(vec![]);
         };
-        host.user_defaults(plan, policy, &self.reader, labels, wanted, rows)
+        let identity = host.identity.as_ref().ok_or("Missing identity")?;
+        host.user_defaults(identity, plan, policy, &self.reader, labels, held)
     }
 
     /// Restore labels and values together before the normal row decoder

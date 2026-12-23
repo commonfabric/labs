@@ -506,7 +506,11 @@ impl<'a> Hydration<'a, '_> {
             self.query.policy,
             self.query.labels,
             root,
-            self.query.actor.principal.into(),
+            self.query.host.viewer(
+                self.query.actor,
+                self.query.policy.instance,
+                columns::Source::Store(self.query.store),
+            ),
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
@@ -1288,15 +1292,9 @@ impl Projection {
             headers.extend(singletons.map(header));
             // A row that is not loaded can still be stored. Only a loaded
             // relation shows that the reader has none.
-            let stored = headers.len();
-            viewer.user_defaults(
-                plan,
-                policy,
-                labels,
-                |r| self.loaded.contains(&r),
-                &mut headers,
-            )?;
-            let defaults = headers.split_off(stored);
+            let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+                !self.loaded.contains(&r) || headers.iter().any(|row| row.relation == r)
+            })?;
             self.register(&defaults)?;
             headers.extend(defaults.iter().map(header));
             changed.extend(defaults);

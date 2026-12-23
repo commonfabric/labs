@@ -1256,6 +1256,7 @@ impl BrowserBindings {
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
         let externals = snapshot_externals_from_image(store, plan, image)?;
+        let identity = store.space_identity()?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1289,8 +1290,10 @@ impl BrowserBindings {
                 directory.bind(plan, &policy, &mut seeds)?;
             }
             let reader = self.reader(principal, policy.instance);
-            let mut defaults = vec![];
-            self.user_defaults(plan, &policy, &reader, labels, |_| true, &mut defaults)?;
+            // The image can gain the row later, so `materialize` decides
+            // which of these the reader still needs.
+            let defaults =
+                self.user_defaults(&identity, plan, &policy, &reader, labels, |_| false)?;
             let mut classes = table(labels, &policy, &seeds)?;
             classes.extend(table(labels, &policy, &defaults)?);
             for &id in counts.keys() {

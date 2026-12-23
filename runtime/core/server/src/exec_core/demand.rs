@@ -145,13 +145,11 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(
-            root,
-            plan,
-            viewer.reader.clone(),
-            relations.iter().copied(),
-        )?;
-        viewer.user_defaults(plan, policy, labels, |r| relations.contains(&r), &mut rows)?;
+        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
         if let Some(directory) = &viewer.reader.selection.directory {
             directory.bind(plan, policy, &mut rows)?;
         }

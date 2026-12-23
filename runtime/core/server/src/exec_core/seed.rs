@@ -182,29 +182,24 @@ fn defaults(
 }
 
 impl BrowserBindings {
-    /// Supplies the user state of a configured root that its reader has not
+    /// Makes the user state of a configured root that its reader has not
     /// written yet. A directory instance binds its own defaults.
+    ///
+    /// The caller supplies the identity of the space, because a host publishes
+    /// the roots of a space before it has opened it.
     pub(super) fn user_defaults(
         &self,
+        identity: &SpaceIdentity,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         reader: &Reader,
         labels: &LabelStore,
-        wanted: impl Fn(RelationId) -> bool,
-        rows: &mut Vec<ConfirmedRow>,
-    ) -> HostResult<()> {
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
         if reader.selection.directory.is_some() {
-            return Ok(());
+            return Ok(vec![]);
         }
-        user_singletons(
-            self.identity.as_ref().ok_or("Missing identity")?,
-            plan,
-            policy,
-            reader.principal,
-            labels,
-            wanted,
-            rows,
-        )
+        user_singletons(identity, plan, policy, reader.principal, labels, held)
     }
 
     /// Collects the rows a reader sees, with the defaults of absent user state.
@@ -219,40 +214,43 @@ impl BrowserBindings {
     ) -> HostResult<Vec<ConfirmedRow>> {
         let reader = self.reader(principal, policy.instance);
         let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
-        self.user_defaults(
+        let defaults = self.user_defaults(
+            self.identity.as_ref().ok_or("Missing identity")?,
             plan,
             policy,
             &reader,
             labels,
-            |r| relations.contains(&r),
-            &mut rows,
+            |r| !relations.contains(&r) || rows.iter().any(|row| row.relation == r),
         )?;
+        rows.extend(defaults);
         Ok(rows)
     }
 }
 
-/// A principal admitted after installation has no initial singleton on disk.
-/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
-/// wishes and user state. The first write persists the same row.
+/// Makes the rows of user state that a principal does not have yet. LANG-12
+/// and LANG-113 give each person a user partition for Home wishes and user
+/// state, whether or not the space knew them when it was opened. The first
+/// write persists the same row.
 ///
-/// The caller passes the rows that the principal has in every `wanted` relation.
+/// `held` returns whether the row must not be made: the principal has it, or
+/// the caller cannot tell.
 pub(crate) fn user_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     actor: PrincipalId,
     labels: &LabelStore,
-    wanted: impl Fn(RelationId) -> bool,
-    rows: &mut Vec<ConfirmedRow>,
-) -> HostResult<()> {
+    held: impl Fn(RelationId) -> bool,
+) -> HostResult<Vec<ConfirmedRow>> {
     let users = policy
         .inputs
         .values()
         .map(|field| field.relation)
-        .filter(|relation| plan.relations[relation].scope == Scope::PerUser && wanted(*relation))
+        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
         .collect::<BTreeSet<_>>();
+    let mut rows = Vec::new();
     for relation in users {
-        if rows.iter().any(|r| r.relation == relation) {
+        if held(relation) {
             continue;
         }
         let id = state_id(
@@ -275,7 +273,7 @@ pub(crate) fn user_singletons(
             row: row.into(),
         });
     }
-    Ok(())
+    Ok(rows)
 }
 
 // The writer can attest that a new user partition has no selected

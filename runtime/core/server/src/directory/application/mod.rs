@@ -1353,16 +1353,16 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            crate::exec_core::user_singletons(
+            let defaults = crate::exec_core::user_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
                 actor,
                 &store,
-                |_| true,
-                &mut rows,
+                |relation| rows.iter().any(|r| r.relation == relation),
             )
             .ok()?;
+            rows.extend(defaults);
         }
         let external_fields = references
             .keys()
