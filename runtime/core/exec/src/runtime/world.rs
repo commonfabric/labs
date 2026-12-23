@@ -443,6 +443,18 @@ impl ReferenceRead {
     }
 }
 
+/// An independent list reads either a checked member or an explicit
+/// application capture in the child's input namespace.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub enum ArraySource {
+    Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that a parent passed. The value also has the
+    /// label of the choice of that instance.
+    Passed(Id, Datum),
+    Capture(Id, Datum),
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
@@ -478,8 +490,11 @@ pub struct World {
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<
         (Id, InterfaceId),
-        PlanTable<ExportQueryId, Rc<crate::eval::member::QuerySource>>,
+        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
     >,
+    /// Bind a list input to the same projected value as a direct field read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub member_arrays: PlanTable<InputId, ArraySource>,
     /// Referenced members that a handler cannot read.
     pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.

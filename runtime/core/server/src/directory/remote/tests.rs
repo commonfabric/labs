@@ -66,6 +66,25 @@ import {pattern, type PatternState, type Default} from "@commonfabric/pattern-la
 export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
 "#;
 
+/// Reads one element of a referenced list, and nothing else of it.
+const TAGGED: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {card:InstanceRef<{tags:string[]}>};
+type State = {cards:Default<Entry[],[]>; greeting:Default<string,"none">};
+const addCard = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+const greet = handler<Entry,State>(({card},s)=>{s.greeting=card.tags.slice(0,1).at(0)??"";});
+export default pattern((s:PatternState<State>)=>({
+    addCard:addCard(s), greet:greet(s), greeting:s.greeting,
+    firsts:s.cards.map(row=>row.card.tags.slice(0,1).at(0)??"")
+}));
+"#;
+
+const TAGS: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
+"#;
+
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
@@ -91,13 +110,24 @@ fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
 
 /// Returns the image of a profile with one name, which anyone may read.
 fn profile(name: &str, position: u64) -> ExportImage {
-    let compiled = compile(PROFILE).1;
+    image(PROFILE, "name", |_| Value::Text(name.into()), position)
+}
+
+/// Returns the image of an instance of `source` with one public export. Nested
+/// values take the label that `value` receives.
+fn image(
+    source: &str,
+    name: &str,
+    value: impl FnOnce(TimedLabel) -> Value,
+    position: u64,
+) -> ExportImage {
+    let compiled = compile(source).1;
     let plan = InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
     let verified = plan.verified();
     let output = verified.interface.outputs.values().next().unwrap();
     let column = output.fields.values().next().unwrap();
     let labels = LabelDictionary::new();
-    let value = Datum::new(Value::Text(name.into()), labels.public());
+    let value = Datum::new(value(labels.public()), labels.public());
     let field = Field::pack(&verified, &column.ty, &value, &labels).unwrap();
     ExportImage {
         cut: Cut {
@@ -108,7 +138,7 @@ fn profile(name: &str, position: u64) -> ExportImage {
         role: Role::Reader,
         audience: Label::default(),
         existence: Label::default(),
-        fields: [("name".into(), field)].into(),
+        fields: [(name.into(), field)].into(),
         pending: Default::default(),
         members: None,
         sources: vec![],
@@ -227,6 +257,10 @@ struct Host {
 
 impl Host {
     async fn new(answer: RemoteLookup) -> HostResult<Self> {
+        Self::with(PEOPLE, answer).await
+    }
+
+    async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
         use commonfabric_core_identity::SigningKey;
         let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _) = tests::connect(&deployment);
@@ -247,7 +281,7 @@ impl Host {
             Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
         gate.open(&did(&SigningKey::from_seed(&[3; 32]).did().digest()), 1);
         let (home, _) = tests::create_space(&directory, &peer)?;
-        let (request, compiled) = compile(PEOPLE);
+        let (request, compiled) = compile(source);
         let plan =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
         let lineage = plan.verified().header.lineage;
@@ -780,6 +814,25 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
         .settle(&mut client, host.remote("addProfile", 3))
         .await?;
     assert_eq!(committed(stored), before + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() -> HostResult<()> {
+    let list = |public: TimedLabel| {
+        let tag = |tag: &str| Datum::new(Value::Text(tag.into()), public.clone());
+        Value::Array(vec![tag("red"), tag("blue")])
+    };
+    let tags = image(TAGS, "tags", list, 1);
+    let host = Host::with(TAGGED, ready(tags)).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(host.settle(&mut client, host.remote("addCard", 1)).await?);
+    assert_eq!(host.subscribe(&mut viewer, "firsts").await?, ["red"]);
+    for _ in 0..2 {
+        // The second attempt shows that the first left the event ID unspent.
+        let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
+        assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    }
     Ok(())
 }
 
