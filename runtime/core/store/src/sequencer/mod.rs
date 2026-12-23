@@ -1292,7 +1292,7 @@ fn decide(
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
     }
-    if view.base.snapshot().foreign_files(
+    if view.base.snapshot().holds_foreign_file(
         overlay
             .upserts
             .iter()

@@ -619,7 +619,7 @@ impl Branch {
             let rows = writes
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
-            if !policy.failures.is_empty() || store.read(|s| s.foreign_files(rows, []))? {
+            if !policy.failures.is_empty() || store.read(|s| s.holds_foreign_file(rows, []))? {
                 overlay
                     .commit_decision
                     .refuse(RefusalReason::class(ReasonClass::Policy));

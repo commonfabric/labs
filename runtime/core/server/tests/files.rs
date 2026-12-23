@@ -549,21 +549,25 @@ export const Home=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s
 "#;
 
 const ALBUM: &str = r#"
-import { type BlobRef, type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI, type Wish } from "@commonfabric/pattern-language";
-type Held={ file?:BlobRef };
-type Entry={ name:string; picture?:BlobRef; own:PerUser<Default<Held,{}>>; open:PerSession<Default<Held,{}>> };
-type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]> };
+import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, type PerSession, type PerUser, UI, type Verb, type Wish } from "@commonfabric/pattern-language";
+type Entry={ name:string; picture?:BlobRef; own?:PerUser<BlobRef>; open?:PerSession<BlobRef> };
+type Keeper={ keep:Verb<{file:BlobRef}> };
+type State={ picture?:Wish<BlobRef,"home","picture">; entries:Default<Entry[],[]>; keepers:Default<{keeper:InstanceRef<Keeper>}[],[]> };
 const write=handler<void,Pick<State,"entries">>((_,s)=>{s.entries.push({name:"written"});});
 const row=handler<void,State>((_,s)=>{const file=s.picture;if(file!==undefined)s.entries.push({name:"row",picture:file});});
-const user=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.own={file};});
-const session=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.open={file};});
+const user=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.own=file;});
+const session=handler<void,State>((_,s)=>{const file=s.picture;const first=s.entries.at(0);if(file!==undefined&&first!==undefined)first.open=file;});
+const keep=handler<{file:BlobRef},Pick<State,"entries">>(({file},s)=>{const first=s.entries.at(0);if(first!==undefined)first.own=file;});
+const join=handler<AdmitsSender<{keeper:InstanceRef<Keeper>}>,State>(({keeper},s)=>{s.keepers.push({keeper});});
+const pass=handler<void,State>((_,s)=>{const file=s.picture;const first=s.keepers.at(0);if(file!==undefined&&first!==undefined)first.keeper.keep({file});});
 export const Album=pattern((s:PatternState<State>)=>({
  shared:s.entries.map(e=>e.name), available:s.picture!==undefined,
- write:write(s), row:row(s), user:user(s), session:session(s),
+ write:write(s), row:row(s), user:user(s), session:session(s), keep:keep(s), join:join(s), pass:pass(s),
  [UI]:<div>
   <button onClick={write(s)}>Write</button><button onClick={row(s)}>Row</button>
   <button onClick={user(s)}>User</button><button onClick={session(s)}>Session</button>
-  {s.entries.map(e=><p>{e.name}{e.own.file===undefined?"":"own"}{e.open.file===undefined?"":"open"}</p>)}
+  <button onClick={pass(s)}>Pass</button>
+  {s.entries.map(e=><p>{e.name}{e.own===undefined?"":"own"}{e.open===undefined?"":"open"}</p>)}
  </div>,
 }));
 "#;
@@ -581,9 +585,14 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
         reason: ReasonClass::Policy.into(),
     };
     let handlers = &album.updated_lock.handlers.active;
+    let (mut owner, _, _) = site.connect(1).await;
+    // The album is its own keeper, so `pass` sends the file to `keep`.
+    let keeper = Argument::Handle(site.root);
+    let outcome = site.invoke(&mut owner, "join", Some(keeper)).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     for mounted in [false, true] {
         let (mut owner, _, _) = site.connect(1).await;
-        for name in ["write", "row", "user", "session", "write"] {
+        for name in ["write", "row", "user", "pass", "session", "write"] {
             let outcome = if mounted {
                 let handler = handlers[&format!("entry#{name}")];
                 site.send(&mut owner, handler, Some(site.hash.0), None)
@@ -591,7 +600,8 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
             } else {
                 site.send(&mut owner, site.verbs[name], None, None).await
             };
-            if name == "write" {
+            // A session's own value is never stored.
+            if matches!(name, "write" | "session") {
                 assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
             } else {
                 assert_eq!(outcome, refused, "{name}, mounted: {mounted}");
@@ -614,7 +624,13 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
                 .count())
         })
         .unwrap();
-    assert_eq!(rows, 4);
+    // The entries of the four writes and the keeper.
+    assert_eq!(rows, 5);
+    let owned: i64 = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row("SELECT count(*) FROM owner_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(owned, 0);
 }
 
 fn restrict(path: &std::path::Path, readers: &[u8]) {

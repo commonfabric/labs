@@ -696,7 +696,8 @@ impl Transaction<'_, '_> {
             {
                 return Err("Unbound provider session".into());
             }
-            if next.stores_foreign_file(&host.roots.space) {
+            let mut foreign = next.foreign_files(&host.roots.space, definition);
+            if foreign.next().is_some() {
                 return Err("File of another space".into());
             }
             target.edits.apply(world, policy.partition, &next, None)?;

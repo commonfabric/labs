@@ -748,6 +748,7 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         created_at_ms: 0,
     })?;
     store.install_plan(&plan)?;
+    store.prepare_instances()?;
     let holds = |number, field, value| {
         let mut row = row(number, 0, 1);
         row.fields.insert(field, value);

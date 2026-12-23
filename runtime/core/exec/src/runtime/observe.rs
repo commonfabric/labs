@@ -1,8 +1,10 @@
 //! Clearance-filtered observations of a trusted trace.
 
-use commonfabric_core_kernel::{Clearance, LabelDictionary};
-
 use super::{Change, CollectionEdit, Datum, PolicyError, Reference, Run, RunFault, Value};
+use crate::cfc;
+use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, FieldUse, RelationId, Scope};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
+use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
 
 /// A readable observation or the uniform refusal shared by results and faults.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,17 +34,58 @@ impl VisibleRun {
 }
 
 impl Run {
-    /// Reports whether the handler stored a file whose bytes belong to a
-    /// space other than `space`. EFFECT-56 refuses such an event. The host
-    /// checks this before it stages anything the run changed.
-    pub fn stores_foreign_file(&self, space: &[u8; 32]) -> bool {
-        self.changes.iter().any(|entry| match &entry.change {
-            Change::Set(_, _, value) => value.value.holds_foreign_file(space),
-            Change::Create(_, row) => row
-                .fields
-                .values()
-                .any(|value| value.value.holds_foreign_file(space)),
-            _ => false,
+    /// Yields each value that the event would store with a file of a space
+    /// other than `space`. EFFECT-56 refuses such an event. A session's own
+    /// values are never stored, so they can hold the file.
+    pub fn foreign_files<'a>(
+        &'a self,
+        space: &'a [u8; 32],
+        plan: &'a ExecutablePlan,
+    ) -> impl Iterator<Item = &'a Datum> {
+        let stored = |relation: RelationId, field: FieldId| {
+            plan.relations[&relation].scope != Scope::PerSession
+                && plan
+                    .interface
+                    .field_scopes
+                    .get(&FieldUse { relation, field })
+                    != Some(&Scope::PerSession)
+        };
+        self.changes
+            .iter()
+            .flat_map(move |entry| match &entry.change {
+                Change::Set(key, field, value) if stored(key.relation, *field) => vec![value],
+                Change::Create(key, row) => row
+                    .fields
+                    .iter()
+                    .filter(|(field, _)| stored(key.relation, **field))
+                    .map(|(_, value)| value)
+                    .collect(),
+                Change::CreateInstance { target, .. } => vec![target],
+                _ => vec![],
+            })
+            .filter(|value| value.value.holds_foreign_file(space))
+    }
+
+    /// Returns the disposition of an event that would store a file of another
+    /// space, or `None` for any other event. The viewer learns the reason only
+    /// if they may read a value that holds such a file.
+    pub fn refuse_foreign_files(
+        &self,
+        space: &[u8; 32],
+        plan: &ExecutablePlan,
+        viewer: &Clearance,
+        labels: &mut LabelDictionary,
+    ) -> Option<Disposition> {
+        let mut values = self.foreign_files(space, plan).peekable();
+        values.peek()?;
+        let disclosed = labels.can_access_id(viewer, &self.branch_label) == Ok(true)
+            && values.any(|value| cfc::readable(value, viewer, labels) == Ok(true));
+        Some(if disclosed {
+            Disposition::Refused {
+                reason: Reason::new(ReasonClass::Policy),
+            }
+        } else {
+            Disposition::Undisclosed
         })
     }
 

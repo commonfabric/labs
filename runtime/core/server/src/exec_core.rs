@@ -1458,6 +1458,11 @@ impl BrowserBindings {
         }) {
             return decline(ReasonClass::Invalid);
         }
+        if let Some(disposition) =
+            run.refuse_foreign_files(&self.bindings.roots.space, plan, &viewer, dictionary)
+        {
+            return finish(disposition);
+        }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor) {
@@ -1497,14 +1502,6 @@ impl BrowserBindings {
             | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
             _ => true,
         });
-        if run.stores_foreign_file(&self.bindings.roots.space) {
-            // The receipt of an undisclosed run does not tell that it failed.
-            return if disposition == Disposition::Undisclosed {
-                finish(disposition)
-            } else {
-                decline(ReasonClass::Policy)
-            };
-        }
         // Upload evidence is specific to a receipt. Stage the exact shapes
         // that survived execution, including any destination confidentiality.
         if upload.is_some() {

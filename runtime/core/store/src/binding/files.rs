@@ -1,5 +1,7 @@
 //! Counts live fields separately from retained row history. The connector
 //! can reclaim bytes only after the writer commits the last removal.
+//! A row holds only files of its own space (EFFECT-56). The checks here let
+//! a writer refuse one event before its batch reaches the transaction.
 
 use super::{Database, Result, Row, Snapshot, Store};
 use crate::schema::{BlobRef, RelationKey, Value};
@@ -73,11 +75,11 @@ pub(crate) fn change_values<'a>(
 }
 
 impl Snapshot<'_> {
-    /// Reports whether the writes hold a file whose bytes are in the store
-    /// of another space, which no value of this space may (EFFECT-56). The
-    /// caller refuses the event. A write that got as far as the transaction
-    /// would fail it, together with every other event of the batch.
-    pub(crate) fn foreign_files<'a>(
+    /// Reports whether the writes hold a file that belongs to another space.
+    /// The caller refuses the event. A write that got as far as the
+    /// transaction would fail it, together with every other event of the
+    /// batch.
+    pub(crate) fn holds_foreign_file<'a>(
         &self,
         rows: impl IntoIterator<Item = (RelationKey, &'a Row)>,
         values: impl IntoIterator<Item = &'a Value>,
@@ -99,6 +101,16 @@ impl Snapshot<'_> {
 }
 
 impl Store {
+    /// Reports whether values that an event stores outside its rows hold a
+    /// file that belongs to another space.
+    pub fn holds_foreign_file<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<bool> {
+        let mut values = values.into_iter().peekable();
+        Ok(values.peek().is_some() && self.read(|s| s.holds_foreign_file([], values))?)
+    }
+
     /// Returns None for a live file and the last removal time for a released one.
     /// A file never held by a row is protected only by its receipt.
     pub fn file_unheld_since(&self, hash: &[u8; 32]) -> Result<Option<u64>> {

@@ -2831,6 +2831,12 @@ impl Execution<'_> {
         {
             return Err(ReasonClass::Policy);
         }
+        let refuse_foreign_files = |run: &Run, plan: &ExecutablePlan, labels: &mut _| {
+            run.refuse_foreign_files(&self.core?.space_id(), plan, &display, labels)
+        };
+        if let Some(disposition) = refuse_foreign_files(&run, plan, &mut labels) {
+            return declined(disposition);
+        }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -2863,17 +2869,6 @@ impl Execution<'_> {
                 | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
                 _ => true,
             });
-        }
-        if self
-            .core
-            .is_some_and(|core| run.stores_foreign_file(&core.space_id()))
-        {
-            // The receipt of an undisclosed run does not tell that it failed.
-            return if disposition == Disposition::Undisclosed {
-                declined(disposition)
-            } else {
-                Err(ReasonClass::Policy)
-            };
         }
         let mut effects = Effects::default();
         if let Input::Issue(_, rule, ..) = input
@@ -3007,6 +3002,9 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
+            if let Some(disposition) = refuse_foreign_files(&run, &forwarded.plan, &mut labels) {
+                return declined(disposition);
+            }
             world = frame.world;
             (id, &*forwarded, required.max(role), recipient.policy)
         } else {
@@ -4403,6 +4401,13 @@ fn commit_batch(
                 .classes
                 .push((classes.next_class(index).map_err(invalid)?, shape.clone()));
         }
+    }
+    // The sequencer checks the rows of the overlay. These values reach the
+    // store beside it.
+    if store.holds_foreign_file(effects.owned_values())? {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Policy));
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
