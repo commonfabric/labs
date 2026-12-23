@@ -2945,6 +2945,68 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
 }
 
 #[test]
+fn a_save_of_many_rows_drops_a_removed_index_and_keeps_timed_field_labels() {
+    use commonfabric_core_kernel::{Atom, FactoredLabel, Label};
+    use commonfabric_core_store::labels::{LabelPosition, LabelStore};
+    let dir = tempfile::tempdir().unwrap();
+    let before = plan();
+    let mut root = before.clone();
+    let indexes = &mut root.relations.get_mut(&RELATION.relation).unwrap().indexes;
+    indexes.clear();
+    indexes.insert(
+        SearchIndexId(18),
+        IndexDef::Inverse {
+            reference: FieldId(3),
+        },
+    );
+    let mut store = Store::open(dir.path().join("live")).unwrap();
+    store.install_plan(&before).unwrap();
+    let timed = FactoredLabel::try_from(Label {
+        confidentiality: vec![vec![Atom::Expires(10)]],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&timed)?;
+            for n in 0..100 {
+                let mut item = row(n, 0, 1);
+                item.labels = Default::default();
+                item.field_labels = [(1, class)].into();
+                item.reference_labels.insert(
+                    3,
+                    ReferenceLabels {
+                        link: 0,
+                        supplier: 0,
+                        requirement: 0,
+                    },
+                );
+                item.visibility = [(Index::Owner, 0), (ORDERED, class), (INVERSE, 0)].into();
+                tx.upsert_row_with_deadlines(
+                    RELATION,
+                    &item,
+                    &[
+                        (LabelPosition::Field(1), timed.clone()),
+                        (LabelPosition::Visibility(ORDERED), timed.clone()),
+                    ],
+                )?;
+            }
+            Ok(class)
+        })
+        .unwrap();
+    let (store, result) =
+        save_source_fixture(store, &[(&root, "Entry")], "fewer indexes", None, None);
+    assert_eq!(result.unwrap().accepted, 1);
+    for n in [0, 99] {
+        let item = store.read(|s| s.get(RELATION, &id(n))).unwrap().unwrap();
+        assert_eq!(item.field_labels, [(1, class)].into());
+        assert!(!item.visibility.contains_key(&ORDERED));
+        assert_eq!(item.visibility[&Index::Declared(18)], 0);
+    }
+}
+
+#[test]
 fn upgrade_checks_profiles_in_source_imports_and_roots() -> Result<()> {
     for unsupported in [0, 1] {
         let dir = tempfile::tempdir()?;

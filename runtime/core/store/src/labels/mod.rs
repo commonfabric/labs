@@ -253,6 +253,20 @@ impl LabelPosition {
         };
         (tag << 32) | i64::from(id)
     }
+
+    /// Reports whether rows of `schema` have the encoded slot.
+    pub(crate) fn held_by(position: i64, schema: &crate::schema::Schema) -> bool {
+        use crate::schema::index_name;
+        let id = position as u32;
+        match position >> 32 {
+            5..=8 => schema.fields.contains_key(&id),
+            10 => schema
+                .indexes
+                .contains_key(&index_name(Index::Declared(id))),
+            11 => schema.indexes.contains_key(&index_name(Index::Inverse(id))),
+            _ => true,
+        }
+    }
 }
 
 // Only committed reader snapshots publish this immutable prefix. Writer

@@ -74,6 +74,8 @@ pub enum SaveError {
     InvalidSource,
     LockConflict,
     SourceChanged,
+    /// The installation did not fit in one commit (STORE-83).
+    TooLarge,
     Store(binding::Error),
 }
 
@@ -337,6 +339,10 @@ impl PatternCommand {
                     }
                 };
                 match sequencer.save_source(install, core.pattern_image()) {
+                    Ok(report) if report.refused > 0 => {
+                        core.pattern_committed();
+                        let _ = reply.send(Err(SaveError::TooLarge));
+                    }
                     Ok(report) => {
                         core.pattern_committed();
                         let [(_, commonfabric_core_store::log::EventOutcome::Accepted(digest))] =

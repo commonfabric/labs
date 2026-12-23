@@ -36,6 +36,7 @@ struct Job {
     indexes: Vec<Index>,
 }
 
+#[derive(Clone)]
 struct Scan {
     dest: RelationKey,
     source: RelationKey,
@@ -143,12 +144,12 @@ impl ReleaseMigration {
 
     // The signed cutover only names generations. Each scan or dirty
     // page already committed its transformed rows with a replay step.
-    pub(crate) fn image(&self, writer: &Writer<'_>) -> Result<Vec<MigrationImage>> {
+    pub(crate) fn image(&self, db: &Database) -> Result<Vec<MigrationImage>> {
         self.jobs
             .iter()
             .map(|(key, job)| {
                 Ok(MigrationImage {
-                    payload: MigrationPayload::Digest(page_digest(writer.db(), job.schema.layout)?),
+                    payload: MigrationPayload::Digest(page_digest(db, job.schema.layout)?),
                     relation: key.relation.0,
                     layout: job.schema.layout,
                 })
@@ -199,7 +200,8 @@ impl ReleaseMigration {
     }
 
     /// Copies one primary-key page, or revisits a page changed by writers.
-    /// The caller discards the stage after any failed transaction.
+    /// A page over the frame ceiling leaves the stage where it was, so the
+    /// caller can retry with a smaller limit. Discard it after other errors.
     pub fn turn(
         &mut self,
         store: &mut Store,
@@ -228,7 +230,8 @@ impl ReleaseMigration {
             return Err(STALE);
         }
         let limit = limit.min(1024);
-        store.write_batch(|w| {
+        let scans = self.scans.clone();
+        let result = store.write_batch(|w| {
             w.write_op(|db| {
                 let (dest, ids) = if let Some(scan) = self.scans.front_mut() {
                     let src = &self.jobs[&scan.dest].sources[&scan.source];
@@ -274,6 +277,10 @@ impl ReleaseMigration {
                             })?;
                         let row = transform(dest.relation, sources, &job.indexes, &mut additions)?;
                         for (class, position) in deadlines {
+                            // A removed field or index takes its labels along.
+                            if !crate::labels::LabelPosition::held_by(position, &job.schema) {
+                                continue;
+                            }
                             let preserved =
                                 crate::labels::row_label_positions(&row).any(|(p, c)| {
                                     c == class && (position == -1 || p.encode() == position)
@@ -317,7 +324,11 @@ impl ReleaseMigration {
                 }
                 Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())
             })
-        })
+        });
+        if result.is_err() {
+            self.scans = scans;
+        }
+        result
     }
 
     fn dirty(&self, db: &Database, limit: u32) -> Result<Option<(RelationKey, Vec<Id>)>> {

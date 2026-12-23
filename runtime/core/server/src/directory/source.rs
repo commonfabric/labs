@@ -256,6 +256,12 @@ impl Reply<'_> {
                     "The schema change requires a migration",
                 );
             }
+            SaveRefusal::TooLarge => {
+                return self.diagnostic(
+                    "commit-pages",
+                    "The save is larger than one commit can hold",
+                );
+            }
             SaveRefusal::Compile => {
                 return self.diagnostic("compile", "The source could not be compiled");
             }
