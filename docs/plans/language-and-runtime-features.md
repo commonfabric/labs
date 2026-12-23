@@ -226,16 +226,13 @@ result on every target
 ## Cost of naming a collection
 
 17. [ ] **Naming a collection must not change its cost.** The compiler follows
-    some uses of a `const` that names a collection. In others, such as a sorted
-    window with a `map` after `const open = s.items.filter(...)`, it turns the
-    expression into one function over the whole collection. That reads no index,
-    and it is refused when its result has more than 4,096 rows. A list that
-    reads a value the pattern body computes becomes such a function too.
-    A `const` that the list does not read has no effect on its plan, unless its
-    calculation contains a `throw`.
-    `runtime/core/compiler/tests/lowering/lists.rs` holds the table of forms.
-    _Done when_ each form in the table gives the same plan with and without the
-    name. _Needs_ steps 1 and 7, which change the same files.
+    some uses of a `const` that names a collection. In others, such as a `once`
+    or a sorted window with a `map` after `const open = s.items.filter(...)`, it
+    turns the expression into one function over the whole collection. That reads
+    no index and is refused past 4,096 rows. List the forms that fail, with a
+    test for each.
+    _Done when_ each form gives the same plan with and without the name. _Needs_
+    steps 1 and 7, which change the same files.
 
 ## Null
 
@@ -353,6 +350,18 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
