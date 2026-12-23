@@ -1652,10 +1652,15 @@ async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
     let source = notes_with_lines(
         r#"  const piece: InstanceRef<Shown> = Note({
     title: "New", lines: [{ text: "one" }, { text: "two", done: true, by: "me" }],
+    tags: [{ tag: "first" }],
   });
   s.topics.push({ name: "New", piece });
   s.marks.push({ mark: "one" });
 "#,
+    )
+    .replace(
+        "lines: Default<Line[], []> }",
+        "lines: Default<Line[], []>; tags: { tag: string }[] }",
     );
     let (dir, hash, lock) = seed_pattern(&source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1678,6 +1683,12 @@ async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
     let (columns, lines) = stored_rows(dir.path(), &lock, "text");
     let (_, marks) = stored_rows(dir.path(), &lock, "mark");
     assert_eq!((topics.len(), lines.len(), marks.len()), (2, 4, 2));
+    // A list without a default takes its first rows in the same way.
+    let first = Value::Text("first".into());
+    assert_eq!(
+        stored(dir.path(), &lock, "tag"),
+        [first.clone(), first.clone()]
+    );
     for topic in &topics {
         let mark = marks
             .iter()
@@ -1818,9 +1829,10 @@ interface Entry { text: string }
 type Shared = { title: Default<string, "Note">; entries: Entry[] };
 const append = handler<void, Pick<Shared, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
 export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
   total: s.entries.length,
   texts: s.entries.map(entry => entry.text),
-  [UI]: <button onClick={append(s)}>Add</button>
+  [UI]: <p>{s.title}</p>
 }));"#,
         r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
   s.topics.push({ name: "New", piece });
@@ -1860,14 +1872,20 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     let (mut page, first) = socket::subscription(page, space, piece.to_vec(), false, list).await;
     assert!(contains(&first.rows, "entry 0"), "{first:?}");
     assert!(contains(&first.rows, "entry 1"), "{first:?}");
-    let append = click(&page, child, &lock, "append", 4);
+    let mut append = click(&page, child, &lock, "append", 4);
+    append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
     let refused = settle(&mut page, &append).await;
-    assert!(matches!(refused, Outcome::Refused { .. }), "{refused:?}");
+    assert!(
+        matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{refused:?}"
+    );
     drop(page);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+    let stored = stored(dir.path(), &lock, "text");
     let texts = ["entry 0", "entry 1"].map(|text| Value::Text(text.into()));
-    assert_eq!(stored(dir.path(), &lock, "text"), texts);
+    assert_eq!(stored.len(), texts.len(), "{stored:?}");
+    assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
 }
 
 #[tokio::test]

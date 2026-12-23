@@ -532,6 +532,27 @@ ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}","{line}"])"#
     }
 }
 
+// Two lists of one row type stay apart, and a list needs no default to take
+// its first rows.
+#[test]
+fn a_new_instance_keeps_its_lists_apart() {
+    let report = bakery_test(
+        |main| {
+            main.replace(
+                "reviews:Default<Review[],[]>};",
+                "reviews:Default<Review[],[]>;old:Review[]};",
+            )
+            .replace(
+                "    line:`",
+                "    line:`${s.old.map(r=>r.text).join(\"+\")} then ",
+            )
+        },
+        r#"name:"Rye",old:[{text:"Fair"},{text:"Poor"}],reviews:[{text}]"#,
+        r#"ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Fair+Poor then Rye 1: Good 3 -"])"#,
+    );
+    assert!(report.contains("PASS"), "{report}");
+}
+
 // LANG-59. Passing a collection of the creating pattern shares it.
 #[test]
 fn a_handler_shares_its_own_collection_with_a_new_instance() {
