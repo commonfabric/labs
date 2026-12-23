@@ -78,9 +78,11 @@ fn schema(t: &Ty) -> Json {
             }
             json!({"anyOf":cases})
         }
+        // The cases have the order of the plan's union.
+        Ty::Nullable(t) => json!({"anyOf":[{"type":"null"},schema(t)]}),
         Ty::Number => json!({"type":"number"}),
         Ty::Bool => json!({"type":"boolean"}),
-        Ty::Record(fields) | Ty::Row(_, fields) => {
+        Ty::Record(fields) | Ty::Headers(fields) | Ty::Row(_, fields) => {
             json!({"type":"object","additionalProperties":false,
             "required":fields.iter().filter_map(|(k,f)|(!matches!(f.ty,Ty::Optional(_))).then_some(k)).collect::<Vec<_>>(),
             "properties":fields.iter().map(|(k,f)|(k,schema(&f.ty))).collect::<Map<_,_>>() })
@@ -240,7 +242,7 @@ impl<'a> Lower<'a, '_> {
                 Ty::Record(fields) | Ty::Row(_, fields) => {
                     check.extend(fields.values().map(|f| &f.ty))
                 }
-                Ty::Array(t, _) | Ty::Optional(t) => check.push(t),
+                Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => check.push(t),
                 Ty::Union(items) if data.printable() => check.extend(items.iter()),
                 Ty::Number
                 | Ty::Bool
@@ -272,7 +274,7 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         o: &Options<'a>,
         derived: bool,
-        schema: Option<&str>,
+        expects: Option<&str>,
     ) -> Result<Value> {
         let url = o.get("url").ok_or_else(|| f.fail("fetch requires a url"))?;
         let method = string(f, o, "method", "GET")?;
@@ -292,8 +294,8 @@ impl<'a> Lower<'a, '_> {
         let method = self.text_value(f, &method);
         let body = self.option_text(f, o, "body")?;
         let mut values = vec![url, method, body];
-        if let Some(schema) = schema {
-            values.push(self.text_value(f, schema));
+        if let Some(expects) = expects {
+            values.push(self.text_value(f, expects));
         }
         let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
         Ok(self.value_record(f, ty, &values))
@@ -324,7 +326,7 @@ impl<'a> Lower<'a, '_> {
                 k.as_str(),
                 "sink" | "maxRequests" | "freshness_interval_ms" | "repeatable" | "allow_demand"
             ) && !(if http {
-                matches!(k.as_str(), "url" | "method")
+                matches!(k.as_str(), "url" | "method") || k == "responseHeaders" && name == "fetch"
             } else {
                 matches!(
                     k.as_str(),
@@ -342,12 +344,19 @@ impl<'a> Lower<'a, '_> {
             None => String::new(),
         };
         let payload = if http {
-            self.http(
-                f,
-                &opts,
-                true,
-                (name == "fetchJson").then_some(descriptor.as_str()),
-            )?
+            let expects = match name {
+                "fetchJson" => Some(descriptor),
+                "fetch" => {
+                    let checked = self.graph.checked(&f.file, c.span)?;
+                    let response = checked
+                        .fields()
+                        .map(|fields| schema(&fields["result"].ty))
+                        .ok_or_else(|| f.fail("missing response"))?;
+                    Some(json!({ "response": response }).to_string())
+                }
+                _ => None,
+            };
+            self.http(f, &opts, true, expects.as_deref())?
         } else {
             let descriptor = self.text_value(f, &descriptor);
             let prompt = self.demand_text(f, &opts, "prompt")?;
@@ -433,6 +442,12 @@ impl<'a> Lower<'a, '_> {
             .cloned()
             .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
         let opts = request_options(f, c)?;
+        if opts.contains_key("responseHeaders") {
+            return Err(f.fail(
+                "a handler does not wait for the response of `fetch`, so it cannot read \
+                 `responseHeaders`",
+            ));
+        }
         if opts.keys().any(|k| {
             !matches!(
                 k.as_str(),

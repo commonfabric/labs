@@ -51,6 +51,7 @@ function planKind(c: ts.TypeChecker, t: ts.Type): string {
   if (t.flags & f.BooleanLike) return "Bool";
   if (t.flags & f.BigIntLike) return "Int";
   if (t.flags & (f.Void | f.Undefined)) return "Unit";
+  if (t.flags & f.Null) return "Nullable";
   if (t.flags & f.Unknown) return "Opaque";
   if (t.isUnion()) {
     if (t.types.some((x) => x.flags & f.Undefined)) return "Optional";
@@ -111,6 +112,17 @@ function shape(
   if (kind === "Array" || kind === "Collection") {
     return kind + "<" + part(t.getNumberIndexType()!) + ">";
   }
+  if (kind === "Record" && t.getSymbol()?.name === "Headers") {
+    // The plan keeps the listed headers as fields that `get` reads.
+    const [names] = c.getTypeArguments(t as ts.TypeReference);
+    const fields = (names.isUnion() ? names.types : [names]).flatMap((name) =>
+      name.isStringLiteral() ? [name.value] : []
+    );
+    return `Record{${
+      fields.sort().map((name) => JSON.stringify(name) + ":Optional<String>")
+        .join(",")
+    }}`;
+  }
   if (kind === "Record" || kind === "Row") {
     const fields = t.getProperties().filter((x) => !x.name.startsWith("__@"))
       .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
@@ -124,7 +136,13 @@ function shape(
     return kind + "{" + fields.join(",") + "}";
   }
   if (t.isUnion() && (kind === "Optional" || kind === "Nullable")) {
-    return kind + "<" + part(c.getNonNullableType(t)) + ">";
+    const value = c.getNonNullableType(t);
+    const nullable = t.types.some((x) => x.flags & ts.TypeFlags.Null)
+      ? value.flags & ts.TypeFlags.Never
+        ? "Nullable"
+        : "Nullable<" + part(value) + ">"
+      : part(value);
+    return kind === "Optional" ? "Optional<" + nullable + ">" : nullable;
   }
   if (t.isUnion() && (kind === "Union" || kind === "Enum")) {
     const types = t.types.map(valueType);
@@ -229,6 +247,8 @@ const unresolved: string[] = [];
 const typeErrors = new Set([
   "syntax-18",
   "syntax-43",
+  // It compares a value of type `unknown` (LANG-142).
+  "syntax-60",
   "stdlib-array length assignment",
   "stdlib-number bitwise operator",
   "stdlib-parseInt without radix",

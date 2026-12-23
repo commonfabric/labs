@@ -8,6 +8,8 @@ import vectors from "../../../core/abi/vectors/messages.json" with {
   type: "json",
 };
 import {
+  admitsNull,
+  besideNull,
   decodeClientMessage,
   decodeDescription,
   decodeRows,
@@ -15,6 +17,7 @@ import {
   encodeDescription,
   encodeMessage,
   FrameWriter,
+  type StructuralType,
 } from "./mod.ts";
 import { projectionEdits } from "./rows.ts";
 
@@ -148,6 +151,85 @@ describe("row deliveries from the signed socket", () => {
     }
     return { description, frame };
   }
+
+  /** Declares another type for the column and delivers other bytes in it. */
+  function deliver(type: StructuralType, value: string) {
+    const { description, frame } = exportedFrame();
+    const seven = "020700000000000000";
+    const [before, after] = frame.deltas[0].delta.toHex().split(seven);
+    const edited = {
+      ...frame,
+      deltas: [{
+        ...frame.deltas[0],
+        delta: Uint8Array.fromHex(before + value + after),
+      }],
+    };
+    const exports = description.exports.map((item) =>
+      item.kind === "verb" || item.rows.kind !== "record" ? item : {
+        ...item,
+        rows: {
+          ...item.rows,
+          fields: item.rows.fields.map((field) => ({ ...field, type })),
+        },
+      }
+    );
+    const { edits } = decodeRows(edited, 1, { ...description, exports });
+    return edits.flatMap((edit) =>
+      edit.kind === "update" ? [edit.fields.get(0)?.value] : []
+    );
+  }
+
+  it("delivers `null` and the value of a nullable column", () => {
+    const field = (id: number, name: string) => ({
+      id,
+      name: String(id),
+      optional: false,
+      label: "",
+      type: { kind: "scalar", name } as const,
+    });
+    const type = {
+      kind: "union",
+      fields: [field(0, "null"), field(1, "int")],
+    } as const;
+
+    expect(deliver(type, "0b000000000100")).toEqual([
+      { kind: "union", tag: 0, value: { kind: "unit" } },
+    ]);
+    expect(deliver(type, "0b0100000001020700000000000000")).toEqual([
+      { kind: "union", tag: 1, value: { kind: "int", value: 7n } },
+    ]);
+    // The value of one case under the tag of the other.
+    expect(() => deliver(type, "0b010000000100")).toThrow("declared type");
+    expect(() => deliver(field(0, "null").type, "020700000000000000"))
+      .toThrow("declared type");
+  });
+
+  it("finds `null` beside a value and behind absence", () => {
+    const scalar = (name: string) => ({ kind: "scalar", name }) as const;
+    const union = (...cases: [string, string][]): StructuralType => ({
+      kind: "union",
+      fields: cases.map(([name, type], id) => ({
+        id,
+        name,
+        optional: false,
+        label: "",
+        type: scalar(type),
+      })),
+    });
+    const optional = (element: StructuralType): StructuralType => ({
+      kind: "optional",
+      element,
+    });
+    const nullable = union(["0", "null"], ["1", "string"]);
+    expect(besideNull(nullable)?.id).toBe(1);
+    expect(admitsNull(optional(optional(nullable)))).toBe(true);
+    expect(admitsNull(optional(scalar("string")))).toBe(false);
+
+    // The name of the second case is its only value.
+    const named = union(["0", "null"], ["open", "unit"]);
+    expect(admitsNull(named)).toBe(true);
+    expect(besideNull(named)).toBeUndefined();
+  });
 
   it("decodes only exported rows in a frame shared with a browser", () => {
     const { description, frame } = exportedFrame();

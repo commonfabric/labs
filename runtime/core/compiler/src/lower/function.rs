@@ -971,18 +971,25 @@ impl<'a> Lower<'a, '_> {
         let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
-        self.plan.handlers.insert(
-            id,
-            HandlerDef {
-                function,
-                argument_row_type,
-                state,
-                result,
-                exported_verb: None,
-                bound: false,
-                effects,
-            },
-        );
+        let handler = HandlerDef {
+            function,
+            argument_row_type,
+            state,
+            result,
+            exported_verb: None,
+            bound: false,
+            effects,
+        };
+        if self.server_only(function) && self.changes_session(&handler) {
+            return Err(self.plan_error(
+                file,
+                body.params.span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
 
@@ -1461,11 +1468,17 @@ impl<'a> Lower<'a, '_> {
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && let Some(name) = self.header_name(f, call)
+                {
+                    return self.chain(f, member, Some(&name));
+                }
                 let member = c
                     .expression
                     .as_member_expression()
                     .ok_or_else(|| f.fail("unsupported optional call"))?;
-                self.chain(f, member)
+                self.chain(f, member, None)
             }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)
@@ -2305,6 +2318,7 @@ impl<'a> Lower<'a, '_> {
                     value.trace,
                 )
             }
+            TypeDef::Opaque => return Err(f.fail(UNKNOWN)),
             _ => return Err(f.fail("expected a printable scalar")),
         })
     }
@@ -2465,6 +2479,7 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }
@@ -3163,18 +3178,29 @@ impl<'a> Lower<'a, '_> {
             {
                 Binding::Field(name)
             } else if decl.type_annotation.is_some()
-                && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
                 && let Some(id) = decl
                     .id
                     .get_binding_identifier()
                     .and_then(|i| i.symbol_id.get())
-                && let Some(Ty::Record(fields)) =
-                    self.graph.facts.bindings.get(&(f.file.clone(), id))
-                && fields.values().all(|field| field.attributes.is_empty())
+                && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
+                && match declared {
+                    Ty::Record(fields) => {
+                        matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                            && fields.values().all(|field| field.attributes.is_empty())
+                    }
+                    // The checker keeps the declared type here.
+                    _ => {
+                        declared.admits_null()
+                            && !matches!(declared.present(), Ty::Row(..) | Ty::Ref(_) | Ty::View)
+                    }
+                }
             {
                 // The annotation supplies the enum and union tags that
                 // a literal alone cannot encode in the record slots.
-                let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                let declared = declared.clone();
+                let file = f.file.clone();
+                self.copies_rows(f, e, &file, &decl.id);
+                let ty = self.scalar(&declared)?;
                 Binding::Local(self.expected(f, e, ty)?.into())
             } else {
                 let file = f.file.clone();
