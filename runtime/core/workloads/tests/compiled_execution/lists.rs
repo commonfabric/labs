@@ -3,7 +3,7 @@
 use super::{Survey, number, text};
 use commonfabric_core_exec::{Datum, Refusal, RowKey, Value, eval::EvalCounters};
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel, Label, TimedLabel};
 
 fn board(statement: &str, list: &str) -> Survey {
     Survey::source(&format!(
@@ -25,10 +25,23 @@ fn board(statement: &str, list: &str) -> Survey {
 }
 
 impl Survey {
-    fn item(&mut self, id: u8, name: Datum, at: f64, group: &str) -> RowKey {
+    fn item(&mut self, id: u8, name: &str, at: f64, group: &str) -> RowKey {
+        let public = self.labels.public();
+        self.labeled_item(id, name, at, group, public)
+    }
+
+    /// Adds an item whose text and number carry `label`.
+    fn labeled_item(
+        &mut self,
+        id: u8,
+        name: &str,
+        at: f64,
+        group: &str,
+        label: TimedLabel,
+    ) -> RowKey {
         let fields = [
-            ("text", name),
-            ("at", self.value(number(at))),
+            ("text", Datum::new(text(name), label.clone())),
+            ("at", Datum::new(number(at), label)),
             ("group", self.value(text(group))),
         ];
         self.supply("items", id, &fields)
@@ -41,6 +54,26 @@ impl Survey {
             .find(|(_, output)| output.name.current == Text::from("list"))
             .unwrap();
         self.plan.views[view].query
+    }
+
+    /// A scalar, or a record or array and its parts, each with its resolved label.
+    /// The ID of a label is specific to the dictionary of one survey.
+    fn resolved(&self, datum: &Datum) -> Vec<(Option<Value>, FactoredLabel)> {
+        let label = self.labels.resolve(&datum.label).unwrap().clone();
+        match &*datum.value {
+            Value::Record(fields) => {
+                let fields = fields.iter().flat_map(|(_, field)| self.resolved(field));
+                [(None, label)].into_iter().chain(fields).collect()
+            }
+            Value::Array(items) => {
+                let items = items.iter().flat_map(|item| self.resolved(item));
+                [(None, label)].into_iter().chain(items).collect()
+            }
+            Value::Text(_) | Value::Number(_) | Value::Int(_) | Value::Bool(_) => {
+                vec![(Some((*datum.value).clone()), label)]
+            }
+            value => panic!("{value:?}"),
+        }
     }
 }
 
@@ -63,17 +96,18 @@ fn a_list_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
                 integrity: vec![],
             };
             let private = app.labels.intern(private).unwrap();
-            let name = app.value(text("one"));
-            app.item(1, name, 1., "a");
-            app.item(2, Datum::new(text("two"), private), 2., "b");
-            let name = app.value(text("three"));
-            app.item(3, name, 3., "a");
+            app.item(1, "one", 1., "a");
+            app.labeled_item(2, "two", 2., "a", private);
+            app.item(3, "three", 3., "b");
             let output = app.query_output(app.list(), &mut EvalCounters::default());
-            let rows = output.rows.into_iter().map(|row| (row.id, row.record));
-            (output.existence, rows.collect::<Vec<_>>())
+            let rows = output.rows.iter();
+            let rows = rows.map(|row| (row.id, app.resolved(&row.record)));
+            let existence = app.labels.resolve(&output.existence).unwrap().clone();
+            (existence, rows.collect::<Vec<_>>())
         };
         let alone = read("");
-        assert!(!alone.1.is_empty(), "{list}");
+        let mut labels = alone.1.iter().flat_map(|(_, parts)| parts).map(|(_, l)| l);
+        assert!(labels.any(|l| !l.confidentiality().is_empty()), "{list}");
         assert_eq!(read("const other=s.tags.length;"), alone, "{list}");
     }
 }
@@ -84,8 +118,7 @@ fn a_filtered_list_beside_a_value_reads_more_rows_than_one_array_holds() {
         "const other=s.tags.length;",
         "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
     );
-    let name = app.value(text("one"));
-    let first = app.item(1, name, 1., "a");
+    let first = app.item(1, "one", 1., "a");
     let group = app.field(first.relation, "group");
     let mut other = app.world.rows[&first].clone();
     other.fields.insert(group, app.value(text("b")));
@@ -101,8 +134,7 @@ fn a_filtered_list_beside_a_value_reads_more_rows_than_one_array_holds() {
 #[test]
 fn a_value_that_throws_still_fails_the_list_beside_it() {
     let mut app = board("const other=positive(s.limit);", "s.items.map(i=>i.text)");
-    let name = app.value(text("one"));
-    app.item(1, name, 1., "a");
+    app.item(1, "one", 1., "a");
     assert_eq!(
         app.output("list"),
         Value::Array(vec![app.value(text("one"))])
