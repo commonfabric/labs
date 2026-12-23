@@ -107,6 +107,88 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 }
 
 #[test]
+fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
+    let source = |fields: &str, body: &str, view: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSession<Default<boolean, false>> }}
+type Typed={{ detail: {{ value: string }} }};
+const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
+const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
+const reset=handler<void, State>((_, s) => {{ s.query = ""; s.all = false; }});
+const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
+export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>
+  {view}
+</div> }}; }});"#
+        ))
+    };
+    let private = |scope: &str| format!("query: {scope}<Private<Default<string, \"\">>>");
+    let shown = |fields: &str, body: &str, view: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let request = source(fields, body, &view.replace("TAG", tag));
+            assert!(
+                !matches!(parity(&request), CompileResponse::Rejected(_)),
+                "{fields} {body} {view}"
+            );
+        }
+    };
+    let blank = |fields: &str, view: &str, advice: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let error = refused(&source(fields, "", &view.replace("TAG", tag)), "CLIENT-62");
+            assert_eq!(error.line, 11, "{view}: {error:?}");
+            assert!(error.message.contains(advice), "{view}: {error:?}");
+        }
+    };
+    let one = "one edit handler that writes its text to `query`";
+    let draft = "in a `PerUser` or `PerSession` field";
+    for scope in ["PerSession", "PerUser"] {
+        let fields = private(scope);
+        for view in [
+            "<TAG value={s.query} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-change={set(s)} />",
+            "<TAG value={s.query ?? ''} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : set(s)} />",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} oncf-input={set(s)} /></div>",
+            // A public field, and values that can hold public text.
+            "<TAG value={s.title} oncf-input={name(s)} />",
+            "<TAG value={s.all ? s.query : s.title} oncf-input={name(s)} />",
+            "<p title={s.title}>{s.query}<TAG /></p>",
+        ] {
+            shown(&fields, "", view);
+        }
+        shown(
+            &fields,
+            "const form = { query: s.query, title: s.title };",
+            "<TAG value={form.title} oncf-input={name(s)} />",
+        );
+        for view in [
+            "<TAG value={s.query} />",
+            "<TAG value={s.query} oncf-input={both(s)} />",
+            "<TAG value={s.query || 'none'} oncf-input={both(s)} />",
+            "<TAG value={s.query ?? ``} oncf-input={both(s)} />",
+            "<TAG value={s.query} oncf-input={name(s)} />",
+            "<TAG value={s.query} oncf-input={set(s)} oncf-change={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : both(s)} />",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} /></div>",
+        ] {
+            blank(&fields, view, one);
+        }
+    }
+    let control = "<TAG value={s.query} oncf-input={set(s)} />";
+    let shared = "query: Private<Default<string, \"\">>";
+    blank(shared, control, draft);
+    let public = "query: PerSession<Default<string, \"\">>";
+    shown(public, "", "<TAG value={s.query} oncf-input={both(s)} />");
+    // The first control in the source is reported, also inside a branch.
+    let view =
+        "{s.all ? <cf-input value={s.query} /> : null}<b />\n<cf-textarea value={s.query} />";
+    let error = refused(&source(&private("PerUser"), "", view), "CLIENT-62");
+    assert_eq!(error.line, 11, "{error:?}");
+}
+
+#[test]
 fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
     let source = |names: &str, list: &str| {
         request(&format!(
@@ -1690,6 +1772,48 @@ fn child_handler_keeps_the_parents_supplied_state() {
             input: state("App")
         }
     );
+}
+
+#[test]
+fn child_verb_accepts_an_absent_or_supplied_note_and_checks_each_field() {
+    let source = r#"
+        import {UI,pattern,handler,type PatternState,type Verb} from '@commonfabric/pattern-language';
+        type Change = { stepId:string; status:"open"|"done"; note?:string };
+        type State = { message:string };
+        const change = handler<Change,State>(({note},s)=>{s.message=note??"none";});
+        export const Controls = pattern((s:PatternState<{set:Verb<Change>;draft?:string}>)=>({
+            [UI]:<div>
+                <button onClick={()=>s.set({stepId:"s1",status:"open"})}>Open</button>
+                <button onClick={()=>s.set({stepId:"s2",status:"done",note:s.draft})}>Done</button>
+            </div>
+        }));
+        export const App = pattern((s:PatternState<State>)=>({
+            [UI]:<Controls set={change(s)} draft={s.message}/>
+        }));
+    "#;
+    linked(&request(source));
+    for invalid in [
+        source.replace(r#"stepId:"s1","#, ""),
+        source.replace("note:s.draft", "note:42"),
+    ] {
+        refused(&request(&invalid), "Type error");
+    }
+}
+
+#[test]
+fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
+    accepted(&request(
+        r#"
+        import {UI,pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+        type Board = {set:Verb<{id:string;note?:string}>};
+        type State = {board:InstanceRef<Board>; draft?:string};
+        const send = handler<void,State>((_,s)=>{s.board.set({id:"a",note:s.draft});});
+        export const App = pattern((s:PatternState<State>)=>({
+            send:send(s),
+            [UI]:<button onClick={()=>s.board.set({id:"a"})}>Clear</button>
+        }));
+    "#,
+    ));
 }
 
 #[test]
@@ -5791,6 +5915,30 @@ export default pattern((s: PatternState<State>) => ({
     sources[0].sink = SinkClass::Url;
     assert!(verify_plan(&plan).is_err());
 
+    let guarded = source
+        .replace("other: BlobRef", "other?: BlobRef")
+        .replace("equal:s.file===s.other,", "")
+        .replace(
+            "<cf-file src={s.file}/>",
+            "{s.other !== undefined && <img src={s.other} alt=\"\"/>}",
+        );
+    let (_, mut plan) = accepted(&request(&guarded));
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| hole.sink == SinkClass::BlobSource)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    let optional = sources
+        .iter_mut()
+        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
+        .unwrap();
+    // An installed plan can present an optional file as an address. Its space
+    // still opens, and the display check refuses the file.
+    optional.sink = SinkClass::Url;
+    verify_plan(&plan).unwrap();
+
     for replacement in [
         "s.file.hash",
         "s.file.bytes",
@@ -7597,6 +7745,25 @@ fn guest_request() -> CompileRequest {
 }
 
 #[test]
+fn a_guest_input_can_be_an_optional_file() {
+    let mut req = guest_request();
+    let source = GUEST
+        .replace("type Default }", "type BlobRef,type Default }")
+        .replace(
+            "{ count:Default<number,0> }",
+            "{ count:Default<number,0>; icon?:BlobRef }",
+        )
+        .replace("count={s.count}", "count={s.count} icon={s.icon}");
+    req.modules.insert(req.entry.clone(), source);
+    let contract = format!(
+        "import type {{ BlobRef }} from \"@commonfabric/pattern-language\";\n{}",
+        req.modules["contract.ts"].replace("count:number", "count:number;icon?:BlobRef")
+    );
+    req.modules.insert("contract.ts".into(), contract);
+    accepted(&req);
+}
+
+#[test]
 fn guest_contract_and_files_are_verified() {
     use commonfabric_core_ir::plan::TemplateNode;
     let mut req = guest_request();
@@ -8688,6 +8855,61 @@ fn t_lang_31_links_opened_and_title() {
 }
 
 #[test]
+fn static_lists_mount_a_stable_child_at_each_position() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
+export const App=pattern((s:PatternState<{}>)=>({
+    [UI]:<div>{["Steps","Topics","PRs","Steps"].map(t=><Leaf text={t}/>)}</div>
+}));
+export default App;
+"#,
+    );
+    let (before, plan) = linked(&req);
+    assert_eq!(plan.sub_plans.len(), 4);
+    let ids = plan
+        .sub_plans
+        .values()
+        .map(|s| s.site)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 4);
+    req.lock = Some(before.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace("Topics", "Updates");
+    assert_eq!(plan.sub_plans, linked(&req).1.sub_plans);
+    req.lock = None;
+    req.lock_mode = LockMode::Init;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace(
+        "<Leaf text={t}/>",
+        "<div>{[1,2].map(i=><Leaf text={t}/>)}</div>",
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 8);
+}
+
+#[test]
+fn reading_a_mapped_child_title_shares_its_mount() {
+    let req = request(
+        r#"
+import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Child=pattern((s:PatternState<{name:string}>)=>({
+    [TITLE]:s.name,[UI]:<span>{s.name}</span>
+}));
+export const App=pattern((s:PatternState<{name:string}>)=>({
+    [UI]:<div>{[1,2].map(i=>{
+        const child=Child({name:s.name});
+        return <div title={child[TITLE]}>{child[UI]}</div>;
+    })}</div>
+}));
+export default App;
+"#,
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 2);
+}
+
+#[test]
 fn t_lang_31_child_title() {
     let response = parity(&request(
         r#"
@@ -8870,6 +9092,242 @@ export const App = pattern((s: PatternState<{items: Item[]}>) => ({
     let d = refused(&request(src), "EFFECT-21");
     assert_eq!((d.line, d.column), (5, 5));
     assert!(d.message.contains(".reverse()") && d.message.contains(".toReversed()"));
+}
+
+#[test]
+fn a_refused_style_is_reported_wherever_constants_decide_it() {
+    let request = |constants: &str, body: &str| {
+        let mut request = request(&format!(
+            r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+import {{imported, helper}} from './styles.ts';
+type State = {{wide: Default<string, "1px">; on: Default<boolean, false>; rows: Default<{{name: string}}[], []>}};
+{constants}
+export const App = pattern((s: PatternState<State>) => {{
+  return {{
+    used: imported.length + helper(true).length,
+    [UI]: {body}
+  }};
+}});"##
+        ));
+        request.modules.insert(
+            "styles.ts".into(),
+            r##"export const imported = "float: left";
+export const helper = (on: boolean): string => on ? "color: red" : "float: left";"##
+                .into(),
+        );
+        request
+    };
+    // Each case gives the expression that the diagnostic points at.
+    for (constants, body, at) in [
+        ("const css = 'float: left';", "<p style={css}>a</p>", "css}"),
+        (
+            "const css: string = 'float: left';",
+            "<p style={css}>a</p>",
+            "css}",
+        ),
+        ("", "<p style={imported}>a</p>", "imported}"),
+        ("", "<p style={helper(s.on)}>a</p>", "helper("),
+        (
+            "const css = 'float: left';",
+            "<p style={`width: ${s.wide}; ${css}`}>a</p>",
+            "`width",
+        ),
+        (
+            "const side = 'left';",
+            "<p style={`width: ${s.wide}; float: ${side}`}>a</p>",
+            "`width",
+        ),
+        (
+            "const a = 'color: red'; const b = 'float: left'; const css = (on: boolean): string => on ? a : b;",
+            "<p style={css(s.on)}>a</p>",
+            "css(",
+        ),
+        (
+            "const a = 'color: red'; const b = 'float: left';",
+            "<p style={`${s.on ? a : b}; width: ${s.wide}`}>a</p>",
+            "`${",
+        ),
+        (
+            "const css = 'float: left';",
+            "<ul>{s.rows.map((row) => <li style={css}>{row.name}</li>)}</ul>",
+            "css}",
+        ),
+        // A helper can return before its end.
+        (
+            "const css = (on: boolean): string => { if (on) return 'float: left'; return 'color: red'; };",
+            "<p style={css(s.on)}>a</p>",
+            "css(",
+        ),
+        (
+            "const base = 'width: 1px; '; const css = (w: string): string => { if (w === 'a') return base; \
+             if (w === 'b') return base + 'color: red'; return base + 'float: left'; };",
+            "<p style={css(s.wide)}>a</p>",
+            "css(",
+        ),
+        // A helper can return a style object, or a record that holds one.
+        (
+            "const card = () => ({color: 'red', float: 'left'});",
+            "<p style={card()}>a</p>",
+            "card()",
+        ),
+        (
+            "const card = () => ({color: 'red', float: 'left'});",
+            "<div>{s.on ? <p style={card()}>a</p> : <p>b</p>}</div>",
+            "card()",
+        ),
+        (
+            "const css = (on: boolean) => ({card: {width: on ? '1px' : '2px', float: 'left'}});",
+            "<p style={css(s.on).card}>a</p>",
+            "css(",
+        ),
+    ] {
+        let source = request(constants, body);
+        let d = refused(&source, "PLAN-61");
+        let column = 11 + body.find(at).unwrap();
+        assert_eq!((d.line, d.column), (8, column), "{body}: {d:?}");
+        assert!(
+            d.message.contains("`float: left`") || d.message.contains("`float:left`"),
+            "{body}: {d:?}"
+        );
+    }
+    let d = refused(
+        &request(
+            "const side = 'left';",
+            "<p style={{width: s.wide, float: side}}>a</p>",
+        ),
+        "PLAN-61",
+    );
+    assert!(d.message.contains("`float:left`"), "{d:?}");
+
+    // The renderer writes a small number with an exponent, which CSS here refuses.
+    let d = refused(
+        &request(
+            "const faint = 0.0000001;",
+            "<p style={`width: ${s.wide}; opacity: ${faint}`}>a</p>",
+        ),
+        "PLAN-61",
+    );
+    assert!(d.message.contains("`opacity: 1e-7`"), "{d:?}");
+
+    // A declaration with a part that is not known yet is checked when it renders.
+    for (constants, body) in [
+        ("const css = 'color: red';", "<p style={css}>a</p>"),
+        ("", "<p style={s.wide}>a</p>"),
+        ("", "<p style={`float: ${s.wide}`}>a</p>"),
+        (
+            "const side = 'left';",
+            "<p style={`${s.wide}: ${side}`}>a</p>",
+        ),
+        (
+            "const css = 'color: red';",
+            "<p style={`${s.on ? css : s.wide}; ${css}`}>a</p>",
+        ),
+        // A condition leaves out a value that its branch cannot hold.
+        (
+            "const css = (w: string): string => w ? `width: ${w}` : '';",
+            "<p style={css('')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => t === 'none' ? '' : `background: ${t}`;",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => { if (t === 'none') return ''; return `background: ${t}`; };",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => ['none', 'other'].includes(t) ? '' : `background: ${t}`;",
+            "<p style={css('none')}>a</p>",
+        ),
+        (
+            "const accent = '';",
+            "<p style={{background: accent || 'transparent'}}>a</p>",
+        ),
+        (
+            "const css = (w: string): string => w ? `width: ${w}` : '';",
+            "<p style={css(s.on ? '' : '1px')}>a</p>",
+        ),
+        (
+            "const css = (on: boolean): string => `width: ${on ? '' : '1px'}`;",
+            "<p style={s.on ? '' : css(s.on)}>a</p>",
+        ),
+        (
+            "const hex = (c: string): string => c === 'none' ? '' : 'f00'; \
+             const css = (c: string): string => c === 'none' ? '' : `background: #${hex(c)}`;",
+            "<p style={css(s.wide)}>a</p>",
+        ),
+        (
+            "const css = (c: string): string => c === 'none' ? '' : c;",
+            "<p style={css(s.on ? 'none' : 'color: red')}>a</p>",
+        ),
+        (
+            "const css = (w: string, compact: boolean): string => { let show = w !== ''; \
+             if (compact) show = false; return show ? `width: ${w}` : ''; };",
+            "<p style={css('', s.on)}>a</p>",
+        ),
+        (
+            "const css = (): string => { const m = new Map<string, string>(); m.set('s', '1px'); \
+             return `width: ${m.get('s') ?? ''}`; };",
+            "<p style={css()}>a</p>",
+        ),
+        (
+            "const css = (hex: string): string => /^[0-9a-f]{6}$/.test(hex) ? `background: #${hex}` : '';",
+            "<p style={css('')}>a</p>",
+        ),
+        (
+            "const css = (t: string): string => ['left', 'other'].includes(t) ? '' : `float: ${t}`.trim();",
+            "<p style={css('left')}>a</p>",
+        ),
+        // The condition can be outside the style.
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={`color: ${accent}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={`background: #${accent}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const accent: string = '';",
+            "<div>{accent ? <p style={'background: #' + accent}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const width = (z: string): string => z === 'none' ? '' : '1px';",
+            "<div>{s.wide !== 'none' ? <p style={`width: ${width(s.wide)}`}>a</p> : <p>b</p>}</div>",
+        ),
+        (
+            "const width = (z: string): string => z === 'none' ? '' : '1px';",
+            "<ul>{s.rows.filter((row) => row.name !== 'none').map((row) => \
+             <li style={{width: width(row.name)}}>{row.name}</li>)}</ul>",
+        ),
+        // `cf test` reports a declaration that several parts and a condition decide.
+        (
+            "const css = (on: boolean) => ({color: 'red', float: on ? 'left' : 'none'});",
+            "<p style={css(s.on)}>a</p>",
+        ),
+    ] {
+        accepted(&request(constants, body));
+    }
+}
+
+#[test]
+fn long_styles_do_not_use_up_the_budget_of_a_build() {
+    // Each use of the helper reaches the limit for one style.
+    let part = format!(
+        "${{on ? '{}' : '{}'}}",
+        "width: 1px;".repeat(40),
+        "width: 2px;".repeat(40)
+    );
+    let source = format!(
+        r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+const css = (on: boolean): string => `{}`;
+export const App = pattern((s: PatternState<{{on: Default<boolean, false>}}>) => ({{
+  [UI]: <div>{}</div>
+}}));"##,
+        part.repeat(10),
+        "<p style={css(s.on)}>a</p>".repeat(100)
+    );
+    accepted(&request(&source));
 }
 
 #[test]
