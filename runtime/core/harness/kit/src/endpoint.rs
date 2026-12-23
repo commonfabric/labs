@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine;
 use harness_records::{
     CallId, CallRequest, Class, DescribedTool, Disposition, ENDPOINT_SECRET_HEADER,
     ENDPOINT_SECRET_SCHEME, EndpointError, Health, Span, ToolList, ToolName, ToolOutcome,
@@ -69,6 +70,11 @@ pub struct ScriptedOutcome {
     /// as well.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fails: bool,
+    /// The bytes of each attachment the outcome's view names, in standard
+    /// padded base64 and in the view's order, which the endpoint serves at
+    /// `GET /calls/{id}/attachments/{digest}` (TOOL-46).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// A scenario's statement of one tool endpoint: its tools, and the outcome
@@ -155,6 +161,8 @@ struct Call {
     outcome: ToolOutcome,
     then: Option<ToolOutcome>,
     canceled: bool,
+    /// The bytes of the outcome's attachments, by digest.
+    attachments: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -321,12 +329,23 @@ impl Shared {
             outcome
         };
         let outcome = given(&entry.outcome);
+        let named = outcome.view.iter().flat_map(|view| &view.attachments);
+        let attachments = named
+            .zip(&entry.attachments)
+            .filter_map(|(attachment, data)| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .ok()?;
+                Some((attachment.digest.as_str().to_owned(), bytes))
+            })
+            .collect();
         state.calls.insert(
             id,
             Call {
                 outcome: outcome.clone(),
                 then: entry.then.as_ref().map(given),
                 canceled: false,
+                attachments,
             },
         );
         match entry.takes_ms {
@@ -455,6 +474,24 @@ impl Handler for Shared {
                         return Reply::Drop;
                     }
                 },
+                ("GET", _, Some(id)) if id.as_str().contains("/attachments/") => {
+                    let (call, digest) = id.as_str().split_once("/attachments/").unwrap();
+                    match state
+                        .calls
+                        .get(&CallId(call.to_owned()))
+                        .and_then(|call| call.attachments.get(digest))
+                    {
+                        Some(bytes) => Response {
+                            status: 200,
+                            headers: vec![(
+                                "content-type".into(),
+                                "application/octet-stream".into(),
+                            )],
+                            body: crate::http::Body::Whole(bytes.clone()),
+                        },
+                        None => refusal(404, "not-found", "The endpoint holds no such attachment."),
+                    }
+                }
                 ("GET", _, Some(id)) => {
                     // The request waits while the call is pending, for at
                     // most `PENDING_WAIT`. Between two looks at the call,
@@ -804,6 +841,7 @@ mod tests {
                     hold: false,
                     fails: false,
                     takes_ms: 0,
+                    attachments: Vec::new(),
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
@@ -813,6 +851,7 @@ mod tests {
                     hold: false,
                     fails: false,
                     takes_ms: 0,
+                    attachments: Vec::new(),
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -824,6 +863,7 @@ mod tests {
                     hold: false,
                     fails: false,
                     takes_ms: 0,
+                    attachments: Vec::new(),
                 },
             ],
         }
@@ -906,6 +946,35 @@ mod tests {
         assert_eq!(second.tools.len(), 1);
         let health: Health = read(&ask(&endpoint, "GET", "/health", b""));
         assert!(health.reachable);
+    }
+
+    #[test]
+    fn an_outcomes_attachment_is_served_at_its_call_and_digest() {
+        let mut script = script();
+        let digest = harness_records::Digest::of(b"crust");
+        script.calls[0].outcome = decode(json!({
+            "disposition": { "state": "ok" },
+            "view": { "text": [{ "text": "rye" }],
+                      "attachments": [{ "digest": digest, "media_type": "image/png", "bytes": 5 }] },
+        }));
+        script.calls[0].attachments =
+            vec![base64::engine::general_purpose::STANDARD.encode(b"crust")];
+        let endpoint = Endpoint::start(script, Bind::Loopback).unwrap();
+        ask(&endpoint, "POST", "/calls", &call("c1", "list_flavors"));
+        let served = ask(
+            &endpoint,
+            "GET",
+            &format!("/calls/c1/attachments/{digest}"),
+            b"",
+        );
+        assert_eq!((served.status, served.bytes()), (200, b"crust".to_vec()));
+        let other = harness_records::Digest::of(b"crumb");
+        for target in [
+            format!("/calls/c1/attachments/{other}"),
+            format!("/calls/c2/attachments/{digest}"),
+        ] {
+            assert_eq!(ask(&endpoint, "GET", &target, b"").status, 404, "{target}");
+        }
     }
 
     #[test]

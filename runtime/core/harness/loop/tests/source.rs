@@ -192,9 +192,12 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     ];
     // The members of a value the session holds for a withheld outcome, the
     // target the crate is empty on, the feature of its defects, the fields
-    // a command's debug form shows, the words of a caveat's discharge on a
-    // request, and the scope of the release of the person's words.
+    // a command's debug form shows and its name, the words of a caveat's
+    // discharge on a request, the scope of the release of the person's
+    // words, and the scope of a browsing session's atom.
     const OTHER: &[&str] = &[
+        "Command",
+        "browsingScope",
         "view",
         "referents",
         "wasm32",

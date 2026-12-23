@@ -60,6 +60,7 @@ fn scripted(tool: &str, outcome: ToolOutcome, then: Option<ToolOutcome>) -> Scri
         hold: false,
         fails: false,
         takes_ms: 0,
+        attachments: Vec::new(),
     }
 }
 
