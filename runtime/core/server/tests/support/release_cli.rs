@@ -1,4 +1,6 @@
 //! Drives a signed deployment and its operator through the shipped binaries.
+// Each test file that includes this module uses a different part of it.
+#![allow(dead_code)]
 use commonfabric_core_identity::{MlDsa65Did, SigningKey};
 use serde_json::{Value, json};
 use std::{
@@ -11,6 +13,34 @@ use std::{
 
 pub fn did(n: u8) -> String {
     SigningKey::from_seed(&[n; 32]).did().to_string()
+}
+
+/// Field numbers of the `follows` view, in the column order of
+/// `FollowView::fields` in `exec/src/space_instance/following/views.rs`.
+pub mod follows {
+    pub const ISSUER: &str = "1";
+    pub const ACTIVE: &str = "3";
+    pub const LINEAGE: &str = "4";
+    pub const SOURCE: &str = "5";
+    pub const PUBLISHER: &str = "6";
+    pub const FOLLOW_ID: &str = "7";
+    pub const MODE: &str = "8";
+    pub const HOLD: &str = "9";
+    pub const KEEPS_SOURCE: &str = "10";
+    pub const INSTALLED_NUMBER: &str = "11";
+    pub const STATE: &str = "17";
+    pub const DEPRECATION: &str = "20";
+}
+
+/// Returns the fields of each row a read returned.
+pub fn rows(read: &Value) -> Vec<serde_json::Map<String, Value>> {
+    read["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "update")
+        .map(|e| e["fields"].as_object().unwrap().clone())
+        .collect()
 }
 
 pub struct Server<'a> {
@@ -27,12 +57,11 @@ impl Drop for Server<'_> {
     }
 }
 impl<'a> Server<'a> {
-    /// Stops the server as an operator would and waits for its clean exit.
-    /// The exit checkpoints what the server holds, such as the streaming
-    /// restore journal that granting a second owner opens, and writes the
-    /// coverage profile of an instrumented build. Dropping a server kills
-    /// it instead, as a crash would.
-    #[allow(dead_code)]
+    /// Stops the server as an operator would and, on Unix, waits for its
+    /// clean exit. The exit checkpoints what the server holds, such as the
+    /// streaming restore journal that granting a second owner opens, and
+    /// writes the coverage profile of an instrumented build. Elsewhere, and
+    /// when a server is dropped, it is killed instead, as a crash would.
     pub fn stop(mut self) {
         #[cfg(unix)]
         {
@@ -107,6 +136,39 @@ impl<'a> Server<'a> {
             .stdout(Stdio::piped());
         cmd
     }
+    /// Creates a space as principal `n` and returns its address.
+    pub fn create(&self, n: u8) -> String {
+        self.call(n, &["create"])["address"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Makes an instance of `lineage` in `space` as principal 1 and returns
+    /// its address.
+    pub fn instantiate(&self, space: &str, lineage: &str) -> String {
+        self.call(1, &["instantiate", space, lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Runs a command as principal `n` that must fail, and returns the
+    /// refusal it printed.
+    pub fn refusal(&self, n: u8, args: &[&str]) -> Value {
+        let output = self
+            .command(n, args)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(!output.status.success(), "{args:?} {stdout}");
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{args:?} {stdout} {stderr}"))
+    }
+
     pub fn call(&self, n: u8, args: &[&str]) -> Value {
         let mut child = self
             .command(n, args)

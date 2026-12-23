@@ -906,7 +906,6 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
     task.await.unwrap().unwrap();
 }
 
-#[allow(dead_code)]
 #[path = "support/release_cli.rs"]
 mod release_cli;
 
