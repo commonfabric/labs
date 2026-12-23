@@ -62,11 +62,11 @@ export const Files=pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// A pattern installed as the root of a space of the running server.
+/// An instance in a space of the running server.
 struct Page {
     addr: SocketAddr,
     space: u8,
-    root: [u8; 32],
+    instance: [u8; 32],
     administrative: [u8; 32],
     shared: u32,
     view: u32,
@@ -160,11 +160,19 @@ fn install_source(store: &mut Store, compiled: &CompiledPlan, source: &str) {
 /// Adds an instance of `source` beside the root of `space`. Returns its
 /// identifier.
 fn add_instance(path: &std::path::Path, space: u8, source: &str) -> [u8; 32] {
+    add_compiled(path, space, source, &gesture::compile(source))
+}
+
+fn add_compiled(
+    path: &std::path::Path,
+    space: u8,
+    source: &str,
+    compiled: &CompiledPlan,
+) -> [u8; 32] {
     use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
-    let compiled = gesture::compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let mut store = Store::open(installed::path(path, space)).unwrap();
-    install_source(&mut store, &compiled, source);
+    install_source(&mut store, compiled, source);
     let principal = PrincipalId(installed::id(1));
     let session = Session {
         principal,
@@ -240,13 +248,27 @@ impl Site {
     }
 }
 
+impl Site {
+    /// Serves a [`BOOKS`] whose shared view shows the picture of its cover.
+    async fn shelf(path: &std::path::Path) -> Self {
+        let mut site = Self::install(path, 60_000, &gesture::compile(HOME)).await;
+        site.page = Page::beside_root(path, site.addr, 7, BOOKS);
+        site.view = site.shared;
+        site
+    }
+
+    /// Stops the server and returns the page that it served.
+    async fn stop(self) -> Page {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        self.page
+    }
+}
+
 impl Page {
     /// Reads the installed root while no server holds the store.
     fn new(path: &std::path::Path, addr: SocketAddr, space: u8, compiled: &CompiledPlan) -> Self {
         let store = Store::open(installed::path(path, space)).unwrap();
-        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
-            .unwrap()
-            .as_bytes();
         let root = *store
             .reader()
             .unwrap()
@@ -254,6 +276,30 @@ impl Page {
             .unwrap()
             .unwrap()
             .id
+            .as_bytes();
+        store.park().unwrap();
+        Self::of(path, addr, space, root, compiled)
+    }
+
+    /// Adds an instance of `source` beside a root that has nothing to do with
+    /// it. The view of a root cannot read another instance.
+    fn beside_root(path: &std::path::Path, addr: SocketAddr, space: u8, source: &str) -> Self {
+        seed(path, space, &gesture::compile(HOME));
+        let compiled = gesture::compile(source);
+        let instance = add_compiled(path, space, source, &compiled);
+        Self::of(path, addr, space, instance, &compiled)
+    }
+
+    fn of(
+        path: &std::path::Path,
+        addr: SocketAddr,
+        space: u8,
+        instance: [u8; 32],
+        compiled: &CompiledPlan,
+    ) -> Self {
+        let store = Store::open(installed::path(path, space)).unwrap();
+        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
+            .unwrap()
             .as_bytes();
         store.park().unwrap();
         let views = &compiled.updated_lock.views.active;
@@ -267,7 +313,7 @@ impl Page {
         Self {
             addr,
             space,
-            root,
+            instance,
             administrative,
             shared: views[&format!("{}.shared", compiled.root)],
             view: views[&format!("{}.[UI]", compiled.root)],
@@ -296,7 +342,7 @@ impl Page {
                             }
                             _ => continue,
                         };
-                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
+                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.instance),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
                     }
                 }
             }
@@ -309,7 +355,7 @@ impl Page {
         let (socket, first) = socket::subscription(
             socket,
             installed::id(self.space).to_vec(),
-            self.root.to_vec(),
+            self.instance.to_vec(),
             false,
             self.view,
         )
@@ -767,10 +813,10 @@ async fn resolve(page: &Page, socket: &mut Socket, space: u8, instance: &[u8; 32
 
 /// Calls the page's `add` with the root of `other`.
 async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
-    resolve(page, socket, other.space, &other.root).await;
+    resolve(page, socket, other.space, &other.instance).await;
     let instance = Argument::ExternalInstance {
         space: installed::id(other.space),
-        instance: other.root,
+        instance: other.instance,
     };
     let outcome = page.invoke(socket, "add", Some(instance)).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
@@ -779,13 +825,11 @@ async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
 #[tokio::test]
 async fn t_effect_20_a_file_can_come_through_a_third_space() {
     let dir = tempfile::tempdir().unwrap();
-    let (cover, album) = (gesture::compile(COVER), gesture::compile(COPIES));
+    let cover = gesture::compile(COVER);
     seed(dir.path(), 8, &cover);
-    seed(dir.path(), 9, &album);
-    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(BOOKS)).await;
-    site.view = site.shared;
+    let site = Site::shelf(dir.path()).await;
     let cover = Page::new(dir.path(), site.addr, 8, &cover);
-    let album = Page::new(dir.path(), site.addr, 9, &album);
+    let album = Page::beside_root(dir.path(), site.addr, 9, COPIES);
     let (author, _) = add_picture(&cover, 1, "choose").await;
     let (mut editor, ..) = album.connect(1).await;
     add_link(&album, &mut editor, &cover).await;
@@ -815,8 +859,7 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
         .set_member(Subject::Principal(PrincipalId(installed::id(2))), None)
         .unwrap();
     store.park().unwrap();
-    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(BOOKS)).await;
-    site.view = site.shared;
+    let site = Site::shelf(dir.path()).await;
     let cover = Page::new(dir.path(), site.addr, 8, &cover);
     let (mut author, _) = add_picture(&cover, 1, "choose").await;
 
@@ -1052,21 +1095,22 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
 #[tokio::test]
 async fn t_effect_20_a_files_label_keeps_its_page_and_bytes_from_other_readers() {
     let dir = tempfile::tempdir().unwrap();
-    let (shelf, cover) = (gesture::compile(BOOKS), gesture::compile(COVER));
+    let cover = gesture::compile(COVER);
     seed(dir.path(), 8, &cover);
-    let mut site = Site::install(dir.path(), 60_000, &shelf).await;
-    site.view = site.shared;
+    let site = Site::shelf(dir.path()).await;
     let page = Page::new(dir.path(), site.addr, 8, &cover);
     drop(add_picture(&page, 1, "choose").await);
     let (mut owner, ..) = site.connect(1).await;
     add_link(&site, &mut owner, &page).await;
     drop(owner);
-    site.stop.send(()).unwrap();
-    site.task.await.unwrap().unwrap();
+    let shelf = site.stop().await;
     assert_eq!(restrict(dir.path(), 8, &[1, 2]), 1);
 
-    let mut site = Site::install(dir.path(), 60_000, &shelf).await;
-    site.view = site.shared;
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(HOME)).await;
+    site.page = Page {
+        addr: site.addr,
+        ..shelf
+    };
     let (_owner, token, rows) = site.connect(1).await;
     let locations = site.locations(&rows);
     assert_eq!(locations.len(), 1);
@@ -1141,7 +1185,7 @@ async fn denied(page: &Page, signer: u8, at: &Json) {
         sub_id: 1,
         request_id: 42,
         space: installed::id(page.space).to_vec(),
-        instance: page.root.to_vec(),
+        instance: page.instance.to_vec(),
         view: page.view,
         parameters: vec![],
         window: ViewWindow {
