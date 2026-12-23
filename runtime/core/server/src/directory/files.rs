@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::{did, hex},
+    auth::hex,
     http::LookupPool,
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
