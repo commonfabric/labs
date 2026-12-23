@@ -9,7 +9,10 @@ mod fixture;
 #[path = "support/socket.rs"]
 mod socket;
 
-use commonfabric_core_abi::session::{ClientKind, Control, Open};
+use commonfabric_core_abi::{
+    session::{ClientKind, Control, Open},
+    source::{Diagnostic, SaveResult},
+};
 use commonfabric_core_exec::space_instance::{
     self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject,
     space_review_signing_bytes,
@@ -685,6 +688,15 @@ async fn branch_continuation_without_an_opening_rejects_only_the_edit() {
     server.stop().await;
 }
 
+/// Takes the notices of the build out of the answer to a save. A later answer
+/// comes from the recorded installation and does not repeat them (PLAN-64).
+fn take_notices(saved: &mut SaveResult) -> Vec<Diagnostic> {
+    match saved {
+        SaveResult::Accepted { diagnostics, .. } => std::mem::take(diagnostics),
+        other => panic!("{other:?}"),
+    }
+}
+
 fn signed_install(
     binding: &wire::Session,
     signer: u8,
@@ -899,7 +911,8 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
         assert!(matches!(result, SaveResult::Accepted { .. }));
         (result, outcome)
     };
-    let original = installation(&accepted);
+    let mut original = installation(&accepted);
+    assert!(!take_notices(&mut original.0).is_empty());
     let query = OutcomeQuery {
         request_id: 9,
         space_id: target.0,
@@ -1656,7 +1669,7 @@ async fn missing_branch_and_application_outcomes_leave_the_preview_deadline_live
 
 #[tokio::test]
 async fn branch_installation_outcome_keeps_the_preview_deadline_live() {
-    use commonfabric_core_abi::source::{SaveResult, SourceMessage};
+    use commonfabric_core_abi::source::SourceMessage;
     use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled, installation_target};
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -1667,12 +1680,13 @@ async fn branch_installation_outcome_keeps_the_preview_deadline_live() {
     let (_, install) = signed_install(&session, 1, Some(branch));
     let saved = exchange(&mut browser, install.encode().unwrap()).await;
     let Some(SourceMessage::SavePatternResult {
-        result: original @ SaveResult::Accepted { .. },
+        result: mut original,
         ..
     }) = SourceMessage::decode(&saved)
     else {
         panic!("Expected a branch installation")
     };
+    assert!(!take_notices(&mut original).is_empty());
     let (mut browser, _) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
     let mut setter = preview_setter(&session, instance, handler, hash);
