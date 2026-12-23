@@ -430,7 +430,6 @@ pub(super) fn declarations<'a>(
             if let Some(field) = output.get(&name) {
                 // A direct export shares the stored column's write policy.
                 // Output lowering checks the lexical binding before publication.
-                let mut output = field.clone();
                 for attr in field.write_attributes() {
                     let column = state.get_mut(&name).ok_or_else(|| {
                         graph.error(
@@ -444,10 +443,6 @@ pub(super) fn declarations<'a>(
                         column.attributes.push(attr.clone());
                     }
                 }
-                output
-                    .attributes
-                    .retain(|(role, _)| !schema::write_attribute(role));
-                schema::declare_policies(&path, &output, decl)?;
             }
         }
         if let Some(source) = delegate {
@@ -663,10 +658,8 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
-                if !matches!(name.as_str(), "embed" | "once" | "agent") {
-                    decl.exports.push(format!("response:{path}"));
-                }
                 if name == "llmDialog" {
+                    decl.exports.push(format!("response:{path}"));
                     decl.handlers.extend([
                         format!("{path}/add"),
                         format!("{path}/stop"),
@@ -958,7 +951,7 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
-    facts: &crate::types::Facts,
+    graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
@@ -967,14 +960,81 @@ pub(super) fn storage(
         let needs_owner = pattern
             .applications
             .keys()
-            .any(|key| facts.instance_args.contains_key(key));
+            .any(|key| graph.facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
+            .map_err(|message| {
+                let (file, start) = &pattern.origin;
+                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+            })?;
         for app in pattern.applications.values() {
             owners
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
+        }
+    }
+    Ok(())
+}
+
+/// Declares the policies of the outputs, after those of the stored fields.
+///
+/// A stored field and an output of the same name can each have a policy, and
+/// the two can differ. The output's policy then has a name of its own. A lock
+/// can hold the shorter name for an output, from before the stored field had a
+/// policy or from an earlier compiler. The output keeps that name, because a
+/// lock never gives a name to another ID (LIFE-2).
+pub(super) fn output_policies(
+    graph: &Graph,
+    patterns: &Map<String, Pattern>,
+    decl: &mut Declarations,
+) -> Result<()> {
+    let lock = graph.request.lock.as_ref();
+    let held = |name: &str| lock.is_some_and(|l| l.policies.active.contains_key(name));
+    let stored: Set<_> = decl.policies.iter().cloned().collect();
+    for (root, pattern) in patterns {
+        for (name, field) in &pattern.output {
+            let Some(value) = pattern.outputs.get(name) else {
+                continue;
+            };
+            // The stored column has the write policies of a direct export.
+            let mut field = field.clone();
+            field
+                .attributes
+                .retain(|(role, _)| !schema::write_attribute(role));
+            let path = format!("{root}.{name}");
+            let own = schema::own_output_path(&path);
+            let mut output = Declarations::default();
+            schema::declare_policies(&path, &field, &mut output)?;
+            for policy in output.policies {
+                let role = &policy[path.len() + 1..];
+                let shared = held(&schema::policy_path(lock, &path, role));
+                let path = if held(&schema::policy_path(lock, &own, role)) {
+                    &own
+                } else if stored.contains(&policy) {
+                    // Without the stored field, the shorter name was the
+                    // output's.
+                    if shared
+                        && lock.is_some_and(|l| {
+                            !l.exports.active.contains_key(&format!("input:{path}"))
+                        })
+                    {
+                        return Err(graph.error(
+                            &pattern.body_file,
+                            value.span(),
+                            "PLAN-10",
+                            format!(
+                                "the lock keeps the policy of the output `{name}` under the name that the new stored field `{name}` needs. Give the stored field another name"
+                            ),
+                        ));
+                    }
+                    &own
+                } else if pattern.state.contains_key(name) && !shared {
+                    &own
+                } else {
+                    &path
+                };
+                decl.policies.push(format!("{path}:{role}"));
+            }
         }
     }
     Ok(())
@@ -1100,6 +1160,7 @@ impl<'a> Lower<'a, '_> {
             mode: SubPlanMode::Once,
             target: app.target,
             bindings: captures,
+            element: None,
         });
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
@@ -1300,6 +1361,9 @@ impl<'a> Lower<'a, '_> {
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        if let Ty::Pattern(inputs, _) = &contract {
+            self.portable_inputs(f, &app.target, inputs, c.span)?;
+        }
         let ty = self.scalar(&contract)?;
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
         let site = self
@@ -1339,10 +1403,9 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                f.slots
-                    .get(&source)
-                    .ok_or_else(|| f.fail("pass a collection reference"))?
-                    .clone()
+                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+            } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
+                value
             } else {
                 let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?
@@ -1359,6 +1422,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: Map::new(),
                 mode: SubPlanMode::Once,
+                element: None,
             },
         );
         if let Some(remaining) = remaining {

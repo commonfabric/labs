@@ -22,11 +22,16 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. When the checker reports a flow notice it also includes the
-bundle's `flowNotices` count. The command prints notices to standard error and
-the manifest path to standard output. A notice with the rule LANG-126 marks a
-lookup in a handler that reads every row, and is not part of the count. Append a
-plan's debug frame to its executable to decode it with `decode_plan`.
+installation order, and names the compiler's version as `compilerVersion`. When
+the checker reports a flow notice it also includes the bundle's `flowNotices`
+count. The command prints notices to standard error and the manifest path to
+standard output. A notice with the rule LANG-126 marks a lookup in a handler
+that reads every row, and is not part of the count. Append a plan's debug frame
+to its executable to decode it with `decode_plan`.
+
+A change after which the compiler can give another plan for the same source adds
+a line to the list in `src/version.rs`. The length of that list is the
+compiler's version, which each plan's source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -64,6 +69,14 @@ total number of cases on success. It writes no plans and runs no steps. Use
 `deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
 library's `check_types` alone cannot detect errors in lowering or plan
 verification.
+
+`commonfabric-compiler --compare BEFORE_DIR AFTER_DIR` lists the differences
+between two output directories of one entry as JSON, each with a kind from the
+fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
+the kinds that a reviewer looks at first. The later compile has to start from
+the lock that the earlier one wrote. `refused` lists the earlier plans that this
+build's verifier no longer accepts. `deno task compare-row-plans` runs it over
+every pattern of the base commit.
 
 ## Module exchange declarations
 
