@@ -2205,6 +2205,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             };
             let control = views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(Value::number(n as f64)),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -2894,6 +2895,57 @@ export const Links=pattern((s:PatternState<State>)=>({
     }
 
     #[test]
+    fn a_failed_link_keeps_the_reason_it_has_no_address() {
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={pages:Default<{name:string}[],[]>};
+const address=(n:number):string=>{ if(n<0) throw new Error("negative"); return `https://example.org/${n}`; };
+export const Links=pattern((s:PatternState<State>)=>({
+ [UI]:<div><a href={address(s.pages.length-1)}>Last</a><a href={address(s.pages.length)}>Next</a></div>
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let world =
+            client::materialize(&policy, &plan, vec![], &mut labels, &Default::default()).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (viewer, display) = policy.session(&link_member(2), 0, &labels).unwrap();
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let view = ViewId(lock.views.active["entry#Links.[UI]"]);
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: policy.instance.to_vec(),
+            plan: verified.hash(),
+            view,
+            params: vec![],
+            window: Default::default(),
+        };
+        let mut image =
+            view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
+        views::release_links(&plan, Default::default(), &mut image, |_| None, outside_url);
+        let mut links: Vec<_> = plan
+            .templates
+            .values()
+            .filter(|t| t.view == view)
+            .flat_map(|t| t.holes.values())
+            .filter(|h| h.sink == SinkClass::OutsideLink)
+            .map(|h| &image[&(view, 0)].rows[0].fields[&h.field.0])
+            .map(|field| (field.reason, field.value.is_some()))
+            .collect();
+        links.sort_by_key(|(reason, _)| reason.is_none());
+        assert_eq!(
+            links,
+            [(Some(UnavailableReason::Error), false), (None, true)]
+        );
+    }
+
+    #[test]
     fn t_label_42_two_members_receive_only_readable_list_destinations() {
         let (mut plan, lock) = compile_links(&r#"
 import {pattern,UI,type PatternState,type Default,type PerUser,type Confidential} from '@commonfabric/pattern-language';
@@ -3161,6 +3213,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         );
         let packed = views::Field {
             wrapped: false,
+            reason: None,
             value: None,
             labels: vec![],
             references: Default::default(),

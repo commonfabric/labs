@@ -3387,6 +3387,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3478,6 +3479,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),
@@ -8200,6 +8202,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failures.rs"]
+mod failures;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;
