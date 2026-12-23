@@ -124,6 +124,7 @@ impl Pattern {
         let link = Delegation::issue(
             &key(1),
             key(signer).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now() - 1000,
@@ -152,6 +153,7 @@ impl Pattern {
             let expired = Delegation::issue(
                 &key(4),
                 key(signer).did().clone(),
+                Some(key(99).did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 now() - 60_000,

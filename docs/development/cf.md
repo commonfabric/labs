@@ -740,7 +740,9 @@ confirmation prevents submission.
 
 `delegation issue HOME DID --out FILE --expires MS [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
-private binary file before asking the home space to record it. Expiry is
+private binary file before asking the home space to record it. The link
+names the server the command is connected to, and no other server accepts it
+in a session. Issue one on each server that the key is to use. Expiry is
 Unix time in milliseconds. The default kind is `represents` and the default
 scope permits all. `--grant-scope` uses the same syntax as `--scope`.
 
@@ -748,9 +750,11 @@ For a new profile, use its key to create its home and run
 `delegation issue HOME PERSON_DID --out FILE --no-expiry`. This signs a
 profile control statement. The person can act as the profile with owner
 scope over every space and verb, including further delegation, until
-revocation. Use the statement first in the chain. The session acts only as
-the profile. Verify that the person can open the profile, then discard
-the profile key. The command does not delete your key file.
+revocation. The statement names no server and holds on each. Revoke it at
+the profile's home on every server that has one. Use the statement first in
+the chain. The session acts only as the profile. Verify that the person can
+open the profile, then discard the profile key. The command does not delete
+your key file.
 
 Use `--expires` for devices and agents. The server checks its lifetime
 limits on each finite link. To accommodate clock skew, the command sets
@@ -759,7 +763,10 @@ This margin counts toward the lifetime limit. Expiry must follow issuance. `--no
 and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate.
+signs a revocation for a link or delegate. Run it on the server that the
+link names. A profile control statement names none, so revoke it at the
+profile's home on every server that has one. Release statements that the
+delegate signed before the revocation stay valid.
 
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.

@@ -59,6 +59,7 @@ async fn scoped(
         let link = Delegation::issue(
             &key(issuer),
             key(signer).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             grant.clone(),
             start,
@@ -654,6 +655,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         now - 1000,

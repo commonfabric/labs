@@ -100,6 +100,7 @@ async fn bounded(dir: &Path, server: &str, signer: u8, readers: &[u8]) -> Client
             Delegation::issue(
                 &key(1),
                 key(signer).did().clone(),
+                Some(key(99).did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 now - 1000,
@@ -319,6 +320,7 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
         let link = Delegation::issue(
             &key(1),
             key(device).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             now - 1000,
