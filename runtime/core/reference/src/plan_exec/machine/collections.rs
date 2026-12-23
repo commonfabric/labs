@@ -105,10 +105,20 @@ impl Machine<'_, '_, '_> {
                 }
                 return self.result(Value::Array(joined), true).map(Some);
             }
+            // A count can receive more rows than an array holds.
+            ArrayLen { array } => {
+                let len = match &*self.arg(frame, *array)?.value {
+                    Value::Bytes(bytes) => bytes.0.len(),
+                    Value::Array(items) => items.len(),
+                    _ => return Err(RunFault::InvalidValue.into()),
+                };
+                self.branch_on()?;
+                self.charge(1)?;
+                self.size(instruction.result, len)
+            }
             operation => {
                 let array = match operation {
-                    ArrayLen { array }
-                    | ArrayGet { array, .. }
+                    ArrayGet { array, .. }
                     | ArrayPush { array, .. }
                     | ArraySet { array, .. }
                     | ArraySlice { array, .. }
@@ -120,27 +130,15 @@ impl Machine<'_, '_, '_> {
                     | ArraySort { array, .. } => *array,
                     _ => return Err(RunFault::InvalidPlan.into()),
                 };
-                if let ArrayLen { .. } = operation
-                    && let Value::Bytes(bytes) = &*self.arg(frame, array)?.value
-                {
-                    self.branch_on()?;
-                    self.charge(1)?;
-                    let length = self.size(instruction.result, bytes.0.len());
-                    return self.result(length, false).map(Some);
-                }
                 let (slot, datum) = self.collection(
                     frame,
                     array,
-                    !matches!(
-                        operation,
-                        ArrayGet { .. } | ArrayLen { .. } | ArrayPush { .. }
-                    ),
+                    !matches!(operation, ArrayGet { .. } | ArrayPush { .. }),
                 )?;
                 let Value::Array(items) = &*datum.value else {
                     return Err(RunFault::InvalidValue.into());
                 };
                 match operation {
-                    ArrayLen { .. } => self.size(instruction.result, items.len()),
                     ArrayGet {
                         index: position,
                         out_of_range,
