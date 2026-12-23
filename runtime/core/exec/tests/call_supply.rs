@@ -162,6 +162,8 @@ fn a_handler_carries_constants_and_reports_exports() {
 #[test]
 fn a_handler_does_not_carry_stored_data() {
     assert_eq!(handler("s.board.add({by:s.saved});"), Carried::Saved);
+    assert_eq!(handler("s.board.add({by:s.saved+1});"), Carried::Saved);
+    assert_eq!(handler("s.board.add({by:s.open?1:2});"), Carried::Saved);
     assert_eq!(handler("if (s.open) s.board.add({by:1});"), Carried::Saved);
     assert_eq!(handler("s.board.post({text:s.note});"), Carried::Saved);
 }
