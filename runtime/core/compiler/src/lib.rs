@@ -188,7 +188,8 @@ pub enum CompileResponse {
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
         /// Notices for the whole bundle, each once. A type-only check has the
-        /// flow notices, and a build adds those about cost and prediction.
+        /// flow notices, and a build adds those about cost, prediction and
+        /// lookups that no index serves.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<Diagnostic>,
     },

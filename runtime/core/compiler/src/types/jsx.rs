@@ -28,7 +28,7 @@ impl<'a> Checker<'a, '_> {
                              for `null`, as in xs.map((x) => x === null ? \"\" : x)",
                         ));
                     }
-                    if shown.admits_null() && !matches!(value, T::Null) && value.printable() {
+                    if shown.admits_null() && (matches!(value, T::Null) || value.printable()) {
                         return Err(self.error(
                             x.span(),
                             "A view cannot show a value that can be `null` yet. Write what to \
