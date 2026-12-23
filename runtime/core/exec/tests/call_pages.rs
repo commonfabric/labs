@@ -668,6 +668,35 @@ fn a_draft_can_show_that_the_handler_made_a_call() {
             ),
             false,
         ),
+        // The same with a check of the board before each call.
+        (
+            r#"if (s.tab==="a") {
+                    if (s.board===undefined) return;
+                    s.board.post({text:s.draft}); s.draft=""; return;
+                }
+                if (s.board===undefined) return;
+                s.board.add({by:1});"#
+                .into(),
+            false,
+        ),
+        (
+            r#"if (s.tab==="a") {
+                    if (s.board===undefined) return;
+                    s.board.post({text:s.draft}); s.draft="";
+                } else { if (s.board===undefined) return; s.board.add({by:1}); }"#
+                .into(),
+            false,
+        ),
+        // Two turns of a loop make the same call.
+        (
+            r#"for (const mark of s.marks) {
+                    if (s.board===undefined) return;
+                    if (mark==="") { s.board.post({text:s.draft}); s.draft=""; return; }
+                }"#
+            .into(),
+            false,
+        ),
+        // The call is the same for either number, and the draft is not.
         (
             format!(
                 r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; return; }}
@@ -679,6 +708,30 @@ fn a_draft_can_show_that_the_handler_made_a_call() {
             format!(
                 r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }}
                 else board.post({{text:"x"}});"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }}
+                if (board.n<=9) board.post({{text:"x"}});"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }}
+                else {{
+                    const to=s.tab==="a"?s.board:s.other;
+                    if (to!==undefined) to.post({{text:"x"}});
+                }}"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{needs} const say=(text:string)=>{{board.post({{text}});}};
+                if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }} else say("x");"#
             ),
             true,
         ),

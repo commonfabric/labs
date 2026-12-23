@@ -224,6 +224,8 @@ struct Body {
     borrows: bool,
     /// Whether it can end with a fault that the source states.
     throws: bool,
+    /// Whether it can call an instance that a reference names.
+    sends: bool,
 }
 
 impl Body {
@@ -1724,6 +1726,7 @@ impl<'a> Analysis<'a> {
             follows: follows(operation) || inner.follows,
             borrows: inner.borrows,
             throws: inner.throws,
+            sends: is_member_call(operation) || inner.sends,
         }
     }
 
@@ -1735,6 +1738,7 @@ impl<'a> Analysis<'a> {
             follows: false,
             borrows: false,
             throws: false,
+            sends: false,
         };
         let mut functions: Vec<_> = called.iter().copied().collect();
         let mut seen = called;
@@ -1748,6 +1752,7 @@ impl<'a> Analysis<'a> {
                     body.changes |= is_change(operation);
                     body.follows |= follows(operation);
                     body.borrows |= borrows;
+                    body.sends |= is_member_call(operation);
                     operation.push_blocks(&mut blocks);
                     functions.extend(self::called(operation).filter(|&id| seen.insert(id)));
                     if !self.steps.charge(1) {
@@ -1757,6 +1762,7 @@ impl<'a> Analysis<'a> {
                             follows: true,
                             borrows: true,
                             throws: true,
+                            sends: true,
                         };
                     }
                 }
@@ -1770,11 +1776,18 @@ impl<'a> Analysis<'a> {
     }
 }
 
-/// Positions in [`Walk::conditions`], each with the block of the operation that
-/// the condition chose. This is `OPEN` where more than one can go on.
-type Causes = BTreeMap<usize, u32>;
+/// Positions in [`Walk::conditions`], each with what it is known to have chosen.
+type Causes = BTreeMap<usize, Side>;
 
-const OPEN: u32 = u32::MAX;
+/// What an instruction that runs shows about a condition before it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Side {
+    /// The condition chose this block of its operation.
+    Block(u32),
+    /// It chose one of the blocks that go on at a place in the handler. The
+    /// number names the place: that many conditions come before it.
+    After(usize),
+}
 
 /// Follows what a handler writes into the fields behind its parameters.
 struct Walk<'a, 'b> {
@@ -1787,8 +1800,9 @@ struct Walk<'a, 'b> {
     /// The operations around the current block, below the handler itself.
     frames: Vec<Frame>,
     writes: Vec<Write>,
-    /// All calls of the handler, in any of its blocks.
-    calls: Vec<Sending>,
+    /// All calls of the handler, in any of its blocks: the instance, if only
+    /// one is possible, and what decides whether the call is reached.
+    calls: Vec<(Option<InputId>, Causes)>,
     /// The fields that something else than a `FieldSet` can write.
     others: BTreeSet<FieldUse>,
     /// The conditions that decide whether the handler ends with a fault.
@@ -1808,8 +1822,9 @@ struct Frame {
     open: BTreeSet<u32>,
     /// The instances that the handler has called whenever that one runs.
     called: Option<BTreeSet<InputId>>,
-    /// What decides whether the rest of its current block is skipped.
-    skipped: Causes,
+    /// What decides whether the rest of its current block is skipped. A
+    /// condition has the block that it chose if only that one goes on.
+    skipped: BTreeMap<usize, Option<u32>>,
     /// The values that the next turn of a loop receives.
     turn: Option<Vec<Traced>>,
     /// Whether the next turn can differ from those that were followed.
@@ -1878,21 +1893,32 @@ impl Walk<'_, '_> {
             contents.add(&condition);
         };
         for cause in write.causes.keys() {
-            // If the handler calls the instance either way, the call does not
-            // show how the condition turned out.
-            add(cause, &|call| {
-                let chosen = |other: &Sending| other.causes.get(cause).copied();
-                let mut others = self.calls.iter();
-                chosen(call).is_some()
-                    && others.all(|other| {
-                        other.instance != call.instance
-                            || chosen(other).is_none_or(|block| Some(block) == chosen(call))
-                    })
-            });
+            add(cause, &|call| self.shows(call, *cause));
         }
         // A fault undoes the write and the call.
         self.faults.iter().for_each(|fault| add(fault, &|_| true));
         contents
+    }
+
+    /// Whether `call` shows how the condition `cause` turned out. It does not
+    /// if the handler can call the same instance after another outcome.
+    fn shows(&self, call: &Sending, cause: usize) -> bool {
+        let Some(side) = call.causes.get(&cause) else {
+            return false;
+        };
+        let steps = self.calls.len() + call.causes.len();
+        self.analysis.steps.charge(steps)
+            && self.calls.iter().all(|(instance, causes)| {
+                instance.is_some_and(|instance| instance != call.instance)
+                    || causes.get(&cause) == Some(side)
+                    // An earlier condition decides which of the two can run.
+                    || call.causes.range(..cause).any(|(earlier, side)| {
+                        matches!(
+                            (side, causes.get(earlier)),
+                            (Side::Block(one), Some(Side::Block(other))) if one != other
+                        )
+                    })
+            })
     }
 
     /// Follows a block of the last frame. `causes` decide whether it runs, and
@@ -1921,7 +1947,7 @@ impl Walk<'_, '_> {
             for (&condition, &block) in &self.frames.last()?.skipped {
                 causes.entry(condition).or_insert_with(|| {
                     reached = self.writes.len();
-                    block
+                    block.map_or(Side::After(self.conditions.len()), Side::Block)
                 });
             }
             for instance in outcome.called {
@@ -1934,7 +1960,6 @@ impl Walk<'_, '_> {
                 writes
                     .iter_mut()
                     .for_each(|write| write.calls.push(call.clone()));
-                self.calls.push(call.clone());
                 calls.push(call);
             }
             // Several values can name the collection that changes.
@@ -1974,7 +1999,8 @@ impl Walk<'_, '_> {
             }
             Exit::BranchIf { condition, yes, no } => {
                 let condition = self.value(&values, condition).contents;
-                causes.insert(self.condition(condition), OPEN);
+                let condition = self.condition(condition);
+                causes.insert(condition, Side::After(condition));
                 for target in [yes, no] {
                     let carried = carried(self, &target.arguments);
                     self.branch(target, carried, &causes, &calls)?;
@@ -2059,7 +2085,7 @@ impl Walk<'_, '_> {
         for frame in &mut self.frames[target..last] {
             frame
                 .skipped
-                .extend(causes.keys().map(|&cause| (cause, OPEN)));
+                .extend(causes.keys().map(|&cause| (cause, None)));
         }
         // They also decide whether a loop takes another turn.
         for frame in &mut self.frames[target..] {
@@ -2160,6 +2186,9 @@ impl Walk<'_, '_> {
         if let Operation::SendMember { member, .. } = operation {
             called = value(self, member).contents.only_reference();
         }
+        if body.sends {
+            self.calls.push((called.first().copied(), causes.clone()));
+        }
         Some(Outcome { contents, called })
     }
 
@@ -2182,7 +2211,7 @@ impl Walk<'_, '_> {
         let mut causes = causes.clone();
         for (block, arm) in (0..).zip(arms) {
             self.frames.last_mut()?.block = block;
-            causes.insert(first, block);
+            causes.insert(first, Side::Block(block));
             let arguments = arm.arguments.iter().map(|id| self.value(values, id));
             self.block(&arm.body, arguments.collect(), &causes, calls)?;
         }
@@ -2191,7 +2220,7 @@ impl Walk<'_, '_> {
         if let (1, Some(&block)) = (frame.open.len(), frame.open.first())
             && let Some(skipped) = self.frames.last_mut()?.skipped.get_mut(&first)
         {
-            *skipped = block;
+            *skipped = Some(block);
         }
         Some(frame.outcome())
     }
@@ -2206,13 +2235,17 @@ impl Walk<'_, '_> {
     ) -> Option<Outcome> {
         let first = self.condition(Contents::default());
         let mut causes = causes.clone();
-        causes.insert(first, 0);
+        causes.insert(first, Side::Block(0));
         self.frames.push(Frame {
             first,
             turn: Some(turn),
             ..Frame::default()
         });
+        let before = (self.writes.len(), self.calls.len());
         loop {
+            // The last turn has everything that those before it had.
+            self.writes.truncate(before.0);
+            self.calls.truncate(before.1);
             let frame = self.frames.last_mut()?;
             frame.grew = false;
             let turn = frame.turn.clone()?;
@@ -2247,6 +2280,11 @@ fn called(operation: &Operation) -> Option<FunctionId> {
         } => Some(*function),
         _ => None,
     }
+}
+
+/// Whether an operation calls a verb of the instance that a reference names.
+fn is_member_call(operation: &Operation) -> bool {
+    matches!(operation, Operation::SendMember { .. })
 }
 
 /// Whether an operation reads an export through a reference to its instance.
