@@ -184,6 +184,74 @@ If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
 
+**Model requests for each row.** Call `generateText` or `generateObject` in a
+`map` over stored rows to ask one question for each row. To keep the answers,
+pass each one to `once`. The answers are then stored even when nobody has the
+pattern open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  generateText,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  topic?: string;
+}
+interface State {
+  reviews: Review[];
+}
+
+const setTopic = handler<{ review: Review; topic: string }, State>(
+  ({ review, topic }) => {
+    review.topic = topic;
+  },
+);
+
+export default pattern((s: PatternState<State>) => {
+  const save = setTopic(s);
+  return {
+    save,
+    waiting: s.reviews.map((review) => {
+      const answer = generateText({
+        prompt: `Name the topic of this review in one word: ${review.text}`,
+      });
+      const event = answer.result
+        ? { review, topic: answer.result }
+        : undefined;
+      return once(save, event, review.text).pending;
+    }),
+    [UI]: (
+      <ul>
+        {s.reviews.map((review) => <li>{review.topic ?? "Waiting"}</li>)}
+      </ul>
+    ),
+  };
+});
+```
+
+- Adding a review sends one request. Rows with equal prompts share one
+  request and its answer.
+- Editing the text sends a new request. The third argument of `once` lets the
+  new answer replace the stored topic. Without it, only the first answer is
+  stored. An answer to the old text that arrives later is not stored.
+- A failed request is not repeated. Store `answer.error` in the same way to
+  show it.
+- Each call site sends at most 64 requests per second, or `maxRequests` if
+  you set it. The rest follow in the next seconds. Nothing limits the number
+  of requests per day. Importing 5,000 reviews sends 5,000 requests in about
+  80 seconds.
+- Write the `map` directly over the stored list, or over its `filter`,
+  `toSorted` or `slice`. A pattern used as an element, such as
+  `<Card text={review.text} />`, cannot make a request. Make the request in
+  the outer pattern and pass the answer to the element.
+
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
 `.length + 1` and generated string keys. Reserve explicit IDs for values people

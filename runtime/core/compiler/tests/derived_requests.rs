@@ -518,3 +518,234 @@ fn request_projection_rejects_retained_session_inputs() {
         "{diagnostic:?}"
     );
 }
+
+const REVIEWS: &str = r#"import {pattern,handler,once,generateObject,type PatternState} from "@commonfabric/pattern-language";
+interface Review { text:string; topic?:string }
+interface State { reviews:Review[] }
+interface Topic { topic:string }
+const classify=handler<{review:Review;topic:string},State>(({review,topic},s)=>{review.topic=topic;});
+export const Reviews=pattern((s:PatternState<State>)=>{
+ const save=classify(s);
+ return {save, reviews:s.reviews.map(review=>{
+  const answer=generateObject<Topic>({prompt:review.text});
+  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);
+  return {topic:review.topic,waiting:saved.pending};
+ })};
+});"#;
+
+#[test]
+fn t_effect_9_a_request_per_row_is_one_rule() {
+    let source = REVIEWS
+        .replace(
+            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);\n",
+            "",
+        )
+        .replace("saved.pending", "answer.pending");
+    let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+    assert_eq!(plan.effects.len(), 1);
+    assert_eq!(plan.rules.len(), 1);
+    // The response is read by its key, so no input holds it.
+    assert_eq!(plan.inputs.len(), 1);
+    let (&id, rule) = plan.rules.iter().next().unwrap();
+    assert!(plan.reply(id).is_some());
+    let [parameter] = plan.queries[&rule.query].parameters.as_slice() else {
+        panic!("{:?}", plan.queries[&rule.query].parameters)
+    };
+    assert_eq!(parameter.source, ParameterSource::Caller);
+    assert!(is_row(&plan, parameter.ty));
+}
+
+fn is_row(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    matches!(
+        plan.types[ty.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::RowRef { .. }
+        }
+    )
+}
+
+fn request_operation(plan: &mut ExecutablePlan) -> &mut Operation {
+    plan.functions
+        .iter_mut()
+        .flat_map(|f| &mut f.body.instructions)
+        .map(|i| &mut i.operation)
+        .find(|o| matches!(o, Operation::Request { .. }))
+        .unwrap()
+}
+
+#[test]
+fn a_plan_cannot_misstate_a_request() {
+    let valid = decode_executable(&accepted(REVIEWS).plan_bytes).unwrap();
+    commonfabric_core_verify::verify_plan(&valid).unwrap();
+    let rule = *valid
+        .rules
+        .keys()
+        .find(|&&id| valid.reply(id).is_some())
+        .unwrap();
+    let issue = *valid
+        .rules
+        .keys()
+        .find(|&&id| valid.reply(id).is_none())
+        .unwrap();
+    let mut plans = vec![];
+
+    let mut plan = valid.clone();
+    let Operation::Request { rule: target, .. } = request_operation(&mut plan) else {
+        unreachable!()
+    };
+    *target = issue;
+    plans.push(("a rule without a typed response", plan));
+
+    let mut plan = valid.clone();
+    let Operation::Request { arguments, .. } = request_operation(&mut plan) else {
+        unreachable!()
+    };
+    arguments.clear();
+    plans.push(("a missing row", plan));
+
+    let mut plan = valid.clone();
+    let query = plan.rules[&rule].query;
+    let text = TypeId(
+        plan.types
+            .iter()
+            .position(|t| matches!(t, TypeDef::String))
+            .unwrap() as u32,
+    );
+    plan.queries.get_mut(&query).unwrap().parameters[0].ty = text;
+    plans.push(("a prompt from the caller", plan));
+
+    let mut plan = valid.clone();
+    let reply = FieldUse {
+        relation: RelationId(rule.0),
+        field: ExecutablePlan::REPLY,
+    };
+    let mut removed = 0;
+    for function in &mut plan.functions {
+        removed += usize::from(function.effects.reads.fields.remove(&reply));
+    }
+    assert!(removed > 0);
+    plans.push(("an undeclared response", plan));
+
+    for (case, plan) in plans {
+        assert!(
+            commonfabric_core_verify::verify_plan(&plan).is_err(),
+            "accepted {case}"
+        );
+    }
+}
+
+#[test]
+fn a_request_outside_a_stored_list_says_what_to_write() {
+    for (body, expected) in [
+        (
+            "if (s.on) { const reply=generateText({prompt:s.title}); return {text:reply.result ?? \"\"}; } return {text:\"\"};",
+            "outside a helper, an inner loop or an if statement",
+        ),
+        (
+            "return {text:[1,2].map(n=>generateText({prompt:`${n}`}).result ?? \"\").join(\"\")};",
+            "in a map over stored rows",
+        ),
+        (
+            "return {rows:s.reviews.map(r=>({text:r.text})).map(r=>generateText({prompt:r.text}).result ?? \"\")};",
+            "in a map over stored rows",
+        ),
+        (
+            "return {rows:s.reviews.map((r,i)=>generateText({prompt:`${i} ${r.text}`}).result ?? \"\")};",
+            "does not use the index",
+        ),
+        (
+            "return {rows:[...new Set(s.reviews.map(r=>r.text))].map(text=>generateText({prompt:text}).result ?? \"\")};",
+            "directly over the stored list",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{pattern,generateText,type PatternState}} from "@commonfabric/pattern-language";
+interface State {{ title:string; on:boolean; reviews:{{text:string}}[] }}
+export const Note=pattern((s:PatternState<State>)=>{{ {body} }});"#
+        );
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("accepted {body}")
+        };
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected)),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn an_element_of_a_view_cannot_make_a_request() {
+    let source = r#"import {pattern,generateText,UI,type PatternState} from "@commonfabric/pattern-language";
+const Card=pattern((s:PatternState<{text:string}>)=>({[UI]:<p>{generateText({prompt:s.text}).result}</p>}));
+export const List=pattern((s:PatternState<{texts:{text:string}[]}>)=>({[UI]:<div>
+{s.texts.map(row=><Card text={row.text}/>)}
+</div>}));"#;
+    let CompileResponse::Rejected(errors) = compile(source) else {
+        panic!("expected a refusal")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!((error.rule.as_str(), error.line), ("LANG-65", 4));
+    assert!(
+        error
+            .message
+            .contains("Make the request in the outer pattern")
+    );
+    // An installed pattern can make the same request.
+    let (card, _) = source.split_once("export const List").unwrap();
+    accepted(&card.replace("const Card", "export const Card"));
+}
+
+#[test]
+fn an_answer_is_the_event_of_once() {
+    let plan = decode_executable(&accepted(REVIEWS).plan_bytes).unwrap();
+    assert_eq!(plan.effects.len(), 1);
+    assert_eq!(plan.rules.len(), 2);
+    assert_eq!(
+        plan.rules
+            .keys()
+            .filter(|&&id| plan.reply(id).is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_top_level_answer_is_the_event_of_once() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState} from "@commonfabric/pattern-language";
+interface State { title:string; summary:string }
+const store=handler<{text:string},State>(({text},s)=>{s.summary=text;});
+export const Note=pattern((s:PatternState<State>)=>{
+ const save=store(s);
+ const answer=generateText({prompt:s.title});
+ const saved=once(save,answer.result?{text:answer.result}:undefined,s.title);
+ return {save,summary:s.summary,waiting:saved.pending};
+});"#;
+    accepted(source);
+}
+
+#[test]
+fn a_prompt_reads_the_fields_of_stored_rows() {
+    let source = r#"import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+interface State { reviews:{text:string}[] }
+export const Digest=pattern((s:PatternState<State>)=>{
+ const answer=generateText({prompt:s.reviews.map(review=>review.text).join("\n")});
+ return {summary:answer.result ?? "",waiting:answer.pending};
+});"#;
+    let plan = decode_executable(&accepted(source).plan_bytes).unwrap();
+    let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+    assert!(query.nodes.len() > 1);
+    assert!(matches!(query.nodes[0].operator, Operator::Scan { .. }));
+    assert!(matches!(
+        query.nodes.last().unwrap().operator,
+        Operator::ApplyWithArguments { .. }
+    ));
+    // Any viewer's evaluation reads every review.
+    assert!(
+        query
+            .parameters
+            .iter()
+            .all(|p| p.source != ParameterSource::Caller)
+    );
+}

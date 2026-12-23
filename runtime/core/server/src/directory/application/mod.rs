@@ -6,7 +6,7 @@ pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
-pub(crate) use demand::Responses;
+pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -116,6 +116,8 @@ pub(super) struct Worker {
     pub receipts: Receipts,
     pub pending: bool,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
+    /// Subscriptions with a request over the rate, and when it can be sent.
+    held_demand: BTreeMap<(super::SpaceId, u32), u64>,
     composition: super::CompositionPolicy,
 }
 
@@ -417,6 +419,7 @@ impl Worker {
             receipts,
             pending: false,
             refresh_demand: Default::default(),
+            held_demand: Default::default(),
             composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
@@ -461,7 +464,8 @@ struct HistoricalRender {
 }
 
 struct Projection {
-    missing_requests: Vec<RuleId>,
+    /// Collects the requests that views of this projection compute.
+    requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
@@ -1700,7 +1704,7 @@ impl Execution<'_> {
             })
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
-        let mut missing_requests = vec![];
+        let mut requests = None;
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1761,32 +1765,23 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if installed.branch.is_none()
-                && plan.rules.iter().any(|(&id, rule)| {
-                    matches!(rule.trigger, RuleTrigger::Demand { .. })
-                        && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                })
-            {
+            if installed.branch.is_none() && plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                let (expiry, missing) = Responses {
-                    identity: &self.application.identity,
-                    effects: &self.application.effects,
-                    can_write: &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
-                }
-                .join_responses(
+                let host = std::rc::Rc::new(Requests::new(
                     &commonfabric_core_verify::verify_plan(plan).ok()?,
                     &policy,
                     &store,
                     &caller,
-                    &mut world,
-                    &mut labels,
-                )?;
-                provider_expiry.include(expiry);
-                missing_requests = missing;
+                    &self.application.effects,
+                    &|installer| {
+                        self.core
+                            .and_then(|core| core.role(installer))
+                            .is_some_and(|r| r.can_write())
+                    },
+                ));
+                provider_expiry.include(host.expiry(&world));
+                world.requests = Some(host.clone());
+                requests = Some(host);
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
@@ -1922,7 +1917,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
-            missing_requests,
+            requests,
             page,
             mount_members,
             preview_rows,

@@ -1248,6 +1248,19 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. The call stands
+  in the callback's own body, outside a helper, an inner loop, and an `if`
+  statement. A call in any other loop, helper, or `if` statement is a compile
+  error that says where to make the request. The value of a call can decide
+  the event of `once` (LANG-136). That is how a pattern stores each answer
+  while nobody has it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true

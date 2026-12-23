@@ -1,0 +1,253 @@
+//! Exercises rules whose events come from stored rows and derived requests.
+use super::*;
+use commonfabric_core_exec::{
+    issues::{self, Event},
+    outbox::{DerivedRequestKey, derived::request_digest, native::Request},
+    requests::{Asked, Host},
+};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
+use std::{cell::RefCell, rc::Rc};
+
+/// A pattern whose only list is evaluated for the user `alice`.
+struct Tasks {
+    plan: ExecutablePlan,
+    lock: commonfabric_core_compiler::PlanLock,
+    world: World,
+    labels: LabelDictionary,
+    identity: SpaceIdentity,
+}
+
+impl Tasks {
+    fn new(source: &str) -> Self {
+        let compiled = compile_pattern(source);
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let labels = LabelDictionary::new();
+        let public = labels.public();
+        let mut world = World::default();
+        for (&relation, definition) in &plan.relations {
+            world.existence.insert(relation, public.clone());
+            for &field in definition.fields.keys() {
+                let field = (relation, field);
+                world.field_labels.insert(field, public.clone());
+            }
+        }
+        Self {
+            plan,
+            lock: compiled.updated_lock,
+            world,
+            labels,
+            identity: SpaceIdentity::new(&[8; 32]),
+        }
+    }
+
+    fn insert(&mut self, id: u8, label: &TimedLabel, fields: &[(&str, &str)]) {
+        let relation = self.lock.relations.active["entry#Work.tasks"];
+        let names = &self.lock.fields[&relation].active;
+        let row = Row {
+            existence: self.labels.public(),
+            fields: fields
+                .iter()
+                .map(|(name, text)| {
+                    let value = Value::Text((*text).into());
+                    (FieldId(names[*name]), Datum::new(value, label.clone()))
+                })
+                .collect(),
+        };
+        let key = RowKey {
+            relation: RelationId(relation),
+            id: Id::from_bytes([id; 32]),
+        };
+        self.world.partitions.insert(key.clone(), vec![1]);
+        self.world.rows.insert(key, row);
+    }
+
+    fn rule(&self, demand: bool) -> RuleId {
+        let mut rules = self.plan.rules.iter();
+        let is_demand = |rule: &RuleDef| matches!(rule.trigger, RuleTrigger::Demand { .. });
+        *rules.find(|(_, r)| is_demand(r) == demand).unwrap().0
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        let rule = self.rule(false);
+        let alice = session(&self.labels, "alice", 1);
+        issues::trigger(
+            &verify_plan(&self.plan).unwrap(),
+            &mut self.world,
+            &alice,
+            &self.identity,
+            rule,
+            &mut self.labels,
+        )
+        .unwrap()
+    }
+}
+
+fn first_text(event: &Event) -> &Value {
+    let Value::Record(fields) = &*event.value.value else {
+        panic!("expected an event")
+    };
+    &fields[&0].value
+}
+
+#[test]
+fn an_event_that_is_undefined_is_held_however_it_is_written() {
+    for (event, once) in [
+        (
+            "{text: string}",
+            "once(save, task.done ? {text: task.done} : undefined, task.text)",
+        ),
+        ("{text: string}", "once(save, event, task.text)"),
+        ("string", "once(save, task.done, task.text)"),
+    ] {
+        let mut tasks = Tasks::new(&format!(
+            r#"
+import {{handler, once, pattern, type PatternState}} from "@commonfabric/pattern-language";
+interface State {{ tasks: {{text: string; done?: string}}[]; count: number }}
+const store = handler<{event}, State>((_, s) => {{ s.count += 1; }});
+export const Work = pattern((s: PatternState<State>) => {{
+  const save = store(s);
+  return {{
+    save,
+    runs: s.tasks.map((task) => {{
+      const event = task.done ? {{text: task.done}} : undefined;
+      return {once}.pending;
+    }}),
+  }};
+}});
+"#
+        ));
+        let public = tasks.labels.public();
+        tasks.insert(1, &public, &[("text", "a")]);
+        tasks.insert(2, &public, &[("text", "b"), ("done", "yes")]);
+        let events = tasks.events();
+        assert_eq!(events.len(), 1, "{once}");
+        assert_eq!(events[0].owner, Some(Id::from_bytes([2; 32])), "{once}");
+        assert_eq!(*first_text(&events[0]), Value::Text("yes".into()), "{once}");
+    }
+}
+
+#[derive(Default)]
+struct Requests(RefCell<Vec<Asked>>);
+
+impl Host for Requests {
+    fn key(
+        &self,
+        rule: RuleId,
+        request: &Request,
+        labels: &LabelDictionary,
+    ) -> Result<DerivedRequestKey, &'static str> {
+        Ok(DerivedRequestKey {
+            instance: [0; 32],
+            call_site: SiteId([rule.0 as u8; 32]),
+            digest: request_digest([0; 32], &[], &request.bytes),
+            label_class: (request.label != labels.public()).into(),
+            freshness_bucket: 0,
+        })
+    }
+
+    fn absent(&self, asked: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
+        self.0.borrow_mut().push(asked);
+        Ok(())
+    }
+
+    fn unsettled(&self, _: Asked) {}
+}
+
+const CLASSIFY: &str = r#"
+import {generateText, handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface State { tasks: {text: string}[]; count: number }
+const store = handler<{topic: string}, State>((_, s) => { s.count += 1; });
+export const Work = pattern((s: PatternState<State>) => {
+  const save = store(s);
+  return {
+    save,
+    runs: s.tasks.map((task) => {
+      const answer = generateText({prompt: task.text});
+      return once(save, answer.result ? {topic: answer.result} : undefined).pending;
+    }),
+  };
+});
+"#;
+
+/// Evaluates the rule before and after an answer arrives for each request.
+/// Returns the requests and the events.
+fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
+    let host = Rc::new(Requests::default());
+    tasks.world.requests = Some(host.clone());
+    assert!(tasks.events().is_empty());
+    let asked = host.0.take();
+    let relation = RelationId(tasks.rule(true).0);
+    for asked in &asked {
+        let bytes = Bytes(br#"{"text":"spam"}"#.to_vec());
+        let datum = |value| Datum::new(value, asked.label.clone());
+        let row = Row {
+            existence: asked.label.clone(),
+            fields: [
+                (FieldId(8), datum(Value::Int(1))),
+                (FieldId(10), datum(Value::Bytes(bytes))),
+            ]
+            .into(),
+        };
+        let key = RowKey {
+            relation,
+            id: asked.response,
+        };
+        tasks.world.partitions.insert(key.clone(), vec![1]);
+        tasks.world.rows.insert(key, row);
+    }
+    let events = tasks.events();
+    assert!(host.0.take().is_empty());
+    for event in &events {
+        assert_eq!(*first_text(event), Value::Text("spam".into()));
+    }
+    (asked, events)
+}
+
+#[test]
+fn an_answer_and_its_event_carry_the_label_of_the_rows_the_list_read() {
+    let mut responses = BTreeSet::new();
+    for private_row in [false, true] {
+        let mut tasks = Tasks::new(CLASSIFY);
+        let public = tasks.labels.public();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let private = tasks.labels.intern(private).unwrap();
+        let label = if private_row { &private } else { &public };
+        tasks.insert(1, label, &[("text", "same")]);
+        tasks.insert(2, &public, &[("text", "same")]);
+        let (asked, events) = answered(&mut tasks);
+        assert_eq!((asked.len(), events.len()), (2, 2));
+        assert!(asked.iter().all(|asked| asked.label == *label));
+        assert!(events.iter().all(|event| event.value.label == *label));
+        // Equal prompts share one request within a label class.
+        assert_eq!(asked[0].response, asked[1].response);
+        responses.insert(asked[0].response);
+    }
+    assert_eq!(responses.len(), 2);
+}
+
+#[test]
+fn a_row_by_another_author_leaves_the_other_requests_unchanged() {
+    let mut tasks = Tasks::new(CLASSIFY);
+    let host = Rc::new(Requests::default());
+    tasks.world.requests = Some(host.clone());
+    let mut responses = BTreeSet::new();
+    for (id, author) in [(1, "alice"), (2, "bob"), (3, "carol")] {
+        let author = IntegrityAtom::AuthoredBy {
+            sender: author.into(),
+            message_id: None,
+        };
+        let label = Label {
+            integrity: vec![author],
+            ..Default::default()
+        };
+        let label = tasks.labels.intern(label).unwrap();
+        tasks.insert(id, &label, &[("text", &format!("text {id}"))]);
+        tasks.events();
+        responses.extend(host.0.take().iter().map(|asked| asked.response));
+        assert_eq!(responses.len(), id as usize);
+    }
+}

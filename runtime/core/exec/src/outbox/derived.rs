@@ -191,9 +191,8 @@ impl Site {
         {
             return Err(invalid());
         }
-        let [node] = p.queries[&rule.query].nodes.as_slice() else {
-            return Err(invalid());
-        };
+        // The payload is computed after the scans of the lists that it reads.
+        let node = p.queries[&rule.query].nodes.last().ok_or_else(invalid)?;
         let Operator::ApplyWithArguments {
             site, arguments, ..
         } = &node.operator
@@ -462,6 +461,12 @@ impl DerivedRequests {
 
     pub fn release(&mut self, demand: Demand) {
         self.inputs.remove(&demand);
+    }
+
+    /// Releases the demands of `consumer` for every row outside `rows`.
+    pub fn retain(&mut self, consumer: Consumer, rows: &BTreeSet<[u8; 32]>) {
+        self.inputs
+            .retain(|demand, _| demand.consumer != consumer || rows.contains(&demand.row));
     }
 
     fn key(&self, input: &Input, now: u64) -> DerivedRequestKey {

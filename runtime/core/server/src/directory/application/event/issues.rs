@@ -1,5 +1,6 @@
 //! Evaluate trigger queries with the causing session's projection. Marker
 //! rows and handler writes share the sequencer transaction.
+use super::super::demand::Reader;
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan},
@@ -527,6 +528,10 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
+                let requests = projected.requests.take();
+                if let Some(requests) = &requests {
+                    requests.read_for_rule();
+                }
                 let Sent {
                     events,
                     failed: rows,
@@ -573,6 +578,19 @@ impl Live {
                 }
                 if let Some(count) = attempt {
                     *count -= 1;
+                }
+                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                if !missing.is_empty() {
+                    let reader = Reader {
+                        actor,
+                        peer,
+                        consumer: Consumer::Rule(id.0.into()),
+                    };
+                    let (sent, held);
+                    (self, sent, held) =
+                        self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
+                    changed |= sent;
+                    retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,

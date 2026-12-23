@@ -781,7 +781,30 @@ impl Runner<'_> {
         }
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.deliver(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.deliver(index, view, params.clone(), &snap)?;
+        let refused = self.send_requests(actor, index, view, &snap.identity, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.deliver(index, view, params, &snap)?;
+        }
+        Ok((delivered, snap))
+    }
+
+    fn deliver(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -900,8 +923,7 @@ impl Runner<'_> {
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(

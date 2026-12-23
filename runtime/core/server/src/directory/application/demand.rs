@@ -7,31 +7,78 @@ use crate::{
     protocol::ReasonClass, queue::journal,
 };
 use commonfabric_core_exec::{
-    Datum, Value,
+    Datum, Reference, RowKey, Value, World,
     across::transfer,
     demand::Consumer,
     eval::{Evaluator, constant_datum},
     outbox::{
-        DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig,
+        DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig, SinkSpec,
         derived::{Binding, Demand, Site, request_digest},
         native,
     },
+    requests::{Asked, Host},
     space_instance::{PrincipalId, SpaceInstance},
 };
-use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::{Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::Store,
     events::{Admission, AdmissionConfig, EventAdmission},
+    labels::Shapes,
     outbox::Outbox,
 };
-use std::num::NonZeroU64;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroU64,
+};
 
+/// A request with no stored response, as one projection computed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub rule: RuleId,
+    /// The caller arguments of the rule's query.
+    pub rows: Vec<RowKey>,
+    /// Covers the control flow that reached the request.
+    pub label: Label,
+    /// When the rate of EFFECT-29 next admits a request of this label class.
+    pub held_until: Option<u64>,
+}
+
+/// Who reads the values that need the requests.
+#[derive(Clone, Copy)]
+pub(in crate::directory) struct Reader<'a> {
+    pub actor: PrincipalId,
+    pub peer: Option<&'a Peer>,
+    pub consumer: Consumer,
+}
+
+impl<'a> Reader<'a> {
+    fn viewer(peer: &'a Peer, sub: u32) -> HostResult<Self> {
+        Ok(Self {
+            actor: peer.session.principal,
+            peer: Some(peer),
+            consumer: Consumer::Subscription {
+                session: u64::from_le_bytes(peer.id[..8].try_into()?),
+                id: sub.into(),
+            },
+        })
+    }
+
+    /// A rule reads whether or not its writer is still connected (EFFECT-19).
+    fn reads(&self) -> bool {
+        matches!(self.consumer, Consumer::Rule(_)) || self.peer.is_some_and(Peer::accepts_demand)
+    }
+}
+
+/// The requests of one rule that a projection asked for together.
 pub(in crate::directory) struct Activation {
     pub(super) id: RuleId,
     pub(super) site: Site,
     installed: InstancePlan,
+    /// The payload tuple that a client supplied to an embedding site.
     parameters: Vec<Literal>,
+    asked: Vec<Missing>,
     installer: PrincipalId,
     binding: Binding,
     time: i64,
@@ -98,10 +145,12 @@ impl Subscription {
         installed: &InstancePlan,
         time: i64,
     ) -> Option<(RuleId, Site, PrincipalId, Binding)> {
-        let (&id, _) = installed.plan.rules.iter().find(|(_, r)| {
-            matches!(r.trigger, RuleTrigger::Demand { view } if view == self.window.slot)
-                && installed.plan.queries[&r.query].inputs.is_empty()
-        })?;
+        let (&id, _) = installed.plan.rules.iter().find(
+            |(_, r)| matches!(r.trigger, RuleTrigger::Demand { view } if view == self.window.slot),
+        )?;
+        if installed.plan.reply(id).is_some() {
+            return None;
+        }
         let (site, installer, binding) = resolve(
             installed,
             self.instance(),
@@ -124,7 +173,7 @@ impl Subscription {
         Self::activation_for(
             live,
             self.instance(),
-            self.window.slot,
+            Some(self.window.slot),
             commonfabric_core_abi::view_parameters(parameters)?,
             &self.missing_requests,
             || self.current(live, peer, None),
@@ -134,9 +183,9 @@ impl Subscription {
     fn activation_for(
         live: &Live,
         instance: [u8; 32],
-        slot: ViewId,
+        slot: Option<ViewId>,
         parameters: Vec<Literal>,
-        missing: &[RuleId],
+        missing: &[Missing],
         current: impl Fn() -> Option<InstancePlan>,
     ) -> Option<Vec<Activation>> {
         let installed = current()?;
@@ -146,8 +195,15 @@ impl Subscription {
             let RuleTrigger::Demand { view } = rule.trigger else {
                 continue;
             };
-            let direct = view == slot && installed.plan.queries[&rule.query].inputs.is_empty();
-            if !direct && !missing.contains(&id) {
+            // Only an embedding takes its payload from a client. The server
+            // computes the payload of a request that has a typed response.
+            let direct = Some(view) == slot && installed.plan.reply(id).is_none();
+            let asked = missing
+                .iter()
+                .filter(|asked| asked.rule == id)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !direct && asked.is_empty() {
                 continue;
             }
             let Some((site, installer, binding)) =
@@ -163,6 +219,7 @@ impl Subscription {
                 site,
                 installed: current()?,
                 parameters: if direct { parameters.clone() } else { vec![] },
+                asked,
                 installer,
                 binding,
                 time,
@@ -178,15 +235,7 @@ fn budget_interval_ms(budget: &RuleBudget) -> u64 {
 
 // Each live activation opens a fresh dispatcher. Recover the label class's
 // interval count from its durable request headers, including pending rows.
-// A joined hit still takes precedence over a refusal for a new request.
-fn at_limit(
-    world: &commonfabric_core_exec::World,
-    site: &Site,
-    budget: &RuleBudget,
-    class: u32,
-    time: i64,
-) -> bool {
-    let limit = budget.effects as usize;
+fn sent(world: &World, site: &Site, budget: &RuleBudget, class: Option<u32>, time: i64) -> usize {
     let interval = budget_interval_ms(budget);
     let current = |row: &commonfabric_core_exec::Row| {
         let field = |n| row.fields.get(&FieldId(n)).map(|v| &*v.value);
@@ -197,15 +246,14 @@ fn at_limit(
             && *start as u64 / interval == time as u64 / interval
             && matches!(field(0), Some(Value::Bytes(id)) if id.0 == site.instance)
             && matches!(field(1), Some(Value::Bytes(id)) if id.0 == site.call_site.0)
-            && matches!(field(3), Some(Value::Int(c)) if *c == i64::from(class))
+            && matches!(field(3), Some(Value::Int(c))
+                if class.is_none_or(|class| *c == i64::from(class)))
     };
     world
         .rows
         .iter()
         .filter(|(key, row)| key.relation == site.relation.relation && current(row))
-        .take(limit)
         .count()
-        == limit
 }
 
 // Scalar bindings acquire their field addresses from the installed interface.
@@ -218,46 +266,22 @@ fn session_binding(plan: &ExecutablePlan, policy: &BrowserPolicy, query: QueryId
     })
 }
 
-/// The viewer and the dispatch principal each need read authority. The
-/// configured payer contributes no evidence to either clearance.
-fn request_class(
-    classes: &commonfabric_core_store::labels::LabelStore,
-    labels: &LabelDictionary,
-    label: &commonfabric_core_kernel::TimedLabel,
-    viewer: &commonfabric_core_exec::cfc::Session,
-    installer: PrincipalId,
-    sink: &commonfabric_core_exec::outbox::SinkSpec,
-    time: u64,
-) -> Option<u32> {
-    let shape = labels.resolve(label).ok()?;
-    if !viewer.clearance().allows(shape)
-        || !crate::describe::clearance_at(installer, classes, time).allows(shape)
-        || !sink.fits(&super::bindings::portable(shape)?)
-    {
-        return None;
-    }
-    // A new join has no cached response. Dispatch reserves its number
-    // under the directory lock before writing the first request.
-    classes
-        .find_class(shape)
-        .or_else(|| classes.next_class(0).ok())
-}
-
 impl Activation {
-    /// Checks the entire request before transferring it to the dispatch handler.
-    pub(super) fn argument(
+    /// Computes each request again and checks it before transferring it to the
+    /// dispatch handler. A request that no longer passes is left out.
+    pub(super) fn arguments(
         &self,
         execution: &Execution,
-        peer: &Peer,
+        reader: &Reader,
         labels: &mut LabelDictionary,
         fuel: &mut u64,
-    ) -> Result<Datum, ReasonClass> {
+    ) -> Result<Vec<Datum>, ReasonClass> {
         let verified = commonfabric_core_verify::verify_plan(&self.installed.plan)
             .map_err(|_| ReasonClass::Invalid)?;
         let mut viewer = execution
             .project_for(
-                peer.session.principal,
-                Some(peer),
+                reader.actor,
+                reader.peer,
                 self.site.instance,
                 &self.installed,
                 false,
@@ -278,55 +302,99 @@ impl Activation {
         if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
             return Err(ReasonClass::Policy);
         }
-        let params = self
-            .parameters
-            .iter()
-            .map(|v| constant_datum(v, &viewer.labels.public()))
-            .collect::<Vec<_>>();
-        let mut work = Default::default();
-        let result = eval.query(rule.query, &params, &mut viewer.labels, *fuel, &mut work)?;
-        *fuel = fuel.saturating_sub(work.fuel_used);
-        let [row] = result.rows.as_slice() else {
-            return Err(ReasonClass::Invalid);
+        let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
+            let mut work = Default::default();
+            let result = eval.query(rule.query, params, labels, *fuel, &mut work)?;
+            *fuel = fuel.saturating_sub(work.fuel_used);
+            let [row] = result.rows.as_slice() else {
+                return Err(ReasonClass::Invalid);
+            };
+            let mut record = row.record.clone();
+            let disclosure = native::disclosure(&record, labels).ok_or(ReasonClass::Policy)?;
+            record.label = labels
+                .join_ids(&result.existence, &disclosure)
+                .map_err(|_| ReasonClass::Policy)?;
+            Ok(record)
         };
-        let mut record = row.record.clone();
-        let disclosure =
-            native::disclosure(&record, &mut viewer.labels).ok_or(ReasonClass::Policy)?;
-        record.label = viewer
-            .labels
-            .join_ids(&result.existence, &disclosure)
-            .map_err(|_| ReasonClass::Policy)?;
-        if native::input(&self.installed.plan, self.id).is_some() {
-            if record.label != viewer.labels.public()
-                && !native::Request::is_generation(
-                    row.field(FieldId(0)).map_err(|_| ReasonClass::Invalid)?,
-                )
-            {
+        if self.installed.plan.reply(self.id).is_none() {
+            let params = self
+                .parameters
+                .iter()
+                .map(|v| constant_datum(v, &viewer.labels.public()))
+                .collect::<Vec<_>>();
+            let record = compute(&params, &mut viewer.labels)?;
+            if record.label != viewer.labels.public() {
                 return Err(ReasonClass::Policy);
             }
-            let sink = execution
-                .application
-                .effects
-                .specs()
-                .get(&self.binding.sink_id)
-                .ok_or(ReasonClass::Policy)?;
-            let class = request_class(
-                &viewer.classes,
-                &viewer.labels,
-                &record.label,
-                &session,
-                self.installer,
-                sink,
-                viewer.policy.time,
-            )
-            .ok_or(ReasonClass::Policy)?;
-            if at_limit(&viewer.world, &self.site, &rule.budget, class, self.time) {
-                return Err(ReasonClass::Budget);
-            }
-        } else if record.label != viewer.labels.public() {
-            return Err(ReasonClass::Policy);
+            return Ok(vec![transfer(&record, &viewer.labels, labels)?]);
         }
-        Ok(transfer(&record, &viewer.labels, labels)?)
+        let requests = Requests::new(
+            &verified,
+            &viewer.policy,
+            &viewer.classes,
+            &session,
+            &execution.application.effects,
+            &|installer| {
+                execution
+                    .core
+                    .and_then(|core| core.role(installer))
+                    .is_some_and(|role| role.can_write())
+            },
+        );
+        let mut arguments = vec![];
+        let mut refused = ReasonClass::Policy;
+        for asked in &self.asked {
+            let mut accept = || {
+                let branch = viewer
+                    .labels
+                    .intern(asked.label.clone())
+                    .map_err(|_| ReasonClass::Policy)?;
+                let params = asked
+                    .rows
+                    .iter()
+                    .map(|key| {
+                        Datum::new(
+                            Value::Reference(Reference::Row(key.clone())),
+                            branch.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut record = compute(&params, &mut viewer.labels)?;
+                record.label = viewer
+                    .labels
+                    .join_ids(&record.label, &branch)
+                    .map_err(|_| ReasonClass::Policy)?;
+                let Value::Record(fields) = &*record.value else {
+                    return Err(ReasonClass::Invalid);
+                };
+                let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
+                if record.label != viewer.labels.public()
+                    && !native::Request::is_generation(payload)
+                {
+                    return Err(ReasonClass::Policy);
+                }
+                let mut request = native::Request::encode(payload, &mut viewer.labels)
+                    .ok_or(ReasonClass::Invalid)?;
+                request.label = record.label.clone();
+                let key = requests
+                    .key(self.id, &request, &viewer.labels)
+                    .map_err(|_| ReasonClass::Policy)?;
+                requests
+                    .reserve(self.id, &key, &viewer.world)
+                    .map_err(|_| ReasonClass::Budget)?;
+                Ok(transfer(&record, &viewer.labels, labels)?)
+            };
+            match accept() {
+                Ok(argument) => arguments.push(argument),
+                // Only a request over the rate can pass later.
+                Err(_) if refused == ReasonClass::Budget => {}
+                Err(reason) => refused = reason,
+            }
+        }
+        if arguments.is_empty() {
+            return Err(refused);
+        }
+        Ok(arguments)
     }
 
     /// Checks the request tuple against the bound sink and freshness.
@@ -344,7 +412,7 @@ impl Activation {
                 .map(|d| &*d.value)
                 .ok_or(ReasonClass::Invalid)
         };
-        if fields.len() == 2 && native::input(&self.installed.plan, self.id).is_some() {
+        if fields.len() == 2 && self.installed.plan.reply(self.id).is_some() {
             let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
             if !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval) {
                 return Err(ReasonClass::Policy);
@@ -388,6 +456,14 @@ impl Live {
     /// Recheck the live consumer at dispatch. A later release may have
     /// replaced the request, closed the subscription, or revoked access.
     pub(super) fn activate_missing(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+        let now = now();
+        let due = self
+            .application
+            .held_demand
+            .extract_if(.., |_, at| *at <= now);
+        self.application
+            .refresh_demand
+            .extend(due.map(|(id, _)| id));
         for (id, sub) in std::mem::take(&mut self.application.refresh_demand) {
             if let Some((peer, request, missing)) = self
                 .engine
@@ -400,7 +476,7 @@ impl Live {
                     && let Some(mut calls) = Subscription::activation_for(
                         &self,
                         instance,
-                        request.view,
+                        Some(request.view),
                         request.params,
                         &missing,
                         || {
@@ -409,7 +485,7 @@ impl Live {
                         },
                     )
                 {
-                    calls.retain(|call| missing.contains(&call.id));
+                    calls.retain(|call| !call.asked.is_empty());
                     self = self.activate(&peer, sub, calls, settings)?;
                 }
                 continue;
@@ -431,7 +507,7 @@ impl Live {
                 continue;
             };
             if let Some(mut calls) = read.activation(&self, &peer, &demand.parameters) {
-                calls.retain(|call| read.missing_requests.contains(&call.id));
+                calls.retain(|call| !call.asked.is_empty());
                 self = self.activate(&peer, sub, calls, settings)?;
             }
         }
@@ -445,22 +521,82 @@ impl Live {
         calls: Vec<Activation>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        for call in calls {
-            if !peer.accepts_demand() {
-                break;
-            }
-            self = self.activate_one(peer, sub, call, settings)?;
+        let held;
+        (self, _, held) = self.send(&Reader::viewer(peer, sub)?, calls, settings)?;
+        if let Some(at) = held {
+            self.application.held_demand.insert((peer.id, sub), at);
+            // The delivery task waits for the earliest held request.
+            self.application.pending = true;
         }
         Ok(self)
     }
 
-    fn activate_one(
+    /// Sends the requests that the query of an issue's rule read. The result
+    /// says whether a request was sent and when a held request can be.
+    pub(super) fn send_for_rule(
+        self,
+        reader: &Reader,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        missing: &[Missing],
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool, Option<u64>)> {
+        let calls = Subscription::activation_for(&self, instance, None, vec![], missing, || {
+            let mut store = self.reader.borrow_mut();
+            super::event::installation(
+                &mut store,
+                Id::from_bytes(instance),
+                reader.actor,
+                installed.hash,
+            )
+            .ok()?
+        });
+        self.send(reader, calls.unwrap_or_default(), settings)
+    }
+
+    fn send(
         mut self,
-        peer: &Peer,
-        sub: u32,
+        reader: &Reader,
+        calls: Vec<Activation>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool, Option<u64>)> {
+        let mut sent = false;
+        let mut held = None;
+        for mut call in calls {
+            if !reader.reads() {
+                break;
+            }
+            let time = call.time as u64;
+            if !call.asked.is_empty() {
+                let due = |asked: &Missing| asked.held_until.is_none_or(|at| at <= time);
+                let later = call.asked.iter().filter(|a| !due(a));
+                held = held
+                    .into_iter()
+                    .chain(later.filter_map(|a| a.held_until))
+                    .min();
+                call.asked.retain(due);
+                if call.asked.is_empty() {
+                    continue;
+                }
+            }
+            let next = interval_end(&call.installed.plan.rules[&call.id].budget, time);
+            let (changed, complete);
+            (self, changed, complete) = self.send_one(reader, call, settings)?;
+            sent |= changed;
+            if !complete {
+                held = held.into_iter().chain([next]).min();
+            }
+        }
+        Ok((self, sent, held))
+    }
+
+    /// Sends the requests of one rule in one commit (EFFECT-28). The result
+    /// says whether one was sent, and whether none is left for a later try.
+    fn send_one(
+        mut self,
+        reader: &Reader,
         call: Activation,
         settings: &CreationPolicy,
-    ) -> HostResult<Self> {
+    ) -> HostResult<(Self, bool, bool)> {
         let target = call.site.target();
         let time = call.time;
         self = self.with_ingress()?;
@@ -475,7 +611,7 @@ impl Live {
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(call.installed.hash.0, vec![], None, time, seed);
         let prepared = self.execution().run(
-            super::event::Input::Demand(peer, &call),
+            super::event::Input::Demand(reader, &call),
             &call.installed,
             target.instance,
             HandlerId(target.handler),
@@ -484,52 +620,59 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
+        let mut complete = !matches!(prepared, Err(ReasonClass::Budget));
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
             && overlay.deletes.is_empty()
-            && let [request] = requests.as_slice()
-            && peer.accepts_demand()
+            && !requests.is_empty()
+            && reader.reads()
         {
-            let key = DerivedRequestKey {
-                instance: target.instance,
-                call_site: call.site.call_site,
-                digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
-                label_class: request.request_label,
-                freshness_bucket: call
-                    .site
-                    .freshness_interval_ms
-                    .map_or(0, |n| time as u64 / n.get()),
-            };
-            let row = key.row_id(&self.application.identity);
-            if self
-                .reader
-                .borrow_mut()
-                .read(|s| s.get(call.site.relation, &row))?
-                .is_none()
-            {
-                super::event::record_classes(&mut store, &effects.staged_labels)?;
-                let mut requests = DerivedRequests::new(call.site, call.binding);
-                requests.demand(
+            complete = requests.len() >= call.asked.len();
+            let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
+            let mut unanswered = false;
+            for request in requests {
+                let key = DerivedRequestKey {
+                    instance: target.instance,
+                    call_site: call.site.call_site,
+                    digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
+                    label_class: request.request_label,
+                    freshness_bucket: call
+                        .site
+                        .freshness_interval_ms
+                        .map_or(0, |n| time as u64 / n.get()),
+                };
+                let row = key.row_id(&self.application.identity);
+                let relation = call.site.relation;
+                if self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.get(relation, &row))?
+                    .is_some()
+                {
+                    continue;
+                }
+                unanswered = true;
+                derived.demand(
                     Demand {
-                        consumer: Consumer::Subscription {
-                            session: u64::from_le_bytes(peer.id[..8].try_into()?),
-                            id: sub.into(),
-                        },
+                        consumer: reader.consumer,
                         row,
                     },
-                    peer.session.principal,
+                    reader.actor,
                     request.request_label,
-                    request.payload_bytes.clone(),
+                    request.payload_bytes,
                     time as u64,
                 );
+            }
+            if unanswered {
+                super::event::record_classes(&mut store, &effects.staged_labels)?;
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
                     subject: did,
                 };
-                if peer.accepts_demand() {
-                    let report = requests.fire(&mut outbox, &check, queued)?;
+                if reader.reads() {
+                    let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
                     store = Self::install_batch(
@@ -549,8 +692,19 @@ impl Live {
         if changed {
             self.publish_response(target.instance)?;
         }
-        Ok(self)
+        Ok((self, changed, complete))
     }
+
+    /// When the first request over the rate can be sent.
+    pub(in crate::directory) fn held_demand(&self) -> Option<i64> {
+        let first = self.application.held_demand.values().min()?;
+        Some(*first as i64)
+    }
+}
+
+fn interval_end(budget: &RuleBudget, time: u64) -> u64 {
+    let interval = budget_interval_ms(budget);
+    (time / interval + 1).saturating_mul(interval)
 }
 
 // Request keys use millisecond buckets. The directory samples them at
@@ -560,123 +714,200 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
     ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
 }
 
-pub(crate) struct Responses<'a> {
-    pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
-    pub effects: &'a Registry,
-    pub can_write: &'a dyn Fn(PrincipalId) -> bool,
+/// The principal that answers for a rule's requests, and where they go.
+struct Sponsor {
+    site: Site,
+    sink: SinkSpec,
+    installer: Clearance,
+    can_write: bool,
+    budget: RuleBudget,
 }
 
-impl Responses<'_> {
-    /// Read only the response for this viewer's current request key. This
-    /// projection is side-effect free, including on one-shot reads.
-    pub(crate) fn join_responses(
-        &self,
+/// Names the responses that one viewer's projection reads, and collects the
+/// requests that have none. The projection sends nothing itself.
+pub(crate) struct Requests {
+    time: i64,
+    viewer: Clearance,
+    sponsors: BTreeMap<RuleId, Sponsor>,
+    classes: Shapes,
+    /// Dispatch reserves the number of a new class under the directory lock
+    /// before writing the first request.
+    unassigned: Option<u32>,
+    sent: RefCell<BTreeMap<(RuleId, u32), usize>>,
+    missing: RefCell<BTreeMap<Id, Missing>>,
+    for_rule: Cell<bool>,
+}
+
+impl Requests {
+    pub(crate) fn new(
         verified: &commonfabric_core_exec::VerifiedPlan,
         policy: &BrowserPolicy,
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
-        world: &mut commonfabric_core_exec::World,
-        labels: &mut LabelDictionary,
-    ) -> Option<(ProviderExpiry, Vec<RuleId>)> {
+        effects: &Registry,
+        can_write: &dyn Fn(PrincipalId) -> bool,
+    ) -> Self {
         let plan = verified.executable();
-        let instance = policy.instance;
         let time = (policy.time * 1000) as i64;
-        let mut expiry = ProviderExpiry::default();
-        let mut missing = vec![];
-        for (&id, rule) in &plan.rules {
-            if !matches!(rule.trigger, RuleTrigger::Demand { .. }) {
-                continue;
-            }
-            let Some(input) = native::input(plan, id) else {
-                continue;
-            };
-            if session_binding(plan, policy, rule.query) {
-                return None;
-            }
-            let slot = native::Slot {
-                plan,
-                instance,
-                input,
-                relation: RelationId(id.0),
-            };
-            let result = Evaluator::new(
-                verified,
-                world,
-                caller,
-                self.identity,
-                &Default::default(),
-                &Default::default(),
-            )
-            .query(
-                rule.query,
-                &[],
-                labels,
-                rule.budget.fuel,
-                &mut Default::default(),
-            )
-            .ok()?;
-            let [row] = result.rows.as_slice() else {
-                return None;
-            };
-            let payload = row.field(FieldId(0)).ok()?;
-            let disclosure = native::disclosure(&row.record, labels)?;
-            let label = labels.join_ids(&result.existence, &disclosure).ok()?;
-            if native::Request::idle(payload) {
-                slot.idle(world, label);
-                continue;
-            }
-            let Some((site, installer, binding)) =
-                resolve_site(verified, instance, id, self.effects, time)
-            else {
-                slot.status(world, Some(Err("MissingPayer".into())), label);
-                continue;
-            };
-            if label != labels.public() && !native::Request::is_generation(payload) {
-                slot.status(world, Some(Err("Denied".into())), label);
-                continue;
-            }
-            let sink = self.effects.specs().get(&binding.sink_id)?;
-            let Some(class) = request_class(
-                classes,
-                labels,
-                &label,
-                caller,
-                installer,
-                sink,
-                policy.time,
-            )
-            .filter(|_| (self.can_write)(installer)) else {
-                slot.status(world, Some(Err("Denied".into())), label);
-                continue;
-            };
-            let Some(mut request) = native::Request::encode(payload, labels) else {
-                slot.status(world, Some(Err("Destination".into())), label);
-                continue;
-            };
-            request.label = label;
-            let key = request.key(&site, binding.sink_id, class, time as u64);
-            if let Some(interval) = site.freshness_interval_ms {
-                expiry.include(bucket_expiry(time as u64, interval.get()));
-            }
-            let error =
-                at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
-            // A durable pending row already has a dispatcher. A missing
-            // response over budget limits reuse of the cached provider
-            // projection to the current budget interval.
-            if !world.rows.contains_key(&commonfabric_core_exec::RowKey {
-                relation: slot.relation,
-                id: commonfabric_core_ir::identity::Id::from_bytes(key.row_id(self.identity)),
-            }) {
-                if error.is_some() {
-                    expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
-                } else {
-                    missing.push(id);
-                }
-            }
-            request.join(world, labels, self.identity, slot, key, error)?;
+        let sponsors = plan
+            .rules
+            .iter()
+            .filter(|&(&id, rule)| {
+                plan.reply(id).is_some() && !session_binding(plan, policy, rule.query)
+            })
+            .filter_map(|(&id, rule)| {
+                let (site, installer, binding) =
+                    resolve_site(verified, policy.instance, id, effects, time)?;
+                Some((
+                    id,
+                    Sponsor {
+                        site,
+                        sink: effects.specs().get(&binding.sink_id)?.clone(),
+                        installer: crate::describe::clearance_at(installer, classes, policy.time),
+                        can_write: can_write(installer),
+                        budget: rule.budget.clone(),
+                    },
+                ))
+            })
+            .collect();
+        Self {
+            time,
+            viewer: caller.clearance().clone(),
+            sponsors,
+            classes: classes.shapes(),
+            unassigned: classes.next_class(0).ok(),
+            sent: Default::default(),
+            missing: Default::default(),
+            for_rule: Cell::new(false),
         }
-        Some((expiry, missing))
     }
+
+    /// Makes a request over the rate read as pending. A rule waits for it
+    /// (VIEW-69), and an event made from a passing error would be permanent.
+    pub(super) fn read_for_rule(&self) {
+        self.for_rule.set(true);
+    }
+
+    /// Returns the last second at which this projection names the same
+    /// responses. A site at its rate limit accepts requests again after it.
+    pub(crate) fn expiry(&self, world: &World) -> ProviderExpiry {
+        let mut expiry = ProviderExpiry::default();
+        for sponsor in self.sponsors.values() {
+            if let Some(interval) = sponsor.site.freshness_interval_ms {
+                expiry.include(bucket_expiry(self.time as u64, interval.get()));
+            }
+            if sent(world, &sponsor.site, &sponsor.budget, None, self.time)
+                >= sponsor.budget.effects as usize
+            {
+                expiry.include(bucket_expiry(
+                    self.time as u64,
+                    budget_interval_ms(&sponsor.budget),
+                ));
+            }
+        }
+        expiry
+    }
+
+    pub(crate) fn take_missing(&self) -> Vec<Missing> {
+        self.missing.take().into_values().collect()
+    }
+
+    /// Counts one more request in the current interval of its label class.
+    fn reserve(
+        &self,
+        rule: RuleId,
+        key: &DerivedRequestKey,
+        world: &World,
+    ) -> Result<(), &'static str> {
+        let sponsor = self.sponsors.get(&rule).ok_or("MissingPayer")?;
+        let mut sent_by_class = self.sent.borrow_mut();
+        let count = sent_by_class
+            .entry((rule, key.label_class))
+            .or_insert_with(|| {
+                sent(
+                    world,
+                    &sponsor.site,
+                    &sponsor.budget,
+                    Some(key.label_class),
+                    self.time,
+                )
+            });
+        if *count >= sponsor.budget.effects as usize {
+            return Err("Budget");
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+impl Host for Requests {
+    /// The viewer and the dispatch principal each need read authority. The
+    /// configured payer contributes no evidence to either clearance.
+    fn key(
+        &self,
+        rule: RuleId,
+        request: &native::Request,
+        labels: &LabelDictionary,
+    ) -> Result<DerivedRequestKey, &'static str> {
+        let sponsor = self.sponsors.get(&rule).ok_or("MissingPayer")?;
+        let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
+        if !sponsor.can_write
+            || !self.viewer.allows(shape)
+            || !sponsor.installer.allows(shape)
+            || !super::bindings::portable(shape).is_some_and(|label| sponsor.sink.fits(&label))
+        {
+            return Err("Denied");
+        }
+        // A new join has no stored response.
+        let class = self
+            .classes
+            .get(shape)
+            .copied()
+            .or(self.unassigned)
+            .ok_or("Denied")?;
+        Ok(request.key(&sponsor.site, sponsor.sink.sink_id, class, self.time as u64))
+    }
+
+    fn absent(
+        &self,
+        asked: Asked,
+        world: &World,
+        labels: &LabelDictionary,
+    ) -> Result<(), &'static str> {
+        let over_rate = if self.for_rule.get() {
+            Ok(())
+        } else {
+            Err("Budget")
+        };
+        if let Some(missing) = self.missing.borrow().get(&asked.response) {
+            return missing.held_until.map_or(Ok(()), |_| over_rate);
+        }
+        let label = labels
+            .resolve(&asked.label)
+            .ok()
+            .and_then(super::bindings::portable)
+            .ok_or("Denied")?;
+        let admitted = self.reserve(asked.rule, &asked.key, world);
+        let budget = &self.sponsors.get(&asked.rule).ok_or("MissingPayer")?.budget;
+        if budget.effects == 0 {
+            return admitted;
+        }
+        self.missing.borrow_mut().insert(
+            asked.response,
+            Missing {
+                rule: asked.rule,
+                rows: asked.rows,
+                label,
+                held_until: admitted
+                    .err()
+                    .map(|_| interval_end(budget, self.time as u64)),
+            },
+        );
+        admitted.or(over_rate)
+    }
+
+    // The connector publishes a response, and a view reads a failure as is.
+    fn unsettled(&self, _asked: Asked) {}
 }
 
 #[test]

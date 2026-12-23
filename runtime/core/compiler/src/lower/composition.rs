@@ -576,10 +576,8 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
-                if !matches!(name.as_str(), "embed" | "once" | "agent") {
-                    decl.exports.push(format!("response:{path}"));
-                }
                 if name == "llmDialog" {
+                    decl.exports.push(format!("response:{path}"));
                     decl.handlers.extend([
                         format!("{path}/add"),
                         format!("{path}/stop"),
@@ -1006,6 +1004,7 @@ impl<'a> Lower<'a, '_> {
                 mode: SubPlanMode::Once,
                 target: app.target,
                 bindings: captures,
+                element: None,
             },
         );
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
@@ -1266,6 +1265,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: Map::new(),
                 mode: SubPlanMode::Once,
+                element: None,
             },
         );
         if let Some(remaining) = remaining {

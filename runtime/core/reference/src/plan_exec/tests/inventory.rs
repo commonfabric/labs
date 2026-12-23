@@ -1380,6 +1380,7 @@ fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     // projections are valid only in pure functions (T-LANG-30).
     assert!(profile_operations.remove("MyRole"));
     assert!(profile_operations.remove("Issue"));
+    assert!(profile_operations.remove("Request"));
     assert_eq!(operations, profile_operations);
     assert_eq!(exits, inventory("Exit"));
     let run = fixture.run(&plan, handler, args, 100_000);

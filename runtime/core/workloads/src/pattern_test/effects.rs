@@ -5,23 +5,27 @@ use commonfabric_core_exec::{
     demand::Consumer,
     eval::EventOrigin,
     outbox::{
-        DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig, SinkSpec,
+        DerivedRequestKey, DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig,
+        SinkSpec,
         derived::{Binding, Demand, DerivedFailure, Site},
         native::{self, Request, Slot, input},
     },
+    requests::{Asked, Host},
 };
-use commonfabric_core_kernel::{Atom, IntegrityAtom};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom};
 use commonfabric_core_server::connectors::AgentPayload;
 use commonfabric_core_store::{
     events::{Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::{Grant, LabelStore, Shapes},
     outbox::{Egress, Outbox},
     sequencer::QueuedEvent,
 };
 use std::{
-    collections::VecDeque,
+    cell::RefCell,
+    collections::{BTreeSet as Set, VecDeque},
     num::NonZeroU64,
     ops::{Deref, DerefMut},
+    rc::Rc,
 };
 
 type Id = [u8; 32];
@@ -148,6 +152,76 @@ pub(super) fn event(
     Ok(entry.queue(hash, vec![], None, time, seed))
 }
 
+pub(super) type Refused = Map<DerivedRequestKey, &'static str>;
+
+struct Projected {
+    rule: RuleId,
+    payload: Vec<u8>,
+    label: FactoredLabel,
+    absent: bool,
+    /// The response is absent, pending or failed.
+    unsettled: bool,
+}
+
+/// Collects the requests of one projection. The runner sends them afterward.
+pub(super) struct Requests {
+    sites: Map<RuleId, (Site, Id)>,
+    classes: Shapes,
+    /// Names the class of a label that no committed class has.
+    unassigned: u32,
+    time: u64,
+    refused: Refused,
+    asked: RefCell<Map<DerivedRequestKey, Projected>>,
+}
+
+impl Host for Requests {
+    fn key(
+        &self,
+        rule: RuleId,
+        request: &Request,
+        labels: &LabelDictionary,
+    ) -> std::result::Result<DerivedRequestKey, &'static str> {
+        let (site, sink) = &self.sites[&rule];
+        let label = labels.resolve(&request.label).map_err(|_| "Denied")?;
+        let class = self.classes.get(label).copied().unwrap_or(self.unassigned);
+        let key = request.key(site, *sink, class, self.time);
+        self.asked
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Projected {
+                rule,
+                payload: request.bytes.clone(),
+                label: label.clone(),
+                absent: false,
+                unsettled: false,
+            });
+        Ok(key)
+    }
+
+    fn absent(
+        &self,
+        asked: Asked,
+        _: &World,
+        _: &LabelDictionary,
+    ) -> std::result::Result<(), &'static str> {
+        if let Some(&error) = self.refused.get(&asked.key) {
+            return Err(error);
+        }
+        let mut requests = self.asked.borrow_mut();
+        if let Some(request) = requests.get_mut(&asked.key) {
+            request.absent = true;
+            request.unsettled = true;
+        }
+        Ok(())
+    }
+
+    fn unsettled(&self, asked: Asked) {
+        if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
+            request.unsettled = true;
+        }
+    }
+}
+
 impl Effects {
     pub(super) fn mock(&mut self, name: &str, r: Result<String>) {
         self.replies
@@ -197,171 +271,181 @@ impl Effects {
 }
 
 impl Runner<'_> {
-    pub(super) fn demand(
+    /// Binds the transcript of each dialog that `view` reads.
+    pub(super) fn bind_dialogs(
         &mut self,
-        actor: usize,
         index: usize,
         view: ViewId,
         snap: &mut execution::Snapshot,
     ) -> Result<()> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
-        let viewer = self.actors[self.session_principals[actor]]
-            .session
-            .principal;
-        let installer = self.effects.installer;
-        let now = self.time as u64;
         for (&id, rule) in &plan.rules {
             let Some(input) = input(&plan, id) else {
                 continue;
             };
-            if !plan.views[&view]
-                .inputs
-                .contains(&ViewInput::Binding { input })
+            if !matches!(rule.trigger, RuleTrigger::Change)
+                || !plan.views[&view]
+                    .inputs
+                    .contains(&ViewInput::Binding { input })
             {
                 continue;
             }
-            let slot = Slot {
-                plan: &plan,
-                instance: instance.id,
-                input,
-                relation: RelationId(id.0),
+            let history = match self.effects.dialogs.get(&(index, id)) {
+                Some(dialog) => dialog.messages(&self.store).map_err(debug)?,
+                None => vec![],
             };
-            let result = Evaluator::new(
-                &plan,
-                &snap.world,
-                &snap.session,
-                &snap.identity,
-                &Default::default(),
-                &Default::default(),
-            )
-            .query(
-                rule.query,
-                &[],
+            render(
+                &self.store,
                 &mut self.labels,
-                FUEL,
-                &mut Default::default(),
-            )
-            .map_err(debug)?;
-            let [row] = result.rows.as_slice() else {
-                return Err("expected one request".into());
-            };
-            let mut payload = row.field(FieldId(0)).map_err(debug)?.clone();
-            for label in [&row.record.label, &result.existence] {
-                payload.label = self.labels.join_ids(&payload.label, label).map_err(debug)?;
-            }
-            if matches!(rule.trigger, RuleTrigger::Change) {
-                let history = if let Some(d) = self.effects.dialogs.get(&(index, id)) {
-                    d.messages(&self.store).map_err(debug)?
-                } else {
-                    vec![]
-                };
-                render(
-                    &self.store,
-                    &mut self.labels,
-                    &mut snap.world,
-                    slot,
-                    &history,
-                )?;
-                continue;
-            }
-            if Request::idle(&payload) {
-                if let Some(requests) = self.effects.requests.get_mut(&(index, id)) {
-                    requests.release(Demand {
-                        consumer: Consumer::Subscription {
-                            session: actor as u64,
-                            id: view.0.into(),
-                        },
-                        row: instance.id,
-                    });
-                }
-                slot.idle(
-                    &mut snap.world,
-                    native::disclosure(&payload, &mut self.labels).ok_or("invalid idle label")?,
-                );
-                continue;
-            }
-            let Some(request) = Request::encode(&payload, &mut self.labels) else {
-                slot.status(
-                    &mut snap.world,
-                    Some(Err("Destination".into())),
-                    native::disclosure(&payload, &mut self.labels)
-                        .ok_or("invalid request label")?,
-                );
-                continue;
-            };
-            let name = text(&plan.effects[&EffectId(id.0)].sink);
-            let sink_id = content_hash(name.as_bytes());
-            let site = Site::from_plan(&plan, instance.id, id, &name).map_err(debug)?;
-            let target = site.target();
-            let shape = self.labels.resolve(&request.label).map_err(debug)?;
-            let mut classes = LabelStore::open(&self.store).map_err(debug)?;
-            let class = match classes.find_class(shape) {
-                Some(id) => id,
-                None => classes
-                    .write(&mut self.store, |tx| tx.intern_class_shape(shape))
-                    .map_err(debug)?,
-            };
-            let key = request.key(&site, sink_id, class, now);
-            let requests = self.effects.requests.entry((index, id)).or_insert_with(|| {
-                DerivedRequests::new(
-                    site,
-                    Binding {
-                        sink_id,
-                        parameters: vec![],
-                        allow_demand: true,
-                        payer: Some(PayerConfig::Installer(installer)),
-                        grant: grant(sink_id, installer),
-                        expires_at_ms: i64::MAX,
-                        debounce_ms: 0,
-                        max_requests: rule.budget.effects,
-                        charge_per_request: 0,
-                        charge_limit: 0,
-                        interval_ms: NonZeroU64::MIN,
-                    },
-                )
-            });
-            let demand = Demand {
-                consumer: Consumer::Subscription {
-                    session: actor as u64,
-                    id: view.0.into(),
+                &mut snap.world,
+                Slot {
+                    plan: &plan,
+                    instance: instance.id,
+                    input,
+                    relation: RelationId(id.0),
                 },
-                row: instance.id,
-            };
-            requests.demand(demand, viewer, class, request.bytes.clone(), now);
-            let row_key = RowKey {
-                relation: slot.relation,
-                id: commonfabric_core_ir::identity::Id::from_bytes(key.row_id(&snap.identity)),
-            };
-            if !snap.world.rows.contains_key(&row_key) {
-                let queued = event(&mut self.store, self.time, installer, plan.hash().0, target)?;
-                requests
-                    .fire(
-                        &mut self.store.0,
-                        &OutboxCheck {
-                            sinks: &self.effects.sinks,
-                            subject: did,
-                        },
-                        queued,
-                    )
-                    .map_err(debug)?;
-            }
-            let error = requests.refusal(&key).map(|f| match f {
-                DerivedFailure::Sink(f) => debug(f),
-                _ => debug(f),
-            });
-            request
-                .join(
-                    &mut snap.world,
-                    &mut self.labels,
-                    &snap.identity,
-                    slot,
-                    key,
-                    error,
-                )
-                .ok_or("invalid response")?;
+                &history,
+            )?;
         }
         Ok(())
+    }
+
+    /// Returns a host for one projection, or `None` if the plan has no request.
+    /// Each key in `refused` reads as its error.
+    pub(super) fn requests(&self, index: usize, refused: Refused) -> Result<Option<Rc<Requests>>> {
+        let instance = &self.instances[index];
+        let plan = instance.plan.verified();
+        let mut sites = Map::new();
+        for &id in plan.rules.keys().filter(|&&id| plan.reply(id).is_some()) {
+            let name = text(&plan.effects[&EffectId(id.0)].sink);
+            let site = Site::from_plan(&plan, instance.id, id, &name).map_err(debug)?;
+            sites.insert(id, (site, content_hash(name.as_bytes())));
+        }
+        if sites.is_empty() {
+            return Ok(None);
+        }
+        let classes = LabelStore::open(&self.store).map_err(debug)?;
+        Ok(Some(Rc::new(Requests {
+            sites,
+            classes: classes.shapes(),
+            unassigned: classes.next_class(0).map_err(debug)?,
+            time: self.time as u64,
+            refused,
+            asked: Default::default(),
+        })))
+    }
+
+    /// Sends the requests that one projection of `view` computed. Returns the
+    /// ones that the dispatcher refused.
+    pub(super) fn send_requests(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: ViewId,
+        identity: &commonfabric_core_ir::identity::SpaceIdentity,
+        projected: &Requests,
+    ) -> Result<Refused> {
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let viewer = self.actors[self.session_principals[actor]]
+            .session
+            .principal;
+        let plan = self.instances[index].plan.verified();
+        let installer = self.effects.installer;
+        let now = self.time as u64;
+        let asked = projected.asked.take();
+        let mut refused = Map::new();
+        for (&id, (site, sink_id)) in &projected.sites {
+            let mut rows = Set::new();
+            let mut keys = vec![];
+            let mut absent = false;
+            for (key, request) in asked.iter().filter(|(_, r)| r.rule == id && r.unsettled) {
+                let mut classes = LabelStore::open(&self.store).map_err(debug)?;
+                let class = match classes.find_class(&request.label) {
+                    Some(class) => class,
+                    None => classes
+                        .write(&mut self.store, |tx| tx.intern_class_shape(&request.label))
+                        .map_err(debug)?,
+                };
+                let key = DerivedRequestKey {
+                    label_class: class,
+                    ..*key
+                };
+                let row = key.row_id(identity);
+                rows.insert(row);
+                keys.push(key);
+                absent |= request.absent;
+                self.effects
+                    .requests
+                    .entry((index, id))
+                    .or_insert_with(|| {
+                        DerivedRequests::new(
+                            site.clone(),
+                            Binding {
+                                sink_id: *sink_id,
+                                parameters: vec![],
+                                allow_demand: true,
+                                payer: Some(PayerConfig::Installer(installer)),
+                                grant: grant(*sink_id, installer),
+                                expires_at_ms: i64::MAX,
+                                debounce_ms: 0,
+                                max_requests: plan.rules[&id].budget.effects,
+                                charge_per_request: 0,
+                                charge_limit: 0,
+                                interval_ms: NonZeroU64::MIN,
+                            },
+                        )
+                    })
+                    .demand(
+                        Demand { consumer, row },
+                        viewer,
+                        class,
+                        request.payload.clone(),
+                        now,
+                    );
+            }
+            let Some(requests) = self.effects.requests.get_mut(&(index, id)) else {
+                continue;
+            };
+            requests.retain(consumer, &rows);
+            if !absent {
+                continue;
+            }
+            let queued = event(
+                &mut self.store,
+                self.time,
+                installer,
+                plan.hash().0,
+                site.target(),
+            )?;
+            requests
+                .fire(
+                    &mut self.store.0,
+                    &OutboxCheck {
+                        sinks: &self.effects.sinks,
+                        subject: did,
+                    },
+                    queued,
+                )
+                .map_err(debug)?;
+            for key in keys {
+                if let Some(failure) = requests.refusal(&key) {
+                    refused.insert(
+                        key,
+                        match failure {
+                            DerivedFailure::MissingPayer => "MissingPayer",
+                            DerivedFailure::Budget => "Budget",
+                            DerivedFailure::Unknown => "Unknown",
+                            DerivedFailure::Sink(_) => "Denied",
+                        },
+                    );
+                }
+            }
+        }
+        Ok(refused)
     }
 
     pub(super) fn settle(&mut self) -> Result<()> {

@@ -320,6 +320,7 @@ impl<'a> Lower<'a, '_> {
                     query: QueryId(sub_plan.0),
                 },
                 bindings,
+                element: None,
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -707,6 +708,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
+                element: Some((f.file.clone(), span)),
             },
         );
         p.nodes += 1;

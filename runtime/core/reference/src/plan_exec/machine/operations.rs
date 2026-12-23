@@ -771,7 +771,7 @@ impl Machine<'_, '_, '_> {
                     .ok_or(RunFault::InvalidPlan)? = Some(slot);
                 return Ok(None);
             }
-            Issue { .. } => {
+            Issue { .. } | Request { .. } => {
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
             Embedding { sink, text } => {

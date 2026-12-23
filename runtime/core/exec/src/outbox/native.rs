@@ -5,11 +5,8 @@ use super::{
     DerivedRequestKey, SinkId,
     derived::{Site, request_digest},
 };
-use crate::{Datum, Row, Value, World, client};
-use commonfabric_core_ir::{
-    identity::{Id, SpaceIdentity},
-    plan::*,
-};
+use crate::{Datum, Row, Value, World, client, requests::Reply};
+use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
@@ -63,10 +60,10 @@ pub fn direct_event_input(
 pub struct Request {
     pub bytes: Vec<u8>,
     pub label: TimedLabel,
-    reply: Reply,
+    schema: Shape,
 }
 
-enum Reply {
+enum Shape {
     Text,
     Object(Json),
     Http(Option<Json>),
@@ -205,7 +202,7 @@ impl Request {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
         };
-        let (bytes, reply) = match fields.len() {
+        let (bytes, schema) = match fields.len() {
             3 | 4 => {
                 let path = text(0)?;
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
@@ -221,7 +218,7 @@ impl Request {
                 } else {
                     None
                 };
-                (bytes, Reply::Http(schema))
+                (bytes, Shape::Http(schema))
             }
             5 | 7 => {
                 let mut obj = if fields.len() == 7 {
@@ -246,21 +243,21 @@ impl Request {
                     obj["maxTokens"] = json!(n);
                 }
                 let schema = text(4)?;
-                let reply = if schema.is_empty() {
-                    Reply::Text
+                let shape = if schema.is_empty() {
+                    Shape::Text
                 } else {
                     let schema: Json = serde_json::from_str(&schema).ok()?;
                     obj["schema"] = schema.clone();
-                    Reply::Object(schema)
+                    Shape::Object(schema)
                 };
-                (obj.to_string().into_bytes(), reply)
+                (obj.to_string().into_bytes(), shape)
             }
             _ => return None,
         };
         Some(Self {
             bytes,
             label,
-            reply,
+            schema,
         })
     }
 
@@ -278,8 +275,8 @@ impl Request {
         if bytes.len() > MAX_VALUE_BYTES {
             return None;
         }
-        Some(match &self.reply {
-            Reply::Http(schema) => {
+        Some(match &self.schema {
+            Shape::Http(schema) => {
                 let (head, body) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
                 let status = response_json(head.as_bytes())?["status"].as_u64()?;
                 if !(200..300).contains(&status) {
@@ -290,55 +287,34 @@ impl Request {
                     None => Value::Text(body.into()),
                 }
             }
-            Reply::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
-            Reply::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
+            Shape::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
+            Shape::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
         })
     }
 
-    /// Match the entire request key before exposing either the value or its state.
-    pub fn join(
-        &self,
-        world: &mut World,
-        labels: &mut LabelDictionary,
-        space: &SpaceIdentity,
-        slot: Slot<'_>,
-        key: DerivedRequestKey,
-        error: Option<String>,
-    ) -> Option<()> {
-        let row = world.rows.get(&crate::RowKey {
-            relation: slot.relation,
-            id: Id::from_bytes(key.row_id(space)),
-        });
-        let mut label = self.label.clone();
-        let status = if let Some(row) = row {
-            label = labels.join_ids(&label, &row.existence).ok()?;
-            for field in row.fields.values() {
-                label = labels.join_ids(&label, &field.label).ok()?;
-            }
-            let bytes = || match &*row.fields.get(&FieldId(10))?.value {
-                Value::Bytes(b) => Some(b.0.as_slice()),
-                _ => None,
-            };
-            match *row.fields.get(&FieldId(8))?.value {
-                Value::Int(0) => None,
-                Value::Int(1) => Some(
-                    self.decode(bytes()?, &label)
-                        .ok_or_else(|| "Decode".to_owned()),
-                ),
-                Value::Int(2) => Some(Err(bytes()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .unwrap_or("Connector")
-                    .to_owned())),
-                _ => return None,
-            }
-        } else {
-            error.map(Err)
+    /// Reads the state of a stored response. The host has matched its entire
+    /// key, and `label` covers the request and every field of the response.
+    pub(crate) fn reply(&self, row: &Row, label: &TimedLabel) -> Option<Reply> {
+        let bytes = || match &*row.fields.get(&FieldId(10))?.value {
+            Value::Bytes(b) => Some(b.0.as_slice()),
+            _ => None,
         };
-        slot.status(world, status, label);
-        Some(())
+        Some(match *row.fields.get(&FieldId(8))?.value {
+            Value::Int(0) => Reply::Pending,
+            Value::Int(1) => Reply::Settled(
+                self.decode(bytes()?, label)
+                    .ok_or_else(|| "Decode".to_owned()),
+            ),
+            Value::Int(2) => Reply::Settled(Err(bytes()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("Connector")
+                .to_owned())),
+            _ => return None,
+        })
     }
 }
 
+/// The input through which a dialog binds its transcript.
 #[derive(Clone, Copy)]
 pub struct Slot<'a> {
     pub plan: &'a ExecutablePlan,
@@ -348,56 +324,6 @@ pub struct Slot<'a> {
 }
 
 impl Slot<'_> {
-    pub fn idle(self, world: &mut World, label: TimedLabel) {
-        let pending = Datum::new(Value::Bool(false), label.clone());
-        self.bind(
-            world,
-            FieldId(11),
-            Datum::new(Value::Record([(1, pending)].into()), label),
-        );
-    }
-
-    pub fn status(
-        self,
-        world: &mut World,
-        status: Option<Result<Value, String>>,
-        label: TimedLabel,
-    ) {
-        let datum = |v| Datum::new(v, label.clone());
-        let mut record = PlanTable::from([(1, datum(Value::Bool(status.is_none())))]);
-        let ty = self.plan.inputs[&self.input].ty;
-        let member = |id, value| {
-            let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] else {
-                return None;
-            };
-            let field = fields.get(&id)?;
-            let mut value = datum(value);
-            if matches!(
-                self.plan.types[field.ty.0 as usize],
-                TypeDef::Optional { .. }
-            ) && !matches!(*value.value, Value::Some(_) | Value::Undefined)
-            {
-                value = datum(Value::Some(value));
-            }
-            client::valid_input(self.plan, field, &value).then_some(value)
-        };
-        if let Some(status) = status {
-            let result =
-                status.and_then(|value| member(2, value).ok_or_else(|| "Decode".to_owned()));
-            match result {
-                Ok(value) => {
-                    record.insert(2, value);
-                }
-                Err(error) => {
-                    if let Some(value) = member(0, Value::Text(error.as_str().into())) {
-                        record.insert(0, value);
-                    }
-                }
-            }
-        }
-        self.bind(world, FieldId(11), datum(Value::Record(record)));
-    }
-
     pub fn bind(self, world: &mut World, field: FieldId, data: Datum) {
         let key = client::session_key(self.instance, self.relation, 0);
         world.inputs.insert(self.input, (key.clone(), field));
