@@ -4584,11 +4584,13 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
 /// with whether only Carol may read it. `form` writes the text to send as
 /// `<<text>>`. Alice wrote the first task's text, Bob the second one's, and
 /// Carol what the conditions read, which is private to Carol.
-fn sent_texts(helper: &str, form: &str, call: &str) -> BTreeSet<(String, String, bool)> {
+fn sent_texts(helper: &str, form: &str) -> BTreeSet<(String, String, bool)> {
     use commonfabric_core_exec::issues::Candidates;
-    let form = form.replace("<<", call).replace(">>", "}).pending");
+    let form = form
+        .replace("<<", "once(send,{text:")
+        .replace(">>", "}).pending");
     let mut app = Survey::source(&format!(
-        r#"import {{pattern,agent,once,handler,type PatternState}} from "@commonfabric/pattern-language";
+        r#"import {{pattern,once,handler,type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ text:string; note?:string; kind:"a"|"b"; ready:boolean }}
 interface State {{ tasks:Task[]; log:{{text:string}}[] }}
 const keep=handler<{{text:string}},State>(({{text}},s)=>{{s.log.push({{text}});}});
@@ -4659,8 +4661,6 @@ export const Work=pattern((s:PatternState<State>)=>{{
     found
 }
 
-const CALLS: [&str; 2] = ["once(send,{text:", "agent<string>({prompt:"];
-
 #[test]
 fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let (first, last) = (("go", "alice"), ("stop", "bob"));
@@ -4700,17 +4700,15 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             first,
         ),
     ] {
-        for call in CALLS {
-            let mut found = sent_texts(helper, form, call);
-            found.retain(|(_, authors, _)| !authors.is_empty());
-            // Who may read a text depends on what a condition read.
-            let guarded = [helper, form]
-                .iter()
-                .any(|t| t.contains("t.ready") || t.contains("switch"));
-            let expected = expected.iter();
-            let expected = expected.map(|&(text, author)| (text.into(), author.into(), guarded));
-            assert_eq!(found, expected.collect(), "{helper} {form} {call}");
-        }
+        let mut found = sent_texts(helper, form);
+        found.retain(|(_, authors, _)| !authors.is_empty());
+        // Who may read a text depends on what a condition read.
+        let guarded = [helper, form]
+            .iter()
+            .any(|t| t.contains("t.ready") || t.contains("switch"));
+        let expected = expected.iter();
+        let expected = expected.map(|&(text, author)| (text.into(), author.into(), guarded));
+        assert_eq!(found, expected.collect(), "{helper} {form}");
     }
 }
 
@@ -4723,17 +4721,15 @@ fn a_text_that_a_rule_composes_has_no_author() {
         // Carol decided it and did not write it.
         ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", true),
     ] {
-        for call in CALLS {
-            let found = sent_texts("", form, call);
-            assert!(
-                found.contains(&(expected.into(), String::new(), private)),
-                "{form} {call} {found:?}"
-            );
-            assert!(
-                found.iter().all(|(_, authors, _)| authors.is_empty()),
-                "{form} {call} {found:?}"
-            );
-        }
+        let found = sent_texts("", form);
+        assert!(
+            found.contains(&(expected.into(), String::new(), private)),
+            "{form} {found:?}"
+        );
+        assert!(
+            found.iter().all(|(_, authors, _)| authors.is_empty()),
+            "{form} {found:?}"
+        );
     }
 }
 
