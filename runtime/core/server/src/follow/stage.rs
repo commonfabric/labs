@@ -606,7 +606,8 @@ fn admitted_turn(
 }
 
 /// Looks for a release for each space of `mirror`, and installs it where the
-/// follow says so. A space of `opened` stays loaded until its look is done.
+/// follow says so. Each space stays loaded until its look is done, and
+/// `opened` holds the leases of those that already do.
 pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) -> HostResult<Again> {
     let key = mirror.key;
     let mut ids = mirror.spaces.lock().unwrap().clone();
@@ -616,6 +617,9 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) ->
         open: Leases::new(),
         unfinished: ids.iter().map(|&id| (id, Unfinished::Stopped)).collect(),
     };
+    for &id in &ids {
+        opened.entry(id).or_insert_with(|| dir.lease(id));
+    }
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
     for id in ids.clone() {
@@ -624,6 +628,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) ->
             ids.remove(&id);
         }
     }
+    opened.retain(|id, _| ids.contains(id));
     let read = || {
         let source = Source::open(dir, key);
         let history = source.as_ref().and_then(|s| History::read(&s.records, key));
@@ -633,12 +638,11 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) ->
     if source.as_ref().is_none_or(|s| s.expires != u64::MAX) {
         again.delay = Duration::from_secs(2);
     }
-    for id in ids {
+    for (id, lease) in opened {
         // The migration of another space can outlast what a peer sent.
         if source.as_ref().is_some_and(|s| s.expires <= now()) {
             (source, history) = read();
         }
-        let lease = opened.remove(&id).unwrap_or_else(|| dir.lease(id));
         let source = source.as_ref();
         let looked = look(dir, mirror, id, lease, source, history.as_ref(), &mut again);
         again.settle(dir, looked)?;
