@@ -868,7 +868,8 @@ know about a plan without reading its body.
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
   signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, and it is evaluated by the kernel.
+  principal over the plan's hash, which can name the bundle's hash beside it
+  (LABEL-126), and it is evaluated by the kernel.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.

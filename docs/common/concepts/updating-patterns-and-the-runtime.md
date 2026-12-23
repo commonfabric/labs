@@ -63,6 +63,11 @@ and a compiler wrongly made that "only the author". A later build corrects it,
 and members can then read the old notes too. A note that was computed from the
 author's private data keeps the label it got from that data.
 
+This needs a server that compiled the source itself. The plan of a followed
+release comes from the publisher. Until our server has compiled that source with
+the same result, an update of a followed pattern relaxes nothing, and
+endorsements do not carry over.
+
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
 Refusing every relaxation is not the way to do it.
@@ -141,7 +146,8 @@ releases. The equivalents here are:
    difference, the compiler's error code, the kinds of language construct
    involved, and coarse counts. It never reports a name, a literal, source
    text, an identifier of a space or a lineage, or a hash, since a hash
-   confirms a guess about which pattern a space runs.
+   confirms a guess about which pattern a space runs. Whoever runs the server
+   turns this report on.
 4. **Reproduce it from the report.** The generator builds patterns from the
    reported constructs until one shows the same difference.
 5. **Enlist the publishers' agents.** A publisher can read their own source, so
@@ -164,7 +170,7 @@ Find the first row that describes the change.
 | Data the core is built with: Unicode tables, time zones, SQLite, mathematical functions | Untouched. They run with the new data | Rebuild what was computed from the old data |
 | A faster executor, or a fix to an operation that was wrong | Untouched | The same |
 | A new operation, or a new part of the plan format | Untouched. Only newly compiled plans use it | Untouched |
-| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label or a type changed |
+| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label became tighter or a type changed |
 | A change after which stored source no longer compiles or no longer means the same | See [When a change would break patterns](#when-a-change-would-break-patterns) | Depends on the change |
 
 ### Changing Unicode or time zone data
@@ -195,8 +201,9 @@ a browser gets the new build when it reloads.
 | Part | State |
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
-| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to later code is not settled |
+| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to new source is not settled |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
+| Keeping write access and endorsements when a pattern is compiled again | Not built. An endorsement names one plan and ends with it |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
 | Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
