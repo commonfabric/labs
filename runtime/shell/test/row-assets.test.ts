@@ -2659,7 +2659,6 @@ async function showInHome(
   const dir = await Deno.makeTempDir();
   try {
     const lock = join(dir, "home.lock");
-    // The first setup records the revision the save below starts from.
     const home = await cli("home", "setup", entry, "--lock", lock);
     const source = fromFileUrl(new URL("patterns/system/home/", root));
     for (const name of ["cards.tsx", "inbox.ts", "model.ts"]) {
@@ -2679,7 +2678,21 @@ async function showInHome(
     );
     // The owner takes over the source from the deployment's releases.
     await cli("unfollow", home.address, home.lineage);
-    await cli("save", home.address, file, "--lock", lock, "--update-lock");
+    // Following the releases has moved the revision that setup recorded.
+    const lineages = await cli("lineages", home.address);
+    const installed = lineages.edits.find((
+      edit: { op: string; fields?: Record<string, unknown> },
+    ) => edit.op === "update" && edit.fields?.[1] === home.lineage);
+    await cli(
+      "save",
+      home.address,
+      file,
+      "--lock",
+      lock,
+      "--update-lock",
+      "--revision",
+      String(installed.fields[3]),
+    );
     return home;
   } finally {
     await Deno.remove(dir, { recursive: true });
