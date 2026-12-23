@@ -96,6 +96,20 @@ describe("notice", () => {
       expect(document.activeElement).toBe(buy);
     });
 
+    it("returns the focus to a control in a shadow tree", () => {
+      const control = document.createElement("div");
+      const inner = document.createElement("button");
+      const tree = control.attachShadow({ mode: "open" });
+      tree.append(inner);
+      root.append(control);
+      inner.focus();
+      pageNotice(root).show("One loaf is left.");
+      dismiss().focus();
+      expect(tree.activeElement).toBeNull();
+      dismiss().click();
+      expect(tree.activeElement).toBe(inner);
+    });
+
     it("leaves the focus of a person who moved on", () => {
       const field = document.createElement("input");
       root.append(field);
