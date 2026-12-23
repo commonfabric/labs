@@ -71,6 +71,7 @@ struct TestSink {
     mode: Mode,
     sender: Option<Sender<Frame>>,
     cancellation: Option<CancellationToken>,
+    complete_end_frame: bool,
 }
 
 impl TestSink {
@@ -81,6 +82,7 @@ impl TestSink {
             mode: Mode::Immediate,
             sender: None,
             cancellation: None,
+            complete_end_frame: false,
         }
     }
 
@@ -135,6 +137,10 @@ impl Connector for TestSink {
 
     fn decodes(&self, bytes: &[u8]) -> bool {
         std::str::from_utf8(bytes).is_ok()
+    }
+
+    fn complete_end_frame(&self) -> bool {
+        self.complete_end_frame
     }
 }
 
@@ -557,7 +563,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
     assert_eq!(response.request_id, id);
     let labels = LabelStore::open(d.outbox().store()).unwrap();
     let floor = Clearance::new(
-        &make_principal(1010, &[]),
+        &make_principal(1, &[]),
         &[IntegrityPattern::AuthoredBy {
             sender: Some(did(&WRITER.0)),
             message_id: None,
@@ -807,6 +813,33 @@ fn retry_policy_bounds_attempts_and_preserves_each_egress() {
     assert_eq!(sink.record().effects, [id]);
 }
 
+/// The store writes the payload again when the attempt number grows.
+#[test]
+fn a_large_request_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let retried = SinkSpec {
+        max_retries: 1,
+        ..spec(true)
+    };
+    let mut d = open(dir.path(), retried.clone());
+    let mut payload = vec![b'x'; 3 << 20];
+    payload[0] = b'/';
+    let large = OutboxRequest {
+        payload_bytes: payload,
+        ..request()
+    };
+    let id = submit(&mut d, retried, 1, vec![large]).outbox[0].idempotency_key;
+    let mut sink = TestSink::new(dir.path(), true);
+    sink.mode = Mode::Error(Failure::Closed);
+    d.dispatch(&mut sink, 1010).unwrap();
+    sink.mode = Mode::Immediate;
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 2);
+    let answer = OutboxResponse::Ok(b"ok".to_vec());
+    assert_settled(&d, id, State::Completed, answer);
+}
+
 #[test]
 fn restoring_a_pre_send_backup_recovers_egress_without_a_second_effect() {
     let dir = tempfile::tempdir().unwrap();
@@ -1014,23 +1047,39 @@ fn reopening_repairs_egress_missing_from_the_journal_before_a_restore() {
 
 #[test]
 fn a_stream_cannot_exceed_the_declared_response_size_across_frames() {
-    let (_dir, mut d, id, mut sink) = fixture();
-    d.sinks_mut().get_mut(&SINK).unwrap().max_response_bytes = 4;
-    sink.mode = Mode::Deferred;
-    d.dispatch(&mut sink, 1010).unwrap();
-    sink.reply(Frame::Chunk(b"abc".to_vec()));
-    assert!(matches!(
-        d.next_frame(id, &sink, 1020).unwrap(),
-        Progress::Chunk(..)
-    ));
-    sink.reply(Frame::End(Ok(b"de".to_vec())));
-    assert_eq!(d.next_frame(id, &sink, 1030).unwrap(), Progress::End);
-    assert_settled(
-        &d,
-        id,
-        State::Completed,
-        OutboxResponse::Error(Failure::Decode),
-    );
+    let refused = || OutboxResponse::Error(Failure::Decode);
+    let ok = |text: &str| OutboxResponse::Ok(text.into());
+    // Each case sends two chunks at most, and then an end frame unless the last
+    // chunk is refused.
+    for (complete_end_frame, chunks, end, expected) in [
+        (false, vec!["ab"], Some("cd"), ok("abcd")),
+        (false, vec!["abc"], Some("de"), refused()),
+        (false, vec!["abc", "de"], None, refused()),
+        (true, vec!["ab", "cd"], Some("abcd"), ok("abcd")),
+        (true, vec!["ab"], Some("abcde"), refused()),
+        (true, vec!["abc", "de"], None, refused()),
+    ] {
+        let (_dir, mut d, id, mut sink) = fixture();
+        d.sinks_mut().get_mut(&SINK).unwrap().max_response_bytes = 4;
+        sink.mode = Mode::Deferred;
+        sink.complete_end_frame = complete_end_frame;
+        d.dispatch(&mut sink, 1010).unwrap();
+        for (index, chunk) in chunks.iter().enumerate() {
+            sink.reply(Frame::Chunk(chunk.as_bytes().to_vec()));
+            let progress = d.next_frame(id, &sink, 1020).unwrap();
+            if end.is_none() && index + 1 == chunks.len() {
+                assert_eq!(progress, Progress::End);
+            } else {
+                assert!(matches!(progress, Progress::Chunk(..)), "{chunk}");
+            }
+        }
+        if let Some(end) = end {
+            sink.reply(Frame::End(Ok(end.into())));
+            assert_eq!(d.next_frame(id, &sink, 1030).unwrap(), Progress::End);
+        }
+        assert!(sink.cancellation.as_ref().unwrap().is_cancelled());
+        assert_settled(&d, id, State::Completed, expected);
+    }
 }
 
 #[test]

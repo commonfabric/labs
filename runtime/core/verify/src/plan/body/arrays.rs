@@ -8,24 +8,57 @@ pub(super) enum ArrayIdentity {
     Parameter(usize),
 }
 
-#[derive(Default)]
+/// The arrays of the function under check.
 pub(super) struct ArrayWrites {
+    function: usize,
     inserted: Vec<u128>,
-    changed_elements: PlanSet<TypeId>,
-    allocations: PlanMap<TypeId, Vec<usize>>,
+    /// By element type. Entries of earlier functions count as empty, so that
+    /// each function pays only for the types that it uses.
+    elements: Vec<ElementWrites>,
+}
+
+#[derive(Clone, Default)]
+struct ElementWrites {
+    function: usize,
+    changed: bool,
+    allocations: Vec<usize>,
 }
 
 impl ArrayWrites {
+    pub(super) fn new(types: usize) -> Self {
+        Self {
+            function: 0,
+            inserted: Vec::new(),
+            elements: vec![ElementWrites::default(); types],
+        }
+    }
+
+    /// Discards the arrays of the previous function.
+    pub(super) fn next_function(&mut self) {
+        self.function += 1;
+        self.inserted.clear();
+    }
+
+    fn element(&mut self, ty: TypeId) -> &mut ElementWrites {
+        let element = &mut self.elements[ty.0 as usize];
+        if element.function != self.function {
+            element.function = self.function;
+            element.changed = false;
+            element.allocations.clear();
+        }
+        element
+    }
+
     pub(super) fn allocate(&mut self, element: TypeId) -> ArrayIdentity {
         let id = self.inserted.len();
         self.inserted.push(0);
-        self.allocations.entry(element).or_default().push(id);
+        self.element(element).allocations.push(id);
         ArrayIdentity::Allocation(id)
     }
 
     /// Invalidates existing arrays that can alias the write target.
     fn invalidate(&mut self, element: TypeId, identity: Option<ArrayIdentity>) {
-        self.changed_elements.insert(element);
+        self.element(element).changed = true;
         match identity {
             Some(ArrayIdentity::Allocation(id)) => self.inserted[id] |= UNBOUND,
             Some(ArrayIdentity::Parameter(_)) => {
@@ -33,7 +66,7 @@ impl ArrayWrites {
             }
             None => {
                 // Each allocation needs this update only once.
-                for id in self.allocations.remove(&element).into_iter().flatten() {
+                for id in std::mem::take(&mut self.element(element).allocations) {
                     self.inserted[id] |= UNBOUND;
                 }
             }
@@ -168,10 +201,10 @@ fn direct_array(schema: &Schema<'_>, ty: TypeId, element: TypeId) -> Check<bool>
 
 impl InstructionCheck<'_, '_, '_> {
     pub(super) fn array_origins(&self, value: &Value, element: TypeId) -> u128 {
-        let writes = self.body.array_writes.borrow();
+        let mut writes = self.body.array_writes.borrow_mut();
         let inserted = match value.provenance.array {
             Some(ArrayIdentity::Allocation(id)) => writes.inserted[id],
-            _ if writes.changed_elements.contains(&element) => UNBOUND,
+            _ if writes.element(element).changed => UNBOUND,
             _ => 0,
         };
         value.provenance.origins | inserted
@@ -199,7 +232,7 @@ impl InstructionCheck<'_, '_, '_> {
         if let Some(ArrayIdentity::Allocation(id)) = array.provenance.array {
             if inserted & !(array.provenance.origins | writes.inserted[id]) != 0 {
                 writes.inserted[id] |= inserted;
-                writes.changed_elements.insert(element);
+                writes.element(element).changed = true;
             }
         } else {
             writes.invalidate(element, array.provenance.array);

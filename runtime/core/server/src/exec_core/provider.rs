@@ -118,8 +118,6 @@ impl<'a> Provider<'a> {
                     )
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
-                    && (evaluator.world.inputs.contains_key(input)
-                        || plan.inputs[input].default.is_some())
                 {
                     provider.array(evaluator, labels, *input, collection)?;
                 }
@@ -135,6 +133,16 @@ impl<'a> Provider<'a> {
         input: InputId,
         collection: Id,
     ) -> HostResult<()> {
+        // Projected member arrays remain with their checked occurrence.
+        // The query resolves those inputs as it enters the corresponding node.
+        // A withheld member has no value here, and only the query knows whether
+        // a guard covers the read.
+        if evaluator.world.member_arrays.contains_key(&input)
+            || !evaluator.world.inputs.contains_key(&input)
+                && evaluator.plan().inputs[&input].default.is_none()
+        {
+            return Ok(());
+        }
         let array = checked(evaluator.input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
@@ -907,6 +915,7 @@ impl BrowserBindings {
                         id,
                         interface,
                         &mut mark,
+                        demand.is_some(),
                     )?
                 } else {
                     None
@@ -953,6 +962,9 @@ impl BrowserBindings {
                     interface,
                     mark,
                 );
+                reader
+                    .declaration()
+                    .input_arguments(name, id, interface, &mut parent.world)?;
                 continue;
             };
             let contract = &consumer.interface.requires[&interface];
@@ -970,6 +982,7 @@ impl BrowserBindings {
                 );
             };
             if delegated {
+                parent.world.member_queries.remove(&(id, interface));
                 let view = self
                     .field_provider(edge, "[UI]", visible)?
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
@@ -982,15 +995,34 @@ impl BrowserBindings {
                         continue;
                     };
                     let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
-                    fields.get_or_insert_with(BTreeSet::new).insert(field);
+                    fields
+                        .get_or_insert_with(composition::MemberSelection::default)
+                        .fields
+                        .insert(field);
+                }
+                for (&query, required) in &contract.queries {
+                    if matches!(
+                        consumer.types[required.row_type.0 as usize],
+                        TypeDef::Row { .. }
+                    ) {
+                        continue;
+                    }
+                    let name = String::from_utf16(&required.name.current.to_utf16())?;
+                    if let Some(owner) = self.field_provider(edge, &name, visible)? {
+                        let (_, members) = sources.entry(owner.instance).or_insert((owner, None));
+                        members
+                            .get_or_insert_with(composition::MemberSelection::default)
+                            .queries
+                            .insert(query);
+                    }
                 }
             } else {
                 sources.insert(edge.instance, (edge, None));
             }
             for (edge, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
-                    if let Some(fields) = &selected {
-                        for &field in fields {
+                    if let Some(members) = &selected {
+                        for &field in &members.fields {
                             unavailable_field(parent, field);
                         }
                     } else {
@@ -1085,6 +1117,17 @@ impl BrowserBindings {
                     audience: parent.dictionary.public(),
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
+                // A query may run after this projection returns. Its dictionary
+                // must stay paired with the owned world until the final call.
+                let mut owned;
+                let dictionary = if site.methods(&consumer).next().is_some()
+                    || site.windows(&consumer).next().is_some()
+                {
+                    owned = guard.into_parts().1;
+                    &mut owned
+                } else {
+                    &mut guard.dictionary
+                };
                 arguments.extend(reader.project_input(
                     name,
                     site,
@@ -1092,11 +1135,15 @@ impl BrowserBindings {
                     &frame,
                     identity,
                     &mut parent.dictionary,
-                    Some(&mut source.dictionary),
+                    Some(dictionary),
                     &mut parent.world,
                     &caller,
                 )?);
             }
+            // Members withheld above still need their reasons.
+            reader
+                .declaration()
+                .input_arguments(name, id, interface, &mut parent.world)?;
         }
         Ok(arguments)
     }
@@ -1190,7 +1237,16 @@ pub(super) fn resolve_external_handles(
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
-                    external, homes, verified, world, session, labels, id, interface, &mut mark,
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                    targets_read.is_some(),
                 )?,
                 None => None,
             };

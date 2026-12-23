@@ -24,9 +24,11 @@ const ORIGIN = new URL(
 
 // The group and the name identify a chart series. The group names the generated
 // board and the connection, so a change to either starts a new series. The first
-// two actions load the benchmark's own client in place of the web shell.
+// three actions load the benchmark's own client in place of the web shell. `cold`
+// opens the board on a server that has just started.
 const actions = {
   cold: "open the board in the demo client",
+  openWarm: "open the board in the demo client, server already running",
   reload: "reload the board in the demo client",
   switchCold: "open the largest topic in the list",
   switchNext: "open the next largest topic",
@@ -76,6 +78,19 @@ export function topicsBenches(record: unknown, size: number): Bench[] {
   });
 }
 
+/**
+ * Adds `benches` to the report and returns the new one. Throws when the
+ * dashboard cannot read the result.
+ */
+export function addBenches(benches: Bench[], report: string): string {
+  const data = JSON.parse(report);
+  data.benches = [...data.benches, ...benches];
+  const text = JSON.stringify(data, null, 2) + "\n";
+  const problem = benchmarkReportProblem(text);
+  if (problem !== undefined) throw new Error(problem);
+  return text;
+}
+
 /** Adds the last record of `history` to the report and returns the new one. */
 export function addTopicsBenches(
   history: string,
@@ -83,12 +98,7 @@ export function addTopicsBenches(
   size: number,
 ): string {
   const record = JSON.parse(history.trim().split("\n").at(-1)!);
-  const data = JSON.parse(report);
-  data.benches = [...data.benches, ...topicsBenches(record, size)];
-  const text = JSON.stringify(data, null, 2) + "\n";
-  const problem = benchmarkReportProblem(text);
-  if (problem !== undefined) throw new Error(problem);
-  return text;
+  return addBenches(topicsBenches(record, size), report);
 }
 
 if (import.meta.main) {

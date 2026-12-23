@@ -251,7 +251,10 @@ and this section is built on its proposal.
      harness whose renewal is refused, or whose renewal has not committed
      by the time its lease ends, cancels the run. The run fails with the
      class `superseded`, and the harness starts no call and sends no
-     model request for it after that time.
+     model request for it after that time. Where the row reads as
+     canceled by its requester (EFFECT-55), the harness cancels the run
+     as a request to cancel does ([AGENT-18](26-agent-harness.md)), and
+     the run ends `cancelled`. It never claims a canceled request.
   4. It writes the result the run supplied with `submit_result` by a
      verb, whose event identifier is derived from the request's key, so a
      result is written once. The verb's guard admits only the claimant the
@@ -261,7 +264,17 @@ and this section is built on its proposal.
   The claim, the lease, and the result are rows of a pattern, and the
   harness holds no queue of its own.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
-  claimed (RUN-25), after it has read that its claim still holds. Where another
+  claimed (RUN-25), after it has read that its claim still holds. Where the
+  requester has canceled the request, the run and its children end `cancelled`
+  and send no model request. The harness first restores the session and asks
+  its providers about each call that was sent
+  ([AGENT-18](26-agent-harness.md)). Where the session cannot be restored, or
+  another claimant has held the request since, no provider is asked, and the
+  record says that each such call was sent and that its effect is unknown. A
+  harness learns this from the request's row while the row is within the view
+  it follows. A harness that was stopped when the notice was removed from the
+  home (EFFECT-64) does not visit the request again, and its stored run stays
+  in flight and does nothing. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -550,6 +563,16 @@ Each test runs through
   init`, a stored credential and `run` complete a turn at the scripted gateway,
   and `config check` accepts the files. With either file present, `config init`
   writes nothing and the file is unchanged.
+- **T-RUN-17. A canceled request.** The requester cancels a request while its
+  model request is open. The gateway sees the connection close, the run ends
+  `cancelled`, no tool call is sent and no result is recorded. A request
+  canceled before its claim commits starts no run. A result that reaches the
+  row after the cancellation is refused. With the harness killed during a run
+  that has a child and restarted after the cancellation, both end `cancelled`
+  with no further model request. With a tool call sent before the kill, the
+  provider is asked to cancel it, and an outcome it holds is recorded. Where the
+  provider holds none, the record says that the effect is unknown, and so it
+  does, without asking, where another worker has claimed the request since.
 
 ## Interfaces to other modules
 

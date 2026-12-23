@@ -854,7 +854,11 @@ impl Worlds {
         mut projection: Box<Projection>,
     ) {
         // Composed arguments and refusal flags belong to this reader and cut.
-        if !projection.world.member_unavailable.is_empty() {
+        if !projection.world.member_unavailable.is_empty()
+            || !projection.world.member_queries.is_empty()
+            || !projection.world.member_arrays.is_empty()
+            || !projection.world.withheld.is_empty()
+        {
             return;
         }
         projection.world.instance_roles = Default::default();

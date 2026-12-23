@@ -116,6 +116,9 @@ pub struct View {
     pub after: Option<String>,
     #[arg(long, value_delimiter = ',')]
     pub projection: Option<Vec<u32>>,
+    /// Print declared field names and string literal values in edits
+    #[arg(long)]
+    pub named: bool,
     /// ABI view parameters in hex
     #[arg(long)]
     pub parameters: Option<String>,
@@ -165,6 +168,32 @@ pub enum Delegation {
     Revoke { home: String, id: String },
 }
 
+/// One of the caller's own agent requests.
+#[derive(Args)]
+pub struct AgentRequest {
+    /// Request ID, as `cf agent ls` prints it
+    pub id: String,
+    /// The queue's instance address, for a request the home does not list
+    #[arg(long, value_hint = clap::ValueHint::Url)]
+    pub queue: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Agent {
+    /// List your agent requests
+    Ls {
+        /// List your requests in this queue instance instead of the home's
+        #[arg(long, value_hint = clap::ValueHint::Url)]
+        queue: Option<String>,
+    },
+    /// Show one of your requests with its prompt, progress and result
+    Show(AgentRequest),
+    /// Stop a waiting or running request, for good
+    Cancel(AgentRequest),
+    /// Delete a completed or canceled request with its prompt and result
+    Remove(AgentRequest),
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Audience {
     Members,
@@ -182,14 +211,14 @@ pub struct Follow {
     #[command(flatten)]
     pub view: View,
     /// Release lineage in hex. Omit for view streaming or --standing
-    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters"])]
+    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters","named"])]
     pub lineage: Option<String>,
     #[arg(long, requires = "lineage")]
     pub source: Option<String>,
     #[arg(long, requires = "lineage")]
     pub publisher: Option<String>,
     /// Follow patterns brought in by reference
-    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters"])]
+    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters","named"])]
     pub standing: bool,
     #[arg(long)]
     pub mode: Option<Mode>,
@@ -344,6 +373,9 @@ pub enum IndexCommand {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List, read, cancel and remove your agent requests
+    #[command(subcommand)]
+    Agent(Agent),
     /// Share, find and take patterns through the pattern index
     Index(IndexArgs),
     /// Start a loopback server and set up the developer's home

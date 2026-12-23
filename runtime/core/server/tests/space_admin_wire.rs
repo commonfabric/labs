@@ -143,7 +143,7 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
     let (_, o) = save(&mut s, target, &text, Some(lock.clone()), check).await;
     assert!(o.check);
     assert_eq!(o.report.unwrap().refusal, None);
-    let (result, o) = save(
+    let (mut result, o) = save(
         &mut s,
         target,
         &text,
@@ -176,6 +176,13 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
         options(2, Condition::ExpectedRevision(1)),
     )
     .await;
+    // A replay returns the recorded installation without the notices of its
+    // build.
+    let SaveResult::Accepted { diagnostics, .. } = &mut result else {
+        panic!("{result:?}")
+    };
+    assert!(!diagnostics.is_empty());
+    diagnostics.clear();
     assert_eq!(replay, (result, o));
     let (_, o) = save(
         &mut s,
@@ -414,6 +421,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -896,6 +904,7 @@ async fn authority_is_rechecked_for_every_directory_request() {
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -2037,6 +2046,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
     let link = Delegation::issue(
         &key(1),
         key(4).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         scope,
         start,
@@ -2783,6 +2793,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3005,6 +3016,7 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3267,6 +3279,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -4019,6 +4032,7 @@ async fn t_conn_13_one_form() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -4468,7 +4482,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         assert!(
             matches!(
                 name.to_str().unwrap(),
-                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm"
+                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm" | "space.sqlite-synced"
             ),
             "{name:?}"
         );
@@ -5595,6 +5609,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,

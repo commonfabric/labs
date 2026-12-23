@@ -458,6 +458,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -485,6 +486,50 @@ impl Value {
                 components: components.clone(),
             },
         }
+    }
+
+    /// Returns plain data as a plan literal without its labels, or `None` for
+    /// a value that plain data cannot hold.
+    pub(crate) fn to_literal(&self) -> Option<Literal> {
+        let child = |value: &Datum| value.value.to_literal();
+        Some(match self {
+            Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
+            Self::Bool(value) => Literal::Bool { value: *value },
+            Self::Number(value) => Literal::Number { value: *value },
+            Self::Text(value) => Literal::String {
+                value: value.clone(),
+            },
+            Self::Enum(tag) => Literal::Enum { tag: *tag },
+            Self::Some(value) => Literal::Some {
+                value: Box::new(child(value)?),
+            },
+            Self::Array(values) => Literal::Array {
+                elements: values.iter().map(child).collect::<Option<_>>()?,
+            },
+            Self::Record(fields) => Literal::Record {
+                fields: fields
+                    .iter()
+                    .filter(|(_, value)| *value.value != Self::Undefined)
+                    .map(|(&field, value)| {
+                        // An optional field can hold a wrapped value.
+                        let value = match &*value.value {
+                            Self::Some(value) => value,
+                            _ => value,
+                        };
+                        Some(LiteralField {
+                            field,
+                            value: child(value)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
+            Self::Union { tag, payload } => Literal::Union {
+                tag: *tag,
+                payload: Box::new(child(payload)?),
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -553,4 +598,14 @@ fn optional_scalar_keys_agree_in_scans_and_indexes() {
     assert!(wrapped.same_key(&some(bare.clone())));
     assert!(!wrapped.same_key(&Value::Undefined));
     assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
+}
+
+#[test]
+fn null_and_absence_stay_apart_as_literals() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let null = Value::literal(&Literal::Null, &public);
+    assert!(matches!(null, Value::Null));
+    assert!(matches!(null.to_literal(), Some(Literal::Null)));
+    let absent = Value::literal(&Literal::None, &public);
+    assert!(matches!(absent.to_literal(), Some(Literal::None)));
 }

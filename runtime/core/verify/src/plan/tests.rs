@@ -2,6 +2,9 @@ use std::{cell::RefCell, collections::BTreeSet};
 
 use super::{reasons::*, *};
 
+mod charges;
+mod members;
+
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
 const INT: TypeId = TypeId(2);
@@ -1892,6 +1895,67 @@ fn rejects_unknown_search_index_and_non_total_window_order() {
 }
 
 #[test]
+fn an_index_takes_keys_that_have_no_order_and_a_window_does_not() {
+    let mut plan = query_fixture();
+    let types = [TypeDef::Principal, TypeDef::Array { element: INT }];
+    let first = plan.types.len() as u32;
+    plan.types.extend(types);
+    let (principal, array) = (TypeId(first), TypeId(first + 1));
+    let columns = [(1, ROW_REF), (2, principal), (3, array)];
+    for (id, ty) in columns {
+        let id = FieldId(id);
+        let ty = field(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(id, ty.clone());
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut column = relation.fields[&FIELD].clone();
+        (column.ty, column.default) = (ty, None);
+        relation.fields.insert(id, column);
+        let argument = EventArgument::Column { field: id };
+        event_mut(&mut plan).arguments.insert(id, argument);
+    }
+    let keys = |id| {
+        let field = OrderColumn::Field { field: FieldId(id) };
+        [field, OrderColumn::InputOrder, OrderColumn::RowIdentity]
+            .map(|column| OrderKey {
+                column,
+                direction: Direction::Ascending,
+            })
+            .to_vec()
+    };
+    let index = |plan: &mut ExecutablePlan, id| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let index = IndexDef::Ordered { keys: keys(id) };
+        relation.indexes.insert(SearchIndexId(0), index);
+    };
+    for id in [0, 1, 2] {
+        index(&mut plan, id);
+        assert!(verify_plan(&plan).is_ok(), "{id}");
+    }
+    mutation(&plan, QueryOrder, |plan| index(plan, 3));
+    for id in [1, 2, 3] {
+        mutation(&plan, QueryOrder, |plan| {
+            index(plan, 0);
+            let from = QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            };
+            let spec = Window {
+                order: keys(id),
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            };
+            plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator =
+                Operator::Window { from, spec };
+        });
+    }
+}
+
+#[test]
 fn applies_recompute_only_when_declared() {
     let mut plan = query_fixture();
     let array = TypeId(plan.types.len() as u32);
@@ -2028,6 +2092,11 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
     };
     mutation(&plan, EventPrediction, indirect);
+    // A declared query counts, even if the function does not run it.
+    mutation(&plan, EventPrediction, |plan| {
+        let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+        handler.effects.reads.queries.insert(PRESENT);
+    });
     let id = VerbId(1);
     let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
     handler.exported_verb = Some(id);
@@ -4073,7 +4142,7 @@ fn collection_field_read_requires_both_relations() {
         target: RELATION,
     };
     let budget = schema::Budget::default();
-    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {
@@ -4311,6 +4380,187 @@ fn rejects_oversized_structured_depth() {
             .body
             .instructions
             .push(instruction(None, operation));
+    });
+}
+
+#[test]
+fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
+    let mut plan = query_fixture();
+    let ty = |plan: &mut ExecutablePlan, ty| {
+        plan.types.push(ty);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let fields = PlanTable::from([(0, field(INT)), (1, field(BOOL))]);
+    let record = ty(&mut plan, TypeDef::Record { fields });
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![INT],
+            result: record,
+        },
+    );
+    let mut once = function(signature, vec![INT], FunctionKind::Pure);
+    once.body.instructions = vec![
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(0),
+                right: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(record),
+            Operation::RecordNew {
+                fields: vec![
+                    RecordEntry {
+                        field: 0,
+                        value: ValueId(0),
+                    },
+                    RecordEntry {
+                        field: 1,
+                        value: ValueId(1),
+                    },
+                ],
+            },
+        ),
+    ];
+    once.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let shared = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(once);
+    let parameters = vec![INT, INT, BOOL, ROW];
+    let signature = ty(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: BOOL,
+        },
+    );
+    let mut row = function(signature, parameters, FunctionKind::Pure);
+    row.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    let row_function = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(row);
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.evaluation = Evaluation::Recompute;
+    query.nodes[1].operator = Operator::Project {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        sources: vec![],
+        arguments: vec![
+            QueryArgument::Constant { id: ConstantId(0) },
+            QueryArgument::Shared {
+                function: shared,
+                field: 0,
+            },
+            QueryArgument::Shared {
+                function: shared,
+                field: 1,
+            },
+        ],
+        function: row_function,
+        filter: true,
+        first: false,
+    };
+    fn arguments(plan: &mut ExecutablePlan) -> &mut Vec<QueryArgument> {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        let Operator::Project { arguments, .. } = &mut query.nodes[1].operator else {
+            unreachable!()
+        };
+        arguments
+    }
+    // Every shared value comes from the same function.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: row_function,
+            field: 1,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[2] = QueryArgument::Shared {
+            function: shared,
+            field: 9,
+        };
+    });
+    // Nothing that varies by position may follow a shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[1] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+        arguments(plan)[2] = QueryArgument::Constant { id: ConstantId(0) };
+    });
+    // The function takes exactly the arguments before the first shared value.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan)[0] = QueryArgument::Shared {
+            function: shared,
+            field: 0,
+        };
+    });
+    // The evaluator takes the values from the function's last instruction.
+    mutation(&plan, FunctionSignature, |plan| {
+        let body = &mut plan.functions[shared.0 as usize].body;
+        let Exit::Return {
+            value: Some(record),
+        } = body.exit
+        else {
+            unreachable!()
+        };
+        let result = body.instructions.last().unwrap().result;
+        body.instructions.push(Instruction {
+            result,
+            operation: Operation::Copy { value: record },
+        });
+        body.exit = Exit::Return {
+            value: Some(ValueId(record.0 + 1)),
+        };
+    });
+    // A function without inputs or results has no last value at all.
+    mutation(&plan, FunctionSignature, |plan| {
+        arguments(plan).remove(0);
+        for id in [shared, row_function] {
+            let function = &mut plan.functions[id.0 as usize];
+            function.body.parameters.remove(0);
+            function.body.instructions.clear();
+            function.body.exit = Exit::InvalidValue;
+            let signature = function.signature.0 as usize;
+            let TypeDef::Signature { parameters, .. } = &mut plan.types[signature] else {
+                unreachable!()
+            };
+            parameters.remove(0);
+        }
+    });
+    // An operator without rows has nothing to share between them.
+    mutation(&plan, QueryOperatorType, |plan| {
+        let arguments = arguments(plan).clone();
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.nodes[1].operator = Operator::Window {
+            from: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            spec: Window {
+                order: vec![OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    direction: Direction::Ascending,
+                }],
+                anchor: WindowAnchor::Slice,
+                count: arguments[1].clone(),
+                offset: None,
+                direction: Direction::Ascending,
+            },
+        };
     });
 }
 
@@ -4746,7 +4996,7 @@ fn only_control_bindings_can_establish_person_input() {
     events.insert("input".into(), event.clone());
     let direct = |plan: &ExecutablePlan| {
         let budget = schema::Budget::default();
-        let inputs = Schema::new(plan, vec![], &budget)
+        let inputs = Schema::new(plan, vec![], &budget, false)
             .unwrap()
             .display_columns()
             .unwrap();
@@ -4844,7 +5094,7 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
         let function = FunctionId(3);
         let check = |plan: &ExecutablePlan| {
             let budget = schema::Budget::default();
-            Schema::new(plan, vec![], &budget)
+            Schema::new(plan, vec![], &budget, false)
                 .unwrap()
                 .display_columns()
         };
@@ -5979,27 +6229,53 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
     }
     let constant = ConstantId(plan.constants.len() as u32);
-    for (points, valid) in [
-        ("0,1 -2.5,3e2", true),
-        ("", false),
-        ("0,1 2", false),
-        ("0,1 2,1e309", false),
-        ("0,1 2,x", false),
+    // The client's test reads the same list.
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../vectors/svg.json")).unwrap();
+    for (name, values) in vectors.as_object().unwrap() {
+        for (valid, text) in ["accepted", "refused"]
+            .iter()
+            .flat_map(|key| values[key].as_array().unwrap().iter().map(|v| (*key, v)))
+        {
+            let text = text.as_str().unwrap();
+            plan.constants.truncate(constant.0 as usize);
+            plan.constants.push(Constant::Value {
+                ty: STRING,
+                value: Literal::String { value: text.into() },
+            });
+            let mut shape = element("polygon", vec![]);
+            let TemplateNode::Element { attributes, .. } = &mut shape else {
+                unreachable!()
+            };
+            attributes.insert(
+                name.as_str().into(),
+                Attribute::Constant { value: constant },
+            );
+            plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![shape]);
+            assert_eq!(
+                verify_plan(&plan).is_ok(),
+                valid == "accepted",
+                "{name}={text:?}"
+            );
+        }
+    }
+    for (name, valid) in [
+        ("aria-hidden", true),
+        ("aria-label", false),
+        ("fill", false),
     ] {
         plan.constants.truncate(constant.0 as usize);
         plan.constants.push(Constant::Value {
-            ty: STRING,
-            value: Literal::String {
-                value: points.into(),
-            },
+            ty: BOOL,
+            value: Literal::Bool { value: true },
         });
-        let mut polygon = element("polygon", vec![]);
-        let TemplateNode::Element { attributes, .. } = &mut polygon else {
+        let mut svg = element("svg", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut svg else {
             unreachable!()
         };
-        attributes.insert("points".into(), Attribute::Constant { value: constant });
-        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
-        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
+        attributes.insert(name.into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
     }
 }
 
@@ -6023,6 +6299,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("a", "href", "https://example.org", false),
         ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
+        ("p", "aria-describedby", "hint", true),
+        ("p", "aria-owns", "x", false),
+        ("p", "ARIA-FlowTo", "x", false),
+        ("p", "aria-activedescendant", "x", false),
+        ("div", "aria-modal", "true", false),
     ] {
         let mut plan = query_fixture();
         let id = ConstantId(plan.constants.len() as u32);
@@ -6418,4 +6699,555 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+#[test]
+fn each_case_of_a_tagged_shape_is_charged_for_the_tag() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let case = TypeId(first);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING))].into(),
+    });
+    plan.types.push(TypeDef::Union {
+        cases: (0..100).map(|id| (id, case)).collect(),
+    });
+    let base = plan.constants.len() as u32;
+    // The limit on the work of one plan is 1,048,576 units.
+    for (length, result) in [(10_000, Ok(())), (100_000, Err(SizeLimit))] {
+        let tag = Text::from("t".repeat(length).as_str());
+        plan.constants.truncate(base as usize);
+        plan.constants.extend([
+            Constant::Json {
+                ty: STRING,
+                shape: JsonShape::Literals {
+                    values: vec![Literal::String { value: "a".into() }],
+                },
+            },
+            Constant::Json {
+                ty: case,
+                shape: JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: tag.clone(),
+                        shape: ConstantId(base),
+                    }],
+                },
+            },
+            Constant::Json {
+                ty: TypeId(first + 1),
+                shape: JsonShape::Tagged {
+                    tag,
+                    cases: vec![ConstantId(base + 1); 100],
+                },
+            },
+        ]);
+        assert_eq!(verify_plan(&plan).map(|_| ()), result);
+    }
+}
+
+#[test]
+fn a_json_shape_describes_exactly_the_type_it_names() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let list = ty(TypeDef::Array { element: STRING });
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(list)), (1, optional(NUMBER))]),
+    });
+    let pair = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING)), (1, field(NUMBER))]),
+    });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, STRING), (1, NUMBER)]),
+    });
+    let case = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING))]),
+    });
+    let tagged = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, case), (1, case)]),
+    });
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    let base = plan.constants.len() as u32;
+    let shape = |offset| ConstantId(base + offset);
+    let named = |name: &str, offset| JsonField {
+        name: name.into(),
+        shape: shape(offset),
+    };
+    let one_field = |offset| JsonShape::Record {
+        fields: vec![named("a", offset)],
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (
+                NUMBER,
+                JsonShape::Literals {
+                    values: vec![Literal::Number {
+                        value: Number::new(1.0),
+                    }],
+                },
+            ),
+            (list, JsonShape::Array { element: shape(0) }),
+            (
+                record,
+                JsonShape::Record {
+                    fields: vec![named("a", 2), named("b", 1)],
+                },
+            ),
+            (
+                pair,
+                JsonShape::Tuple {
+                    elements: vec![shape(0), shape(1)],
+                },
+            ),
+            (
+                either,
+                JsonShape::Union {
+                    cases: vec![shape(0), shape(1)],
+                },
+            ),
+            // Shape 8 names one record twice, so its cases have the same tag.
+            (STRING, tag("x")),
+            (case, one_field(6)),
+            (
+                tagged,
+                JsonShape::Tagged {
+                    tag: "a".into(),
+                    cases: vec![shape(7), shape(7)],
+                },
+            ),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    let text = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "{}".into() },
+    });
+    let call = |op, argument, regex| Operation::Library {
+        op,
+        arguments: vec![ValueId(argument)],
+        regex,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: text }),
+        instruction(
+            Some(record),
+            call(LibraryOpId::JSON_PARSE, 0, Some(shape(3))),
+        ),
+        instruction(
+            Some(STRING),
+            call(LibraryOpId::JSON_STRINGIFY, 1, Some(shape(3))),
+        ),
+    ];
+    let set = |plan: &mut ExecutablePlan, offset, value| {
+        let Constant::Json { shape: target, .. } = &mut plan.constants[shape(offset).0 as usize]
+        else {
+            unreachable!()
+        };
+        *target = value;
+    };
+    for (offset, wrong) in [
+        // The type has another form.
+        (0, JsonShape::Array { element: shape(0) }),
+        (1, JsonShape::Literals { values: vec![] }),
+        (
+            1,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        // A shape can name only an earlier shape of the child's own type.
+        (2, JsonShape::Array { element: shape(1) }),
+        (2, JsonShape::Array { element: shape(2) }),
+        (2, JsonShape::Array { element: text }),
+        (
+            2,
+            JsonShape::Array {
+                element: ConstantId(u32::MAX),
+            },
+        ),
+        // Names are distinct and in order, one for each slot.
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("b", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2)],
+            },
+        ),
+        // An array has no place for an absent element.
+        (
+            3,
+            JsonShape::Tuple {
+                elements: vec![shape(2), shape(1)],
+            },
+        ),
+        (
+            4,
+            JsonShape::Tuple {
+                elements: vec![shape(0)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Union {
+                cases: vec![shape(1), shape(0)],
+            },
+        ),
+        // A union of scalars holds no record, and no other union.
+        (
+            8,
+            JsonShape::Union {
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        // Each case of a tagged union has the tag, with listed texts.
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "b".into(),
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(7)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(0), shape(1)],
+            },
+        ),
+        (7, one_field(0)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| set(plan, offset, wrong));
+    }
+    let types_at = |plan: &mut ExecutablePlan, id: TypeId, def| plan.types[id.0 as usize] = def;
+    for (id, def) in [
+        // The slots and the tags of the type follow the order of the shape.
+        (
+            pair,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (2, field(NUMBER))].into(),
+            },
+        ),
+        (
+            either,
+            TypeDef::Union {
+                cases: [(0, STRING), (2, NUMBER)].into(),
+            },
+        ),
+        (
+            tagged,
+            TypeDef::Union {
+                cases: [(1, case), (2, case)].into(),
+            },
+        ),
+        // The tag is always there.
+        (
+            case,
+            TypeDef::Record {
+                fields: [(0, optional(STRING))].into(),
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| types_at(plan, id, def));
+    }
+    // A principal, a reference or a policy has no JSON form.
+    for def in [
+        TypeDef::Principal,
+        TypeDef::Opaque,
+        TypeDef::Bytes,
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.types.push(def);
+            plan.constants.push(Constant::Json {
+                ty: TypeId(plan.types.len() as u32 - 1),
+                shape: JsonShape::Scalar,
+            });
+        });
+    }
+    mutation(&plan, InvalidConstant, |plan| {
+        let TypeDef::Record { fields } = &mut plan.types[pair.0 as usize] else {
+            unreachable!()
+        };
+        fields.get_mut(&0).unwrap().requires_integrity = Some(POLICY);
+    });
+    let operation = |plan: &mut ExecutablePlan, index: usize, operation| {
+        plan.functions[2].body.instructions[index].operation = operation;
+    };
+    mutation(&plan, LibraryArity(LibraryOpId::JSON_PARSE), |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, None));
+    });
+    mutation(&plan, InvalidConstant, |plan| {
+        operation(
+            plan,
+            1,
+            call(LibraryOpId::JSON_PARSE, 0, Some(ConstantId(1))),
+        );
+    });
+    mutation(&plan, ResultType, |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(shape(2))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(plan, 2, call(LibraryOpId::JSON_PARSE, 1, Some(shape(0))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(
+            plan,
+            2,
+            call(LibraryOpId::JSON_STRINGIFY, 0, Some(shape(3))),
+        );
+    });
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(NUMBER);
+    });
+    // An absent value has no text.
+    mutation(&plan, OperandType, |plan| {
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Optional { value: record });
+        plan.constants.push(Constant::Json {
+            ty,
+            shape: JsonShape::Optional { value: shape(3) },
+        });
+        let last = ConstantId(plan.constants.len() as u32 - 1);
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(last)));
+        plan.functions[2].body.instructions[1].result = Some(ty);
+        operation(plan, 2, call(LibraryOpId::JSON_STRINGIFY, 1, Some(last)));
+    });
+}
+
+#[test]
+fn decimal_operations_state_the_scale_of_their_result() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let mills = ty(TypeDef::Decimal { scale: 3 });
+    let product = ty(TypeDef::Decimal { scale: 5 });
+    let signature = ty(TypeDef::Signature {
+        parameters: vec![cents, mills],
+        result: UNIT,
+    });
+    let arithmetic = |op, scale, rounding| Operation::DecimalArithmetic {
+        op,
+        left: ValueId(0),
+        right: ValueId(1),
+        scale,
+        rounding,
+    };
+    let half = || Some(Rounding::HalfEven);
+    plan.functions.push(Function {
+        body: Block {
+            instructions: vec![
+                instruction(Some(mills), arithmetic(Arithmetic::Add, 3, None)),
+                instruction(Some(product), arithmetic(Arithmetic::Multiply, 5, None)),
+                instruction(Some(cents), arithmetic(Arithmetic::Divide, 2, half())),
+                instruction(Some(cents), Operation::DecimalNegate { value: ValueId(0) }),
+                instruction(
+                    Some(BOOL),
+                    Operation::DecimalCompare {
+                        op: Comparison::Less,
+                        left: ValueId(0),
+                        right: ValueId(4),
+                    },
+                ),
+            ],
+            ..function(signature, vec![cents, mills], FunctionKind::Pure).body
+        },
+        ..function(signature, vec![cents, mills], FunctionKind::Pure)
+    });
+    let last = plan.functions.len() - 1;
+    for (index, scale, wrong) in [
+        (0, cents, arithmetic(Arithmetic::Add, 2, None)),
+        (0, mills, arithmetic(Arithmetic::Add, 3, half())),
+        (1, product, arithmetic(Arithmetic::Multiply, 5, half())),
+        (2, cents, arithmetic(Arithmetic::Divide, 2, None)),
+        (2, cents, arithmetic(Arithmetic::Remainder, 2, None)),
+    ] {
+        mutation(&plan, InvalidNumericOperation, |plan| {
+            plan.functions[last].body.instructions[index] = instruction(Some(scale), wrong);
+        });
+    }
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[last].body.instructions[3].result = Some(mills);
+    });
+}
+
+#[test]
+fn a_scalar_operation_fixes_the_types_of_its_operands_and_result() {
+    let mut base = fixture();
+    let mut ty = |def| {
+        base.types.push(def);
+        TypeId(base.types.len() as u32 - 1)
+    };
+    let blob = ty(TypeDef::Blob);
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let maybe = ty(TypeDef::Optional { value: NUMBER });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, NUMBER), (1, STRING)]),
+    });
+    let (left, right) = (ValueId(0), ValueId(1));
+    let convert = |loss| Operation::Convert {
+        from: NumericType::Number,
+        to: NumericType::Decimal { scale: 2 },
+        value: left,
+        loss,
+    };
+    let round = || ConversionLoss::Round {
+        rounding: Rounding::HalfEven,
+    };
+    // Puts one operation in a function with two parameters of one type.
+    let plan = |operand, result, operation: &Operation| {
+        let mut plan = base.clone();
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![operand, operand],
+            result: UNIT,
+        });
+        let mut body = function(signature, vec![operand, operand], FunctionKind::Pure);
+        body.body.instructions = vec![instruction(Some(result), operation.clone())];
+        plan.functions.push(body);
+        verify_plan(&plan).map(|_| ())
+    };
+    for (operand, result, operation) in [
+        (BOOL, BOOL, Operation::Not { value: left }),
+        (BOOL, BOOL, Operation::BoolEq { left, right }),
+        (NUMBER, NUMBER, Operation::NumberNegate { value: left }),
+        (
+            NUMBER,
+            NUMBER,
+            Operation::NumberArithmetic {
+                op: Arithmetic::Power,
+                left,
+                right,
+            },
+        ),
+        (
+            NUMBER,
+            BOOL,
+            Operation::NumberCompare {
+                op: Comparison::Less,
+                left,
+                right,
+            },
+        ),
+        (INT, INT, Operation::IntNegate { value: left }),
+        (maybe, BOOL, Operation::OptionalIsSome { value: left }),
+        (either, INT, Operation::UnionTag { value: left }),
+        (blob, STRING, Operation::BlobType { value: left }),
+        (blob, NUMBER, Operation::BlobSize { value: left }),
+        (blob, BOOL, Operation::BlobEq { left, right }),
+        (NUMBER, cents, convert(round())),
+    ] {
+        assert_eq!(plan(operand, result, &operation), Ok(()), "{operation:?}");
+        // No operation reads a time of day or gives one here.
+        for (operand, result) in [(TIME, result), (operand, TIME)] {
+            assert!(
+                matches!(
+                    plan(operand, result, &operation),
+                    Err(OperandType | ResultType)
+                ),
+                "{operation:?}"
+            );
+        }
+    }
+    assert_eq!(
+        plan(NUMBER, cents, &convert(ConversionLoss::Saturate)),
+        Err(InvalidNumericOperation)
+    );
+}
+
+#[test]
+fn a_shape_and_a_constant_admit_null_only_where_json_can_hold_it() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let null = ty(TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    });
+    let nullable = ty(TypeDef::Union {
+        cases: [(0, null), (1, STRING)].into(),
+    });
+    let nested = ty(TypeDef::Union {
+        cases: [(0, null), (1, nullable)].into(),
+    });
+    let either = ty(TypeDef::Union {
+        cases: [(0, NUMBER), (1, STRING)].into(),
+    });
+    let base = plan.constants.len() as u32;
+    let admits = |offset| JsonShape::Nullable {
+        value: ConstantId(base + offset),
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (nullable, admits(0)),
+            (NUMBER, JsonShape::Scalar),
+            (null, JsonShape::Scalar),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    for (ty, shape) in [
+        // The type holds no null.
+        (STRING, admits(0)),
+        (either, admits(0)),
+        // The other case has another type.
+        (nullable, admits(2)),
+        // A null would have two readings.
+        (nested, admits(1)),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.constants.push(Constant::Json { ty, shape })
+        });
+    }
+    for (expected, ty, value) in [
+        (StoredNull(null), null, Literal::Null),
+        (
+            StoredNull(null),
+            nullable,
+            Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+        ),
+        (InvalidConstant, STRING, Literal::Null),
+    ] {
+        mutation(&plan, expected, |plan| {
+            plan.constants.push(Constant::Value { ty, value })
+        });
+    }
 }

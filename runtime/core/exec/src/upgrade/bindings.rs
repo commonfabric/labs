@@ -188,7 +188,8 @@ fn check_bindings<'a>(
             if external {
                 return Ok(edge.child.plan == old.hash() && handle_identity_fits(old,&edge)
                     && edge.binding.fields.is_empty() && !edge.binding.allow_skip
-                    && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty));
+                    && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty)
+                    && retained_queries(old, new, edge.input));
             }
             let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
             let peer = if edge.consumer_moves && edge.provider_moves {
@@ -490,6 +491,38 @@ fn reference_fits(
     })
 }
 
+// An external provider cannot participate in this upgrade. The two
+// declarations must still accept the same named arguments and results.
+fn retained_queries(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, input: InputId) -> bool {
+    let contract = |plan: &PlanSchema<'_>| {
+        let ty = plan.inputs[&input].ty;
+        let ty = match plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        if let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = plan.types[ty.0 as usize]
+        {
+            Some(interface)
+        } else {
+            None
+        }
+    };
+    let Some(before) = contract(old).and_then(|id| old.interface.requires.get(&id)) else {
+        return true;
+    };
+    let Some(after) = contract(new).and_then(|id| new.interface.requires.get(&id)) else {
+        return !before.has_member_queries();
+    };
+    before.queries.values().all(|query| {
+        matches!(old.types[query.row_type.0 as usize], TypeDef::Row { .. })
+            || after.queries.values().any(|next| {
+                old.inherits_query(query, new, next) && new.inherits_query(next, old, query)
+            })
+    })
+}
+
 fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
     let Some((a, b)) = old.inputs.get(&edge.input).zip(new.inputs.get(&edge.input)) else {
         return false;
@@ -657,7 +690,53 @@ fn minimum_fits(
         views: Default::default(),
         queries: Default::default(),
     };
+    let retain_columns =
+        |contract: &mut ConsumerContract<'_>,
+         name: &ExportName,
+         result: &commonfabric_core_verify::MemberResult| {
+            let view = result.view;
+            let Some(previous) = bound.interface.outputs.get(&view) else {
+                return false;
+            };
+            if !previous.name.accepts(name) {
+                return false;
+            }
+            let columns = contract.views.entry(view).or_default();
+            for (&key, field) in &provider.interface.outputs[&view].fields {
+                if result.selects(field.field) {
+                    if !previous
+                        .fields
+                        .get(&key)
+                        .is_some_and(|old| field.name.accepts(&old.name))
+                    {
+                        return false;
+                    }
+                    columns.insert(key);
+                }
+            }
+            true
+        };
     for field in minimum.outputs.values() {
+        if let Some(shape) = reader.array_result(field, provider) {
+            let optional = field.ty.optional
+                || matches!(
+                    reader.types[field.ty.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+            if optional
+                && !bound
+                    .interface
+                    .outputs
+                    .values()
+                    .any(|o| o.name.accepts(&field.name))
+            {
+                continue;
+            }
+            if !retain_columns(&mut contract, &field.name, &shape) {
+                return false;
+            }
+            continue;
+        }
         for (&view, output) in &bound.interface.outputs {
             if output.name.accepts(&field.name) {
                 for (&column, f) in &output.fields {
@@ -692,6 +771,12 @@ fn minimum_fits(
         contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
+        if let Some(binding) = reader.member_query(query, provider) {
+            if !retain_columns(&mut contract, &query.name, &binding.result) {
+                return false;
+            }
+            continue;
+        }
         // Instance contracts include a mount point with no required columns.
         // Only the provider knows how its web view binds state inputs.
         let mount = query.name.current.index_key() == b"[UI]"
