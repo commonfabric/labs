@@ -295,6 +295,8 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-key-creation` — an Ed25519 or P-256 key made in production code
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
+- `work-limits` — a main action in Topics, FabriChat, Lunch Poll or Home that
+  makes the server do more work than its recorded limit
 - `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
   from what its guest source builds; `deno task bundle-iframe-guests` rebuilds
   them

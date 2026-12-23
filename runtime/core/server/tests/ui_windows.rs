@@ -67,6 +67,12 @@ fn a_browser_decodes_only_the_sorted_window() {
         .collect();
     let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
     assert_eq!(records.len(), 12);
+    // Each event commits through the writer and reads its row there.
+    for record in &records {
+        assert!(record["read_steps"].is_u64(), "{record}");
+        let steps = record["writer"]["read_steps"].as_u64().unwrap();
+        assert!(record["request"] != "event" || steps > 0, "{record}");
+    }
     for (size, requests) in [1_000, 10_000].into_iter().zip(records.chunks_exact(6)) {
         for (tab, request) in requests[..4].iter().enumerate() {
             assert_eq!(request["request"], "subscribe");

@@ -10,6 +10,8 @@
 //! held, to its outcome, which is a server figure's endpoint (TGT-2). It
 //! includes waking the space. `hydration_rows` counts the subset of
 //! `rows_decoded` used to load the shared image on each connection.
+//! `read_steps` counts the SQLite virtual machine instructions that read
+//! statements executed.
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock, time::Duration};
 
@@ -42,8 +44,8 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
     };
     let line = format!(
         concat!(
-            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},",
-            "\"writer\":{{\"rows_decoded\":{},\"hydration_rows\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
+            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},\"read_steps\":{},",
+            "\"writer\":{{\"rows_decoded\":{},\"hydration_rows\":{},\"rows_read\":{},\"read_steps\":{},\"pages_read\":{},\"bytes_read\":{},",
             "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
         ),
         kind,
@@ -52,9 +54,11 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
         work.rows_decoded,
         work.hydration_rows,
         work.pages_read,
+        work.read_steps,
         writer.rows_decoded,
         writer.hydration_rows,
         writer.rows_read,
+        writer.read_steps,
         writer.pages_read,
         writer.bytes_read,
         writer.bytes_written,

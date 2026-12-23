@@ -75,6 +75,22 @@ describe("cargo", () => {
       const checks = reached("cargo-checks", "runtime/core/kernel/src/lib.rs");
       expect(checks).toContain("wasm-library-tests");
       expect(checks).toContain("native-compiler-agreement");
+      for (
+        const file of [
+          "runtime/core/store/src/binding/connection.rs",
+          "runtime/core/server/src/directory/routing.rs",
+          "patterns/apps/topics/board.ts",
+          "patterns/system/fabrichat/rows.tsx",
+          "patterns/apps/lunch-poll/main.tsx",
+          "patterns/system/home/model.ts",
+          "runtime/client/bench/work-limits.json",
+        ]
+      ) {
+        expect([file, reached("cargo-checks", file).includes("work-limits")])
+          .toEqual([file, true]);
+      }
+      expect(reached("cargo-checks", "patterns/apps/calendar/main.tsx"))
+        .not.toContain("work-limits");
       expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
         .toEqual([]);
     });

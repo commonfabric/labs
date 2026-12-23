@@ -1,0 +1,107 @@
+/** Checks how measured work is totaled and compared with its limits. */
+
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  check,
+  databaseWork,
+  parseLog,
+  type Work,
+} from "../bench/work-limits.ts";
+
+const work = (changes: Partial<Work> = {}): Work => ({
+  rowsRead: 10,
+  rowsDecoded: 5,
+  steps: 100,
+  syncs: 1,
+  messages: 3,
+  bytes: 1000,
+  ...changes,
+});
+
+const line = JSON.stringify({
+  request: "event",
+  rows_read: 1,
+  rows_decoded: 2,
+  read_steps: 3,
+  writer: { rows_read: 10, rows_decoded: 20, read_steps: 30, syncs: 4 },
+});
+
+describe("work-limits", () => {
+  describe("databaseWork()", () => {
+    it("adds both connections over every request", () => {
+      expect(databaseWork(parseLog(line + "\n" + line + "\n"))).toEqual({
+        rowsRead: 22,
+        rowsDecoded: 44,
+        steps: 66,
+        syncs: 8,
+      });
+    });
+
+    it("refuses a log without a counter", () => {
+      for (const name of ["rows_read", "rows_decoded", "read_steps"]) {
+        const lines = parseLog(line.replace(`"${name}"`, '"other"'));
+        expect(() => databaseWork(lines)).toThrow("Missing counter");
+      }
+      const lines = parseLog(line.replace('"syncs"', '"other"'));
+      expect(() => databaseWork(lines)).toThrow("Missing syncs");
+    });
+  });
+
+  describe("check()", () => {
+    it("accepts work equal to its limit", () => {
+      expect(check({ open: work() }, { open: work() })).toEqual({
+        failures: [],
+        lower: [],
+      });
+    });
+
+    it("fails when any exact count rises by one", () => {
+      const exact = [
+        "rowsRead",
+        "rowsDecoded",
+        "steps",
+        "syncs",
+        "messages",
+      ] as const;
+      for (const counter of exact) {
+        const limit = work();
+        const now = work({ [counter]: limit[counter] + 1 });
+        expect(check({ open: now }, { open: limit }).failures).toEqual([
+          `open: ${counter} ${limit[counter]} -> ${limit[counter] + 1}`,
+        ]);
+      }
+    });
+
+    it("allows bytes up to 2% above their limit", () => {
+      const limits = { open: work() };
+      expect(check({ open: work({ bytes: 1020 }) }, limits).failures)
+        .toEqual([]);
+      expect(check({ open: work({ bytes: 1021 }) }, limits).failures)
+        .toEqual(["open: bytes 1000 -> 1021"]);
+    });
+
+    it("reports lower work without failing", () => {
+      const now = work({ rowsRead: 9, bytes: 990 });
+      expect(check({ open: now }, { open: work() })).toEqual({
+        failures: [],
+        lower: ["open: rowsRead 10 -> 9"],
+      });
+    });
+
+    it("fails when an action and its limit do not match up", () => {
+      expect(check({ open: work() }, { search: work() }).failures).toEqual([
+        "open: no limit recorded",
+        "search: has a limit but was not measured",
+      ]);
+    });
+
+    it("fails when a limit lacks a counter", () => {
+      const { steps: _, ...rest } = work();
+      expect(check({ open: work() }, { open: rest as Work }).failures)
+        .toHaveLength(1);
+    });
+  });
+});

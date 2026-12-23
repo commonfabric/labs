@@ -125,6 +125,11 @@ Each of these gates fails CI on its own, and none of them run as part of
   lines live under `tasks/test-identity-aliases/`, in files named after the last
   path segment of the test file they cover, so that renames in test files of
   different names do not meet in one file
+- `deno task work-limits` — a main action in Topics, FabriChat, Lunch Poll or
+  Home that needs more database work, messages or bytes than its limit in
+  `runtime/client/bench/work-limits.json`. A change that needs the extra work
+  raises the limit with `--update`. [Benchmarks](BENCHMARKS.md) says what the
+  check counts and what it does not see
 - `deno task check-iframe-bundles` — a committed `guest.js` that differs from
   the bundle its sibling `guest.ts` or `guest.tsx` builds. The gate checks
   compiled guests under any pattern name in `patterns/`, excluding baselines.
