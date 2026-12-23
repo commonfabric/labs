@@ -230,9 +230,15 @@ Test patterns: [`cases/5-transform`](cases/5-transform).
   lengths and percentages. No `matrix`, no 3D functions, no `var()` inside a function in this step.
 - In a drawing: the attribute `transform` with `translate`, `scale` and `rotate`, in SVG's own notation without units.
 - `transform` is allowed in `transition`. With reduced motion it is dropped, as `left` is today.
-- **Safety.** A pattern can put an element anywhere inside its own area today. Turning, moving or scaling must not let it
-  cover the shell, a review dialog, a trusted surface or another instance. Find what confines `left` and `top` now, and show
-  with a test that it confines these too. If it does not, stop and say so in the Topic.
+- **Safety.** Nothing confines `left` and `top` today: an embedded view can cover the pattern around it and take its presses.
+  Two changes, decided on 23 December:
+  - **A. Every embedded view is clipped to its own area,** with `contain: paint` on the container that the shell makes. This
+    fault does not need `transform`, so the change belongs in #10891, which adds these views, if its owner agrees. Item 5
+    does not merge before it.
+  - **B. An embedded view takes no gesture while an element around it is scaled, turned or skewed.** Only a plain move is
+    allowed, at any depth, and scaling up is refused too. This goes into `unobscured` in `runtime/shell/src/row/seen.ts`, so
+    it also covers guest frames, and it reads the computed style, so it holds during a transition. CLIENT-134 changes with
+    it. This is part of item 5.
 
 **Confirm.**
 - [ ] `rotate-constant.tsx`, `rotate-from-data.tsx`, `svg-rotate.tsx` and `rotated-text/` work in Chrome.
@@ -241,6 +247,12 @@ Test patterns: [`cases/5-transform`](cases/5-transform).
 - [ ] With reduced motion the new angle appears at once.
 - [ ] An embedded instance with `translate(-2000px)` and `scale(50)` covers nothing outside its area, and a press outside
   reaches what is there.
+- [ ] The same with `position:absolute` or `position:fixed` and a large `width`, `height` and `z-index`, without `transform`.
+- [ ] A press, a key and a guest frame in an embedded view do nothing while an element around it has `scale(0.2)`, `scale(3)`
+  or `rotate(180deg)`, also two views further out. With `translate(40px)` they work.
+- [ ] Inside an element with `transform`, and inside an embedded view, these still open where they should and can be used: a
+  select, a menu, a popover, a dialog and a review dialog. A trusted surface or a review control cannot be shrunk or turned
+  by the pattern and still be pressed.
 - [ ] The confirmer replaces the eight crank drawings by one.
 
 ### 6. An event arrow can use what the event sends
