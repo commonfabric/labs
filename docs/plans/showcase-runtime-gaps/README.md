@@ -27,8 +27,8 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
-| 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | | | ☐ | | | ☐ | ☐ | not started; found while running SHOW-34 again |
-| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | | | ☐ | | | ☐ | ☐ | not started; still broken after #10874 |
+| 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; found while running SHOW-34 again |
+| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; Berni first decides whose tab holds the value; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | An ordinary page is not refused as too large (`SizeLimit`) | SHOW-45 | | | ☐ | | | ☐ | ☐ | being measured by the confirmer; free after that |
 
@@ -46,7 +46,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16 | SHOW-16: draft in review. The others: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
-| SHOW-23 | A file of another space is not shown | fix session "removed instances" | | In work |
+| SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; its merge waits for an answer from Berni |
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | After #10891 |
@@ -55,6 +55,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40); to be run again by the confirmer |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
 | SIDE-22 | The message of a handler that throws is not shown in the browser | see #11015 | #11015 | Draft in review |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | | After its work on SIDE-31 |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
 The runtime review's own work that touches the same places: page leaks (#10891: `lower/data.rs`, `lower/view.rs`, verify,
@@ -577,4 +578,4 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | SHOW-34 | A board called from another view finds no profile of the caller | **Works** in the same space, three times right after a start of the server and once later. Calls into another space are #10875. Found on the way: item 25 |
 | SHOW-35 | A reader's button cannot send a verb that `cf call` can | **Still broken:** `not-found`. `cf call` by the same person is committed |
 
-SHOW-28, 29, 33 and 35 are small and have no item yet. Whoever takes one adds a line to the status table.
+SHOW-28, 29 and 33 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
