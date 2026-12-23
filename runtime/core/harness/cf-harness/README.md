@@ -176,6 +176,39 @@ intersects the profile's read bound with the request's `readCeiling` before
 opening the run and writing to the queue. A structured request supplies the
 schema that `submit_result` must satisfy.
 
+## A Fabric provider
+
+A profile reaches one instance of a deployment through the built-in `fabric`
+provider. `cf dev --agent` writes such an entry for the root of the local home,
+and it goes in the profile's `providers`:
+
+```json
+{
+  "name": "fabric",
+  "trust": "mediator",
+  "mediator": "server",
+  "required": true,
+  "tools": ["fabric_describe", "fabric_read", "fabric_call"],
+  "source": {
+    "built_in": {
+      "provider": "fabric",
+      "settings": {
+        "target": "cf://127.0.0.1:8090/did:peer:3zQmHome/~root",
+        "deployment": "did:peer:3zQmServer",
+        "identity": "/home/ada/.cf/agent.key",
+        "delegation": ["/home/ada/.cf/agent.link"],
+        "journal": "/home/ada/.cf/agent-journal"
+      }
+    }
+  }
+}
+```
+
+`delegation` holds the link files in issuer order. The profile's `ceiling`
+bounds what the session reads. To read the person's own data, its
+confidentiality names that person. The entry can also allow the target's own
+exports by name. The harness reads these settings from the profile alone.
+
 ## Who may give a command
 
 The right to give a direct command belongs to the connection (RUN-26).
@@ -308,10 +341,16 @@ The audit replays the event log and checks the transcript, reports, decisions,
 usage, labels and handles against it. A failure names the clause on standard
 error and exits unsuccessfully. On success the JSON result reports the scope and
 signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
-a child exported alone. Export its parent to verify delegated authority. A
-session export cannot establish deployment-wide or corpus claims, the contents
+a child exported alone. Export its parent to verify delegated authority.
+`unreferenced_outputs` counts the files under `outputs/` that no event and no
+handle names, which a process that ended while it stored one can leave.
+
+A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The
-paired-world tests compare requests recorded at the gateway.
+paired-world tests compare requests recorded at the gateway. RUN-19 in
+[module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)
+lists what each `AUD` clause checks, and the reason for each number the audit
+does not check.
 
 Closed sessions stay in the store unless `configuration.json` sets `retention`.
 This example keeps them for a day and archives them before removal.
