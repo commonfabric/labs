@@ -1044,6 +1044,37 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("no template IDs available"))
     }
 
+    /// Refuses an export that changes a value another export reads. Each
+    /// export evaluates from its own copy of the body's values.
+    fn export_changes(
+        &mut self,
+        f: &Frame,
+        start: (usize, usize),
+        file: &str,
+        name: &str,
+        e: &Expression<'a>,
+        exports: &Map<String, &'a Expression<'a>>,
+    ) -> Result<()> {
+        let mut observed = false;
+        if f.wrote_capture(start, self.graph.budget)? {
+            for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
+                let symbols = self.graph.callback_symbols(file, other.span())?;
+                observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
+            }
+        }
+        if observed {
+            return Err(self.graph.error(
+                file,
+                e.span(),
+                "LANG-116",
+                "This export changes a value that the pattern's body made, and another \
+                 export cannot see the change. Change a copy in the called function, such \
+                 as `[...items]`, and return it.",
+            ));
+        }
+        Ok(())
+    }
+
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
@@ -2181,6 +2212,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
+            let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
             let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
@@ -2212,6 +2244,8 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
+                // The pipeline replaces the frame and the changes it records.
+                self.export_changes(&f, start, file, &name, e, &exports)?;
                 let saved = self.projection.replace(ProjectionSnapshot::new(
                     &f,
                     &parameters,
@@ -2355,24 +2389,7 @@ impl<'a> Lower<'a, '_> {
                     (trace, false)
                 }
             };
-            // Each export evaluates from its own copy of the body's values.
-            let mut observed = false;
-            if f.wrote_capture(start, self.graph.budget)? {
-                for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
-                    let symbols = self.graph.callback_symbols(file, other.span())?;
-                    observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
-                }
-            }
-            if observed {
-                return Err(self.graph.error(
-                    file,
-                    e.span(),
-                    "LANG-116",
-                    "This export changes a value that the pattern's body made, and another \
-                     export cannot see the change. Change a copy in the called function, such \
-                     as `[...items]`, and return it.",
-                ));
-            }
+            self.export_changes(&f, start, file, &name, e, &exports)?;
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
@@ -2456,16 +2473,26 @@ impl<'a> Lower<'a, '_> {
             let live = if let Some(v) = pipeline {
                 inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
                 inputs.extend(v.inputs);
+                let declared =
+                    caller_slot.and_then(|slot| parameters.get(slot.0 as usize).cloned());
                 parameters = v.parameters;
+                if let Some(caller) = declared
+                    && !parameters
+                        .iter()
+                        .any(|p| p.source == ParameterSource::Caller)
+                {
+                    parameters.push(caller);
+                }
                 nodes = v.nodes;
                 sources.push(v.edge);
                 Map::new()
             } else {
-                compact(
+                compact_with_caller(
                     &self.plan.functions,
                     &mut f.block,
                     &mut inputs,
                     &mut parameters,
+                    caller_slot,
                 )?
             };
             // A response projection also depends on its request and the
@@ -2801,6 +2828,9 @@ impl<'a> Lower<'a, '_> {
                     },
                 );
             } else {
+                if mapped {
+                    self.plan.interface.sequences.insert(view);
+                }
                 self.plan.interface.outputs.insert(
                     view,
                     ExportOutput {
@@ -2830,7 +2860,19 @@ pub(super) fn compact(
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
 ) -> Result<Map<ValueId, ValueId>> {
-    let ids = compact_block(functions, block, None)?;
+    compact_with_caller(functions, block, inputs, parameters, None)
+}
+
+// The provider's public signature includes an unused caller argument.
+// Other exports in the same frame still discard that parameter.
+fn compact_with_caller(
+    functions: &[Function],
+    block: &mut Block,
+    inputs: &mut Set<ViewInput>,
+    parameters: &mut Vec<Parameter>,
+    keep: Option<ValueId>,
+) -> Result<Map<ValueId, ValueId>> {
+    let ids = compact_block(functions, block, keep)?;
     parameters.retain_mut(|p| {
         if let Some(new) = ids.get(&ValueId(p.id.0)) {
             p.id = ParameterId(new.0);
@@ -3299,7 +3341,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3542,7 +3584,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }

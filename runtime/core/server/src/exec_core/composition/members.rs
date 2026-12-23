@@ -15,15 +15,43 @@ pub struct Projection {
     pub(crate) occurrence: Id,
 }
 
+/// A spread can expose fields and methods from different providers.
+#[derive(Default)]
+pub struct MemberSelection {
+    pub fields: BTreeSet<ExportFieldId>,
+    pub queries: BTreeSet<ExportQueryId>,
+}
+
 /// The occurrence label guards availability even when an export is absent.
 pub struct ReferenceSite {
     pub handle: Id,
     /// Fields from one declaring plan, or the whole local interface.
-    pub selected: Option<BTreeSet<ExportFieldId>>,
+    pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
     pub audience: TimedLabel,
     pub label: TimedLabel,
+}
+
+impl ReferenceSite {
+    pub(crate) fn methods<'a>(
+        &'a self,
+        reader: &'a VerifiedPlan<'_>,
+    ) -> impl Iterator<Item = (ExportQueryId, &'a ContractQuery)> {
+        reader.interface.requires[&self.interface]
+            .queries
+            .iter()
+            .filter_map(|(&id, contract)| {
+                (!matches!(
+                    reader.types[contract.row_type.0 as usize],
+                    TypeDef::Row { .. }
+                ) && self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|members| members.queries.contains(&id)))
+                .then_some((id, contract))
+            })
+    }
 }
 
 impl Declaration<'_> {
@@ -77,6 +105,7 @@ impl Frame {
         reader: &VerifiedPlan,
         site: ReferenceSite,
         provider: &Declaration,
+        source_plan: impl FnOnce() -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan>,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
@@ -86,6 +115,20 @@ impl Frame {
         if self.hash != provider.plan.hash() {
             return Err("Mismatched instance".into());
         }
+        let key = (site.handle, site.interface);
+        if site.selected.is_none() {
+            world.member_queries.remove(&key);
+        }
+        let mut queries = Vec::new();
+        for (id, contract) in site.methods(reader) {
+            if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
+                return Err("Mismatched provider query".into());
+            }
+            queries.push(id);
+        }
+        let audience = source_labels
+            .as_ref()
+            .map_or_else(|| site.audience.clone(), |(_, audience)| audience.clone());
         let mut source_labels = source_labels;
         let mut counters = EvalCounters::default();
         Self::project_exports(
@@ -112,7 +155,25 @@ impl Frame {
                         .map(|p| p.datum)
                 }
             },
-        )
+        )?;
+        if !queries.is_empty() {
+            let plan = source_plan();
+            if plan.plan().hash() != self.hash {
+                return Err("Mismatched query source".into());
+            }
+            let source = std::rc::Rc::new(commonfabric_core_exec::eval::member::QuerySource::new(
+                plan,
+                self.world.clone(),
+                self.session.clone(),
+                source_labels.map(|(source, _)| std::mem::take(source)),
+                audience,
+            ));
+            let sources = world.member_queries.entry(key).or_default();
+            for id in queries {
+                sources.insert(id, source.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Applies the same interface, occurrence and clearance checks to live
@@ -146,7 +207,7 @@ impl Frame {
         for (&field, required) in &reader.interface.requires[&interface].outputs {
             if selected
                 .as_ref()
-                .is_some_and(|fields| !fields.contains(&field))
+                .is_some_and(|fields| !fields.fields.contains(&field))
             {
                 continue;
             }

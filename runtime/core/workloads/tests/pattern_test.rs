@@ -43,6 +43,73 @@ export const web = test("presses the web button",t=>{
 }
 
 #[test]
+fn provider_queries_read_the_current_argument_and_provider_rows() {
+    let app = r#"import {handler, pattern, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{
+    detail:(page:{number:number; start:number})=>{revision:number; threads:{title:string}[]};
+    byRepo:(q:{repo:string})=>{title:string}[];
+}>;
+type State = { board:Board; selected:PerSpace<Default<number,1>> };
+const next = handler<void, State>((_,s)=>{s.selected++;});
+export const App = pattern((s:PatternState<State>)=>({
+    next:next(s),
+    revision:s.board.detail({number:s.selected,start:0}).revision,
+    title:s.board.detail({number:s.selected,start:0}).threads.at(0)?.title ?? "missing",
+    first:s.board.detail({number:1,start:0}).threads.at(0)?.title ?? "missing",
+    other:s.board.byRepo({repo:"labs"}).at(0)?.title ?? "missing",
+    empty:s.board.byRepo({repo:"elsewhere"}).length,
+}));"#;
+    let board = r#"import {pattern, handler, type PatternState, type Default, type PerSpace} from "@commonfabric/pattern-language";
+type Item = {number:number; title:string; repo:string};
+type State = {items:PerSpace<Default<Item[],[]>>};
+const file=handler<Item,State>((item,s)=>{s.items.push(item);});
+export const Board = pattern((s:PatternState<State>)=>({
+    file:file(s),
+    detail:(page:{number:number; start:number})=>({
+        ignored:100, revision:s.items.length, threads:s.items.filter(item=>item.number===page.number).slice(page.start,page.start+1).map(item=>({number:item.number,title:item.title})),
+    }),
+    byRepo:(q:{repo:string})=>s.items.filter(item=>item.repo===q.repo).map(item=>({number:item.number,title:item.title})),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const query = test("follows provider rows and caller arguments", t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    const app=App({board});
+    return [
+        ada.sees(app.title,"missing"),
+        ada.sends(board.file,{number:1,title:"First",repo:"cfs"}),
+        ada.sees(app.revision,1),
+        ada.sees(app.title,"First"),
+        ada.sends(app.next,undefined),
+        ada.sees(app.title,"missing"),
+        ada.sends(board.file,{number:2,title:"Second",repo:"labs"}),
+        ada.sees(app.title,"Second"),
+        ada.sees(app.first,"First"),
+        ada.sees(app.other,"Second"),
+        ada.sees(app.empty,0),
+    ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_stored_instance_reference_reads_the_selected_board_after_a_change() {
     let app = r#"import {handler, pattern, myRole, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{revision:number}>;
@@ -112,6 +179,44 @@ export const select = test("reads the selected board", t=>{
     })
     .unwrap();
     let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+// XSPACE-47. An instance that a handler creates answers the same reads as one
+// bound at setup.
+#[test]
+fn a_created_instance_answers_queries() {
+    let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
+type CardState={title:string;notes:string[]};
+export const Card=pattern((s:PatternState<CardState>)=>({
+    title:s.title,
+    other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    [UI]:<p>{s.title}</p>,
+}));
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
+const create=handler<{title:string},State>(({title},s)=>{
+    const card:Ref=Card({title,notes:["one","two","three"]});
+    s.cards.push({card});
+});
+export const Main=pattern((s:PatternState<State>)=>({
+    create:create(s),
+    titles:s.cards.map(r=>r.card.title),
+    found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+}));
+"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Main} from "./main.tsx";
+export const created=test("reads a created card",t=>{
+    const ada=t.owner("Ada");
+    const main=Main({});
+    return [
+        ada.sends(main.create,{title:"Rye"}),
+        ada.sees(main.titles,["Rye"]),
+        ada.sees(main.found,["one three"]),
+    ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -390,5 +495,61 @@ export const items = test("items", t => {
     artifact.bytes = encode_executable(plan).unwrap();
     artifact.debug = encode_plan(&full).unwrap().split_off(artifact.bytes.len());
     let report = run_test_plan(&test_plan, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn null_decides_outputs_views_filters_and_row_helpers() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Item { name: string }
+type State = { items: Item[]; text: Default<string, ""> };
+type Order = { closed: string | null };
+type Note = { text: string; reply: string | null };
+const note = (t: string): string | null => t === "" ? null : t;
+const word = (t: string | null): string => t === null ? "none" : t;
+const mark = (m: "open" | "done" | null): string => m === null ? "-" : m;
+const reply = (n: Note | null): string => n === null ? "no note" : n.reply === null ? "null" : n.reply;
+const first = (xs: readonly Item[]): Item | null => {
+    for (const x of xs) { if (x.name === "a") return x; }
+    return null;
+};
+const write = handler<{ text: string }, State>(({ text }, s) => { s.text = text; s.items.push({ name: text }); });
+export const App = pattern((s: PatternState<State>) => {
+    const text = note(s.text);
+    const send = write(s);
+    const order: Order = JSON.parse(s.text === "" ? '{"closed":null}' : '{"closed":"now"}');
+    return {
+        write: send,
+        seen: {
+        direct: note(s.text) === null ? "none" : "some",
+        literal: word(null),
+        word: word(s.text === "" ? null : s.text),
+        mark: mark(s.text === "" ? null : "open"),
+        reply: reply(s.text === "" ? null : { text: "b", reply: null }),
+        closed: order.closed !== null,
+        row: first(s.items) === null ? "none" : "some",
+        named: s.items.filter((i) => (i.name === "b" ? null : i.name) !== null).length,
+        },
+        [UI]: <div>
+            <button disabled={note(s.text) === null} onClick={() => send({ text: "c" })}>{text === null ? "empty" : text}</button>
+        </div>,
+    };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const nulls = test("null decides outputs and views", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({ items: [] });
+    return [
+        ada.sees(app.seen, { direct: "none", literal: "none", word: "none", mark: "-", reply: "no note", closed: false, row: "none", named: 0 }),
+        ada.sends(app.write, { text: "b" }),
+        ada.sees(app.seen, { direct: "some", literal: "none", word: "b", mark: "open", reply: "null", closed: true, row: "none", named: 0 }),
+        ada.presses(button("b", app)),
+        ada.sees(app.seen, { word: "c", named: 1 }),
+        ada.sends(app.write, { text: "a" }),
+        ada.sees(app.seen, { row: "some", named: 2 }),
+    ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

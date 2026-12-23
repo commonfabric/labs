@@ -18,11 +18,21 @@ impl<'a> Checker<'a, '_> {
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
+                    if let T::Array(item, _) = &value
+                        && item.admits_null()
+                        && item.present().printable()
+                    {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a list that holds `null` yet. Write what to show \
+                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
+                        ));
+                    }
                     if shown.admits_null() && !matches!(value, T::Null) && value.printable() {
                         return Err(self.error(
                             x.span(),
-                            "A view cannot show a value that can be null yet. Write what to show \
-                             for null, as in x === null ? \"\" : x",
+                            "A view cannot show a value that can be `null` yet. Write what to \
+                             show for `null`, as in x === null ? \"\" : x",
                         ));
                     }
                 }

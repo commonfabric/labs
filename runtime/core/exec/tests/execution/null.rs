@@ -232,44 +232,98 @@ fn null_and_absence_stay_apart_in_every_operator() {
 
 #[test]
 fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
-    let mut app = App::new(
-        r#"
-        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
-        type State = { raw: Default<string, "">; out: Default<string, ""> };
-        const known = (raw: string): string | null => raw === "" ? null : raw;
-        const load = handler<void, State>((_, s) => {
-            s.out = known(s.raw) === null ? "none" : "some";
-        });
-        const clear = handler<void, State>((_, s) => {
-            s.out = known("") === null ? "none" : "some";
-        });
-        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s), clear: clear(s)}));
-    "#,
-    );
-    let private = app
-        .labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::User("alice".into())]],
-            ..Default::default()
-        })
-        .unwrap();
-    let public = app.labels.public();
-    let raw = app.field("raw");
-    for stored in ["", "x"] {
-        let row = app.world.rows.get_mut(&app.row).unwrap();
-        let secret = Datum::new(Value::Text(stored.into()), private.clone());
-        row.fields.insert(raw, secret);
-        // `out` is public, so the choice cannot be written there.
-        let (run, _) = app.send("load", Value::Record(BTreeMap::new()), "alice");
-        let refused = run.result.unwrap_err();
-        assert!(
-            matches!(refused.fault, RunFault::WriteRefused(_)),
-            "{refused:?}"
+    for body in [
+        "s.out = known(RAW) === null ? 'none' : 'some'",
+        "s.out = known(RAW) || 'none'",
+        "s.out = early(RAW)",
+        "s.out = JSON.stringify({ a: known(RAW) })",
+        "const n: Note | null = RAW === '' ? null : { text: 'b' }; s.out = n?.text ?? 'none'",
+        "let x: string | null = null; if (RAW !== '') x = 'a'; s.out = x === null ? 'none' : x",
+        "const n: { a: string | null } = JSON.parse(RAW === '' ? '{\"a\":null}' : '{\"a\":\"b\"}'); s.out = n.a === null ? 'none' : n.a",
+    ] {
+        let source = r#"
+            import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+            type State = { raw: Default<string, "">; out: Default<string, ""> };
+            type Note = { text: string };
+            const known = (raw: string): string | null => raw === "" ? null : raw;
+            const early = (raw: string): string => {
+                const x = known(raw);
+                if (x === null) return "none";
+                return "some";
+            };
+            const load = handler<void, State>((_, s) => { PRIVATE });
+            const clear = handler<void, State>((_, s) => { PUBLIC });
+            export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s), clear: clear(s)}));
+        "#;
+        let mut app = App::new(
+            &source
+                .replace("PRIVATE", &body.replace("RAW", "s.raw"))
+                .replace("PUBLIC", &body.replace("RAW", "''")),
         );
-        assert_eq!(refused.label, private, "{stored:?}");
-        // The same helper on a public text gives a public choice.
-        let (run, _) = app.send("clear", Value::Record(BTreeMap::new()), "alice");
-        let expected = Datum::new(Value::Text("none".into()), public.clone());
-        assert_eq!(app.stored(&run, "out"), expected, "{stored:?}");
+        let private = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let public = app.labels.public();
+        let raw = app.field("raw");
+        for stored in ["", "x"] {
+            let row = app.world.rows.get_mut(&app.row).unwrap();
+            let secret = Datum::new(Value::Text(stored.into()), private.clone());
+            row.fields.insert(raw, secret);
+            // `out` is public, so the choice cannot be written there.
+            let (run, _) = app.send("load", Value::Record(BTreeMap::new()), "alice");
+            let refused = run.result.unwrap_err();
+            assert!(
+                matches!(refused.fault, RunFault::WriteRefused(_)),
+                "{body}: {refused:?}"
+            );
+            assert_eq!(refused.label, private, "{body}: {stored:?}");
+            // The same choice on a public text can be written.
+            let (run, _) = app.send("clear", Value::Record(BTreeMap::new()), "alice");
+            let written = app.stored(&run, "out");
+            assert_eq!(written.label, public, "{body}: {stored:?}");
+        }
+    }
+}
+
+#[test]
+fn both_executors_agree_on_null() {
+    for body in [
+        "return x === null ? 'null' : x === undefined ? 'absent' : x",
+        "const y = x ?? 'b'; return y === null ? 'null' : y",
+        "return x || 'b'",
+        "const y = x === '' ? null : x; if (y === null) return 'null'; return y ?? 'absent'",
+        "let y = x; for (const s of ['1', '2']) { y = y === null ? s : null; } return y === null ? 'null' : y ?? 'absent'",
+        "const n: Note | null = x === null ? null : { a: x ?? null }; return n === null ? 'null' : n.a === null ? 'inner' : n.a",
+        "return JSON.stringify({ a: x ?? null })",
+        "const n: Note = JSON.parse(raw); return n.a === null ? 'null' : n.a",
+        "const n: Note | null = JSON.parse(raw); return n === null ? 'null' : 'note'",
+    ] {
+        let source = r#"
+            import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+            type State = { out: Default<string, ""> };
+            type Note = { a: string | null };
+            const run = (raw: string): string => {
+                const x: string | null | undefined = raw === "null" ? null : raw === "absent" ? undefined : raw;
+                BODY;
+            };
+            const load = handler<{text: string}, State>(({text}, s) => { s.out = run(text); });
+            export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+        "#;
+        let mut app = App::new(&source.replace("BODY", body));
+        for text in [
+            "a",
+            "",
+            "null",
+            "absent",
+            r#"{"a":null}"#,
+            r#"{"a":"b"}"#,
+            r#"{"a":1}"#,
+        ] {
+            assert!(app.compare_executors(text) > 0, "{body}");
+        }
     }
 }

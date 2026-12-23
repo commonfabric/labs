@@ -1678,6 +1678,54 @@ impl<'a> Lower<'a, '_> {
                 self.library_call(f, c, false)
             }
             Expression::CallExpression(c) => {
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Function(..))
+                    && let Some(member) = c.callee.as_member_expression()
+                    && matches!(
+                        self.graph.checked(&f.file, member.object().span()),
+                        Ok(Ty::Instance(_))
+                    )
+                    && let Some((_, name)) = member.static_property_info()
+                {
+                    if !f.pure {
+                        return Err(f.fail("call a provider query in a derived view"));
+                    }
+                    let receiver = self.expr(f, member.object())?;
+                    let (receiver, interface) = self.instance(f, receiver)?;
+                    let (&query, contract) = self.plan.interface.requires[&interface]
+                        .queries
+                        .iter()
+                        .find(|(_, q)| q.name.current.index_key() == name.as_bytes())
+                        .ok_or_else(|| f.fail("unknown provider query"))?;
+                    let [arg] = c.arguments.as_slice() else {
+                        return Err(f.fail("expected one query argument"));
+                    };
+                    let ty = contract.row_type;
+                    let input = contract.parameters[0].ty;
+                    let argument = self.expected(
+                        f,
+                        arg.as_expression()
+                            .ok_or_else(|| f.fail("expected query argument"))?,
+                        input,
+                    )?;
+                    let op = LibraryOpId::member(
+                        LibraryOpId::MEMBER_QUERY,
+                        receiver.ty,
+                        ExportFieldId(query.0),
+                    )
+                    .ok_or_else(|| f.fail("query exceeds plan limits"))?;
+                    let mut trace = receiver.trace;
+                    trace.extend(argument.trace);
+                    trace.insert(self.influence(f, name, c.span, None, true));
+                    return Ok(f.push(
+                        ty,
+                        Operation::Library {
+                            op,
+                            arguments: vec![receiver.id, argument.id],
+                            regex: None,
+                        },
+                        trace,
+                    ));
+                }
                 if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
                     let e = c
                         .arguments
@@ -2474,6 +2522,11 @@ impl<'a> Lower<'a, '_> {
         };
         let key = self.graph.target(&f.file, id).ok_or_else(fail)?;
         let body = self.graph.helper(&key).ok_or_else(fail)?;
+        let signature = self.graph.operation(&f.file, c)?.clone();
+        let parameter = |index: usize| match &signature {
+            Ty::Function(parameters, ..) => parameters.get(index),
+            _ => None,
+        };
         let mut inner = self.helper_frame(f, &key, c.span)?;
         let mut values = vec![];
         for arg in &c.arguments {
@@ -2492,17 +2545,31 @@ impl<'a> Lower<'a, '_> {
                 {
                     values.push(Binding::Field(n))
                 }
-                Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
+                Some(Binding::Field(n))
+                    if matches!(parameter(values.len()), Some(Ty::Writable(_))) =>
+                {
                     values.push(Binding::Field(n))
                 }
                 _ => {
-                    let v = self.expr(f, arg)?;
+                    let nullable = parameter(values.len()).filter(|ty| {
+                        ty.admits_null()
+                            && self
+                                .graph
+                                .checked(&f.file, arg.get_inner_expression().span())
+                                .is_ok_and(Ty::admits_null)
+                    });
+                    let v = match nullable {
+                        Some(ty) => {
+                            let ty = self.scalar(ty)?;
+                            self.expected(f, arg, ty)?
+                        }
+                        None => self.expr(f, arg)?,
+                    };
                     values.push(self.helper_argument(f, v)?)
                 }
             }
         }
-        let ret = self.graph.operation(&f.file, c)?.clone();
-        self.invoke_helper(f, inner, key, body, values, &ret)
+        self.invoke_helper(f, inner, key, body, values, &signature)
     }
 
     // Resolve row references in the caller so the helper receives their origin.

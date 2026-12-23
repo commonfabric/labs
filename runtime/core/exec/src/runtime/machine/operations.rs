@@ -543,6 +543,43 @@ impl Machine<'_, '_, '_> {
                     };
                     let handle = Self::handle(&arguments[0])?;
                     let world = self.environment.world;
+                    if kind == LibraryOpId::MEMBER_QUERY {
+                        #[cfg(target_arch = "wasm32")]
+                        return Err(Failure::read_refused());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let source = world
+                                .member_queries
+                                .get(&(handle, interface))
+                                .and_then(|sources| sources.get(&ExportQueryId(field.0)))
+                                .ok_or_else(Failure::read_refused)?;
+                            let contract = self
+                                .plan
+                                .interface
+                                .requires
+                                .get(&interface)
+                                .and_then(|c| c.queries.get(&ExportQueryId(field.0)))
+                                .ok_or_else(Failure::invalid_plan)?;
+                            let budget = self.fuel.remaining();
+                            let mut remaining = budget;
+                            let (value, bytes) = source
+                                .call(
+                                    self.environment,
+                                    contract,
+                                    &arguments[1],
+                                    self.labels,
+                                    &mut remaining,
+                                )
+                                .map_err(|err| match err {
+                                    crate::Refusal::Limit => Failure::limit(),
+                                    _ => Failure::read_refused(),
+                                })?;
+                            self.charge(budget - remaining)?;
+                            self.allocate(bytes)?;
+                            self.use_read_label(&value.label)?;
+                            return self.select(&arguments[0], &value);
+                        }
+                    }
                     if matches!(
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE

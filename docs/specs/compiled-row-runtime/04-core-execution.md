@@ -49,8 +49,9 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
 [Targets and measurement](01-targets-and-measurement.md#floors)),
-`workloads` (plans written by hand, and the builder for them), and `tests`
-(harnesses that span crates).
+`workloads` (plans written by hand, and the builder for them), `testgen`
+([generators](14-verification.md#generators) of plans and states), and
+`tests` (harnesses that span crates).
 
 - **CORE-1.** `reference` does not depend on `exec` or `store`, and `exec`
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
@@ -271,6 +272,11 @@ source.
   which is possible because every control-flow merge in the representation
   states the types of the values that enter it. The verifier iterates to no
   fixed point and recurses to no depth that input sets.
+  A single pass over a part of the plan needs no count. The checks count the
+  work that each use of a shared part repeats, and refuse a plan that needs
+  more than 1,048,576 units, with the reason `SizeLimit`. A unit is one entry
+  that a check follows or looks up, 32 entries that it compares, or 32 bytes
+  of text that it reads. Comparing two names of up to 32 bytes is one entry.
 
 **Types inside a function**
 

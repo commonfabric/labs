@@ -1280,9 +1280,13 @@ impl<'a> Lower<'a, '_> {
         }
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
+        let null = self.admits_null(left.ty);
         let other = if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
+        } else if null && op == "??" {
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
         };
@@ -1290,7 +1294,6 @@ impl<'a> Lower<'a, '_> {
         let absent_ref = and
             && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
             if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
-        let null = self.admits_null(left.ty);
         let ty = if (null && op != "||") || self.admits_null(other.ty) {
             self.scalar(&self.graph.checked(&f.file, span)?.clone())?
         } else if absent_ref {
