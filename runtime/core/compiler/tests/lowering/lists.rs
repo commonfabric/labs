@@ -80,7 +80,7 @@ const COUNTS: [&str; 11] = [
 ];
 
 /// Each becomes one function over the whole collection.
-const FUNCTIONS: [&str; 19] = [
+const FUNCTIONS: [&str; 20] = [
     // A count takes no arguments.
     "s.items.filter(i=>i.at>s.limit).length",
     "s.items.filter(i=>s.tags.some(t=>t.group===i.group)).length",
@@ -101,6 +101,7 @@ const FUNCTIONS: [&str; 19] = [
     "s.items.map(({text},n)=>`${n} ${text}`)",
     "s.songs.map((i,n)=>i.length+n)",
     "s.items.filter((_,n)=>n>2).map(i=>i.text)",
+    "s.items.filter(late).length",
     "s.items.map(i=>{const text=i.text;return text.trim();})",
     "s.items.filter(i=>{const at=i.at;return at>2;}).length",
     "s.items.toSorted((a,b)=>{const by=b.at-a.at;return by;}).map(i=>i.text)",
@@ -130,6 +131,7 @@ const missing=(notes?:{{title:string}}[])=>isUnavailable(notes);
 const shout=(text:string)=>text.toUpperCase();
 const line=(item:Item)=>item.text;
 const newer=(a:Item,b:Item)=>b.at-a.at;
+const late=(item:Item,place?:number)=>item.at>(place??0);
 function positive(n:number):number{{if(n<0)throw new Error("negative");return n;}}
 const add=handler<{{text:string}},State>(({{text}},s)=>{{
   s.items.push({{text,done:false,at:1,group:"a",labels:[],pair:[text,1]}});
@@ -308,7 +310,7 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
         "s.items.map(i=>line(i))",
         "s.items.toSorted((a,b)=>newer(a,b)).map(i=>i.text)",
         "s.items.filter(i=>line(i)!==\"\").length",
-        // Columns that a count does not read would use up its memory limit.
+        // A count of whole rows would reach the memory limit of its query.
         "s.items.filter(i=>i.at>5).length",
         "s.items.some(i=>i.at>5)",
         "s.items.every(i=>i.at>5)",
@@ -320,10 +322,15 @@ fn a_list_takes_its_rows_by_reference_only_where_a_field_is_not_enough() {
 #[test]
 fn a_list_beside_a_value_that_can_throw_is_calculated_with_it() {
     let whole = operators(&plan("", "s.items.map((i,n)=>n)"));
-    let list = "s.items.map(i=>i.text)";
-    assert_ne!(operators(&plan("", list)), whole);
-    let beside = plan("const other=positive(s.limit);", list);
-    assert_eq!(operators(&beside), whole);
+    for list in [
+        "s.items.map(i=>i.text)",
+        "s.items.filter(i=>i.done).length",
+        "s.items.some(i=>i.done)",
+    ] {
+        assert_ne!(operators(&plan("", list)), whole, "{list}");
+        let beside = plan("const other=positive(s.limit);", list);
+        assert_eq!(operators(&beside), whole, "{list}");
+    }
 }
 
 #[test]

@@ -150,8 +150,9 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     needed[source] = true;
                     uses[source] += 1;
-                    windowed[source] &=
-                        windowed[index] || matches!(node.operator, Operator::Window { .. });
+                    windowed[source] &= windowed[index]
+                        || matches!(node.operator, Operator::Window { .. })
+                        || self.counts(&node.operator);
                 }
             }
         }
@@ -398,7 +399,7 @@ impl<'p> Machine<'p, '_, '_> {
                 filter,
                 first,
             } => {
-                let mut args = self.query_arrays(sources, nodes, whole)?;
+                let mut args = self.query_arrays(sources, nodes, whole, false)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 for argument in fixed {
                     args.push(self.query_argument(argument, parameters, calls)?);
@@ -764,7 +765,8 @@ impl<'p> Machine<'p, '_, '_> {
                     .iter()
                     .map(|row| (row.id, Rc::clone(&row.order)))
                     .collect::<Vec<_>>();
-                let mut args = self.query_arrays(std::slice::from_ref(from), nodes, whole)?;
+                let mut args =
+                    self.query_arrays(std::slice::from_ref(from), nodes, whole, false)?;
                 args.push(target);
                 let result = self.query_function(*function, args, calls)?;
                 self.ranked_search_rows(&result, &origins, direction)
@@ -775,14 +777,16 @@ impl<'p> Machine<'p, '_, '_> {
                 function,
                 site,
             } => {
-                let mut args = self.query_arrays(sources, nodes, whole)?;
+                let counted = self.counts(&node.operator);
+                let mut args = self.query_arrays(sources, nodes, whole, counted)?;
                 for argument in arguments {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 self.apply_rows(*function, args, *site, calls)
             }
             Operator::Apply { sources, function } => {
-                let args = self.query_arrays(sources, nodes, whole)?;
+                let counted = self.counts(&node.operator);
+                let args = self.query_arrays(sources, nodes, whole, counted)?;
                 self.apply_rows(*function, args, SiteId([0; 32]), calls)
             }
             Operator::Input { .. }
@@ -845,13 +849,22 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(output)
     }
 
+    /// Whether an operator reads only the number of its rows.
+    fn counts(&self, operator: &Operator) -> bool {
+        matches!(operator, Operator::Apply { sources, function }
+            | Operator::ApplyWithArguments { sources, function, .. }
+            if commonfabric_core_verify::reads_only_length(self.plan, *function, sources))
+    }
+
     /// The rows of each source as one array. Reading the array reads the whole
-    /// list, so it has the label of everything observed so far.
+    /// list, so it has the label of everything observed so far. A `counted`
+    /// array can have any length.
     fn query_arrays(
         &mut self,
         sources: &[QueryEdge],
         nodes: &[Vec<QueryRow>],
         whole: &TimedLabel,
+        counted: bool,
     ) -> Step<Vec<Datum>> {
         self.reserve_query_values(sources.len(), 64)?;
         sources
@@ -860,7 +873,7 @@ impl<'p> Machine<'p, '_, '_> {
                 let rows = nodes
                     .get(edge.node.0 as usize)
                     .ok_or(RunFault::InvalidPlan)?;
-                if rows.len() > MAX_ELEMENTS {
+                if !counted && rows.len() > MAX_ELEMENTS {
                     return Err(RunFault::ResourceLimit.into());
                 }
                 self.reserve_query_values(rows.len(), 64)?;

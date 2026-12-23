@@ -348,12 +348,12 @@ impl<'a> Lower<'a, '_> {
             return Err(frame.fail("handle refusal before reading a wished collection"));
         }
         // Reading a field by reference costs a lookup in the store. A count
-        // reads every row and returns none, so it leaves out the columns that
-        // it does not need, which would use up the memory limit of the query.
+        // takes references all the same, because whole rows would reach the
+        // memory limit of the query after a few thousand wide rows.
         let mut by_reference = reduction;
         // A stage holds one expression over its row, or over two for an order.
-        // The function evaluator takes a callback with an index or with more
-        // than one statement.
+        // The function evaluator takes a callback with an index, with an
+        // optional parameter or with more than one statement.
         for (kind, c) in &stages {
             if matches!(*kind, "slice" | "reverse") {
                 continue;
@@ -363,16 +363,14 @@ impl<'a> Lower<'a, '_> {
             };
             let parameters = &body.params.items;
             let refuse = |message| self.graph.error(&module, c.span, "PLAN-61", message);
-            if parameters
-                .iter()
-                .any(|p| p.initializer.is_some() || p.optional)
-            {
+            if parameters.iter().any(|p| p.initializer.is_some()) {
                 return Err(refuse("use a row parameter without a default"));
             }
             if *kind == "sort" && parameters.len() != 2 {
                 return Err(refuse("use a comparator with two parameters"));
             }
-            if parameters.len() > if *kind == "sort" { 2 } else { 1 }
+            if parameters.iter().any(|p| p.optional)
+                || parameters.len() > if *kind == "sort" { 2 } else { 1 }
                 || body.body.statements.len() != 1
                 || body.returned().is_none()
             {

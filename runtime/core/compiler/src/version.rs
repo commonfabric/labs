@@ -16,7 +16,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
     "A private field can be exported under its own name.",
-    "Counts and tests of stored collections are queries beside computed values.",
+    "More lists of stored rows compile, and their counts read rows by reference.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

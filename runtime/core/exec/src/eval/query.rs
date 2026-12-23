@@ -16,6 +16,7 @@ use commonfabric_core_oplib::{
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
     text::relative_index,
 };
+use commonfabric_core_verify::reads_only_length;
 
 use super::{
     EvalCounters, Evaluator,
@@ -1628,7 +1629,7 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Apply { sources, function } => {
-                let counted = counts(self.evaluator.plan, *function, sources);
+                let counted = reads_only_length(self.evaluator.plan, *function, sources);
                 let (args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let (result, _) = self.call_observed(*function, args, &[], inputs)?;
                 let mut site = self.evaluator.plan().header.lineage.0;
@@ -1644,7 +1645,7 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
-                let counted = counts(self.evaluator.plan, *function, sources);
+                let counted = reads_only_length(self.evaluator.plan, *function, sources);
                 let (mut args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let guarded = self.append_arguments(&mut args, arguments, params)?;
                 let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
@@ -3257,25 +3258,6 @@ fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
     Rc::new(QueryOrder::Tuple { keys, direction })
 }
 
-/// Whether a function reads only the length of its one source. No later
-/// instruction can read the array, an element, or the source relation.
-fn counts(plan: &ExecutablePlan, function: FunctionId, sources: &[QueryEdge]) -> bool {
-    let body = &plan.functions[function.0 as usize].body;
-    let Some((first, rest)) = body.instructions.split_first() else {
-        return false;
-    };
-    sources.len() == 1
-        && matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
-        && rest.iter().all(|step| match &step.operation {
-            Operation::Constant { .. } | Operation::NumberCompare { .. } => true,
-            Operation::Convert { value, .. } => value.0 != 0,
-            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
-            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
-            _ => false,
-        })
-        && matches!(body.exit, Exit::Return { value: Some(id) } if id.0 != 0)
-}
-
 /// How the nodes up to the output use each other. The output counts as one use.
 fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
     let end = query.output.node.0 as usize;
@@ -3297,7 +3279,7 @@ fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
                 || matches!(op, Operator::Window { .. })
                 || matches!(op, Operator::Apply { sources, function }
                     | Operator::ApplyWithArguments { sources, function, .. }
-                    if counts(plan, *function, sources))
+                    if reads_only_length(plan, *function, sources))
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
             op.visit_inputs(|edge| {
                 let source = &mut demand[edge.node.0 as usize];

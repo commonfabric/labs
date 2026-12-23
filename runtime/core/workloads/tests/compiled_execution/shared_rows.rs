@@ -37,9 +37,9 @@ const NAMED: &str = "const named = s.marks.map(m => ({
 
 const USE: &str = "(named.find(m => m.id === r.group)?.amount ?? 0)";
 
-struct List {
-    app: Survey,
-    query: QueryId,
+pub(super) struct List {
+    pub app: Survey,
+    pub query: QueryId,
 }
 
 fn board(body: &str, ui: &str, view: &str) -> List {
@@ -97,7 +97,7 @@ impl List {
         counts.fuel_used
     }
 
-    fn rows(&mut self) -> Vec<Datum> {
+    pub fn rows(&mut self) -> Vec<Datum> {
         self.app.query(self.query)
     }
 
@@ -126,7 +126,7 @@ impl List {
     }
 
     /// Compares each row's value and label with the reference interpreter's.
-    fn assert_matches_reference(&mut self) {
+    pub fn assert_matches_reference(&mut self) {
         let expected = self.reference().result.unwrap();
         let reference::Value::Array(expected) = &*expected.value else {
             panic!("{expected:?}")

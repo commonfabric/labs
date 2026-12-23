@@ -105,7 +105,7 @@ fn counts(plan: &ExecutablePlan, query: &QueryDef) -> bool {
     {
         return false;
     }
-    super::counts(plan, *function, sources)
+    reads_only_length(plan, *function, sources)
 }
 
 /// A ranked window for one execution at the pinned read position.
