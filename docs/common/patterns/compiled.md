@@ -133,9 +133,6 @@ function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. Declare variables with `const` or
 `let`, not `var`.
 
-End a function that returns a value with `return`, also after a loop that only
-`return` leaves. Inside a `switch`, set a variable and return it afterwards.
-
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
 that value too. A write there to a field with more readers is refused. A write
@@ -238,8 +235,10 @@ The compiler reports a `switch` that leaves out a value of a union or a
 boolean. Add the missing cases or a `default`. A `switch` on a string or a
 number needs no `default`.
 
-A function that declares a result needs no `return` after a `switch` whose
-cases all return, or after `while (true)` without a `break`.
+A function that declares a result needs a `return` only where its end can be
+reached. It needs none after `while (true)` without a `break`, or after a
+`switch` whose cases all return, if the `switch` has a `default` or names every
+value.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
