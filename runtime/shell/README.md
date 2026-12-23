@@ -38,6 +38,11 @@ and its available actions. For a pattern without an interface, History shows the
 first view that needs no arguments, or a read-only preview of the first output
 that needs no arguments.
 
+When an action is refused, the reason appears at the top of the window, below
+the navigation bar, at any scroll position. It stays until the next action of
+the same view commits or the person chooses Dismiss. Embedded pages and patterns
+shown inside another pattern use the same place, and several messages stack.
+
 Inspector lists the plan hash and exported interfaces. Show source history
 requests the entry module and any earlier versions available for restoration.
 
@@ -71,5 +76,8 @@ serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
 host's page directly, so the host sets its own policy, which the guest also runs
 under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
 `default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
-host page on another origin than the server.
+guest's script. The reason for a refused action appears at the top of the host's
+window. A host that keeps a bar there sets `scroll-padding-top` on its root
+element to the bar's height, and the message starts below it. The
+[host browser test](test/row-host-browser.test.ts) runs a host page on another
+origin than the server.

@@ -36,6 +36,7 @@ import type { UnconfirmedAction } from "../../../client/src/host/pending-events.
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { pageNotice } from "./notice.ts";
 import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
@@ -165,11 +166,9 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const alert = document.createElement("p");
-    alert.setAttribute("role", "alert");
+    const notice = pageNotice();
     const refused = (reason: Reason) => {
-      alert.textContent = refusalMessage(reason);
-      root.prepend(alert);
+      if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
     const guests = guestSession(
       server.base,
@@ -286,7 +285,7 @@ export async function mountPattern(
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          alert.remove();
+          notice.hide();
           callbacks.onCommit?.();
         }
       },
@@ -309,7 +308,7 @@ export async function mountPattern(
         closed = true;
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
-        alert.remove();
+        notice.hide();
         provider.remove();
         return host.close();
       },
@@ -451,8 +450,9 @@ export interface Mount {
  * interface it designates in `element`. An address that names only a space
  * opens the space's root. The mount leaves the page's location, history and
  * title alone. Beyond `element`, it defines the custom elements patterns
- * draw with, unless the page has, and shows a pattern's review in a dialog
- * on the page. Several mounts can share a page.
+ * draw with, unless the page has, shows a pattern's review in a dialog on
+ * the page, and shows why an action was refused at the top of the window.
+ * Several mounts can share a page.
  *
  * A renewed delegation moves the view onto a session under the new statement
  * and keeps what it has drawn, focus and text not yet committed included. A
