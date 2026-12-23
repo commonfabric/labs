@@ -73,7 +73,7 @@ pub(super) struct DirectoryInputs {
     pub creator: PrincipalId,
     pub instance: [u8; 32],
     bindings: Option<BTreeMap<InputId, Binding>>,
-    plan: PlanHash,
+    pub(super) plan: PlanHash,
     references: Option<inputs::References>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
@@ -1185,6 +1185,7 @@ pub(crate) fn initial_state(
     }
     let rows = host.initial_rows(plan, &state, &labels)?;
     Ok(commonfabric_core_exec::space_instance::InitialState {
+        external: Vec::new(),
         members: descriptor.members.keys().copied().map(InputId).collect(),
         descriptor: Some(crate::persistence::encode(&descriptor)?),
         rows: rows.into_iter().map(|((key, _), row)| (key, row)).collect(),

@@ -18,7 +18,7 @@ use commonfabric_core_store::events::PrincipalId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::HostResult;
+use crate::{HostResult, auth::log_error};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const STACK_BYTES: usize = 2 << 20;
@@ -164,64 +164,36 @@ impl Queue {
 
 struct Shared {
     config: CompileConfig,
-    child: Option<ChildCompiler>,
+    child: Option<SubprocessCompiler>,
     queue: Mutex<Queue>,
     ready: Condvar,
 }
 
-/// The compiler client owns both pipes, the wall deadline, kill and reap.
-/// A private launcher sets the CPU limit and replaces itself in the same
-/// process. Only the integer ceiling enters the script.
-struct ChildCompiler {
-    compiler: SubprocessCompiler,
-    _directory: tempfile::TempDir,
-}
-
-impl ChildCompiler {
-    #[cfg(unix)]
-    fn new(config: &CompileConfig) -> HostResult<Self> {
-        use std::{
-            fs,
-            os::unix::fs::{PermissionsExt, symlink},
-        };
-
-        let (binary, command) = match &config.executable {
-            Some(path) => (std::path::absolute(path)?, ""),
-            None => {
-                let exe = std::env::current_exe()?;
-                if exe
-                    .file_name()
-                    .is_some_and(|s| s == "commonfabric-row-server")
-                {
-                    (exe.with_file_name("commonfabric-compiler"), "")
-                } else {
-                    (exe, "compile-worker ")
-                }
+/// Selects the child that each isolated compile runs.
+///
+/// The child is the compiler's own executable, which sets its own limits. macOS
+/// holds the first run of a newly written file, a script included, until it has
+/// scanned the file and looked it up online. A wrapper that the server wrote
+/// would spend that time from the deadline of the first compile.
+fn child_compiler(config: &CompileConfig) -> HostResult<SubprocessCompiler> {
+    if !cfg!(unix) {
+        return Err("Compiler isolation unavailable on this platform".into());
+    }
+    let child = match &config.executable {
+        Some(path) => SubprocessCompiler::new(std::path::absolute(path)?),
+        None => {
+            let exe = std::env::current_exe()?;
+            if exe
+                .file_name()
+                .is_some_and(|s| s == "commonfabric-row-server")
+            {
+                SubprocessCompiler::new(exe.with_file_name("commonfabric-compiler"))
+            } else {
+                SubprocessCompiler::new(exe).subcommand("compile-worker")
             }
-        };
-        let dir = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        symlink(binary, dir.path().join("compiler"))?;
-        let launcher = dir.path().join("launch");
-        fs::write(
-            &launcher,
-            format!(
-                "#!/bin/sh\nulimit -t {} || exit 74\nexec /usr/bin/env -i \"${{0%/*}}/compiler\" {command}\"$@\"\n",
-                config.cpu_seconds,
-            ),
-        )?;
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
-        Ok(Self {
-            compiler: SubprocessCompiler::new(launcher),
-            _directory: dir,
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn new(_: &CompileConfig) -> HostResult<Self> {
-        Err("Compiler isolation unavailable on this platform".into())
-    }
+        }
+    };
+    Ok(child.cpu_seconds(config.cpu_seconds))
 }
 
 /// One bounded FIFO for all authenticated principals on a server.
@@ -246,7 +218,7 @@ impl CompilePool {
             return Err("Invalid compiler limits".into());
         }
         let child = match config.mode {
-            CompileMode::Isolated => Some(ChildCompiler::new(&config)?),
+            CompileMode::Isolated => Some(child_compiler(&config)?),
             CompileMode::InProcess => None,
         };
         let shared = Arc::new(Shared {
@@ -411,22 +383,28 @@ impl Shared {
     }
 
     fn compile(&self, request: &CompileRequest) -> Result<CompileResponse, CompileError> {
-        let response = match &self.child {
-            Some(child) => child
-                .compiler
-                .compile_isolated(
-                    request,
-                    Duration::from_millis(self.config.timeout_ms),
-                    self.config.memory_bytes,
-                )
-                .map_err(|failure| match failure {
+        let Some(child) = &self.child else {
+            return Ok(compile_in_process(request));
+        };
+        let start = Instant::now();
+        child
+            .compile_isolated(
+                request,
+                Duration::from_millis(self.config.timeout_ms),
+                self.config.memory_bytes,
+            )
+            .map_err(|failure| {
+                // The reply to a save does not say why its compile failed.
+                log_error(
+                    "Isolated compile failed",
+                    format_args!("{failure} after {:.1?}", start.elapsed()),
+                );
+                match failure {
                     Failure::Timeout => CompileError::Timeout,
                     Failure::MemoryLimit => CompileError::MemoryLimit,
                     _ => CompileError::CompilerFailed,
-                })?,
-            None => compile_in_process(request),
-        };
-        Ok(response)
+                }
+            })
     }
 }
 

@@ -600,3 +600,95 @@ export const NamedBakery = pattern((state: PatternState<State>) => ({heading:sta
     assert!(!listed.contains("cfrow1:"));
     assert!(String::from_utf8_lossy(&requests[6].body).contains("Sourdough shop"));
 }
+
+// AGENT-36, T-TOOL-20. The server turns text at an instance input into an
+// edge, so the tools take an instance as a handle and refuse its address.
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_20_a_handle_binds_an_instance_and_address_text_does_not() {
+    let mut b = Bakery::start();
+    let make = |entry: &str, body: &str, binding: Option<&str>| {
+        let file = format!("{entry}.tsx");
+        let source = format!(
+            r#"import {{pattern, type InstanceRef, type PatternState}} from "@commonfabric/pattern-language";
+export const {entry} = pattern({body});"#
+        );
+        fs::write(b.dir.path().join(&file), source).unwrap();
+        let saved = b.owner(&["save", &b.home, &file, "--first"]);
+        let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let input = lock["exports"]["active"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(name, _)| name.starts_with("input:"))
+            .unwrap()
+            .1
+            .to_string();
+        let lineage = saved["lineage"].as_str().unwrap().to_owned();
+        let instance = binding.map(|value| {
+            let bindings = json!({(input.clone()):value}).to_string();
+            let made = b.owner(&["instantiate", &b.home, &lineage, "--bindings", &bindings]);
+            made["instance"].as_str().unwrap().to_owned()
+        });
+        (lineage, input, instance.unwrap_or_default(), lock)
+    };
+    let shop = "(state: PatternState<{title:string}>) => ({heading:state.title})";
+    let (_, _, address, _) = make("Shop", shop, Some("Sourdough"));
+    let street =
+        "(state: PatternState<{shop:InstanceRef<{heading:string}>}>) => ({shop:state.shop})";
+    let (_, _, app, lock) = make("Street", street, Some(&address));
+    let sign = "(state: PatternState<{shop:InstanceRef<{heading:string}>}>) => ({text:state.shop.heading})";
+    let (sign, slot, ..) = make("Sign", sign, None);
+    b.app = app;
+    let column = &lock["exports"]["active"]["output:entry#Street.shop"];
+    let owner = b.home.split('/').next_back().unwrap();
+    let mut profile = b.profile(&["shop", "fabric_instantiate", "fabric_bind", "fabric_read"]);
+    profile["ceiling"] = json!({"confidentiality":[[{"user":owner}]],"integrity":[]});
+    let create = |mut args: Value| {
+        args["lineage"] = json!(sign);
+        args["root"] = json!(false);
+        calls("fabric_instantiate", args)
+    };
+    let mut first = create(
+        json!({"bindings":{},"handles":["{{capture.shop}}"],"references":{(slot.clone()):0}}),
+    );
+    first["capture"] =
+        json!([{"name":"shop","output_of":0,"pointer":format!("/rows/0/fields/{column}")}]);
+    let mut read = calls(
+        "fabric_read",
+        json!({"target":"{{capture.sign}}","query":"text"}),
+    );
+    read["capture"] = json!([{"name":"sign","output_of":1,"pointer":"/instance"}]);
+    let bind = |field: &str, value: &str| {
+        let input = slot.parse::<u64>().unwrap();
+        calls(
+            "fabric_bind",
+            json!({"instance":"{{capture.sign}}","input":input,(field):value}),
+        )
+    };
+    let world = World::new(
+        vec![
+            calls("shop", json!({})),
+            first,
+            read,
+            create(json!({"bindings":{(slot.clone()):address}})),
+            bind("binding", &address),
+            bind("reference", &address),
+            bind("reference", "{{capture.shop}}"),
+            says("Done."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Put up a sign for the bakery.").unwrap();
+    let events = c.after_runs(&id, 1);
+    assert_eq!(
+        states(&events),
+        ["ok", "ok", "ok", "failed", "failed", "refused", "ok"],
+        "{events:#?}"
+    );
+    let requests = world.gateway.recorded();
+    assert!(String::from_utf8_lossy(&requests[3].body).contains("Sourdough"));
+}

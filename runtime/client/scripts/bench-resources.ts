@@ -135,6 +135,7 @@ export function resourceTable(
     snapshot: TopicsFixture;
     layers: string;
     rttMs: number | number[];
+    mbps?: number;
   },
   history: Record<string, unknown>[],
 ) {
@@ -156,7 +157,8 @@ export function resourceTable(
       if (
         row.layers !== current.layers ||
         (row.layers !== "server" &&
-          JSON.stringify(row.rttMs) !== JSON.stringify(current.rttMs)) ||
+          (JSON.stringify(row.rttMs) !== JSON.stringify(current.rttMs) ||
+            row.mbps !== current.mbps)) ||
         !isObjectNotArray(row.resources)
       ) continue;
       const prior = row.resources.fixtures;

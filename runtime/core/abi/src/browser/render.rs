@@ -290,6 +290,11 @@ fn node(
                         write.byte(1)?;
                         write.u32(hole.0)?;
                     }
+                    Attribute::Named { hole, shape } => {
+                        write.byte(2)?;
+                        write.u32(hole.0)?;
+                        value_shape(write, shape)?;
+                    }
                 }
             }
             super::count(write, events.len())?;
@@ -318,7 +323,7 @@ fn node(
                 write.text(&b.kind.to_utf16())?;
                 write.text(&b.name.to_utf16())?;
                 optional_number(write, b.hole.map(|h| h.0))?;
-                guest_shape(write, &b.shape)?;
+                value_shape(write, &b.shape)?;
             }
             super::count(write, events.len())?;
             for (name, binding) in events {
@@ -385,12 +390,12 @@ fn guest_file(write: &mut Writer, file: &GuestFile) -> Result<()> {
     write.text(&file.media_type.to_utf16())
 }
 
-fn guest_shape(write: &mut Writer, shape: &GuestShape) -> Result<()> {
+fn value_shape(write: &mut Writer, shape: &ValueShape) -> Result<()> {
     write.text(&shape.name.to_utf16())?;
     write.text(&shape.kind.to_utf16())?;
     super::count(write, shape.fields.len())?;
     for field in &shape.fields {
-        guest_shape(write, field)?;
+        value_shape(write, field)?;
     }
     Ok(())
 }

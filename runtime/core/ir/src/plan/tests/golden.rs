@@ -26,8 +26,9 @@ fn plans() -> [(&'static str, Plan); 2] {
 }
 
 /// Adds to a generated plan the wire forms that few plans use. These are the
-/// JSON shapes, input and interface extensions, presence and collaborative text fields,
-/// room reads, blobs and guest event arguments.
+/// JSON shapes, input and interface extensions, presence and collaborative
+/// text fields, room reads, blobs, the names in a component property and guest
+/// event arguments.
 fn extended() -> Plan {
     let mut plan = generated_plan(1);
     plan.debug = Some(debug_info());
@@ -131,9 +132,35 @@ fn extended() -> Plan {
             sink: SinkClass::BlobSource,
         },
     );
-    let TemplateNode::Element { events, .. } = &mut template.root else {
+    let TemplateNode::Element {
+        attributes, events, ..
+    } = &mut template.root
+    else {
         panic!("expected an element");
     };
+    let shape = |name: &str, kind: &str, fields| ValueShape {
+        name: name.into(),
+        kind: kind.into(),
+        fields,
+    };
+    attributes.insert(
+        "theme".into(),
+        Attribute::Named {
+            hole: HoleId(0),
+            shape: Box::new(shape(
+                "",
+                "record",
+                vec![
+                    shape("accent", "optional", vec![shape("", "string", vec![])]),
+                    shape(
+                        "density",
+                        "literal",
+                        vec![shape("compact", "string", vec![])],
+                    ),
+                ],
+            )),
+        },
+    );
     events.insert(
         "select".into(),
         EventBinding {
