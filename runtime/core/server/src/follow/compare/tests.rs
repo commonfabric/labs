@@ -17,8 +17,8 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 const PAGE: &str = r#"
-import {pattern} from "@commonfabric/pattern-language";
-export const Page = pattern(() => ({greeting: "hello"}));
+import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{title: string}>) => ({title: s.title, greeting: "hello"}));
 "#;
 const DEPLOYMENT: u8 = 99;
 
@@ -187,6 +187,7 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
 
     // The follower's server compiles the source to another plan.
     other_compiler::select(&lineage, "1000", |plan| {
+        let before = plan.clone();
         for constant in &mut plan.constants {
             if let Constant::Value {
                 value: Literal::String { value },
@@ -197,6 +198,7 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
                 *value = "good day".into();
             }
         }
+        assert_ne!(*plan, before);
     });
     let mut publisher = Source {
         address,
