@@ -1139,26 +1139,6 @@ fn merge_records_the_original_apply_delegation_after_reopen() {
     merge_release(true);
 }
 
-// Granting a second owner opens a streaming restore journal. Give the
-// server a clean shutdown to checkpoint that grant before taking the
-// backup and before restoring it. Drop alone simulates a crash.
-fn stop_for_restore(server: Server<'_>) {
-    #[cfg(unix)]
-    {
-        let mut server = server;
-        assert!(
-            std::process::Command::new("kill")
-                .args(["-TERM", &server.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(server.child.wait().unwrap().success());
-    }
-    #[cfg(not(unix))]
-    drop(server);
-}
-
 fn merge_release(delegated: bool) {
     use commonfabric_core_identity::{Delegation, Kind, Scope};
     use commonfabric_core_server::directory::Directory;
@@ -1229,7 +1209,7 @@ fn merge_release(delegated: bool) {
         }
     });
     s.call(signer, &args);
-    stop_for_restore(s);
+    s.stop();
     let path = database(root, space);
     let original = {
         let store = Store::open(&path).unwrap();
@@ -1278,7 +1258,7 @@ fn merge_release(delegated: bool) {
         s.call(1, &["lineages", &space]).to_string().contains(plan),
         "{merge}"
     );
-    stop_for_restore(s);
+    s.stop();
     let store = Store::open(&path).unwrap();
     let space_id = store.space_genesis().unwrap().unwrap().space_id;
     let history = store.follow_history().unwrap();
@@ -1408,7 +1388,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         s.call(2, &["grant", &space, &did(3), "reader", "--confirm-stdin"]);
         (space, app)
     });
-    stop_for_restore(s);
+    s.stop();
     for (space, _) in [&auto, &review] {
         let path = database(root, space);
         let backup = path.with_extension("before-second-release");
@@ -1453,7 +1433,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     assert_eq!(open(&review.1), first["plan_hash"]);
     s.call(2, &apply);
     assert_eq!(open(&review.1), next["plan_hash"]);
-    stop_for_restore(s);
+    s.stop();
     let issuer = PrincipalId(SigningKey::from_seed(&[2; 32]).did().digest());
     let author = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
     let saved_changes = {
@@ -1514,7 +1494,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         s.call(2, &["lineages", &s.address(space)]);
     }
     s.call(1, &["wake-followers", &s.address(&source), lineage]);
-    stop_for_restore(s);
+    s.stop();
     for ((space, _), manual) in [(auto, false), (review, true)] {
         let store = Store::open(database(root, &space)).unwrap();
         let history = store.follow_history().unwrap();

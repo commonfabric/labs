@@ -14,7 +14,7 @@ pub fn did(n: u8) -> String {
 }
 
 pub struct Server<'a> {
-    pub(super) child: Child,
+    child: Child,
     pub origin: String,
     root: &'a Path,
     cli: &'a Path,
@@ -27,6 +27,26 @@ impl Drop for Server<'_> {
     }
 }
 impl<'a> Server<'a> {
+    /// Stops the server as an operator would and waits for its clean exit.
+    /// The exit checkpoints what the server holds, such as the streaming
+    /// restore journal that granting a second owner opens, and writes the
+    /// coverage profile of an instrumented build. Dropping a server kills
+    /// it instead, as a crash would.
+    #[allow(dead_code)]
+    pub fn stop(mut self) {
+        #[cfg(unix)]
+        {
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &self.child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(self.child.wait().unwrap().success());
+        }
+    }
+
     pub fn start(root: &'a Path, cli: &'a Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .args(["--compile-mode", "in-process"])
