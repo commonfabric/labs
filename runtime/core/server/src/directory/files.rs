@@ -10,6 +10,7 @@ use super::{
 use crate::{
     HostResult,
     auth::{did, hex},
+    http::LookupPool,
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
 };
@@ -23,7 +24,7 @@ use commonfabric_core_store::{
 use hmac::Mac;
 use rusqlite::{Connection, params};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     rc::Rc,
     sync::Arc,
 };
@@ -35,12 +36,14 @@ pub(crate) struct Delivery {
     pub controls: super::application::Controls,
 }
 
-/// What a request for a file received from the place it names.
-pub(crate) enum Fetched {
+/// What one attempt to fetch a file received from the place it names.
+#[derive(Debug)]
+pub(super) enum Fetched {
     File {
         media_type: String,
         bytes: Vec<u8>,
     },
+
     /// The value could not be read without a turn of each of these spaces.
     Needs(BTreeSet<SpaceId>),
 
@@ -307,10 +310,49 @@ impl Shared {
         )))
     }
 
+    /// Returns the media type and the bytes of the file at `at` in the page's
+    /// `space`, or `None` if the peer may not have it. An error names the
+    /// spaces that a later request needs.
+    ///
+    /// The value can read other spaces. An attempt that lacks one of them names
+    /// it, and the next attempt takes its turn as well. An attempt that names
+    /// no further space ends the read.
+    pub(crate) async fn read_file(
+        self: &Arc<Self>,
+        lookups: &LookupPool,
+        space: SpaceId,
+        peer: Arc<Peer>,
+        at: Location,
+    ) -> Option<Result<(String, Vec<u8>), BTreeSet<SpaceId>>> {
+        const ATTEMPTS: usize = 4;
+        let at = Arc::new(at);
+        let mut spaces = BTreeSet::from([space]);
+        for _ in 0..ATTEMPTS {
+            let Some(mut turns) = self.ordered_turns(&spaces).await else {
+                break;
+            };
+            let (shared, peer, at) = (self.clone(), peer.clone(), at.clone());
+            let fetched = lookups
+                .lookup(move || {
+                    let mut turn = turns.remove(&space).expect("page turn");
+                    shared.fetch(&mut turn, turns, &peer, &at)
+                })
+                .await
+                .ok()?;
+            match fetched {
+                Fetched::File { media_type, bytes } => return Some(Ok((media_type, bytes))),
+                Fetched::Refused => return None,
+                Fetched::Needs(more) if !more.is_subset(&spaces) => spaces.extend(more),
+                Fetched::Needs(_) | Fetched::Unavailable => break,
+            }
+        }
+        Some(Err(spaces))
+    }
+
     /// Evaluates the value at `at` for the peer and reads the file it holds,
     /// which can belong to another space (EFFECT-59). `sources` are the turns
     /// that the caller holds besides `turn`.
-    pub(crate) fn fetch(
+    pub(super) fn fetch(
         &self,
         turn: &mut Turn,
         sources: BTreeMap<SpaceId, Turn>,
@@ -321,7 +363,7 @@ impl Shared {
         let _turn = super::remote::Active::enter();
         let id = turn.id;
         if turn.slot.wake(self, id).is_err() {
-            return Fetched::Unavailable;
+            return Fetched::Refused;
         }
         let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
@@ -349,24 +391,27 @@ impl Shared {
             if self.elsewhere(space) {
                 continue;
             }
-            if self.fenced(space) {
-                return Fetched::Unavailable;
-            }
             let mut sources = worker.sources.borrow_mut();
-            if !sources.contains_key(&space) {
-                match self.available(space) {
-                    Ok(turn) => sources.insert(space, turn),
+            let turn = match sources.entry(space) {
+                Entry::Occupied(turn) => turn.into_mut(),
+                Entry::Vacant(place) => match self.available(space) {
+                    Ok(turn) => place.insert(turn),
                     Err(_) => {
                         missing.insert(space);
                         continue;
                     }
-                };
+                },
+            };
+            if turn.slot.wake(self, space).is_err() {
+                missing.insert(space);
+                continue;
             }
-            let slot = &mut sources.get_mut(&space).expect("source turn").slot;
-            if slot.wake(self, space).is_err() {
-                return Fetched::Unavailable;
-            }
-            if slot.live.as_ref().is_some_and(|live| may_read(live, peer)) {
+            if turn
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| may_read(live, peer))
+            {
                 readable.insert(space);
             }
         }
@@ -377,13 +422,14 @@ impl Shared {
             return Fetched::Refused;
         }
         let Some(file) = self.evaluate(live, id, peer, at) else {
-            let busy = worker.busy_sources.take();
-            return if !busy.is_empty() {
-                Fetched::Needs(busy)
-            } else if worker.remote.borrow().lacking {
+            let mut lacking = worker.busy_sources.take();
+            lacking.extend(&worker.remote.borrow().lacking);
+            return if lacking.is_empty() {
+                Fetched::Refused
+            } else if lacking.iter().any(|&space| self.elsewhere(space)) {
                 Fetched::Unavailable
             } else {
-                Fetched::Refused
+                Fetched::Needs(lacking)
             };
         };
         if !readable.contains(&file.space) || worker.remote.borrow().names(&file) {

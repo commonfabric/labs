@@ -124,6 +124,33 @@ impl Value {
             }
     }
 
+    /// Yields each file reference that the value holds, at any depth.
+    pub fn files(&self) -> impl Iterator<Item = &BlobRef> {
+        let mut pending = vec![self];
+        std::iter::from_fn(move || {
+            while let Some(value) = pending.pop() {
+                match value {
+                    Self::Blob(file) => return Some(&**file),
+                    Self::Record(fields) => pending.extend(fields.values()),
+                    Self::Array(items) => pending.extend(items.iter().flatten()),
+                    Self::Union(_, held) => pending.extend(held.as_deref()),
+                    Self::Unit
+                    | Self::Bool(_)
+                    | Self::Number(_)
+                    | Self::Int(_)
+                    | Self::Decimal { .. }
+                    | Self::Text(_)
+                    | Self::Bytes(_)
+                    | Self::Ref(_)
+                    | Self::Enum(_)
+                    | Self::Vector(_)
+                    | Self::Opaque(_) => {}
+                }
+            }
+            None
+        })
+    }
+
     /// Uses the operator library's code-point text representation.
     pub fn text(text: &Text) -> Self {
         Self::Text(text.index_key().to_vec())

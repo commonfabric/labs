@@ -5987,7 +5987,7 @@ pub(super) mod tests {
         create_seeded(directory, peer, 3)
     }
 
-    fn create_seeded(
+    pub(in crate::directory) fn create_seeded(
         directory: &super::super::Directory,
         peer: &Peer,
         seed: u8,

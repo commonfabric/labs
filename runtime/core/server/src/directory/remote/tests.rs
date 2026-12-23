@@ -3,7 +3,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, atomic::Ordering::Relaxed},
     time::Duration,
 };
 
@@ -27,6 +27,7 @@ use crate::{
     HostResult,
     directory::{
         CreationPolicy, Directory,
+        files::{Fetched, Location},
         routing::{Admission, DeliveryQueue, tests},
     },
     http::socket::Request,
@@ -84,6 +85,25 @@ export default pattern((s:PatternState<State>)=>({
 const TAGS: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
+"#;
+
+/// Shows the pictures of other instances.
+const SHELF: &str = r#"
+import {pattern, handler, type BlobRef, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {cover:InstanceRef<{picture?:BlobRef}>};
+type State = {books:Default<Entry[],[]>};
+const add = handler<Entry,State>(({cover},s)=>{s.books.push({cover});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), pictures:s.books.map(row=>({file:row.cover.picture}))
+}));
+"#;
+
+const COVER: &str = r#"
+import {pattern, handler, type BlobRef, type PatternState} from "@commonfabric/pattern-language";
+type State = {picture?:BlobRef};
+const choose = handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
+export default pattern((s:PatternState<State>)=>({choose:choose(s), picture:s.picture}));
 "#;
 
 /// The space of an instance on another server.
@@ -241,47 +261,27 @@ impl Client {
     }
 }
 
-/// One server that hosts a space with a [`PEOPLE`] instance.
-struct Host {
-    _root: tempfile::TempDir,
-    deployment: Deployment,
-    directory: Directory,
-    lookups: Arc<LookupPool>,
-    gate: Arc<GateTable>,
-    peers: Arc<Peers>,
-    requests: UnboundedReceiver<ImageKey>,
+/// A space on the server, and its one instance.
+struct Place {
     home: SpaceId,
     people: [u8; 32],
     plan: InstalledPlan,
     handlers: std::collections::BTreeMap<String, u32>,
 }
 
-impl Host {
-    async fn new(answer: RemoteLookup) -> HostResult<Self> {
-        Self::with(PEOPLE, answer).await
-    }
-
-    async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
+impl Place {
+    /// Creates a space with a key made from `seed`, and an instance of
+    /// `source` there.
+    async fn install(
+        directory: &Directory,
+        gate: &GateTable,
+        peer: &Peer,
+        seed: u8,
+        source: &str,
+    ) -> HostResult<Self> {
         use commonfabric_core_identity::SigningKey;
-        let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, peer, _) = tests::connect(&deployment);
-        let root = tempfile::tempdir()?;
-        let gate = Arc::new(GateTable::default());
-        let (sender, requests) = unbounded_channel();
-        let peers = Arc::new(Peers {
-            script: Default::default(),
-            answer: Mutex::new(answer),
-            requests: sender,
-            arrivals: Default::default(),
-        });
-        let policy = CreationPolicy {
-            default: Some(1),
-            ..Default::default()
-        };
-        let directory =
-            Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
-        gate.open(&did(&SigningKey::from_seed(&[3; 32]).did().digest()), 1);
-        let (home, _) = tests::create_space(&directory, &peer)?;
+        gate.open(&did(&SigningKey::from_seed(&[seed; 32]).did().digest()), 1);
+        let (home, _) = tests::create_seeded(directory, peer, seed)?;
         let (request, compiled) = compile(source);
         let plan =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
@@ -308,7 +308,64 @@ impl Host {
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
-        drop(turn);
+        Ok(Self {
+            home,
+            people,
+            plan,
+            handlers,
+        })
+    }
+}
+
+/// One server that hosts a space with a [`PEOPLE`] instance.
+struct Host {
+    _root: tempfile::TempDir,
+    deployment: Deployment,
+    directory: Directory,
+    lookups: Arc<LookupPool>,
+    gate: Arc<GateTable>,
+    peers: Arc<Peers>,
+    requests: UnboundedReceiver<ImageKey>,
+    /// Where the events and subscriptions of a test go.
+    place: Place,
+}
+
+impl std::ops::Deref for Host {
+    type Target = Place;
+
+    fn deref(&self) -> &Place {
+        &self.place
+    }
+}
+
+impl Host {
+    async fn new(answer: RemoteLookup) -> HostResult<Self> {
+        Self::with(PEOPLE, answer).await
+    }
+
+    async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
+        use commonfabric_core_identity::SigningKey;
+        let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _) = tests::connect(&deployment);
+        let root = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let (sender, requests) = unbounded_channel();
+        let peers = Arc::new(Peers {
+            script: Default::default(),
+            answer: Mutex::new(answer),
+            requests: sender,
+            arrivals: Default::default(),
+        });
+        let policy = CreationPolicy {
+            default: Some(2),
+            max_file_bytes: 1024,
+            max_pending_file_bytes: 1024,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let directory =
+            Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
+        let place = Place::install(&directory, &gate, &peer, 3, source).await?;
         Ok(Self {
             _root: root,
             deployment,
@@ -317,11 +374,44 @@ impl Host {
             gate,
             peers,
             requests,
-            home,
-            people,
-            plan,
-            handlers,
+            place,
         })
+    }
+
+    /// Sends what follows to an instance of `source` in a space of its own.
+    /// Returns the place that the host had before.
+    async fn open(&mut self, client: &Client, seed: u8, source: &str) -> HostResult<Place> {
+        let place = Place::install(&self.directory, &self.gate, &client.peer, seed, source).await?;
+        client
+            .peer
+            .ids
+            .lock()
+            .unwrap()
+            .sent(place.home, place.people);
+        Ok(std::mem::replace(&mut self.place, place))
+    }
+
+    /// Uploads a file to the current space.
+    async fn upload(&self, client: &Client, bytes: &[u8]) -> HostResult<Argument> {
+        let shared = &self.directory.shared;
+        let turn = shared.turn(self.home).await?;
+        let reply = shared
+            .upload(turn, &client.peer, "image/png".into(), bytes)?
+            .unwrap()
+            .unwrap();
+        let receipt = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+        Ok(Argument::Blob(Box::new(self.file(bytes)), receipt))
+    }
+
+    /// The reference to a file of the current space.
+    fn file(&self, bytes: &[u8]) -> BlobRef {
+        BlobRef {
+            space: self.home,
+            hash: commonfabric_core_ir::bundle::content_hash(bytes),
+            size: bytes.len() as u64,
+            media_type: "image/png".into(),
+            upload: None,
+        }
     }
 
     /// Opens another session of the space's owner.
@@ -393,11 +483,11 @@ impl Host {
     }
 
     fn refer(&self, verb: &str, instance: [u8; 32], id: u8) -> EventMessage {
-        let argument = Argument::ExternalInstance {
-            space: ELSEWHERE,
-            instance,
-        };
-        self.event(verb, argument, id)
+        self.link(verb, ELSEWHERE, instance, id)
+    }
+
+    fn link(&self, verb: &str, space: SpaceId, instance: [u8; 32], id: u8) -> EventMessage {
+        self.event(verb, Argument::ExternalInstance { space, instance }, id)
     }
 
     fn sign(&self, text: &str, id: u8) -> EventMessage {
@@ -433,22 +523,67 @@ impl Host {
         Ok(outcome)
     }
 
-    /// Subscribes to an output and returns the texts it first shows.
-    async fn subscribe(&self, client: &mut Client, output: &str) -> HostResult<Vec<String>> {
+    /// Returns the view that gives an output.
+    fn output(&self, name: &str) -> ViewId {
         let plan = self.plan.verified();
         let mut outputs = plan.interface.outputs.iter();
-        let view = outputs
+        *outputs
             .find(|(_, o)| {
-                o.name.current == output.into()
-                    || o.fields.values().any(|f| f.name.current == output.into())
+                o.name.current == name.into()
+                    || o.fields.values().any(|f| f.name.current == name.into())
             })
             .unwrap()
-            .0;
-        self.show(client, *view).await
+            .0
+    }
+
+    /// Subscribes to an output and returns the texts it first shows.
+    async fn subscribe(&self, client: &mut Client, output: &str) -> HostResult<Vec<String>> {
+        self.show(client, self.output(output)).await
     }
 
     /// Subscribes to a view and returns the texts it first shows.
     async fn show(&self, client: &mut Client, view: ViewId) -> HostResult<Vec<String>> {
+        self.request(client, view).await?;
+        Ok(client.texts().await)
+    }
+
+    /// Subscribes to an output that shows one file, and returns its place.
+    async fn locate(&self, client: &mut Client, output: &str) -> HostResult<Location> {
+        self.request(client, self.output(output)).await?;
+        let ServerMessage::First(first) = client.next().await else {
+            panic!("no first delivery")
+        };
+        let mut found = vec![];
+        for ((view, _), edits) in decode_projection(&first.rows, false).unwrap() {
+            for edit in edits {
+                let Edit::Update { id, fields, .. } = edit else {
+                    continue;
+                };
+                for (column, field) in fields {
+                    let path = match field.and_then(|field| field.value) {
+                        Some(Stored::Blob(_)) => vec![],
+                        Some(Stored::Record(parts))
+                            if matches!(parts.get(&0), Some(Stored::Blob(_))) =>
+                        {
+                            vec![0]
+                        }
+                        _ => continue,
+                    };
+                    found.push(Location {
+                        instance: self.people,
+                        view: view.0,
+                        row: *id.as_bytes(),
+                        column,
+                        path,
+                    });
+                }
+            }
+        }
+        assert_eq!(found.len(), 1);
+        Ok(found.remove(0))
+    }
+
+    async fn request(&self, client: &Client, view: ViewId) -> HostResult<()> {
         let request = SubscribeMessage {
             sub_id: 1,
             request_id: 1,
@@ -480,7 +615,7 @@ impl Host {
                 .map_err(|error| error.to_string())
         })
         .await??;
-        Ok(client.texts().await)
+        Ok(())
     }
 }
 
@@ -989,4 +1124,74 @@ fn a_pass_knows_the_files_that_its_images_name() {
         ..file
     };
     assert!(!pass.names(&other));
+}
+
+#[tokio::test]
+async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<()> {
+    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let shelf = host.open(&client, 4, COVER).await?;
+    let file = host.upload(&client, b"picture").await?;
+    committed(
+        host.settle(&mut client, host.event("choose", file, 1))
+            .await?,
+    );
+    let cover = std::mem::replace(&mut host.place, shelf);
+    let link = host.link("add", cover.home, cover.people, 2);
+    committed(host.settle(&mut client, link).await?);
+    let at = host.locate(&mut client, "pictures").await?;
+    let shared = &host.directory.shared;
+    let read = || {
+        let at = Location {
+            path: at.path.clone(),
+            ..at
+        };
+        shared.read_file(&host.lookups, host.home, client.peer.clone(), at)
+    };
+
+    let mut held = shared.turn(cover.home).await?;
+    let mut page = shared.turn(host.home).await?;
+    let fetched = shared.fetch(&mut page, Default::default(), &client.peer, &at);
+    drop(page);
+    let Fetched::Needs(spaces) = fetched else {
+        panic!("the fetch did not wait: {fetched:?}")
+    };
+    assert_eq!(spaces, [cover.home].into());
+    let mut waiting = std::pin::pin!(read());
+    let waited = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+    assert!(waited.is_err(), "the read did not wait: {waited:?}");
+
+    // A space that failed answers again once it has reopened.
+    shared.hold_fences.store(true, Relaxed);
+    held.slot.fence(&std::io::Error::other("test fault"));
+    drop(held);
+    assert_eq!(waiting.await, Some(Err([host.home, cover.home].into())));
+    shared.reopen_fenced(shared.available(cover.home)?);
+    let picture = ("image/png".to_owned(), b"picture".to_vec());
+    assert_eq!(read().await, Some(Ok(picture)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_another_server_names_is_not_fetched() -> HostResult<()> {
+    let mut host = Host::with(SHELF, RemoteLookup::Pending).await?;
+    let mut client = host.connect();
+    host.upload(&client, b"picture").await?;
+    let named = Value::Blob(Box::new(host.file(b"picture")));
+    let image = image(
+        COVER,
+        "picture",
+        |label| Value::Some(Datum::new(named, label)),
+        1,
+    );
+    host.peers.answer(ready(image));
+    committed(host.settle(&mut client, host.remote("add", 1)).await?);
+    let at = host.locate(&mut client, "pictures").await?;
+    let mut page = host.directory.shared.turn(host.home).await?;
+    let fetched = host
+        .directory
+        .shared
+        .fetch(&mut page, Default::default(), &client.peer, &at);
+    assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
+    Ok(())
 }

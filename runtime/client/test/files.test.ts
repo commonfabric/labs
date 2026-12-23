@@ -6,8 +6,11 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { fileSession } from "../src/render/files.ts";
 
-const unavailable = () =>
-  new Response(null, { status: 503, headers: { "Retry-After": "1" } });
+const unavailable = (seconds = 1) =>
+  new Response(null, {
+    status: 503,
+    headers: { "Retry-After": String(seconds) },
+  });
 
 /** Reads one file from a server that gives these replies in order. */
 function read(replies: Response[], signal = new AbortController().signal) {
@@ -31,22 +34,27 @@ function read(replies: Response[], signal = new AbortController().signal) {
 describe("fileSession", () => {
   it("asks again after the time that an unavailable server names", async () => {
     using time = new FakeTime();
-    const { result, server } = read([unavailable(), new Response("picture")]);
+    const { result, server } = read([unavailable(30), new Response("picture")]);
     using _server = server;
-    await time.tickAsync(999);
+    await time.tickAsync(29_999);
     expect(server.calls.length).toBe(1);
     await time.tickAsync(1);
     expect(await result).toBe("picture");
     expect(server.calls.length).toBe(2);
   });
 
-  it("gives up while the server stays unavailable", async () => {
+  it("waits longer each time and gives up after a minute", async () => {
     using time = new FakeTime();
     const { result, server } = read([]);
     using _server = server;
-    for (let second = 0; second < 10; second++) await time.tickAsync(1000);
+    const counts: number[] = [];
+    for (const seconds of [0, 1, 2, 4, 8, 16, 32]) {
+      await time.tickAsync(seconds * 1000);
+      counts.push(server.calls.length);
+    }
+    expect(counts).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(await result).toBeInstanceOf(Error);
-    expect(server.calls.length).toBe(5);
+    expect(server.calls.length).toBe(7);
   });
 
   for (const status of [404, 503]) {

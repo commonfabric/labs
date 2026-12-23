@@ -3,10 +3,13 @@
 import { type BlobRef, UploadedFile } from "../protocol/blob.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 
-/** How often a read asks for a file while the server says to ask again. */
-const READ_ATTEMPTS = 5;
+/**
+ * How often a read asks for a file while the server says to ask again. The
+ * waits double from one second, so that the read lasts for at least a minute.
+ */
+const READ_ATTEMPTS = 7;
 
-/** Waits for the time that the server named, or rejects when aborted. */
+/** Waits for `ms` milliseconds, or rejects when aborted. */
 function delay(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const stop = () => {
@@ -94,12 +97,12 @@ export function fileSession(
           signal,
         );
         if (response.ok) return response.blob();
-        const wait = Number(response.headers.get("Retry-After"));
-        if (response.status !== 503 || !wait || attempt === READ_ATTEMPTS) {
+        const named = Number(response.headers.get("Retry-After"));
+        if (response.status !== 503 || !named || attempt === READ_ATTEMPTS) {
           throw new Error("File unavailable");
         }
         await response.body?.cancel();
-        await delay(wait * 1000, signal);
+        await delay(Math.max(named, 2 ** (attempt - 1)) * 1000, signal);
       }
     },
   };

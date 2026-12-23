@@ -110,23 +110,11 @@ pub struct ExportImage {
 impl ExportImage {
     /// Whether an export holds a reference to `file`.
     fn names(&self, file: &BlobRef) -> bool {
-        let mut pending: Vec<_> = self
-            .fields
+        self.fields
             .values()
             .filter_map(|field| field.value.as_ref())
-            .collect();
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Blob(held) if (held.space, held.hash) == (file.space, file.hash) => {
-                    return true;
-                }
-                Value::Record(fields) => pending.extend(fields.values()),
-                Value::Array(items) => pending.extend(items.iter().flatten()),
-                Value::Union(_, Some(value)) => pending.push(value),
-                _ => {}
-            }
-        }
-        false
+            .flat_map(Value::files)
+            .any(|held| (held.space, held.hash) == (file.space, file.hash))
     }
 
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
@@ -369,8 +357,8 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
-    /// Whether an image was lacking that a later evaluation might get.
-    pub lacking: bool,
+    /// The spaces that could not be read now, but might be read later.
+    pub lacking: BTreeSet<SpaceId>,
 }
 
 impl Pass {
@@ -401,7 +389,9 @@ impl Pass {
                     return RemoteLookup::Pending;
                 }
             },
-            RemoteLookup::Unavailable => self.lacking = true,
+            RemoteLookup::Unavailable => {
+                self.lacking.insert(key.space);
+            }
             RemoteLookup::Refused => (),
         }
         found
@@ -410,7 +400,7 @@ impl Pass {
     // An event names every image it lacks before the directory requests
     // them, outside the turn. A view has no later point to do so.
     fn lack(&mut self, view: &dyn RemoteView, key: ImageKey, stale: Option<Cut>) {
-        self.lacking = true;
+        self.lacking.insert(key.space);
         if self.display {
             view.need(key);
         } else {
@@ -517,7 +507,7 @@ impl Pass {
         self.cuts.extend(other.cuts);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
-        self.lacking |= other.lacking;
+        self.lacking.extend(other.lacking);
     }
 }
 

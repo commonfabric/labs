@@ -634,11 +634,15 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
+                    worker.remote.borrow_mut().lacking.insert(space);
                     return None;
                 }
             },
         };
-        turn.slot.wake(&directory, space).ok()?;
+        if turn.slot.wake(&directory, space).is_err() {
+            worker.remote.borrow_mut().lacking.insert(space);
+            return None;
+        }
         Some(SourceTurn {
             turn: Some(turn),
             lender: reserved.then_some(worker),
@@ -4257,16 +4261,17 @@ export const App = pattern((s: PatternState<Counter>) => ({
     Ok(())
 }
 
-#[tokio::test]
-async fn ordered_turns_give_up_on_a_later_space_that_stays_busy() {
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_long_for_a_space_holds_no_other() {
     let root = tempfile::tempdir().unwrap();
     let (directory, spaces) = two_spaces(root.path());
     let shared = &directory.shared;
     let spaces = BTreeSet::from(spaces);
     let held = shared.turn(*spaces.last().unwrap()).await.unwrap();
-    assert!(shared.ordered_turns(&spaces).await.is_none());
+    let mut read = std::pin::pin!(shared.ordered_turns(&spaces));
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(1), &mut read).await;
+    assert!(waited.is_err());
     assert!(shared.available(*spaces.first().unwrap()).is_ok());
     drop(held);
-    let turns = shared.ordered_turns(&spaces).await.unwrap();
-    assert!(turns.keys().eq(&spaces));
+    assert!(read.await.unwrap().keys().eq(&spaces));
 }

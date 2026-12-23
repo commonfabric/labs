@@ -1852,29 +1852,38 @@ impl Shared {
 
     /// The turns of `spaces` for one read, taken in ascending order so that two
     /// calls never wait for each other. Returns `None` if the gate refuses a
-    /// space, if one is fenced, or if a later turn is not free in time.
+    /// space, if one is fenced, or if the spaces are never free together.
     pub(crate) async fn ordered_turns(
         &self,
         spaces: &BTreeSet<SpaceId>,
     ) -> Option<BTreeMap<SpaceId, Turn>> {
+        const ATTEMPTS: usize = 8;
+        // The longest wait during which this read keeps other spaces busy.
+        const LIMIT: Duration = Duration::from_millis(20);
         self.adopt_runtime();
-        let mut turns = BTreeMap::new();
-        for &space in spaces {
-            let turn = self.projection_turn(space);
-            let mut turn = if turns.is_empty() {
-                turn.await
-            } else {
-                // The spaces that this read holds must not wait for long.
-                let limit = Duration::from_millis(500);
-                tokio::time::timeout(limit, turn).await.ok()?
-            };
-            turn.permit = self.admit_local(space).ok()?;
-            if self.fenced(space) {
-                return None;
+        'attempts: for _ in 0..ATTEMPTS {
+            let mut turns = BTreeMap::new();
+            for &space in spaces {
+                let turn = self.projection_turn(space);
+                let mut turn = if turns.is_empty() {
+                    turn.await
+                } else if let Ok(turn) = tokio::time::timeout(LIMIT, turn).await {
+                    turn
+                } else {
+                    // Wait for the busy space alone, then start again.
+                    drop(turns);
+                    drop(self.projection_turn(space).await);
+                    continue 'attempts;
+                };
+                turn.permit = self.admit_local(space).ok()?;
+                if self.fenced(space) {
+                    return None;
+                }
+                turns.insert(space, turn);
             }
-            turns.insert(space, turn);
+            return Some(turns);
         }
-        Some(turns)
+        None
     }
 
     // Queue behind earlier writers so a continuous stream cannot starve

@@ -25,23 +25,14 @@ pub(crate) fn change_values<'a>(
         .map(|v| (v, -1))
         .chain(after.into_iter().map(|v| (v, 1)))
     {
-        let mut pending = vec![value];
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Blob(file) => {
-                    if sign > 0 {
-                        crate::space::genesis::check_space(db, file.space)?;
-                    }
-                    if let Some(upload) = &file.upload {
-                        *claims.entry(upload.id).or_default() += sign;
-                    }
-                    *delta.entry(file.hash).or_default() += sign;
-                }
-                Value::Record(fields) => pending.extend(fields.values()),
-                Value::Array(items) => pending.extend(items.iter().flatten()),
-                Value::Union(_, Some(v)) => pending.push(v),
-                _ => {}
+        for file in value.files() {
+            if sign > 0 {
+                crate::space::genesis::check_space(db, file.space)?;
             }
+            if let Some(upload) = &file.upload {
+                *claims.entry(upload.id).or_default() += sign;
+            }
+            *delta.entry(file.hash).or_default() += sign;
         }
     }
     for (id, n) in claims {

@@ -57,10 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
-    directory::{
-        Peer,
-        files::{Fetched, Location},
-    },
+    directory::files::Location,
     page_policy,
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
@@ -2028,13 +2025,21 @@ async fn open_turn(
     (!directory.fenced(space)).then_some(turn)
 }
 
-/// Tells an HTTP client to repeat its request.
-fn unavailable() -> Response {
+/// Tells an HTTP client to repeat a request that needs `spaces`, and when. A
+/// fenced space cannot answer before it tries to reopen.
+fn unavailable(
+    directory: &crate::directory::Shared,
+    spaces: impl IntoIterator<Item = [u8; 32]>,
+) -> Response {
+    let fenced = spaces
+        .into_iter()
+        .filter_map(|id| directory.fenced_for_ms(id));
+    let seconds = fenced.max().map_or(1, |ms| ms.div_ceil(1000));
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
-            (header::RETRY_AFTER, "1"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::RETRY_AFTER, HeaderValue::from(seconds)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
     )
         .into_response()
@@ -2069,7 +2074,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Some(turn) = open_turn(&directory, space).await else {
-        return unavailable();
+        return unavailable(&directory, [space]);
     };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
@@ -2118,40 +2123,6 @@ async fn fetch_file(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
-/// Reads the file at `at` in the page's `space`. The value can read other
-/// spaces. An attempt that lacks the turn of one of them names a space to take
-/// as well, and the next attempt does that. An attempt that names no further
-/// space ends the read.
-async fn read_file(
-    state: &HttpState,
-    space: [u8; 32],
-    peer: Arc<Peer>,
-    at: Location,
-) -> Option<Fetched> {
-    const ATTEMPTS: usize = 4;
-    let directory = &state.directory.shared;
-    let at = Arc::new(at);
-    let mut spaces = BTreeSet::from([space]);
-    for _ in 0..ATTEMPTS {
-        let Some(mut turns) = directory.ordered_turns(&spaces).await else {
-            break;
-        };
-        let (shared, peer, at) = (directory.clone(), peer.clone(), at.clone());
-        let fetched = state
-            .lookup(move || {
-                let mut turn = turns.remove(&space).expect("page turn");
-                shared.fetch(&mut turn, turns, &peer, &at)
-            })
-            .await
-            .ok()?;
-        match fetched {
-            Fetched::Needs(more) if !more.is_subset(&spaces) => spaces.extend(more),
-            fetched => return Some(fetched),
-        }
-    }
-    Some(Fetched::Unavailable)
-}
-
 async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
@@ -2164,10 +2135,11 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let space = decode(&request.space)?;
-    let (media, bytes) = match read_file(state, space, peer, at).await? {
-        Fetched::File { media_type, bytes } => (media_type, bytes),
-        Fetched::Needs(_) | Fetched::Unavailable => return Some(unavailable()),
-        Fetched::Refused => return None,
+    let directory = &state.directory.shared;
+    let read = directory.read_file(&state.lookups, space, peer, at);
+    let (media, bytes) = match read.await? {
+        Ok(file) => file,
+        Err(spaces) => return Some(unavailable(directory, spaces)),
     };
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
@@ -2233,7 +2205,7 @@ async fn bootstrap(
     };
     let directory = state.directory.shared.clone();
     let Some(turn) = open_turn(&directory, id).await else {
-        return unavailable();
+        return unavailable(&directory, [id]);
     };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
