@@ -361,14 +361,19 @@ impl<'a> Lower<'a, '_> {
 
     /// Converts a tagged union to the cases that a guard left. `checked` is the
     /// narrower type at the expression. Gives nothing when no guard ran, because
-    /// a value of any case can arrive then.
+    /// a value of any case can arrive then. The declared type `target` can be
+    /// optional.
     pub(super) fn narrowed_union(
         &mut self,
         f: &mut Frame,
         v: &Value,
-        ty: TypeId,
+        target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        let ty = match self.plan.types[target.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => target,
+        };
         let (Some(variants), TypeDef::Union { cases }) =
             (self.variants.get(&v.ty), &self.plan.types[v.ty.0 as usize])
         else {
@@ -423,8 +428,10 @@ impl<'a> Lower<'a, '_> {
             arms,
             default: None,
         };
-        let value = f.push(ty, read, v.trace.clone());
-        Ok(Some(value.with_allocations(allocations)))
+        let value = f
+            .push(ty, read, v.trace.clone())
+            .with_allocations(allocations);
+        self.convert_value(f, value, target).map(Some)
     }
 
     /// The verifier needs a local proof even when an earlier guard returned.
@@ -1005,8 +1012,8 @@ impl<'a> Lower<'a, '_> {
         }
         if v.ty != payload && self.variants.contains_key(&v.ty) {
             let checked = self.graph.checked(&f.file, e.span())?.clone();
-            if let Some(narrowed) = self.narrowed_union(f, &v, payload, &checked)? {
-                return self.cast_value(f, narrowed, ty, e.span());
+            if let Some(narrowed) = self.narrowed_union(f, &v, ty, &checked)? {
+                return Ok(narrowed);
             }
         }
         self.cast_value(f, v, ty, e.span())

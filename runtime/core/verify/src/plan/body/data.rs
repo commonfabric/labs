@@ -175,6 +175,8 @@ impl InstructionCheck<'_, '_, '_> {
                         self.operand(*value, &TypeDef::String)?;
                         self.exact_result(Some(ty))?;
                     } else {
+                        // An absent value has no text.
+                        require(!matches!(s.ty(ty)?, TypeDef::Optional { .. }), OperandType)?;
                         self.typed(*value, ty)?;
                         self.result(&TypeDef::String)?;
                     }

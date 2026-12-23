@@ -98,19 +98,23 @@ export default pattern((state: PatternState<State>) => ({
 ```
 
 Declare only the fields that you use. An object can hold others, which are not
-kept. If a declared field is missing or has another type, the event is refused
-and changes nothing. The message names the place, for example
-`JSON.parse at [2].loaves: expected a number, found a string`.
+kept. If a declared field has another type, or a field without `?` is missing,
+the event is refused and changes nothing. The message names the place, for
+example `JSON.parse at [2].loaves: expected a number, found a string`.
+
+You can `push` to the array that `JSON.parse` returns. To add to an array inside
+the result, make a new one: `const items = [...page.items, item]`.
 
 `JSON.parse` takes no `null`: the compiler refuses a declared type that contains
 it, and `JSON.stringify` refuses to write one. If a service sends `null` in a
 field that you do not use, leave the field out of the type.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
-more than 1,048,576 characters. The work of an event is limited too. Reading
-1,000 records with twenty fields each takes about two thirds of it, and a field
-that you do not declare counts as well. Ask a service for small pages, or for
-only the fields that you use, if it can send more.
+more than 1,048,576 UTF-16 code units, the unit that `length` counts. The work
+of an event is limited too. Reading 1,000 records with twenty fields each takes
+about two thirds of it, and a field that you do not declare counts as well. Ask
+a service for small pages, or for only the fields that you use, if it can send
+more.
 
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored

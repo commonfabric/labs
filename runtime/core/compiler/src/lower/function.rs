@@ -2190,6 +2190,16 @@ impl<'a> Lower<'a, '_> {
         self.library_regex(f, op, ty, values, None)
     }
 
+    /// Marks an array that an operation of the library returned. Nothing else
+    /// refers to it, so the function can change it.
+    pub(super) fn fresh_array(&self, f: &Frame, value: Value) -> Value {
+        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Array { .. }) {
+            value.with_allocations(f.fresh_allocation())
+        } else {
+            value
+        }
+    }
+
     fn library_regex(
         &mut self,
         f: &mut Frame,
@@ -2200,15 +2210,17 @@ impl<'a> Lower<'a, '_> {
     ) -> Value {
         let arguments = values.iter().map(|v| v.id).collect();
         let trace = values.into_iter().flat_map(|v| v.trace).collect();
-        f.push(
-            self.ty(ty),
+        let ty = self.ty(ty);
+        let result = f.push(
+            ty,
             Operation::Library {
                 op: LibraryOpId(op as u32),
                 arguments,
                 regex,
             },
             trace,
-        )
+        );
+        self.fresh_array(f, result)
     }
 
     pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
