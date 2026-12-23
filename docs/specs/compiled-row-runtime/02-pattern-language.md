@@ -1674,7 +1674,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
   `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
   Each is a finite set of strings, taken from the emoji data of the
-  execution profile's Unicode version (CORE-90), and a class that holds
+  build's Unicode version (CORE-90, CORE-113), and a class that holds
   strings matches the longest of them that matches at the position. A
   match is therefore still bounded as CORE-71 bounds it. A handler tests
   that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.
