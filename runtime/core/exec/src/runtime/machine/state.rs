@@ -74,7 +74,7 @@ impl Machine<'_, '_, '_> {
 
     /// Resolves the existence label shared by a present and an absent row.
     pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
-        if self.environment.world.withheld.contains_key(key) {
+        if self.environment.world.omitted.contains_key(key) {
             return Err(Failure::read_refused());
         }
         crate::cfc::row_membership(self.environment.world, key, self.labels)

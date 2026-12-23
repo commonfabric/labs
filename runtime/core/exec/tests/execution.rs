@@ -2654,7 +2654,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         (elsewhere, &strict, QUERY, true),
         (key(&identity, 1), &verified, lookup, false),
     ] {
-        world.withheld = [(withheld.clone(), ())].into();
+        world.omitted = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
             query,
             &[],

@@ -328,7 +328,7 @@ pub(crate) fn row_membership(
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.withheld.contains_key(key) {
+    if world.omitted.contains_key(key) {
         return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)

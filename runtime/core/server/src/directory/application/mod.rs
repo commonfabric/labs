@@ -1752,7 +1752,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
-            *world.withheld = withheld.into_iter().collect();
+            *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {

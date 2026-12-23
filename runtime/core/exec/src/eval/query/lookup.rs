@@ -71,7 +71,7 @@ fn versions(world: &crate::World) -> [Rc<()>; 8] {
     [
         world.positions.version(),
         world.tombstones.version(),
-        world.withheld.version(),
+        world.omitted.version(),
         world.field_labels.version(),
         world.existence.version(),
         world.policies.version(),

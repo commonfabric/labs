@@ -644,10 +644,10 @@ fn child_captures_keep_only_selected_rows_and_their_labeled_order() {
     }
     parent.inputs.insert(InputId(0), (key(1, 255), FieldId(1)));
     for row in [key(1, 1), key(2, 1)] {
-        parent.withheld.insert(row, ());
+        parent.omitted.insert(row, ());
     }
     let mut child = captured_world(&parent, &[RelationId(2)].into());
-    assert!(child.withheld.keys().eq([&key(2, 1)]));
+    assert!(child.omitted.keys().eq([&key(2, 1)]));
     assert_eq!(child.rows.len(), 2);
     assert_eq!(child.row_order.len(), 2);
     for row in [key(2, 0), key(2, 255)] {
@@ -658,7 +658,7 @@ fn child_captures_keep_only_selected_rows_and_their_labeled_order() {
     child.rows.remove(&key(2, 0));
     assert_eq!(parent.rows.len(), 4);
     let empty = captured_world(&parent, &Default::default());
-    assert!(empty.rows.is_empty() && empty.row_order.is_empty() && empty.withheld.is_empty());
+    assert!(empty.rows.is_empty() && empty.row_order.is_empty() && empty.omitted.is_empty());
 }
 
 #[test]
