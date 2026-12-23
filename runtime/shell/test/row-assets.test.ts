@@ -2760,7 +2760,8 @@ it("T-CLIENT-38 lets any pattern embed instances, which embed others in turn", (
       await page.getByText("Counter is the 1st number").waitFor();
 
       const count = page.getByRole("status", { name: "Count" });
-      const step = page.frameLocator("cf-iframe iframe").locator("#step");
+      const step = page.frameLocator("cf-iframe iframe").frameLocator("iframe")
+        .locator("#step");
       await step.click();
       await count.getByText("1", { exact: true }).waitFor();
 

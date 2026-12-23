@@ -243,6 +243,17 @@ impl Material {
     }
 }
 
+impl Material {
+    /// Returns the plan for a space that does not hold it yet. A plan that
+    /// only a space already holding it may keep is refused.
+    fn new_plan(&self) -> HostResult<&InstalledPlan> {
+        if !self.admitted {
+            return Err("The release sets an attribute that a new plan may not set".into());
+        }
+        Ok(&self.plan)
+    }
+}
+
 struct Prepared<'a> {
     history: &'a History,
     source: &'a Source<'a>,
@@ -425,12 +436,9 @@ impl Prepared<'_> {
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
-        let plan = self.material.plan.verified();
+        let plan = self.material.new_plan()?.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
-        }
-        if !self.material.admitted {
-            return Err("The release sets an attribute that a new plan may not set".into());
         }
         let prior_reach = before
             .as_ref()
@@ -831,6 +839,62 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     assert!(poll!(&mut again.gated[0]).is_ready());
     assert!(refresh().await.gated.is_empty());
     directory.shutdown().await;
+}
+
+#[cfg(test)]
+#[test]
+fn a_release_offers_no_new_plan_that_sets_an_unlisted_attribute() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_ir::plan::{TemplateNode, decode_hashed_executable, executable_hash};
+
+    let source = r#"
+        import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+        export const Page = pattern((_: PatternState<{}>) => ({
+            [UI]: <div title="text">text</div>
+        }));"#;
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    })
+    else {
+        panic!("The pattern does not compile")
+    };
+    let (listed, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let mut unlisted = listed.clone();
+    let mut renamed = 0;
+    for template in unlisted.templates.values_mut() {
+        if let TemplateNode::Element { attributes, .. } = &mut template.root
+            && let Some(value) = attributes.remove("title")
+        {
+            attributes.insert("popover".into(), value);
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 1);
+    let offers = |plan: ExecutablePlan| {
+        let hash = executable_hash(&plan).unwrap();
+        let plan = InstalledPlan::from_executable(plan, hash).unwrap();
+        Material {
+            admitted: plan.verified().admit_new().is_ok(),
+            plan: Arc::new(plan),
+            lock: vec![],
+            imports: vec![],
+            bundle: None,
+        }
+        .new_plan()
+        .is_ok()
+    };
+    assert!(offers(listed));
+    assert!(!offers(unlisted));
 }
 
 pub(super) fn apply(
