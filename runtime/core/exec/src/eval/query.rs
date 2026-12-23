@@ -178,6 +178,7 @@ pub(super) fn evaluate(
     counts.query_evaluations += 1;
     counts.unavailable = None;
     counts.refused_wish = None;
+    counts.waiting = false;
     counts.clearance_denied = false;
     let mut read = Read {
         evaluator,
@@ -478,15 +479,16 @@ impl Read<'_, '_> {
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
         }
+        let unguarded = |input: &&Unavailable| {
+            !query
+                .guards
+                .iter()
+                .any(|g| g.parameter == input.parameter && g.path == input.path)
+        };
         let reasons = self
             .unavailable
             .iter()
-            .filter(|input| {
-                !query
-                    .guards
-                    .iter()
-                    .any(|g| g.parameter == input.parameter && g.path == input.path)
-            })
+            .filter(unguarded)
             .inspect(|entry| {
                 if entry.path.is_empty()
                     && let ParameterSource::Input { input } = params[&entry.parameter].0.source
@@ -499,6 +501,19 @@ impl Read<'_, '_> {
             .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
         if let Some(reason) = crate::availability::Unavailable::first(reasons) {
             self.counts.unavailable = Some(reason);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use UnavailableReason::{Pending, Syncing};
+                let waits = |entry: &Unavailable| {
+                    matches!(*entry.reason.value, Value::Reason(Pending | Syncing))
+                        || entry.path.is_empty()
+                            && matches!(
+                                params[&entry.parameter].0.source,
+                                ParameterSource::Input { input } if self.evaluator.unmatched(input)
+                            )
+                };
+                self.counts.waiting = self.unavailable.iter().filter(unguarded).all(waits);
+            }
             return Err(Refusal::Refused);
         }
         Ok((params, mask))

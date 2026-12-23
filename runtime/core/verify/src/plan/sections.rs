@@ -258,11 +258,11 @@ impl Schema<'_> {
                     } => {
                         nodes.extend(children);
                         for attr in attributes.values() {
-                            if let Attribute::Hole { hole } = attr {
+                            if let Some(hole) = attr.hole() {
                                 require(
                                     template
                                         .holes
-                                        .get(hole)
+                                        .get(&hole)
                                         .is_some_and(|h| h.sink != SinkClass::Title),
                                     InvalidTemplate,
                                 )?;
@@ -1217,7 +1217,7 @@ impl Schema<'_> {
         children: &[TemplateNode],
     ) -> Check {
         let attr = |name: &str| props.get(&Text::from(name));
-        let bound = |name: &str| matches!(attr(name), Some(Attribute::Hole { .. }));
+        let bound = |name: &str| attr(name).is_some_and(|a| a.hole().is_some());
         let constant = |attr: &Attribute| match attr {
             Attribute::Constant { value } => self.plan.constants.get(value.0 as usize),
             _ => None,
@@ -1499,6 +1499,31 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
+                if tag.index_key() == b"cf-url-param" {
+                    // A link raises this event with no gesture, so its handler
+                    // may change nothing outside the session.
+                    let mut events = events.iter();
+                    let (Some((event, binding)), None) = (events.next(), events.next()) else {
+                        return Err(InvalidTemplate);
+                    };
+                    let name = match attributes.get(&Text::from("name")) {
+                        Some(Attribute::Constant { value }) => match self.constant(*value)? {
+                            Constant::Value { value, .. } => literal_text(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    require(
+                        !native
+                            && children.is_empty()
+                            && attributes.len() == 2
+                            && attributes.contains_key(&Text::from("value"))
+                            && name.is_some_and(|name| url_parameter(&name))
+                            && event.index_key() == b"cf-change"
+                            && binding.prediction == Prediction::SessionLocal,
+                        InvalidTemplate,
+                    )?;
+                }
                 if tag.index_key() == b"cf-principal" {
                     let [TemplateNode::Hole { hole }] = children.as_slice() else {
                         return Err(InvalidTemplate);
@@ -1675,9 +1700,17 @@ impl Schema<'_> {
                             };
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
-                        Attribute::Hole { hole } => {
+                        Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            if let Attribute::Named { shape, .. } = attribute {
+                                require(
+                                    !native
+                                        && matches!(hole.sink, SinkClass::ComponentProperty { .. }),
+                                    InvalidTemplate,
+                                )?;
+                                self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
+                            }
                             // These components receive public properties. An attribute
                             // hole would check only the viewer's display clearance.
                             if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
@@ -2735,8 +2768,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vscroll
-        cf-vstack
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names
@@ -2770,6 +2803,19 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
         SinkClass::Attribute => true,
         _ => false,
     }
+}
+
+/// Accepts a name that a pattern may give a parameter of its page's URL. The
+/// shell keeps `panel`, the `k` of a device link and every name that begins
+/// with `cf-` for itself.
+pub fn url_parameter(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && !matches!(name, "panel" | "k")
+        && !name.starts_with("cf-")
 }
 
 /// Matches the browser renderer's restrictions on named component properties.

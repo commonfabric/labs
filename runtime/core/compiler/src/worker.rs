@@ -6,8 +6,8 @@ use commonfabric_core_compiler::{
 };
 
 /// Enters confinement before accepting any source bytes.
-pub fn run(limit: usize, types_only: bool) -> Result<(), Failure> {
-    crate::confinement::enter(limit);
+pub fn run(limit: usize, cpu_seconds: Option<u32>, types_only: bool) -> Result<(), Failure> {
+    crate::confinement::enter(limit, cpu_seconds);
     let input = read_frame(std::io::stdin().lock())?;
     let request = CompileRequest::decode(&input)?;
     drop(input);

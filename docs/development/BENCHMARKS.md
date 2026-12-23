@@ -59,7 +59,9 @@ Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and
 record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
-Keep loopback, simulated latency and measurements on the deployed site separate.
+`--mbps 15` limits the download rate of the page's socket, so that the size of a
+message costs time. Keep loopback, simulated latency and measurements on the deployed
+site separate.
 
 ## Report the measured boundary
 
@@ -83,16 +85,51 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours and on manual dispatch. The two jobs keep their results for 90 days.
+hours and on manual dispatch. One job takes every timing on one machine, because
+the report names one processor and carries one machine calibration. It keeps its
+results for 90 days.
 
-- The dashboard job runs `deno bench --json` over selected benchmarks in
+- The job runs `deno bench --json` over selected benchmarks in
   `base/collections`, `base/js-values` and `dashboard` on `ubuntu-32-core`. Its
   `bench-results` artifact contains JSON stdout and a copy of stderr.
   The key tile tracks cache hits and deep equality of dense object arrays.
-- The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
-  in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
-  contains `topics-figures.jsonl`. Each run starts with metadata followed by
-  the workload's measurements. The dashboard reads only `bench-results`.
+- The job runs the
+  [Topics workload](../../runtime/core/workloads/topics/README.md) in release
+  mode, and `tasks/add-topics-engine-benchmarks.ts` adds 20 of its timings to the
+  same report. They are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=topics%20engine`. Use these charts to see
+  movements over weeks. A single run can differ much from the one before it with
+  no code change, so they are not a check. The `compiled-row-bench-results`
+  artifact contains `topics-figures.jsonl`, which has every timing with its
+  rows, pages and syncs. Each run starts with metadata followed by the workload's
+  measurements.
+- The job then times the Topics page in Chrome, on a generated board of 4,800
+  topics at a 28 ms round trip and 15 Mbit/s, and
+  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  They are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=topics%20page`. These times are mostly
+  simulated network wait, so read them without the machine calibration. Opening
+  and reloading the board use the demo client, not the web shell.
+
+The dashboard reads only `bench-results`. The job saves its Rust dependencies in
+a build cache for later runs.
+
+## The nightly comparison of the Topics page
+
+The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
+`main` against a baseline commit every night, both on one machine, and writes a
+table to the run's summary. `deno task bench-topics-guard` runs the same
+comparison locally. It builds both versions, discards one run of each and times
+each version twice. It compares each version's lowest time and lowest byte count.
+
+`runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
+the limits: one for time, and a smaller one for the bytes an action moves over
+the socket, which hardly vary between runs. The workflow only reports. Without
+`--report-only`, the task fails when an action exceeds either limit.
+
+After a gain lands on `main`, move the baseline to that commit, so that a later
+slowdown is measured from the faster version. Move it too when the generated
+board changes, because the task refuses to compare different boards.
 
 ## Constraints on bench files
 
