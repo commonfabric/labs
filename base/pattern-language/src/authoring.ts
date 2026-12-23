@@ -731,10 +731,43 @@ export declare function fetchJson<T>(
   request: DemandOptions & { url: string | undefined } & ReplyCheck<T>,
 ): DemandResult<T>;
 
-/** Reads a repeatable GET or enqueues a mutation from a handler. */
-export declare function fetch(
-  request: DemandOptions & { url: string; method?: "GET" },
-): DemandResult<string>;
+/** The requested headers of a response. */
+interface Headers<Name extends string> {
+  /**
+   * Returns a header, or `undefined` if the response has none with this name.
+   * A header that the server sent several times is one text, joined by `, `.
+   */
+  get(name: Name): string | undefined;
+}
+
+/** A response of any status. */
+interface Response<Name extends string> {
+  /** The status code, such as 200 or 404. */
+  readonly status: number;
+
+  /** Whether the status is from 200 to 299. */
+  readonly ok: boolean;
+
+  /** The body as text. */
+  readonly text: string;
+
+  /** The headers that `responseHeaders` lists. */
+  readonly headers: Headers<Name>;
+}
+
+/**
+ * Reads a repeatable GET with its status and headers, or enqueues a mutation
+ * from a handler.
+ */
+export declare function fetch<const Name extends string = never>(
+  request: DemandOptions & {
+    url: string | undefined;
+    method?: "GET";
+
+    /** The headers to return, from those that the destination allows. */
+    responseHeaders?: readonly Name[];
+  },
+): DemandResult<Response<Name>>;
 export declare function fetch(
   request: {
     sink?: string;

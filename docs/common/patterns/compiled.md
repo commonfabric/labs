@@ -47,6 +47,18 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+If a function that computes a displayed value throws, that value shows nothing
+and the rest of the view stays. Use `isUnavailable` to show something in its
+place, as in `{isUnavailable(total) ? "Check the amounts" : total}`. A control
+that would send the failed value is refused, and a child that would receive it
+is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
+row's value is missing. An object keeps its other properties when one of them
+failed, and an array that holds a failed element, such as `orders.map(price)`,
+is unavailable as a whole. A list whose filter, order or
+number of rows cannot be computed makes the whole view unavailable. So does a
+statement that only checks something, such as `check(state.total)`. Inside the
+function of a row, such a statement makes only that row's values unavailable.
+
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
 compares with the row, runs for each row.
@@ -116,8 +128,8 @@ can grow past that.
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
-rest of the page. Without the test, the whole page is unavailable to that
-reader.
+rest of the page. Without the test, the whole page is unavailable to a reader
+who has no access. If the provider failed, only what shows the title is empty.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
@@ -183,7 +195,8 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field has another type, or a field without `?` is missing,
 the event is refused and changes nothing. The message names the place, for
-example `JSON.parse at [2].loaves: expected a number, found a string`.
+example `JSON.parse at [2].loaves: expected a number, found a string`. In a
+view, such a result is unavailable, and the other values stay.
 
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
@@ -245,6 +258,61 @@ server has run the handler. Such a handler cannot change `PerSession` state,
 which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
+
+## Read a response and its headers
+
+In a pattern's body, a GET request with `fetch` gives the status, the text and
+the headers of the response. A handler sends its request and gets no answer.
+List the headers that you read in the request. For example, a service that sends
+a long list in pages names the next page in `Link`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  fetch,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type State = { path: string };
+
+export default pattern((s: PatternState<State>) => {
+  const page = fetch({
+    url: s.path,
+    responseHeaders: ["Link", "Retry-After"],
+    freshness_interval_ms: 60_000,
+  });
+  const response = page.result;
+  return {
+    [UI]: (
+      <div>
+        {page.pending && <p>Loading</p>}
+        {page.error && <p>The request failed: {page.error}</p>}
+        {response && (response.ok ? <pre>{response.text}</pre> : (
+          <p>
+            The service answered {response.status}. Try again in{" "}
+            {response.headers.get("Retry-After") ?? "some"} seconds.
+          </p>
+        ))}
+        {response?.headers.get("Link") && <p>There are more pages.</p>}
+      </div>
+    ),
+  };
+});
+```
+
+`headers.get` takes a name from `responseHeaders`, written the same way, and
+gives `undefined` if the response has no such header. The server that runs the
+pattern has to allow each header for the destination. If it does not, `error` is
+`Destination`, nothing is sent, and the server prints the name of the header.
+Cookies and authentication headers never reach a pattern.
+
+A response is stored and used again, whatever its status is. This page asks
+again after a minute because it sets `freshness_interval_ms`.
+
+Use `fetchText` or `fetchJson` if you need only the body. They give an error for
+a status outside 200 to 299.
 
 ## Tell `null` from a missing value
 
