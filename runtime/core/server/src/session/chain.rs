@@ -682,6 +682,18 @@ impl Verified {
         self.policy.as_ref().is_none_or(|p| p.revoked(link))
     }
 
+    /// Whether one of `revocations` revokes a link of the chain or the read
+    /// grant.
+    pub(crate) fn revoked_by(&self, revocations: &[Revocation]) -> bool {
+        revocations.iter().any(|revocation| {
+            self.links.iter().any(|link| revocation.revokes(link))
+                || self
+                    .read
+                    .as_ref()
+                    .is_some_and(|(grant, _)| revocation.revokes(grant))
+        })
+    }
+
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }

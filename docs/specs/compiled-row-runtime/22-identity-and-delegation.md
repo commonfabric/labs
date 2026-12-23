@@ -490,8 +490,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A
-  session whose chain no longer holds receives `closing`
+  the expiry, or after a revocation the server holds, is refused. A host
+  that takes over the files of a home space holds the revocations recorded
+  in them from then on, without a restart. A session whose chain no longer
+  holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
   class `policy`.
@@ -625,6 +627,9 @@ social space, and a profile exists so that it does not.
   revocation. An idle agent's session under an `acts-for` delegation of 30
   days, which a server accepts by default, ends in the same way, and a new
   one is refused before and after a restart. A longer delegation is refused.
+  The home space moves to another host, which records a revocation, and back
+  to the first, which kept running: the agent's idle session there ends, and
+  a new one is refused.
   A delegation that expires while its session is open stops at the first use
   after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through

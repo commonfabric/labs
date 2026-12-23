@@ -1269,14 +1269,19 @@ impl Directory {
         Ok(Self { shared, sweeper })
     }
 
+    /// Makes `policy` read this directory's revocations first. One that a
+    /// space brings later ends each of the `sessions` that uses its
+    /// delegation.
     pub(crate) fn install_revocations(
         &self,
         policy: &mut crate::lifecycle::chain::Policy,
+        sessions: &crate::lifecycle::Sessions,
     ) -> HostResult<()> {
-        policy.revocations = self
-            .shared
-            .catalog
-            .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
+        policy.revocations = self.shared.catalog.provider(
+            policy.revocations.clone(),
+            Arc::downgrade(&self.shared),
+            sessions,
+        )?;
         Ok(())
     }
 
@@ -2566,12 +2571,12 @@ impl Shared {
         if turn.slot.holds_files() {
             return Err("The space is open: evict it first".into());
         }
-        // Index any revocations already recorded in the mounted space's
-        // restore journal so they are honoured locally (LABS-6).
+        // The home can bring revocations that another host recorded. They
+        // hold before the gate admits it.
         let journal = layout::locate(&root.join("restore"), id)?;
         if journal.try_exists()? {
             self.catalog
-                .index_revocations(id, &read_restore(&journal)?.revocations)?;
+                .recover_revocations(id, &read_restore(&journal)?.revocations)?;
         }
         // Read again from the new root.
         turn.slot.record = Registration::Unknown;

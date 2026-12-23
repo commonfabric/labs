@@ -1767,7 +1767,10 @@ mod tests {
     fn a_deleted_space_still_revokes_its_delegations_after_a_restart() -> HostResult<()> {
         use crate::{
             directory::{CreationPolicy, Directory, layout::sharded_path},
-            lifecycle::chain::{Policy, Revocations},
+            lifecycle::{
+                Deployment,
+                chain::{Policy, Revocations},
+            },
         };
         use commonfabric_core_identity::{
             DelegationId, MlDsa65Did, Revocation, SigningKey, Target,
@@ -1781,7 +1784,8 @@ mod tests {
                 Ok(())
             }
         }
-        let [space, delegate] = [1, 2].map(|n| SigningKey::from_seed(&[n; 32]));
+        let [space, delegate, server] = [1, 2, 3].map(|n| SigningKey::from_seed(&[n; 32]));
+        let sessions = Deployment::new(server, Default::default())?.sessions;
         let id = space.did().digest();
         let link = [4; 16];
         let proof = Revocation::sign(&space, space.did().clone(), Target::Id(link))?;
@@ -1811,7 +1815,7 @@ mod tests {
                 reads_for_ms: 0,
                 revocations: std::sync::Arc::new(Nothing),
             };
-            directory.install_revocations(&mut policy)?;
+            directory.install_revocations(&mut policy, &sessions)?;
             let revoked = |link| {
                 policy
                     .revocations
