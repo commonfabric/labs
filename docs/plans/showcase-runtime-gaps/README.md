@@ -17,7 +17,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | reproducing |
-| 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | reproducing on #10898 first |
+| 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | #10898 repairs all command-line cases at `541bf5126e`; the open page and a merge with `main` are still to be checked |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | reproducing |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | | | ☐ | ☐ | building on #10891 at `170bb35240`; takes #10953 from `main` when it is merged |
 | 5 | Turn, move and scale |  | | | ☐ | | | ☐ | ☐ | not started; after 4 |
