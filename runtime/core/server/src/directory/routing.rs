@@ -4143,7 +4143,13 @@ impl Shared {
                         .get(&sub_id)
                         == Some(&id.to_vec());
                     let mut held = None;
-                    if subscribed || options.once {
+                    // The queue can have no session left for this browser.
+                    let connected = slot
+                        .live
+                        .as_ref()
+                        .and_then(|live| live.engine.as_ref())
+                        .is_some_and(|engine| engine.has_client(peer));
+                    if subscribed || options.once && connected {
                         slot.update(|mut live| {
                             live.application.writer = Arc::downgrade(peer);
                             let (live, changed, at) = live.fire_read_issues(
@@ -6991,6 +6997,98 @@ export const Work = pattern((s: PatternState<State>) => {
         );
 
         directory.shutdown().await;
+        Ok(())
+    }
+
+    /// The queue refuses a read when it has no session left for the browser.
+    /// Such a read sends no event (VIEW-90).
+    #[tokio::test]
+    async fn a_single_read_that_the_queue_refuses_sends_no_event() -> HostResult<()> {
+        const GREETING: &str = r#"
+import { pattern, once, handler, UI, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State {
+    version: Default<number, 1>;
+    seen: PerUser<Default<string, "">>;
+}
+const remember = handler<{ text: string }, State>(({ text }, s) => { s.seen = s.seen + text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const mine = once<PerUser<boolean>>(remember(s), s.version > 0 ? { text: "x" } : undefined, s.version);
+    return { remember: remember(s), [UI]: <p>{mine.pending ? "Waiting" : s.seen}</p> };
+});
+"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_author_lease, author, _author_out) = connect(&host);
+        let (_first_lease, mut first, mut first_out) = connect_as(&host, AuthorityCase::Direct, 4);
+        let (_other_lease, mut other, mut other_out) = connect_as(&host, AuthorityCase::Direct, 5);
+        for peer in [&mut first, &mut other] {
+            let peer = Arc::get_mut(peer).unwrap();
+            peer.engine = true;
+            peer.limits.max_sessions = 1;
+        }
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (space, _) = create_space(&directory, &author)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(space).unwrap();
+        turn.slot.wake(shared, space)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &author, 2, &first, Role::Writer)?;
+        grant_role(live, &author, 3, &other, Role::Writer)?;
+        let (instance, ..) = install_setter(live, &author, GREETING)?;
+        let plan = live.instance_plan(&first, instance, None).unwrap();
+        let view = crate::http::root_view(&plan.plan).unwrap().0;
+        let mut read = |peer: &Arc<Peer>, once: bool| -> HostResult<bool> {
+            let mut wrote = false;
+            shared.serve(
+                &mut turn.slot,
+                peer,
+                Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id: 1,
+                        request_id: 1,
+                        space: space.to_vec(),
+                        instance: instance.to_vec(),
+                        view,
+                        parameters: vec![],
+                        window: ViewWindow {
+                            cursor: vec![],
+                            count: 10,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    }),
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut wrote,
+            )?;
+            Ok(wrote)
+        };
+        assert!(
+            read(&first, false)?,
+            "the first person's page sends an event"
+        );
+        assert!(matches!(
+            ServerMessage::decode(&first_out.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        assert!(!read(&other, true)?, "a refused read sends no event");
+        assert!(matches!(
+            ServerMessage::decode(&other_out.try_recv()?.0)?,
+            ServerMessage::Refusal(_)
+        ));
         Ok(())
     }
 
