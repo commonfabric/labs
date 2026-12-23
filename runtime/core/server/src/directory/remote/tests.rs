@@ -91,6 +91,24 @@ import {pattern, type PatternState, type Default} from "@commonfabric/pattern-la
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
 "#;
 
+/// Reads two of the three fields that [`ROOM`] exports.
+const ROOMS: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {card:InstanceRef<{room:{name:string;place:string}}>};
+const addCard = handler<Entry,{cards:Default<Entry[],[]>}>(({card},s)=>{s.cards.push({card});});
+export default pattern((s:PatternState<{cards:Default<Entry[],[]>}>)=>({
+    addCard:addCard(s), rooms:s.cards.map(row=>`${row.card.room.name}, ${row.card.room.place}`)
+}));
+"#;
+
+const ROOM: &str = r#"
+import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{name:string;place:string}>)=>({
+    room:{floor:"tiles",name:s.name,place:s.place}
+}));
+"#;
+
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
@@ -954,6 +972,24 @@ async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() ->
         let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
         assert_eq!(rejected(outcome), ReasonClass::Unavailable);
     }
+    Ok(())
+}
+
+// DATA-34, XSPACE-38. The other server sends the whole record.
+#[tokio::test]
+async fn a_view_reads_the_fields_of_a_remote_record_by_name() -> HostResult<()> {
+    let room = |public: TimedLabel| {
+        let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
+        let fields = [text("tiles"), text("Laundry"), text("Cellar")];
+        Value::Record((0..).zip(fields).collect())
+    };
+    let host = Host::with(ROOMS, ready(image(ROOM, "room", room, 1))).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    committed(host.settle(&mut client, host.remote("addCard", 1)).await?);
+    assert_eq!(
+        host.subscribe(&mut viewer, "rooms").await?,
+        ["Laundry, Cellar"]
+    );
     Ok(())
 }
 
