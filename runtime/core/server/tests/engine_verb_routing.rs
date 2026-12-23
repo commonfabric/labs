@@ -195,6 +195,36 @@ fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, Handler
     seed_source(BOARD, collide)
 }
 
+/// Installs a pattern and the patterns it creates for members 1 and 2.
+fn seed_pattern(source: &str) -> (tempfile::TempDir, PlanHash, PlanLock) {
+    let compiled = compile_board(source);
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let path = dir.path().join(format!("{}.plan", socket::hex(hash)));
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut paths = compiled
+        .links
+        .iter()
+        .map(|link| write(&link.plan_hash, &link.plan_bytes))
+        .collect::<Vec<_>>();
+    paths.push(write(&hash.0, &compiled.plan_bytes));
+    installed::seed(
+        dir.path(),
+        7,
+        &plan,
+        PlanAssets::load(&paths).unwrap(),
+        &[1, 2],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            ..Default::default()
+        },
+    );
+    (dir, hash, compiled.updated_lock)
+}
+
 fn seed_source(source: &str, collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
     let compiled = board_export(source, collide);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
@@ -1947,6 +1977,376 @@ export const Topics = pattern((s:PatternState<State>)=>({
     assert_eq!(receipt.json["status"], "committed", "{:?}", receipt.json);
     mount.unmount().await.unwrap();
     drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The page reads three lists, so its session subscribes through the queue.
+const NOTES: &str = r#"
+import {
+  handler, once, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession,
+} from "@commonfabric/pattern-language";
+
+interface Shown {}
+type NoteInput = { title: Default<string, "Note"> };
+export const Note = pattern<NoteInput, Shown>((s: PatternState<NoteInput>) => ({
+  [UI]: <p>{s.title}</p>
+}));
+type Board = {
+  title: Default<string, "">;
+  count: Default<number, 0>;
+  draft: PerSession<Default<string, "">>;
+  topics: Default<{ name: string; piece: InstanceRef<Shown> }[], []>;
+  marks: Default<{ name: string }[], []>;
+};
+const add = handler<void, Pick<Board, "count" | "topics">>((_, s) => {
+  s.count = s.count + 1;
+});
+const bump = handler<void, Pick<Board, "count">>((_, s) => { s.count = s.count + 10; });
+const close = handler<void, Pick<Board, "title">>((_, s) => { s.title = "Closed"; });
+const make = handler<void, Pick<Board, "topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name: "New", piece });
+});
+export const Topics = pattern((s: PatternState<Board>) => ({
+  append: add(s),
+  create: make(s),
+  count: s.count,
+  [UI]: <div>
+    <span>{s.title}</span><span>{s.draft}</span><i>{s.count}</i>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={bump(s)}>Bump</button>
+    <button onClick={close(s)}>Close</button>
+    <button onClick={make(s)}>Make</button>
+    {s.topics.map(topic => <p>{topic.name}</p>)}
+    {s.marks.map(mark => <p>{mark.name}</p>)}
+  </div>
+}));
+"#;
+
+fn click(
+    tab: &socket::Socket,
+    hash: PlanHash,
+    lock: &PlanLock,
+    handler: &str,
+    id: u8,
+) -> client::Event {
+    let mut event = socket::browser_event(tab, 7, hash, &[id; 32]);
+    event.handler = HandlerId(lock.handlers.active[&format!("entry#{handler}")]);
+    event.arguments.clear();
+    event
+}
+
+/// Sends an event and returns its outcome, past any other member's updates.
+async fn settle(tab: &mut socket::Socket, event: &client::Event) -> Outcome {
+    send(tab, event).await;
+    loop {
+        let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+            panic!("Expected an outcome")
+        };
+        if let Some(outcome) = frame
+            .outcomes
+            .into_iter()
+            .find(|o| o.client_event_id == event.id)
+        {
+            return outcome.kind;
+        }
+    }
+}
+
+/// Reads a field of every stored row of the relation that declares it.
+fn stored(
+    dir: &std::path::Path,
+    lock: &PlanLock,
+    name: &str,
+) -> Vec<commonfabric_core_store::schema::Value> {
+    use commonfabric_core_store::schema::RelationKey;
+    let store = Store::open(installed::path(dir, 7)).unwrap();
+    let (relation, field) = lock
+        .fields
+        .iter()
+        .find_map(|(r, fields)| Some((*r, *fields.active.get(name)?)))
+        .unwrap();
+    store
+        .read(|s| {
+            let lineage = s.root_instance()?.unwrap().lineage;
+            let relation = RelationId(relation);
+            Ok(s.scan_relation(RelationKey { lineage, relation })?
+                .into_iter()
+                .filter_map(|row| row.fields.get(&field).cloned())
+                .collect())
+        })
+        .unwrap()
+}
+
+/// Saves the source of the installed pattern and returns its new revision.
+/// Creating an instance needs the saved source of the pattern it links.
+async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        session::ClientKind,
+        source::{LockMode, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let (mut owner, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = SourceMessage::SavePattern {
+        request_id: 1,
+        space: installed::id(7).to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::ExpectedRevision(revision)),
+        client_event_id: Some(vec![revision as u8; 32]),
+        ..Default::default()
+    })
+    .unwrap();
+    owner.send(Message::Binary(save.into())).await.unwrap();
+    let reply = owner.next().await.unwrap().unwrap().into_data();
+    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
+    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+}
+
+/// What the older page's clicks get once the pattern was saved again.
+struct Upgraded {
+    /// The answer to the click that committed before the upgrade.
+    first: Outcome,
+    resent: Outcome,
+    resent_before_mount: Outcome,
+    /// The answers to a new click of the same button, sent twice.
+    stale: [Outcome; 2],
+    dir: tempfile::TempDir,
+    lock: PlanLock,
+}
+
+async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
+    assert_ne!(edited, NOTES);
+    let (dir, hash, lock) = seed_pattern(NOTES);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let revision = save(addr, &lock, 1, NOTES).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let event = click(&page, hash, &lock, handler, 1);
+    let first = settle(&mut page, &event).await;
+    assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
+    assert_eq!(settle(&mut page, &event).await, first);
+    drop(page);
+    save(addr, &lock, revision, edited).await;
+
+    let (mut page, token) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let url = format!("{}/api/bootstrap", installed::prefix(7));
+    let (status, _) = socket::get_with_bearer(addr, &url, Some(&socket::hex(&token))).await;
+    assert_eq!(status, 200);
+    page.instance = event.instance.as_slice().try_into().unwrap();
+    let resent_before_mount = settle(&mut page, &event).await;
+    let space = installed::id(7).to_vec();
+    let (mut page, _) =
+        socket::subscription(page, space, event.instance.clone(), false, view).await;
+    let resent = settle(&mut page, &event).await;
+    let next = click(&page, hash, &lock, handler, 2);
+    let stale = [
+        settle(&mut page, &next).await,
+        settle(&mut page, &next).await,
+    ];
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    Upgraded {
+        first,
+        resent,
+        resent_before_mount,
+        stale,
+        dir,
+        lock,
+    }
+}
+
+fn number(n: u32) -> commonfabric_core_store::schema::Value {
+    commonfabric_core_store::schema::Value::Number(f64::from(n).to_bits())
+}
+
+#[tokio::test]
+async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_change() {
+    let edited = NOTES.replace("<span>{s.title}</span>", "<b>{s.title}</b>");
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(2)]
+    );
+}
+
+#[tokio::test]
+async fn a_click_of_an_older_page_never_runs_another_handler_of_the_same_export() {
+    let edited = NOTES.replace("append: add(s)", "append: bump(s)");
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    // Both handlers answer with an equal outcome, so the count tells them apart.
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(1)]
+    );
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
+}
+
+#[tokio::test]
+async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instance() {
+    let edited = NOTES.replace(
+        "s.count = s.count + 1;",
+        r#"s.count = s.count + 1;
+  const piece: InstanceRef<Shown> = Note({ title: "Added" });
+  s.topics.push({ name: "Added", piece });"#,
+    );
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
+    assert_eq!(stored(dir, lock, "count"), [number(2)]);
+    assert_eq!(stored(dir, lock, "piece").len(), 1);
+}
+
+#[tokio::test]
+async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
+    let edited = NOTES.replace("<span>{s.title}</span>", "<b>{s.title}</b>");
+    let upgraded = click_across_an_upgrade("make", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
+        2
+    );
+}
+
+/// One member's button creates an instance, and both members keep working.
+async fn create_from_a_button(source: &str) {
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    send(&mut author, &make).await;
+    let frame = expect_subscription_update(&mut author, &[1], Some(1), "New").await;
+    let made = frame.outcomes.into_iter().next().unwrap().kind;
+    expect_update(&mut other, None, "New").await;
+    assert_eq!(settle(&mut author, &make).await, made);
+    let close = click(&other, hash, &lock, "close", 2);
+    send(&mut other, &close).await;
+    expect_update(&mut other, Some(2), "Closed").await;
+    expect_update(&mut author, None, "Closed").await;
+    let add = click(&author, hash, &lock, "add", 3);
+    let added = settle(&mut author, &add).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    drop((author, other));
+    // The next page opens a new queue over the stored instance.
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    assert_eq!(settle(&mut author, &make).await, made);
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "piece").len(), 1);
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(1)]);
+}
+
+#[tokio::test]
+async fn a_button_creates_an_instance_on_a_page_with_several_lists() {
+    create_from_a_button(NOTES).await;
+}
+
+#[tokio::test]
+async fn a_button_creates_an_instance_beside_a_per_session_column() {
+    let source = NOTES
+        .replace(
+            "marks: Default<{ name: string }[], []>",
+            "marks: Default<{ name: string; open: PerSession<Default<boolean, false>> }[], []>",
+        )
+        .replace(
+            "<p>{mark.name}</p>",
+            r#"<p>{mark.name}{mark.open ? "open" : "shut"}</p>"#,
+        );
+    assert_ne!(source, NOTES);
+    create_from_a_button(&source).await;
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = NOTES
+        .replace(
+            "export const Topics = pattern((s: PatternState<Board>) => ({",
+            r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
+  s.count = s.count + by;
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const send = note(s);
+  const sent = once(send, s.title === "" ? undefined : { by: 100 }, s.title);
+  return {
+  send,
+  pending: sent.pending,"#,
+        )
+        .replace("  </div>\n}));", "  </div>\n};});");
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let close = click(&author, hash, &lock, "close", 1);
+    let closed = settle(&mut author, &close).await;
+    assert!(matches!(closed, Outcome::Committed { .. }), "{closed:?}");
+    expect_frame(&mut author, &[1], None).await;
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
+}
+
+#[tokio::test]
+async fn a_button_whose_request_has_no_destination_is_refused_alone() {
+    let source = NOTES
+        .replace("import {\n", "import {\n  fetch,\n")
+        .replace(
+            "const close = ",
+            r#"const post = handler<void, Pick<Board, "title">>((_, s) => {
+  fetch({ method: "POST", url: "https://example.com/", body: s.title });
+});
+const close = "#,
+        )
+        .replace(
+            "<button onClick={close(s)}>Close</button>",
+            "<button onClick={close(s)}>Close</button><button onClick={post(s)}>Post</button>",
+        );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let post = click(&author, hash, &lock, "post", 1);
+    let posted = settle(&mut author, &post).await;
+    assert!(
+        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{posted:?}"
+    );
+    let close = click(&other, hash, &lock, "close", 2);
+    send(&mut other, &close).await;
+    expect_update(&mut other, Some(2), "Closed").await;
+    expect_update(&mut author, None, "Closed").await;
+    drop((author, other));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

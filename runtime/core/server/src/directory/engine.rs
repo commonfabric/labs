@@ -15,7 +15,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, VerbId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, RulePrincipal, VerbId};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -926,12 +926,60 @@ pub(super) fn invocation(
         return Some(export);
     }
     let handler = HandlerId(event.handler);
-    (directory_mounted
+    // The queue writes rows. The directory writer also creates instances,
+    // stages requests and fires the rules that run as their writer.
+    let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
+        h.bound
+            && (!h.effects.creates_instances.is_empty()
+                || !h.effects.effects.is_empty()
+                || installed
+                    .plan
+                    .rules
+                    .values()
+                    .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
+    });
+    (directory_only
+        || directory_mounted
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
+}
+
+/// CALL-8. Returns the installed plan where a browser event formed under an
+/// earlier plan may run in it. The handler the event names is its retry target
+/// (STORE-15), so the event runs that handler or none: both plans must export
+/// it as the same verb, with an equal argument contract.
+pub(super) fn upgraded_plan(
+    live: &Live,
+    peer: &Peer,
+    event: &crate::protocol::EventMessage,
+    policy: &CreationPolicy,
+    action: bool,
+) -> HostResult<Option<PlanHash>> {
+    let handler = HandlerId(event.handler);
+    if !crate::exec_core::is_refresh(event)
+        && let Some(previous) = event.plan
+        && let Ok(instance) = event.instance.as_slice().try_into()
+        && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && let Some(current) = live.instance_plan(peer, instance, None)
+        // Evidence and a paired edit describe the view of the earlier plan.
+        && !(action
+            && (event.evidence.is_some()
+                || peer.verified.paired_bytes(event).is_some()
+                || current.plan.interface.reviewed_writers.contains(&handler)))
+        && let Some(bytes) = live.core.executable_bytes(PlanHash(previous))?
+        && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+        && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
+        && crate::describe::same_call(&old, &current.plan, verb)
+        && current.plan.interface.verbs[&verb].handler == handler
+        && !policy.requires_review(&current, handler)
+        && !current.plan.interface.opened_handlers.contains(&handler)
+    {
+        return Ok(Some(current.hash));
+    }
+    Ok(None)
 }
 
 /// Checks reachable provider plans before loading a viewer's Home.

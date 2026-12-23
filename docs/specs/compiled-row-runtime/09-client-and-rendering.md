@@ -373,7 +373,7 @@ states what a committed outcome and a refusal carry:
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
 | `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the space failed during the turn. In the last case the event may have committed ([SERVER-65](11-server-host.md#faults)). The response says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
-| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the

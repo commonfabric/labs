@@ -574,7 +574,7 @@ client hold anything.
   | --- | --- |
   | Committed | Applies it. Predicted identifiers are replaced by the server's (CLIENT-46) |
   | Refused | Removes the event and each event that depends on it (CLIENT-48), returns session-scope writes (CLIENT-54), and adds each to the list of REPLICA-37 |
-  | `plan-changed` | The handler is gone or no longer accepts the arguments (LIFE-14). As for a refusal, after loading the new plan (CLIENT-26) |
+  | `plan-changed` | The handler is gone or no longer accepts the arguments (LIFE-14), or its verb runs through another handler (CALL-8). As for a refusal, after loading the new plan (CLIENT-26) |
   | `busy` | Keeps the event as uncertain, because it may have committed (CALL-7). Waits and sends again in order (CLIENT-24). The rate of SERVER-24 paces a long queue |
   | `fault` | As for a refusal |
 
