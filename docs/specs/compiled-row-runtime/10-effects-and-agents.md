@@ -618,9 +618,17 @@ to them.
   reference: the instance, the view, the row, and the column, with the
   session's token in a header. The server evaluates that value for the
   session's principal at that moment (DATA-11) and returns the bytes of
-  the reference it holds, whole or as a range. For a value the principal
-  may not read, a value that holds no reference, and bytes the store no
-  longer has, it returns the refusal of DATA-61 in equal bytes. No
+  the reference it holds, whole or as a range. It evaluates the view that
+  sent the reference on the inputs that view reads, among them the
+  person's home and the instances of other spaces it reaches. For a value
+  the principal may not read, a value that holds no reference, and bytes
+  the store no longer has, it returns the refusal of DATA-61 in equal
+  bytes. Where an input is in a space that cannot be read at that moment,
+  the server waits for it for a limited time and then answers that the
+  client may try again. That answer depends only on the input: it is the
+  same whether the value would be released or refused. A session that does
+  not hold the reference, because it was not sent it or was sent its
+  removal, is refused before any input is read. No
   request names a hash, and no location holds a token. The response
   states the stored media type and tells the browser to infer no other.
   This is how EFFECT-51 serves a large result too.

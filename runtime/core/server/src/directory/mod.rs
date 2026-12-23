@@ -368,6 +368,21 @@ pub mod measurement {
         JournalFrames(u64),
         IngressReplenished,
     }
+    /// Reaches the spaces of a directory after a server has taken it.
+    pub struct Spaces(std::sync::Arc<super::Shared>);
+
+    impl Spaces {
+        pub fn of(directory: &super::Directory) -> Self {
+            Self(directory.shared.clone())
+        }
+
+        /// Keeps every other use of a space waiting until the result is
+        /// dropped.
+        pub async fn hold(&self, id: super::SpaceId) -> impl Send + use<> {
+            self.0.projection_turn(id).await
+        }
+    }
+
     pub static INGRESS_BLOCK: std::sync::OnceLock<std::num::NonZeroU64> =
         std::sync::OnceLock::new();
     pub static OBSERVER: std::sync::OnceLock<fn(Observation)> = std::sync::OnceLock::new();

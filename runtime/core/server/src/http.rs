@@ -2110,7 +2110,11 @@ async fn fetch_file(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+/// How long a request waits for the inputs of the page that names its file.
+const FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+    use crate::directory::files::Fetched;
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
@@ -2121,14 +2125,37 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         column: request.column,
         path: request.path,
     };
-    let directory = state.directory.shared.clone();
-    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
-        return Some(unavailable());
+    let space = decode(&request.space)?;
+    let directory = &state.directory.shared;
+    let deadline = tokio::time::Instant::now() + FILE_WAIT;
+    let (media, bytes) = loop {
+        let turn = tokio::time::timeout_at(deadline, open_turn(directory, space));
+        let Ok(Some(turn)) = turn.await else {
+            return Some(unavailable());
+        };
+        let (shared, peer, at) = (directory.clone(), peer.clone(), at.clone());
+        let fetched = state
+            .lookup(move || shared.fetch(turn, &peer, at))
+            .await
+            .and_then(|fetched| fetched);
+        let sources = match fetched {
+            Ok(Fetched::File(media, bytes)) => break (media, bytes),
+            Ok(Fetched::Refused) => return None,
+            Ok(Fetched::Waiting(sources)) => sources,
+            Err(error) => {
+                crate::auth::log_error("Cannot read a file", error);
+                return None;
+            }
+        };
+        let ready = async {
+            for source in sources {
+                directory.source_ready(source).await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, ready).await.is_err() {
+            return Some(unavailable());
+        }
     };
-    let (media, bytes) = state
-        .lookup(move || directory.fetch(turn, &peer, at))
-        .await
-        .ok()??;
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
         let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {

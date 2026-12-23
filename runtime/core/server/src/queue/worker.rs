@@ -515,6 +515,23 @@ impl Running {
         Ok(())
     }
 
+    /// Reads the durable cut that a subscription opened now would read.
+    pub(crate) fn check_file(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        worlds: &mut crate::exec_core::Worlds,
+        actor: ActingSession,
+        at: &crate::directory::files::Location,
+    ) -> HostResult<Option<commonfabric_core_store::schema::BlobRef>> {
+        let sequencer = Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing);
+        let read = CoreRead {
+            sequencer: &sequencer,
+            labels: &mut self.labels,
+            worlds,
+        };
+        Ok(core.check_file(read, actor, at))
+    }
+
     pub(crate) fn policy_position(&self) -> commonfabric_core_kernel::MemoPosition {
         self.labels.position()
     }

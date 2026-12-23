@@ -20,16 +20,24 @@ use commonfabric_core_store::{
     schema::{BlobRef, Upload},
 };
 use hmac::Mac;
-use rusqlite::{Connection, params};
-use std::rc::Rc;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
 pub(crate) struct Delivery {
     pub request: SubscribeMessage,
     pub file: BlobRef,
     pub hash: commonfabric_core_ir::plan::PlanHash,
-    pub controls: super::application::Controls,
 }
 
+pub(crate) enum Fetched {
+    File(String, Vec<u8>),
+    /// The session was not sent this file, or its page does not release it now.
+    Refused,
+    /// An input of the page is in a space that could not be read in this turn.
+    Waiting(BTreeSet<SpaceId>),
+}
+
+#[derive(Clone)]
 pub(crate) struct Location {
     pub instance: SpaceId,
     pub view: u32,
@@ -253,73 +261,93 @@ impl Shared {
         )))
     }
 
+    /// Returns a file only after the page that delivered its reference, read
+    /// again now, still releases it to this session (EFFECT-59).
     pub(crate) fn fetch(
-        &self,
+        self: &Arc<Self>,
         mut turn: Turn,
         peer: &Peer,
         at: Location,
-    ) -> Option<(String, Vec<u8>)> {
-        turn.slot.wake(self, turn.id).ok()?;
-        let live = turn.slot.live.as_ref()?;
-        peer.verified.live(now()).ok()?;
-        if !peer.active() || !peer.read_access(live)?.can_read() {
-            return None;
-        }
-        let verify = |request: SubscribeMessage, branch, sent: &BlobRef, engine| {
-            let mut fresh =
-                Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
-            if let Some((hash, controls)) = engine {
-                fresh.application.as_mut()?.for_fetch(hash, controls)?;
-            }
-            fresh.release(
-                live,
-                peer,
-                request.sub_id,
-                &mut Dictionaries::default(),
-                false,
-            )?;
-            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
-            (current == sent && current.space == turn.id).then(|| current.clone())
+    ) -> HostResult<Fetched> {
+        let id = turn.id;
+        turn.slot.wake(self, id)?;
+        let Some(live) = turn.slot.live.as_ref() else {
+            return Ok(Fetched::Refused);
         };
-        let file = live
-            .subscribers
-            .get(&peer.id)
-            .and_then(|watcher| {
-                watcher.demands.iter().find_map(|(&sub, demand)| {
-                    let sent = demand.application.as_ref()?.file(sub, &at)?;
-                    let request = SubscribeMessage {
-                        sub_id: sub,
-                        request_id: demand.request,
-                        space: turn.id.to_vec(),
-                        instance: at.instance.to_vec(),
-                        view: demand.view,
-                        parameters: demand.parameters.clone(),
-                        window: demand.window.clone(),
-                        held_plan_hashes: vec![],
-                        positions: None,
-                        include_changes: false,
-                    };
-                    verify(request, demand.branch, sent, None)
-                })
+        if peer.verified.live(now()).is_err()
+            || !peer.active()
+            || !peer.read_access(live).is_some_and(|role| role.can_read())
+        {
+            return Ok(Fetched::Refused);
+        }
+        // A session that was not sent this reference is refused before any
+        // source is read. The answer to it cannot depend on a source.
+        let demands = live.subscribers.get(&peer.id).into_iter();
+        let demands = demands.flat_map(|watcher| &watcher.demands);
+        let demands: Vec<_> = demands
+            .filter_map(|(&sub, demand)| {
+                let sent = demand.application.as_ref()?.file(sub, &at)?.clone();
+                let request = SubscribeMessage {
+                    sub_id: sub,
+                    request_id: demand.request,
+                    space: id.to_vec(),
+                    instance: at.instance.to_vec(),
+                    view: demand.view,
+                    parameters: demand.parameters.clone(),
+                    window: demand.window.clone(),
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                };
+                Some((request, demand.branch, sent))
             })
-            .or_else(|| {
-                let delivery = live.engine.as_ref()?.delivered_file(peer, &at)?;
-                verify(
-                    delivery.request,
-                    None,
-                    &delivery.file,
-                    Some((delivery.hash, delivery.controls)),
-                )
+            .collect();
+        let delivered = live
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.delivered_file(peer, &at).is_some());
+        if demands.is_empty() && !delivered {
+            return Ok(Fetched::Refused);
+        }
+        let mut file = demands.into_iter().find_map(|(request, branch, sent)| {
+            let options = ReadOptions::default();
+            let mut fresh = Demand::new(live, peer, &request, &options, branch, None)?;
+            let mut tables = Dictionaries::default();
+            fresh.release(live, peer, request.sub_id, &mut tables, false)?;
+            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
+            (*current == sent).then_some(sent)
+        });
+        if file.is_none() && delivered {
+            turn.slot.update(|live| {
+                let (live, current) = live.check_file(peer, at)?;
+                file = current;
+                Ok(live)
             })?;
-        let db = connector(live.core.store()).ok()?;
-        let bytes = db
+        }
+        let live = turn.slot.live.as_mut().ok_or("Missing space")?;
+        live.finish_links();
+        let busy = live.application.busy_sources.get_mut().clone();
+        self.finish_sources(live)?;
+        // The page can show a substitute for an input that is not there yet.
+        // A file waits for the input, whether or not the check succeeded.
+        if !busy.is_empty() {
+            return Ok(Fetched::Waiting(busy));
+        }
+        let Some(file) = file.filter(|file| file.space == id) else {
+            return Ok(Fetched::Refused);
+        };
+        let bytes = connector(live.core.store())?
             .query_row(
                 "SELECT bytes FROM files WHERE hash=? AND length(bytes)=?",
                 (file.hash, file.size),
                 |r| r.get::<_, Vec<u8>>(0),
             )
-            .ok()?;
-        (content_hash(&bytes) == file.hash).then_some((file.media_type, bytes))
+            .optional()?
+            .filter(|bytes| content_hash(bytes) == file.hash);
+        Ok(match bytes {
+            Some(bytes) => Fetched::File(file.media_type, bytes),
+            None => Fetched::Refused,
+        })
     }
 
     fn schedule_file_collection(&self, id: SpaceId, deadline: u64) {

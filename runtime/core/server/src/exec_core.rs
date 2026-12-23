@@ -1697,6 +1697,49 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
+        let session = browser(&self.connections, actor);
+        let peer = self.peers.entry(actor.id).or_insert_with(|| Peer {
+            actor,
+            recipient: Recipient::new(session.clone()),
+            presence_dirty: false,
+            session,
+            demand: BTreeMap::new(),
+        });
+        let empty = Recipient::new(peer.session.clone());
+        let mut recipient = std::mem::replace(&mut peer.recipient, empty);
+        let opened = self.open_view(image, read, actor, request, &mut recipient);
+        let peer = self.peers.get_mut(&actor.id).expect("subscribing peer");
+        peer.recipient = recipient;
+        let (reply, demand) = opened?;
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
+        self.publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(
+                engine::Owner::Subscription(actor.id, request.sub_id),
+                demand.targets_read.clone(),
+            );
+        peer.demand.insert(request.sub_id, demand);
+        peer.presence_dirty = true;
+        Ok(reply)
+    }
+
+    /// Evaluates and checks everything that opening this view releases, and
+    /// admits it to `recipient`. The subscription is not registered.
+    fn open_view(
+        &self,
+        image: &mut MemoryImage,
+        read: &mut CoreRead,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+        recipient: &mut Recipient,
+    ) -> HostResult<(FirstMessage, Demand)> {
         if !self.roots.can_read(actor) {
             return Err("Space read refused".into());
         }
@@ -1730,14 +1773,13 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
-        if let Some(peer) = self.peers.get(&actor.id) {
-            for other in peer
-                .demand
-                .values()
-                .filter(|d| d.subscription.instance == subscription.instance)
-            {
-                demand.controls.extend(other.controls.clone());
-            }
+        let peer = self.peers.get(&actor.id).ok_or("Missing peer")?;
+        for other in peer
+            .demand
+            .values()
+            .filter(|d| d.subscription.instance == subscription.instance)
+        {
+            demand.controls.extend(other.controls.clone());
         }
         let session = browser(&self.connections, actor);
         let store = read.sequencer.store();
@@ -1878,13 +1920,6 @@ impl BrowserBindings {
         self.roots
             .check_local(actor, read.labels, classes.keys().copied())?;
         let classes = classes.into_iter().collect::<Vec<_>>();
-        let peer = self.peers.entry(actor.id).or_insert_with(|| Peer {
-            actor,
-            recipient: Recipient::new(session.clone()),
-            presence_dirty: false,
-            session,
-            demand: BTreeMap::new(),
-        });
         demand.applied = applied;
         let plans = self.assets.delivery(
             std::iter::once(hash).chain(
@@ -1928,24 +1963,39 @@ impl BrowserBindings {
             &checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
-        checked(peer.recipient.admit(&checked_first))?;
-        if !demand.missing_requests.is_empty() {
-            self.pending_requests
-                .entry(actor.id)
-                .or_default()
-                .insert(request.sub_id);
+        checked(recipient.admit(&checked_first))?;
+        Ok((reply, demand))
+    }
+
+    /// Opens a delivered view again, without the state its subscription
+    /// keeps, and returns the file that this reading releases at `at`.
+    fn current_file(
+        &self,
+        image: &mut MemoryImage,
+        mut read: CoreRead,
+        actor: ActingSession,
+        delivery: &crate::directory::files::Delivery,
+        at: &crate::directory::files::Location,
+    ) -> HostResult<Option<commonfabric_core_store::schema::BlobRef>> {
+        let request = &delivery.request;
+        let sub = (actor.id, request.sub_id);
+        let previous = read.worlds.active.get(&sub).copied();
+        let peer = self.peers.get(&actor.id).ok_or("Missing peer")?;
+        let mut recipient = Recipient::new(peer.session.clone());
+        let opened = self.open_view(image, &mut read, actor, request, &mut recipient);
+        read.worlds.set_subscription(sub, previous);
+        let (_, demand) = opened?;
+        if demand.subscription.plan != delivery.hash {
+            return Ok(None);
         }
-        self.publication
-            .dependencies
-            .lock()
-            .expect("handle table")
-            .replace(
-                engine::Owner::Subscription(actor.id, request.sub_id),
-                demand.targets_read.clone(),
-            );
-        peer.demand.insert(request.sub_id, demand);
-        peer.presence_dirty = true;
-        Ok(reply)
+        Ok(crate::directory::application::delivered_file(
+            &recipient,
+            request.sub_id,
+            at,
+            demand.subscription.view,
+            false,
+        )
+        .cloned())
     }
 
     /// Preserves the viewer's checked reader alternative when the private
@@ -3811,7 +3861,6 @@ impl ExecSpaceCore {
             )?;
             Some(crate::directory::files::Delivery {
                 hash: s.plan,
-                controls: demand.control_values(),
                 request: SubscribeMessage {
                     sub_id: sub,
                     request_id: demand.request_id,
@@ -3834,6 +3883,29 @@ impl ExecSpaceCore {
                 file: file.clone(),
             })
         })
+    }
+
+    /// Returns a delivered file if its page, opened now, still releases the
+    /// same reference at the same place (EFFECT-59).
+    pub(crate) fn check_file(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        at: &crate::directory::files::Location,
+    ) -> Option<commonfabric_core_store::schema::BlobRef> {
+        let delivery = self.delivered_file(actor.id, at)?;
+        let image = self.image.as_mut()?;
+        let current = self
+            .bindings
+            .current_file(image, read, actor, &delivery, at);
+        self.bindings.publish(image.sequenced());
+        match current {
+            Ok(file) => file.filter(|file| *file == delivery.file),
+            Err(error) => {
+                diagnostics::subscription(&delivery.request, "fetch", &*error);
+                None
+            }
+        }
     }
 
     /// A missing peer after the final unsubscribe needs one empty replacement.

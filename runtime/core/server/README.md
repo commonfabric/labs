@@ -81,7 +81,10 @@ media type in `Content-Type`. Supply the returned receipt with the file in the
 event. For `POST /api/fetch`, use the same authorization header and a JSON body
 with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value.
+subscription and permission to read the value. The server reads the page again
+to decide. If the page reads another space that is busy, the request waits for
+up to five seconds and is then answered with status 503 and `Retry-After`. Send
+it again after that delay. Every other refusal has status 404.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve

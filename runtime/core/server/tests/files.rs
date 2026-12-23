@@ -5,6 +5,9 @@
 #[path = "support/bundle.rs"]
 mod bundle;
 #[allow(dead_code)]
+#[path = "support/client_server.rs"]
+mod client_server;
+#[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
@@ -17,12 +20,13 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+use commonfabric_core_client::{Address, Client, Entity, Journal, at, parse_lenient, space};
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
-    directory::CreationPolicy,
+    directory::{CreationPolicy, measurement::Spaces},
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
     protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage},
@@ -60,6 +64,58 @@ export const Files=pattern((s:PatternState<State>)=>{
  return {append, share, duplicate, drop, shared:s.shared.map(f=>({file:f.file})), [UI]:<div>{s.files.map(f=><img src={f.file} alt={f.name}/>)}</div>};
 });
 "#;
+
+/// Names each file that `rows` delivered to a page of `instance`.
+fn locations(space: [u8; 32], instance: [u8; 32], rows: &[u8], delta: bool) -> Vec<Json> {
+    let changes = commonfabric_core_abi::decode_projection(rows, delta).unwrap();
+    let mut locations = Vec::new();
+    for ((view, _), edits) in changes {
+        for edit in edits {
+            if let Edit::Update { id, fields, .. } = edit {
+                for (column, field) in fields {
+                    let path: Vec<u32> = match field.and_then(|f| f.value) {
+                        Some(Value::Blob(_)) => vec![],
+                        Some(Value::Record(map)) if matches!(map.get(&0), Some(Value::Blob(_))) => {
+                            vec![0]
+                        }
+                        _ => continue,
+                    };
+                    locations.push(json!({"space":hex(&space),"instance":hex(&instance),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
+                }
+            }
+        }
+    }
+    locations
+}
+
+/// Sends one request with a session's token and returns the status, the
+/// headers and the body.
+async fn post(
+    addr: SocketAddr,
+    space: [u8; 32],
+    token: [u8; 32],
+    path: &str,
+    data: &[u8],
+    range: &str,
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let headers = format!(
+        "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\n{range}Connection: close\r\n\r\n",
+        data.len(),
+        hex(&token),
+        hex(&space)
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream.write_all(data).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let offset = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+    (
+        std::str::from_utf8(&bytes[9..12]).unwrap().parse().unwrap(),
+        String::from_utf8(bytes[..offset].to_vec()).unwrap(),
+        bytes[offset..].to_vec(),
+    )
+}
 
 struct Site {
     addr: SocketAddr,
@@ -199,27 +255,7 @@ impl Site {
     }
 
     fn file_locations(&self, rows: &[u8], delta: bool) -> Vec<Json> {
-        let changes = commonfabric_core_abi::decode_projection(rows, delta).unwrap();
-        let mut locations = Vec::new();
-        for ((view, _), edits) in changes {
-            for edit in edits {
-                if let Edit::Update { id, fields, .. } = edit {
-                    for (column, field) in fields {
-                        let path: Vec<u32> = match field.and_then(|f| f.value) {
-                            Some(Value::Blob(_)) => vec![],
-                            Some(Value::Record(map))
-                                if matches!(map.get(&0), Some(Value::Blob(_))) =>
-                            {
-                                vec![0]
-                            }
-                            _ => continue,
-                        };
-                        locations.push(json!({"space":hex(&installed::id(7)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
-                    }
-                }
-            }
-        }
-        locations
+        locations(installed::id(7), self.root, rows, delta)
     }
 
     async fn connect(&self, signer: u8) -> (Socket, [u8; 32], Vec<u8>) {
@@ -242,24 +278,7 @@ impl Site {
         data: &[u8],
         range: &str,
     ) -> (u16, String, Vec<u8>) {
-        let mut stream = TcpStream::connect(self.addr).await.unwrap();
-        let headers = format!(
-            "POST /api/{path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\n{range}Connection: close\r\n\r\n",
-            self.addr,
-            data.len(),
-            hex(&token),
-            hex(&installed::id(7))
-        );
-        stream.write_all(headers.as_bytes()).await.unwrap();
-        stream.write_all(data).await.unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.unwrap();
-        let offset = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
-        (
-            std::str::from_utf8(&bytes[9..12]).unwrap().parse().unwrap(),
-            String::from_utf8(bytes[..offset].to_vec()).unwrap(),
-            bytes[offset..].to_vec(),
-        )
+        post(self.addr, installed::id(7), token, path, data, range).await
     }
 
     async fn invoke(&self, socket: &mut Socket, name: &str, file: Option<Argument>) -> Outcome {
@@ -951,4 +970,390 @@ async fn upload_early_reject_with_large_body_returns_clean_status_without_reset(
     drop(writer);
     limited.stop.send(()).unwrap();
     limited.task.await.unwrap().unwrap();
+}
+
+const PROFILE: &str = r#"
+import { Default, handler, pattern, PatternState, PerSpace } from "@commonfabric/pattern-language";
+type State={ name:PerSpace<Default<string,"">> };
+const rename=handler<{name:string},State>(({name},s)=>{s.name=name;});
+export const Profile=pattern((s:PatternState<State>)=>({
+ rename:rename(s), profile:s.name===""?undefined:{displayName:s.name}
+}));
+"#;
+
+const HOME: &str = r#"
+import { Default, handler, InstanceRef, pattern, PatternState, PerSpace } from "@commonfabric/pattern-language";
+interface ProfileView { profile?:{displayName:string} }
+interface Entry { target:InstanceRef<ProfileView> }
+type State={ profiles:PerSpace<Default<Entry[],[]>> };
+const add=handler<Entry,State>(({target},s)=>{s.profiles.push({target});});
+export const Home=pattern((s:PatternState<State>)=>({
+ add:add(s), profile:s.profiles.at(0)?.target
+}));
+"#;
+
+const GREETING: &str = r#"
+import { BlobRef, Default, handler, InstanceRef, isUnavailable, pattern, PatternState, PerSpace, PerUser, UI, Wish } from "@commonfabric/pattern-language";
+interface ProfileView { profile?:{displayName:string} }
+interface Entry { file:BlobRef; name:string }
+type State={ profile?:Wish<InstanceRef<ProfileView>,"home","profile">; files:PerSpace<Default<Entry[],[]>>; mine:PerUser<Default<Entry[],[]>> };
+const add=handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file,name:"picture"});});
+const keep=handler<{file:BlobRef},State>(({file},s)=>{s.mine.push({file,name:"private"});});
+const remove=handler<void,State>((_,s)=>{const first=s.files.at(0);if(first!==undefined){s.files.remove(first);}});
+export const Files=pattern((s:PatternState<State>)=>{
+ const known=s.profile===undefined||isUnavailable(s.profile.profile)?undefined:s.profile.profile;
+ return {append:add(s), keep:keep(s), drop:remove(s),
+  [UI]:<div><h1>{known?.displayName??"nobody"}</h1>{s.files.map(f=><img src={f.file} alt={f.name}/>)}{s.mine.map(f=><img src={f.file} alt={f.name}/>)}</div>};
+});
+"#;
+
+/// Calls an exported verb of `app` and requires that it commits.
+async fn call(client: &mut Client, app: &Address, verb: &str, arguments: Json) -> Json {
+    let entity = app.entity().cloned().unwrap_or(Entity::SpaceInstance);
+    let target = at(app, entity, vec![verb.into()]).unwrap();
+    let id = getrandom::u64().unwrap().to_le_bytes().repeat(4);
+    let reply = client
+        .call(&target, arguments, id.try_into().unwrap(), &mut |_| {
+            Ok(true)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    reply
+}
+
+/// Creates a space with an instance of `source` as its root. Returns the
+/// instance and the source's lock.
+async fn publish(
+    client: &mut Client,
+    home: bool,
+    source: &str,
+) -> (Address, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_client::{Condition, Save, SourceBundle};
+    use commonfabric_core_compiler::PlanLock;
+    let lineage = [42; 32];
+    let id = || -> [u8; 32] {
+        let id = getrandom::u64().unwrap().to_le_bytes().repeat(4);
+        id.try_into().unwrap()
+    };
+    let created = client.create(home, Some(lineage), id()).await.unwrap();
+    assert_eq!(created["status"], "committed", "{created}");
+    let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
+    let lock = PlanLock::new(hex(&lineage)).unwrap().to_json().unwrap();
+    let saved = client
+        .send_save(
+            &base,
+            Save {
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: Some(lock.into_bytes()),
+                },
+                condition: Condition::First,
+                check: false,
+                update_lock: true,
+                edits: vec![],
+                event_id: id(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["status"], "committed", "{saved}");
+    let arguments = json!({"lineage":saved["lineage"],"bindings":{},"root":true});
+    let made = call(client, &base, "instantiate", arguments).await;
+    (
+        parse_lenient(made["instance"].as_str().unwrap(), None).unwrap(),
+        PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap(),
+    )
+}
+
+/// The address of the space that holds `app`.
+fn space_of(app: &Address) -> Address {
+    parse_lenient(
+        &format!("cf://{}/{}", app.authority(), app.space().unwrap()),
+        None,
+    )
+    .unwrap()
+}
+
+/// A board of files that greets its reader. Principal 1 has a home whose
+/// profile is in a space of its own. Principals 2 and 3 have no home, and
+/// principal 2 keeps a file that nobody else can read.
+struct Greeting {
+    server: client_server::Server,
+    spaces: Spaces,
+    person: Client,
+    profile: Address,
+    board: Client,
+    app: Address,
+    view: u32,
+}
+
+/// One open page, with the files that it was sent.
+struct Page {
+    socket: Socket,
+    token: [u8; 32],
+    text: String,
+    files: Vec<Json>,
+}
+
+impl Greeting {
+    async fn start(dir: &std::path::Path) -> Self {
+        let directory = client_server::open(dir);
+        let spaces = Spaces::of(&directory);
+        let server = client_server::Server::serve(directory, dir, None, 99).await;
+        let mut person = server.connect(Journal(dir.join("person")), 1).await;
+        let (profile, _) = publish(&mut person, false, PROFILE).await;
+        call(&mut person, &profile, "rename", json!({"name":"Ada"})).await;
+        let public = json!({"subject":"","role":Role::Reader as u8});
+        call(&mut person, &space_of(&profile), "grant", public).await;
+        let (home, _) = publish(&mut person, true, HOME).await;
+        let target = json!({"target":profile.to_string()});
+        call(&mut person, &home, "add", target).await;
+        let mut board = server.connect(Journal(dir.join("board")), 2).await;
+        let (app, lock) = publish(&mut board, false, GREETING).await;
+        for reader in [1, 3] {
+            let grant = json!({"subject":hex(&installed::id(reader)),"role":Role::Reader as u8});
+            call(&mut board, &space_of(&app), "grant", grant).await;
+        }
+        for (verb, data) in [("append", "picture"), ("keep", "private")] {
+            let file = dir.join(data);
+            std::fs::write(&file, data).unwrap();
+            let receipt = board
+                .upload_file(space(&app).unwrap(), &file, "image/png")
+                .await
+                .unwrap();
+            call(&mut board, &app, verb, json!({"file":receipt})).await;
+        }
+        Self {
+            server,
+            spaces,
+            person,
+            profile,
+            board,
+            app,
+            view: lock.views.active["entry#Files.[UI]"],
+        }
+    }
+
+    /// Opens the page as a browser does.
+    async fn open(&self, signer: u8) -> Page {
+        let Some(Entity::Row(instance)) = self.app.entity() else {
+            panic!()
+        };
+        let space = space(&self.app).unwrap();
+        let url = format!("ws://{}/ws", self.server.addr);
+        let (socket, token) = socket::open_engine(url, signer).await;
+        let (socket, first) =
+            socket::subscription(socket, space.to_vec(), instance.to_vec(), false, self.view).await;
+        Page {
+            socket,
+            token,
+            text: String::from_utf8_lossy(&first.rows).replace('\0', ""),
+            files: locations(space, *instance, &first.rows, false),
+        }
+    }
+
+    /// Returns the status, the body and `Retry-After` of a fetch.
+    async fn fetch(&self, page: &Page, at: &Json) -> (u16, Vec<u8>, bool) {
+        let body = at.to_string();
+        let space = space(&self.app).unwrap();
+        let (status, headers, bytes) = post(
+            self.server.addr,
+            space,
+            page.token,
+            "fetch",
+            body.as_bytes(),
+            "",
+        )
+        .await;
+        let again = headers.to_ascii_lowercase().contains("retry-after: 1\r\n");
+        (status, bytes, again)
+    }
+}
+
+const REFUSED: (u16, Vec<u8>, bool) = (404, vec![], false);
+const AGAIN: (u16, Vec<u8>, bool) = (503, vec![], true);
+
+fn found(text: &str) -> (u16, Vec<u8>, bool) {
+    (200, text.as_bytes().to_vec(), false)
+}
+
+#[tokio::test]
+async fn a_page_that_reads_a_profile_shows_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut greeting = Greeting::start(dir.path()).await;
+    for (signer, name) in [(1, "Ada"), (3, "nobody")] {
+        let page = greeting.open(signer).await;
+        assert!(page.text.contains(name), "{signer}: {}", page.text);
+        let [at] = page.files.as_slice() else {
+            panic!("{signer}: {:?}", page.files)
+        };
+        assert_eq!(
+            greeting.fetch(&page, at).await,
+            found("picture"),
+            "{signer}"
+        );
+    }
+    let page = greeting.open(1).await;
+    let at = &page.files[0];
+    for name in ["Grace", "Edsger"] {
+        let rename = json!({"name":name});
+        call(&mut greeting.person, &greeting.profile, "rename", rename).await;
+        assert_eq!(greeting.fetch(&page, at).await, found("picture"), "{name}");
+    }
+    call(&mut greeting.board, &greeting.app, "drop", json!({})).await;
+    assert_eq!(greeting.fetch(&page, at).await, REFUSED);
+}
+
+#[tokio::test]
+async fn a_reader_learns_nothing_of_a_file_that_the_page_did_not_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut greeting = Greeting::start(dir.path()).await;
+    let owner = greeting.open(2).await;
+    let (person, other) = (greeting.open(1).await, greeting.open(3).await);
+    let mut private = None;
+    for at in &owner.files {
+        let result = greeting.fetch(&owner, at).await;
+        if result == found("private") {
+            private = Some(at);
+        } else {
+            assert_eq!(result, found("picture"));
+        }
+    }
+    let private = private.unwrap();
+    let mut absent = private.clone();
+    absent["row"] = "77".repeat(32).into();
+    // A reader who was not sent the row is refused at once, also while the
+    // page's own files have to wait for the profile.
+    let held = greeting
+        .spaces
+        .hold(space(&greeting.profile).unwrap())
+        .await;
+    for page in [&person, &other] {
+        for at in [private, &absent] {
+            assert_eq!(greeting.fetch(page, at).await, REFUSED, "{at}");
+        }
+    }
+    drop(held);
+    for page in [&person, &other] {
+        for at in [private, &absent] {
+            assert_eq!(greeting.fetch(page, at).await, REFUSED, "{at}");
+        }
+    }
+    let revoke = json!({"subject":hex(&installed::id(3))});
+    let space = space_of(&greeting.app);
+    call(&mut greeting.board, &space, "revoke", revoke).await;
+    assert_eq!(greeting.fetch(&other, &other.files[0]).await, REFUSED);
+    assert_eq!(
+        greeting.fetch(&person, &person.files[0]).await,
+        found("picture")
+    );
+}
+
+#[tokio::test]
+async fn a_file_waits_for_the_spaces_that_its_page_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut greeting = Greeting::start(dir.path()).await;
+    let (page, other) = (greeting.open(1).await, greeting.open(3).await);
+    let at = &page.files[0];
+    let profile = space(&greeting.profile).unwrap();
+
+    let held = greeting.spaces.hold(profile).await;
+    // Only a page that reads the profile waits for it.
+    assert_eq!(greeting.fetch(&other, at).await, found("picture"));
+    assert_eq!(greeting.fetch(&page, at).await, AGAIN);
+    drop(held);
+    assert_eq!(greeting.fetch(&page, at).await, found("picture"));
+
+    // The refusal of `other` follows the first turn of the waiting request.
+    let held = greeting.spaces.hold(profile).await;
+    let mut absent = at.clone();
+    absent["row"] = "77".repeat(32).into();
+    let release = async {
+        assert_eq!(greeting.fetch(&other, &absent).await, REFUSED);
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(greeting.fetch(&page, at), release);
+    assert_eq!(result, found("picture"));
+
+    // A reader who lost access is refused at once, as for an absent file.
+    let held = greeting.spaces.hold(profile).await;
+    let reader = json!({"subject":hex(&installed::id(1))});
+    let board = space_of(&greeting.app);
+    call(&mut greeting.board, &board, "revoke", reader.clone()).await;
+    for at in [at, &absent] {
+        assert_eq!(greeting.fetch(&page, at).await, REFUSED);
+    }
+    drop(held);
+    let mut grant = reader;
+    grant["role"] = json!(Role::Reader as u8);
+    call(&mut greeting.board, &board, "grant", grant).await;
+    let page = greeting.open(1).await;
+
+    // The page itself was sent the removal, so its session no longer holds
+    // the reference and does not wait.
+    let held = greeting.spaces.hold(profile).await;
+    call(&mut greeting.board, &greeting.app, "drop", json!({})).await;
+    assert_eq!(greeting.fetch(&page, at).await, REFUSED);
+    drop(held);
+    assert_eq!(greeting.fetch(&page, at).await, REFUSED);
+}
+
+/// Every stored row of the space at `path`, by table.
+fn stored(path: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut names = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+        .unwrap();
+    let names = names
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut tables = Vec::new();
+    for name in names {
+        let mut query = db.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+        let count = query.column_count();
+        let mut rows = query
+            .query_map([], |row| {
+                (0..count)
+                    .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|fields| fields.join(" "))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.sort();
+        tables.push((name, rows));
+    }
+    tables
+}
+
+#[tokio::test]
+async fn a_fetch_leaves_no_row_no_subscription_and_no_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut greeting = Greeting::start(dir.path()).await;
+    let (mut page, mut other) = (greeting.open(1).await, greeting.open(3).await);
+    let board = space(&greeting.app).unwrap();
+    let data = dir.path().join("spaces/data");
+    let path = commonfabric_core_server::directory::sharded_path(&data, board).join("space.sqlite");
+    let before = stored(&path);
+    let at = page.files[0].clone();
+    for _ in 0..3 {
+        assert_eq!(greeting.fetch(&page, &at).await, found("picture"));
+    }
+    assert!(before == stored(&path));
+    // The next message of each page is the one update of its one
+    // subscription.
+    call(&mut greeting.board, &greeting.app, "drop", json!({})).await;
+    for page in [&mut page, &mut other] {
+        let message = socket::receive(&mut page.socket).await;
+        let ServerMessage::Frame(frame) = message else {
+            panic!("{message:?}")
+        };
+        let subs: Vec<_> = frame.deltas.iter().map(|delta| delta.sub_id).collect();
+        assert_eq!(subs, [1]);
+    }
 }

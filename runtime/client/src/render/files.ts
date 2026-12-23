@@ -11,6 +11,25 @@ export interface FileLocation {
   readonly path?: readonly number[];
 }
 
+/**
+ * How often a read repeats a request that the server could not decide. The
+ * server itself waits for the busy input before it answers each one.
+ */
+const MAX_REPEATS = 5;
+
+/** Waits for `seconds`, or rejects when `signal` aborts. */
+function pause(seconds: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const timer = setTimeout(resolve, seconds * 1000);
+  const abort = () => {
+    clearTimeout(timer);
+    reject(signal.reason);
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  return promise.finally(() => signal.removeEventListener("abort", abort));
+}
+
 /** Keeps the bearer token in the authenticated host for one mounted instance. */
 export function fileSession(
   base: URL,
@@ -66,14 +85,23 @@ export function fileSession(
       }, Uint8Array.fromHex(receipt));
     },
     async read(location: FileLocation, signal: AbortSignal) {
-      const response = await post(
-        "/api/fetch",
-        "application/json",
-        JSON.stringify({ space, instance, ...location }),
-        signal,
-      );
-      if (!response.ok) throw new Error("File unavailable");
-      return response.blob();
+      const body = JSON.stringify({ space, instance, ...location });
+      for (let repeats = 0;; repeats++) {
+        const response = await post(
+          "/api/fetch",
+          "application/json",
+          body,
+          signal,
+        );
+        if (response.ok) return response.blob();
+        await response.body?.cancel();
+        if (response.status !== 503 || repeats === MAX_REPEATS) {
+          throw new Error("File unavailable");
+        }
+        // An input of the page cannot be read yet (EFFECT-59). The server
+        // names the delay, and a retired source aborts the signal.
+        await pause(Number(response.headers.get("Retry-After") ?? 1), signal);
+      }
     },
   };
 }

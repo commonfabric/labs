@@ -1679,6 +1679,44 @@ impl Live {
         Ok(self)
     }
 
+    /// Checks a file that the engine delivered to `peer` with the engine that
+    /// delivered it. Another evaluator could resolve the page's inputs
+    /// differently and refuse a page that the person sees.
+    pub(super) fn check_file(
+        mut self,
+        peer: &Peer,
+        at: super::files::Location,
+    ) -> HostResult<(Self, Option<commonfabric_core_store::schema::BlobRef>)> {
+        let Some(actor) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| Some(engine.clients.get(&peer.id)?.session.acting))
+        else {
+            return Ok((self, None));
+        };
+        let mut engine = self.engine.take().expect("active engine");
+        let (store, resume) = self.core.pause_rows()?;
+        let (engine, store, file) = engine.worlds.clone().run(move |worlds| {
+            let mut running = engine.paused.take().expect("paused engine").resume(store);
+            let source = engine
+                .members
+                .as_ref()
+                .map(super::application::Members::source);
+            let core = engine.core.get_mut();
+            let mut run = || running.check_file(core, worlds, actor, &at);
+            let file = match source {
+                Some(source) => commonfabric_core_exec::client::member::with_source(source, run)?,
+                None => run()?,
+            };
+            let (store, paused) = running.pause()?;
+            engine.paused = Some(paused);
+            Ok((engine, store, file))
+        })?;
+        self.engine = Some(engine);
+        self.core = resume(store)?;
+        Ok((self, file))
+    }
+
     fn pump(
         slot: &mut Option<Engine>,
         store: commonfabric_core_store::binding::Store,
