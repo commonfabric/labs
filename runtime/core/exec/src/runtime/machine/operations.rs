@@ -570,6 +570,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
+                            let mut read = None;
                             let result = if let Some(source) = source {
                                 let result = source.call(
                                     self.environment,
@@ -578,6 +579,7 @@ impl Machine<'_, '_, '_> {
                                     &arguments[1..],
                                     self.labels,
                                     &mut remaining,
+                                    &mut read,
                                 );
                                 world.withheld.record(source.withheld_read());
                                 result
@@ -601,13 +603,19 @@ impl Machine<'_, '_, '_> {
                                     &arguments[1..],
                                     self.labels,
                                     &mut remaining,
+                                    &mut read,
                                 )
                             };
+                            self.charge(budget - remaining)?;
+                            if result.is_err()
+                                && let Some(label) = read
+                            {
+                                self.use_read_label(&label)?;
+                            }
                             let (value, bytes) = result.map_err(|err| match err {
                                 crate::Refusal::Limit => Failure::limit(),
                                 _ => Failure::read_refused(),
                             })?;
-                            self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
                             return self.select(&arguments[0], &value);

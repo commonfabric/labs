@@ -6437,6 +6437,10 @@ mod null;
 mod lookups;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
 mod unions;
 

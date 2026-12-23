@@ -86,9 +86,38 @@ impl<'a> Window<'a> {
     }
 }
 
+/// Joins to `label` the labels of `value` and of all that it holds.
+fn join_all(
+    labels: &mut LabelDictionary,
+    mut label: TimedLabel,
+    value: &Datum,
+) -> Result<TimedLabel, Refusal> {
+    let mut stack = vec![value];
+    while let Some(item) = stack.pop() {
+        label = join(labels, &label, &item.label)?;
+        stack.extend(item.value.children());
+    }
+    Ok(label)
+}
+
 /// Reads a window of an array the reader already holds whole. A mounted child
-/// does so, because its parent projects the instance for both of them.
+/// does so, because its parent projects the instance for both of them. A
+/// failure leaves the label of the array in `read`.
 pub(crate) fn window(
+    array: &Datum,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+    read: &mut Option<TimedLabel>,
+) -> Result<(Datum, usize), Refusal> {
+    let result = window_of(array, args, labels, remaining);
+    if result.is_err() {
+        *read = Some(join_all(labels, array.label.clone(), array)?);
+    }
+    result
+}
+
+fn window_of(
     array: &Datum,
     args: &[Datum],
     labels: &mut LabelDictionary,
@@ -370,6 +399,8 @@ impl QuerySource {
         self.world.withheld.read()
     }
 
+    /// Evaluates a query of another instance. Whether it fails depends on what
+    /// it reads, so a failure leaves the label of that in `read`.
     pub(crate) fn call(
         &self,
         reader: &Evaluator<'_>,
@@ -378,6 +409,7 @@ impl QuerySource {
         args: &[Datum],
         labels: &mut LabelDictionary,
         remaining: &mut u64,
+        read: &mut Option<TimedLabel>,
     ) -> Result<(Datum, usize), Refusal> {
         if reader.session.principal_key() != self.session.principal_key()
             || args
@@ -407,7 +439,7 @@ impl QuerySource {
         let view = &plan.views[&shape.view];
         let mut evaluate = |argument: Option<Datum>, dictionary: &mut LabelDictionary| {
             let mut counters = EvalCounters::default();
-            let output = Evaluator {
+            let result = Evaluator {
                 provider_indexes: Some(Lookup {
                     query: view.query,
                     plan: &plan,
@@ -430,10 +462,10 @@ impl QuerySource {
                 dictionary,
                 *remaining,
                 &mut counters,
-            )?;
-            *remaining = remaining
-                .checked_sub(counters.fuel_used)
-                .ok_or(Refusal::Limit)?;
+            );
+            *read = counters.query_fault_label;
+            *remaining = remaining.saturating_sub(counters.fuel_used);
+            let output = result?;
             let floor = match view.label {
                 LabelExpr::Declared { policy } => {
                     Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
@@ -447,9 +479,22 @@ impl QuerySource {
                 dictionary,
                 remaining,
                 window.as_ref(),
-            )?;
-            let bytes = transfer_size(&answer)?;
-            Ok::<_, Refusal>((answer, bytes))
+            )
+            .and_then(|answer| {
+                let bytes = transfer_size(&answer)?;
+                Ok((answer, bytes))
+            });
+            if answer.is_err() {
+                let mut label = output.existence;
+                if let Some(floor) = floor {
+                    label = join(dictionary, &label, floor)?;
+                }
+                for row in &output.rows {
+                    label = join_all(dictionary, label, &row.record)?;
+                }
+                *read = Some(label);
+            }
+            answer
         };
         let (value, bytes) = if let Some(source) = &self.labels {
             let mut dictionary = source.try_borrow_mut().map_err(|_| Refusal::Limit)?;
@@ -457,17 +502,27 @@ impl QuerySource {
                 .as_ref()
                 .map(|value| crate::across::transfer(value, labels, &mut dictionary))
                 .transpose()?;
-            let (value, bytes) = evaluate(arg, &mut dictionary)?;
-            (
-                crate::across::transfer_observing(&value, &dictionary, labels, &self.audience)?,
-                bytes,
-            )
+            let result = evaluate(arg, &mut dictionary);
+            // The reader has the audience of the source also for a failure.
+            let mut transfer = |value| {
+                crate::across::transfer_observing(value, &dictionary, labels, &self.audience)
+            };
+            match result {
+                Ok((value, bytes)) => (transfer(&value)?, bytes),
+                Err(error) => {
+                    let label = read.take().unwrap_or_else(|| dictionary.public());
+                    let observed = transfer(&Datum::new(Value::Undefined, label))?;
+                    *read = Some(observed.label);
+                    return Err(error);
+                }
+            }
         } else {
             evaluate(argument, labels)?
         };
         if !cfc::readable(&value, reader.session.clearance(), labels)
             .map_err(|_| Refusal::Refused)?
         {
+            *read = Some(join_all(labels, value.label.clone(), &value)?);
             return Err(Refusal::Refused);
         }
         Ok((value, bytes))
