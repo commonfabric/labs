@@ -720,8 +720,8 @@ then evaluated as something else.
   presence separately from the value tag, including in nested records.
 
 **Data that changes.** Calendar and time zone operations, where the
-language has them, read a snapshot of the time zone database whose hash is
-part of the execution profile.
+language has them, read a snapshot of the time zone database. The snapshot
+is a data version of the build (CORE-113).
 
 - **CORE-92.** Every operation states its fuel charge, its faults, and its
   result for every input. No operation has a label rule of its own: the

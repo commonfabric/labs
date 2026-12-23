@@ -435,7 +435,11 @@ keeps.
   with their recorded times and seeds, on a core with the data versions they
   ran with (CORE-113), reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
-  records is not in a record.
+  records is not in a record. The log does not record data versions, and a
+  core with later ones may compute other rows from the same events. So
+  nothing that restores stored state depends on replay: undo, a rehearsal
+  branch, and recovery read `Prior values` (STORE-31). A tool that compares a
+  replay with the stored rows does so with the build that ran the events.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
