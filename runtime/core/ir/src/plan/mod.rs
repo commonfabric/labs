@@ -256,7 +256,7 @@ tagged! {
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
-        25 => FunctionLocal { ty: FunctionType },
+        25 => Null,
         26 => Blob,
     }
 }
@@ -896,6 +896,26 @@ impl InterfaceDef {
     }
 }
 
+/// Whether the rows that a collection starts with can hold this type. It is a
+/// plain scalar, or one that can also be `null`.
+pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            types.get(ty.0 as usize),
+            Some(TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. })
+        )
+    };
+    let null = |ty: TypeId| matches!(types.get(ty.0 as usize), Some(TypeDef::Null));
+    match types.get(ty.0 as usize) {
+        Some(TypeDef::Union { cases }) => {
+            cases.len() == 2
+                && cases.values().any(|&case| null(case))
+                && cases.values().any(|&case| scalar(case))
+        }
+        _ => scalar(ty),
+    }
+}
+
 impl ExecutablePlan {
     /// Whether every value of the type is self-contained data, with no
     /// reference, file, vector or function inside it.
@@ -917,6 +937,7 @@ impl ExecutablePlan {
                     | TypeDef::Principal
                     | TypeDef::Time
                     | TypeDef::Date
+                    | TypeDef::Null
                     | TypeDef::Enum { .. },
                 ) => {}
                 Some(TypeDef::Record { fields }) => {

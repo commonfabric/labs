@@ -2958,7 +2958,7 @@ export const rows = test("copied rows", t => {
         failure["detail"]
             .as_str()
             .unwrap()
-            .contains(r#"[0].note: stated null, read "A""#),
+            .contains(r#"[0].note: stated undefined, read "A""#),
         "{report}"
     );
 }

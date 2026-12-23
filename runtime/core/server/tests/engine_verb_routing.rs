@@ -1715,7 +1715,7 @@ async fn a_creation_gives_optional_inputs_a_value() {
         r#"type About = { text: string };
 type Inputs = {
   title: Default<string, "Note">; by?: string; about?: About; tags?: string[];
-  rest?: string; open: About | undefined;
+  rest?: string; open: About | undefined; none: string | null; maybe?: string | null;
 };
 export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
   [UI]: <div>
@@ -1724,10 +1724,13 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
     <p>{s.tags ? `${s.tags.length} tags` : "no tags"}</p>
     <p>{s.rest ?? "no rest"}</p>
     <p>{s.open ? s.open.text : "not open"}</p>
+    <p>{s.none === null ? "null" : "a text"}</p>
+    <p>{s.maybe === undefined ? "missing" : s.maybe === null ? "also null" : s.maybe}</p>
   </div>
 }));"#,
         r#"  const piece: InstanceRef<Shown> = Note({
     title: "New", by: "me", about: { text: "a subject" }, tags: ["a", "b"], open: undefined,
+    none: null, maybe: null,
   });
   s.topics.push({ name: "New", piece });
 "#,
@@ -1753,7 +1756,15 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
     let view = lock.views.active["entry#Note.[UI]"];
     let space = installed::id(7).to_vec();
     let (page, first) = socket::subscription(page, space, instance.to_vec(), false, view).await;
-    for text in ["me", "a subject", "2 tags", "no rest", "not open"] {
+    for text in [
+        "me",
+        "a subject",
+        "2 tags",
+        "no rest",
+        "not open",
+        "null",
+        "also null",
+    ] {
         assert!(contains(&first.rows, text), "{text}: {first:?}");
     }
     drop(page);

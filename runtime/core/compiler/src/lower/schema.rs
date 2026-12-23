@@ -1225,7 +1225,7 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
-            Ty::Record(fields) => {
+            Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();
                 for (name, field) in fields.iter() {
@@ -1320,10 +1320,8 @@ impl Lower<'_, '_> {
         for row in &rows {
             if let Some(key) = &row.key {
                 let id = TypeId(self.plan.types.len() as u32);
-                // Reserve a slot that no stored type can intern before the row is filled.
-                self.plan.types.push(TypeDef::FunctionLocal {
-                    ty: commonfabric_core_ir::plan::FunctionType::Null,
-                });
+                // Reserve a slot that no type can intern before the row is filled.
+                self.plan.types.push(TypeDef::Optional { value: id });
                 reserved.insert(row.path.clone(), id);
                 if self
                     .row_types
@@ -1413,7 +1411,7 @@ impl Lower<'_, '_> {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
                 let default = attribute(f, "Default")
-                    .map(|value| default_literal(&self.plan.types[ty.0 as usize], value))
+                    .map(|value| self.default_value(ty, value))
                     .transpose()?
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
@@ -1502,15 +1500,9 @@ impl Lower<'_, '_> {
                                 .fields
                                 .values()
                                 .any(|column| !column.attributes.is_empty())
-                            || fields.values().any(|field| {
-                                !matches!(
-                                    self.plan.types[field.ty.ty.0 as usize],
-                                    TypeDef::String
-                                        | TypeDef::Number
-                                        | TypeDef::Bool
-                                        | TypeDef::Enum { .. }
-                                )
-                            })
+                            || !fields
+                                .values()
+                                .all(|field| is_plain_scalar(&self.plan.types, field.ty.ty))
                         {
                             return Err(policy_error(
                                 "starting rows require a per-space collection of plain scalar fields without policies",
@@ -1527,10 +1519,7 @@ impl Lower<'_, '_> {
                                 let ty = fields[&FieldId(field)].ty.ty;
                                 values.push(LiteralField {
                                     field,
-                                    value: default_literal(
-                                        &self.plan.types[ty.0 as usize],
-                                        &value.ty,
-                                    )?,
+                                    value: self.default_value(ty, &value.ty)?,
                                 });
                             }
                             values.sort_by_key(|v| v.field);
