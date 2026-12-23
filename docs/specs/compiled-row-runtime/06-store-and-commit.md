@@ -764,7 +764,7 @@ around it.
 | Crash point | State after reopening |
 | --- | --- |
 | After admission, before the batch's transaction | Nothing of the batch is durable. Its ingress identifiers are not reused. Senders send again. |
-| Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. |
+| Inside the batch's transaction | SQLite discards the incomplete transaction, including a partly written last frame of the write-ahead log. Every earlier commit is readable. The same holds after a refused transaction: its frames are removed from the log before the next transaction writes there, or when the space opens. |
 | After the sync, before the acknowledgment | The outcome is recorded. A redelivery with the retry key returns it. |
 | After the sync, before a rule's event ran | The event is in `events` with no outcome and is queued again in ingress order. |
 | After the sync, before deliveries | A subscriber resumes from its cursor ([07](07-queries-views-and-rules.md#output-deltas)). |
