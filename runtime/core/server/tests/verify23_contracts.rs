@@ -15,6 +15,7 @@ mod fixture;
 mod socket;
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader},
     net::SocketAddr,
@@ -381,8 +382,12 @@ const remove=handler<{},State>((_,s)=>{
     const row=s.items.find(r=>r.title==="alpha result");
     if(row!==undefined)s.items.remove(row);
 });
+const rename=handler<{},State>((_,s)=>{
+    const row=s.items.find(r=>r.title==="alpha result");
+    if(row!==undefined)row.title="omega";
+});
 export const List=pattern((s:PatternState<State>)=>({
-    add:add(s), remove:remove(s), count:s.items.length,
+    add:add(s), remove:remove(s), rename:rename(s), count:s.items.length,
     hits:searchText(s.items,s.needle,{fields:r=>[r.title]}).map(hit=>hit.row.title),
     [UI]:<div>{searchText(s.items,s.needle,{
         fields:r=>[r.title,r.body],weights:[2,1],prefix:true
@@ -658,6 +663,18 @@ fn check_indexes(path: &Path, roots: &[usize], directory: &[usize]) {
             "{name}"
         );
     }
+    assert_eq!(published(path), [roots.to_vec(), directory.to_vec()]);
+    let members: usize = db
+        .query_row("SELECT count(*) FROM search_members", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(members, roots.iter().chain(directory).sum::<usize>());
+}
+
+/// Counts the rows in each published index of the roots and the directory.
+fn published(path: &Path) -> [Vec<usize>; 2] {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let mut sites = db
         .prepare(
             "SELECT idx, count(m.n) FROM search_formats JOIN text_sites USING(idx)
@@ -679,12 +696,7 @@ fn check_indexes(path: &Path, roots: &[usize], directory: &[usize]) {
             directory_counts.push(count);
         }
     }
-    assert_eq!(root_counts, roots);
-    assert_eq!(directory_counts, directory);
-    let members: usize = db
-        .query_row("SELECT count(*) FROM search_members", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(members, roots.iter().chain(directory).sum::<usize>());
+    [root_counts, directory_counts]
 }
 
 fn shows_result(rows: &[u8]) -> bool {
@@ -767,6 +779,88 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     remove.handler = export(&upgraded, "remove");
     receipt(&invoke(&mut owner, remove).await);
     check_indexes(&db, &[0, 0], &[0, 0, 0]);
+}
+
+/// Reads the public search through the directory and the displayed one
+/// through the browser engine.
+async fn check_hits(
+    server: &Deployment,
+    s: &mut Socket,
+    app: Space,
+    desc: &Described,
+    count: usize,
+) {
+    let msg = read(s, app, export(desc, "hits")).await;
+    let ServerMessage::First(first) = msg else {
+        panic!("{msg:?}")
+    };
+    // The wire names one row in both its placement and its fields.
+    let rows = commonfabric_core_abi::resolve::released_rows(&first.rows, false).unwrap();
+    assert_eq!(BTreeSet::from_iter(rows).len(), count);
+    assert_eq!(shows_result(&first.rows), count > 0);
+    let (_, first) = search_view(server, app, desc).await;
+    assert_eq!(shows_result(&first.rows), count > 0);
+}
+
+/// SEARCH-16, SEARCH-17. No handler of the pattern makes these changes.
+#[tokio::test]
+async fn t_search_5_searches_match_the_rows_after_undo_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, _) = list(&mut owner, 10).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    let call = |n, name| {
+        let mut m = add(app, &desc, n);
+        m.handler = export(&desc, name);
+        m
+    };
+    let one = |bytes: &[u8]| arguments(&[(1, Value::Bytes(bytes.to_vec()))].into()).unwrap();
+    let undo = |n, target| event(space, n, SpaceVerbId::Undo, one(&[target; 32]), None);
+    check_hits(&server, &mut owner, app, &desc, 0).await;
+    check_indexes(&db, &[0, 0], &[0, 0]);
+
+    receipt(&invoke(&mut owner, call(20, "add")).await);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+    receipt(&invoke(&mut owner, undo(21, 20)).await);
+    // SEARCH-16. The undo wrote the entries. No read has rebuilt an index.
+    check_indexes(&db, &[0, 0], &[0, 0]);
+    check_hits(&server, &mut owner, app, &desc, 0).await;
+
+    receipt(&invoke(&mut owner, call(22, "add")).await);
+    receipt(&invoke(&mut owner, call(23, "remove")).await);
+    check_hits(&server, &mut owner, app, &desc, 0).await;
+    receipt(&invoke(&mut owner, undo(24, 23)).await);
+    check_indexes(&db, &[1, 1], &[1, 1]);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+    receipt(&invoke(&mut owner, call(25, "rename")).await);
+    check_hits(&server, &mut owner, app, &desc, 0).await;
+    receipt(&invoke(&mut owner, undo(26, 25)).await);
+    check_indexes(&db, &[1, 1], &[1, 1]);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+
+    // Recovery restores the changed title and removes the later rows.
+    let position: Vec<u8> = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT v FROM meta WHERE k='batch'", [], |r| r.get(0))
+        .unwrap();
+    receipt(&invoke(&mut owner, call(27, "rename")).await);
+    receipt(&invoke(&mut owner, call(28, "add")).await);
+    receipt(&invoke(&mut owner, call(29, "add")).await);
+    check_hits(&server, &mut owner, app, &desc, 2).await;
+    let args = one(&position);
+    let challenge = nonce(&mut owner, space.0, SpaceVerbId::Recover).await;
+    let proof = evidence(1, space.0, SpaceVerbId::Recover, &args, challenge);
+    let recover = event(space, 30, SpaceVerbId::Recover, args, Some(proof));
+    receipt(&invoke(&mut owner, recover).await);
+    assert_eq!(published(&db), [vec![], vec![]]);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+
+    // The directory builds both of its indexes again. The engine builds
+    // the one that the open view reads.
+    receipt(&invoke(&mut owner, call(31, "add")).await);
+    assert_eq!(published(&db), [vec![2], vec![2, 2]]);
+    check_hits(&server, &mut owner, app, &desc, 2).await;
 }
 
 #[tokio::test]

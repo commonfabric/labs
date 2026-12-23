@@ -6,9 +6,10 @@
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use commonfabric_core_ir::plan::{
-    self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IntegrityExpr,
-    LineageId, PolicyAtom, PolicyDef, PolicyId, RelationDef, RelationId, RelationSource, RowKind,
-    Scope, StorageClass, Text, TypeDef, TypeId, atom_kind, executable_hash,
+    self, AtomParameter, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef,
+    IntegrityExpr, LineageId, PlanHash, PolicyAtom, PolicyDef, PolicyId, RelationDef, RelationId,
+    RelationSource, RowKind, Scope, SearchIndexId, SiteId, StorageClass, Text, TypeDef, TypeId,
+    atom_kind, executable_hash,
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
@@ -23,6 +24,7 @@ use commonfabric_core_store::{
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
     schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
@@ -1322,6 +1324,97 @@ fn submit_at(s: &mut Store, ingress: u64, at_ms: i64, overlay: EventOverlay) {
             },
         )
         .unwrap();
+}
+
+const ROOT_TEXT: u32 = 0;
+const DIRECTORY_TEXT: u32 = 1 << 31;
+
+/// Installs a plan that searches `R` and has rows 1 and 2, added at 1000
+/// and 2000 ms. A definition names the lineage and one executable.
+fn searched(path: &Path) -> Store {
+    let mut s = setup(path);
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&R.relation).unwrap();
+    relation.indexes.insert(
+        SearchIndexId(0),
+        IndexDef::Text {
+            site: SiteId([5; 32]),
+            fields: vec![],
+            filter: None,
+        },
+    );
+    s.install_plan(&plan).unwrap();
+    IngressReservations::open(&mut s, NonZeroU64::MIN, 100, |_| Ok(())).unwrap();
+    for id in 1..=2 {
+        let rows = vec![row(id, id.into())];
+        submit_at(&mut s, id.into(), i64::from(id) * 1000, writes(rows, &[]));
+    }
+    for id in [ROOT_TEXT, DIRECTORY_TEXT] {
+        publish_text(&mut s, id, R.lineage, executable_hash(&plan).unwrap());
+    }
+    s
+}
+
+fn publish_text(s: &mut Store, id: u32, lineage: LineageId, plan: PlanHash) {
+    let site = search::Index { id, fields: 1 };
+    let mut definition = lineage.0.to_vec();
+    definition.extend(plan.0);
+    definition.extend(id.to_le_bytes());
+    s.write(|w| {
+        w.prepare_text_site(site, &definition)?;
+        w.publish_text_site(site, &definition)
+    })
+    .unwrap();
+}
+
+fn published_text(s: &Store, lineage: LineageId) -> Vec<u32> {
+    s.read(|s| s.published_text_sites(&lineage.0))
+        .unwrap()
+        .into_values()
+        .collect()
+}
+
+/// SEARCH-17. These operations write no text index entries.
+#[test]
+fn undo_recovery_and_rewind_unpublish_the_text_indexes_they_leave_behind() {
+    let operations: [fn(&mut Store); 3] = [
+        |s| assert_eq!(undo(s, 2, input(3)).unwrap().restored.len(), 1),
+        |s| assert_eq!(recover(s, 1, input(3)).unwrap().removed, 1),
+        |s| assert_eq!(rewind_to_timestamp_ms(s, 1000, 9000).unwrap().removed, 1),
+    ];
+    for operation in operations {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        assert_eq!(published_text(&s, R.lineage), [ROOT_TEXT, DIRECTORY_TEXT]);
+        operation(&mut s);
+        assert_eq!(ids(&s), [1]);
+        assert!(published_text(&s, R.lineage).is_empty());
+    }
+}
+
+#[test]
+fn a_change_keeps_the_text_indexes_of_other_collections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = searched(&dir.path().join("history"));
+    // The first plan searches no collection, so its index covers another one.
+    let unsearched = executable_hash(&plan()).unwrap();
+    let other = LineageId([4; 32]);
+    publish_text(&mut s, 1, R.lineage, unsearched);
+    publish_text(&mut s, 2, other, unsearched);
+    undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(published_text(&s, R.lineage), [1]);
+    assert_eq!(published_text(&s, other), [2]);
+}
+
+#[test]
+fn an_undo_that_restores_nothing_keeps_the_text_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = searched(&dir.path().join("history"));
+    submit(&mut s, 3, writes(vec![], &[2]));
+    // No plan has this hash, so any change of a row would unpublish it.
+    publish_text(&mut s, 1, R.lineage, PlanHash([6; 32]));
+    assert!(undo(&mut s, 2, input(4)).unwrap().restored.is_empty());
+    assert_eq!(published_text(&s, R.lineage), [1]);
 }
 
 /// Four batches, at 1000, 2000, 3000 and 4000 ms. Batch `i` adds row `i`

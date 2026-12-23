@@ -615,6 +615,9 @@ and retry once within the server's retry window.
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 `recover SPACE POSITION` requests reviewed recovery at a history position.
+Searches match the restored rows after either command. After `recover`, the
+server rebuilds a pattern's search indexes when someone next opens or writes
+to it, which takes longer for a large collection.
 
 ## Reviewed pattern actions
 

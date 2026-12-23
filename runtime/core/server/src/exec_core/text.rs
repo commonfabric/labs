@@ -186,7 +186,7 @@ impl DirectoryText {
     }
 
     pub(crate) fn prepare(&self) -> impl DeriveHook {
-        Prepare([self.sites.clone(), self.roots.clone()], Vec::new())
+        Prepare(vec![self.sites.clone(), self.roots.clone()], Vec::new())
     }
 }
 
@@ -454,10 +454,74 @@ pub(super) fn root_writes(
             Ok(())
         })?;
     }
-    Ok(Prepare([roots, directory], Vec::new()))
+    Ok(Prepare(vec![roots, directory], Vec::new()))
 }
 
-pub(super) struct Prepare(pub [Sites; 2], Vec<Change>);
+/// Finds a lineage's published sites, whichever executable and layout each
+/// one serves.
+fn published_sites(
+    snapshot: &binding::Snapshot,
+    lineage: LineageId,
+) -> binding::Result<Vec<Sites>> {
+    let published = snapshot.published_text_sites(&lineage.0)?;
+    let hashes: BTreeSet<_> = published
+        .keys()
+        .filter_map(|definition| definition.get(32..)?.first_chunk())
+        .map(|&hash| PlanHash(hash))
+        .collect();
+    let mut sites = Vec::new();
+    for hash in hashes {
+        let bytes = snapshot
+            .plan_bytes(hash)?
+            .ok_or(Error::Format("Missing application plan"))?;
+        let plan =
+            decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+        let mut layouts = [Sites::new(), Sites::new()];
+        for (&id, query) in &plan.queries {
+            let definitions = [
+                definition(lineage, hash, id),
+                directory_definition(lineage, hash, id),
+            ];
+            for (layout, definition) in layouts.iter_mut().zip(definitions) {
+                if let Some(&ordinal) = published.get(&definition)
+                    && let Some(site) = Site::new(&plan, query, ordinal)
+                {
+                    layout.entry(lineage).or_default().insert(id, site);
+                }
+            }
+        }
+        sites.extend(layouts);
+    }
+    Ok(sites)
+}
+
+/// Maintains the published sites of every lineage whose rows a batch
+/// changes, for a batch that no single plan produced.
+#[derive(Default)]
+pub(crate) struct PublishedText(Prepare);
+
+impl DeriveHook for PublishedText {
+    fn flush(&mut self, relation: RelationKey, view: &BatchView) -> binding::Result<DerivedRows> {
+        self.0.flush(relation, view)
+    }
+
+    fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
+        let lineages: BTreeSet<_> = view.changes().keys().map(|(r, _)| r.lineage).collect();
+        self.0.0.clear();
+        for lineage in lineages {
+            self.0.0.extend(published_sites(view.snapshot(), lineage)?);
+        }
+        self.0.finish(view)
+    }
+
+    fn write_indexes(&mut self, writer: &Writer) -> binding::Result<()> {
+        self.0.write_indexes(writer)
+    }
+}
+
+/// Maintains the postings of each layout's sites.
+#[derive(Default)]
+pub(super) struct Prepare(pub Vec<Sites>, Vec<Change>);
 
 impl DeriveHook for Prepare {
     fn flush(&mut self, _: RelationKey, _: &BatchView) -> binding::Result<DerivedRows> {

@@ -1,8 +1,10 @@
 //! Applies one sequenced batch in the binding's durable write transaction.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, IndexDef, PlanHash, RelationId, decode_executable,
+};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -212,6 +214,18 @@ impl PreparedBatch {
         }
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
+        } else {
+            // SEARCH-17. No hook wrote the postings of the changed rows.
+            let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
+            for (key, _) in &report.changed {
+                lineages
+                    .entry(key.lineage)
+                    .or_default()
+                    .insert(key.relation);
+            }
+            for (lineage, relations) in lineages {
+                writer.reset_text(lineage, |hash| searches(writer.db(), hash, &relations))?;
+            }
         }
         writer.space_changes.replace(settlement);
         match plane {
@@ -228,7 +242,7 @@ impl PreparedBatch {
                 .map_err(|_| Error::Format("Cannot commit event label classes"))?;
         }
         let mut external_records = Vec::new();
-        let mut seen_externals = std::collections::BTreeSet::new();
+        let mut seen_externals = BTreeSet::new();
         for &target in &self.externals {
             let key = (target.space, *target.instance.as_bytes());
             if seen_externals.insert(key) {
@@ -400,6 +414,26 @@ pub(super) fn holds_head(
         && read("batch")? == positions.batch
         && read("generation")? == positions.generation
         && read("space_position")? == positions.space_position)
+}
+
+/// Reports whether an executable declares a text index over any of these
+/// relations. One that does not load might.
+fn searches(db: &Database, hash: &[u8], relations: &BTreeSet<RelationId>) -> Result<bool> {
+    let bytes: Option<Vec<u8>> = db
+        .query(
+            "SELECT executable FROM plans WHERE hash = ?",
+            [hash],
+            |row| row.get(0),
+        )?
+        .pop();
+    let Some(plan) = bytes.and_then(|bytes| decode_executable(&bytes).ok()) else {
+        return Ok(true);
+    };
+    Ok(relations
+        .iter()
+        .filter_map(|id| plan.relations.get(id))
+        .flat_map(|relation| relation.indexes.values())
+        .any(|index| matches!(index, IndexDef::Text { .. } | IndexDef::Search { .. })))
 }
 
 /// Loads the relation catalog entry shared by row writes and index maintenance.

@@ -2511,12 +2511,15 @@ impl Writer<'_> {
         })
     }
 
-    /// Unpublishes the projections of a lineage's other executables. Writes
-    /// under the running one can skip their postings, so an executable that
-    /// returns has to build them again. A definition starts with the lineage
-    /// and the executable.
-    pub(crate) fn reset_superseded_text(&self, lineage: LineageId, plan: PlanHash) -> Result<()> {
-        let stale: Vec<u32> = self.write_op(|db| {
+    /// Unpublishes a lineage's projections of each executable whose hash
+    /// `stale` selects. Reads scan the rows until a projection is built
+    /// again. A definition starts with the lineage and the executable.
+    pub(crate) fn reset_text(
+        &self,
+        lineage: LineageId,
+        stale: impl Fn(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let sites: Vec<(Vec<u8>, u32)> = self.write_op(|db| {
             if db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
@@ -2528,17 +2531,26 @@ impl Writer<'_> {
                 return Ok(vec![]);
             }
             db.query(
-                "SELECT idx FROM text_sites
-                 WHERE substr(definition,1,32)=? AND substr(definition,33,32)<>?",
-                params![lineage.0, plan.0],
-                |r| r.get(0),
+                "SELECT substr(definition,33,32),idx FROM text_sites
+                 WHERE substr(definition,1,32)=?",
+                [lineage.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
         })?;
-        for id in stale {
-            if id < 1 << 31 {
-                self.write_op(|db| register_root_text_site(db, id))?;
+        let mut executables = BTreeMap::<_, Vec<_>>::new();
+        for (hash, id) in sites {
+            executables.entry(hash).or_default().push(id);
+        }
+        for (hash, ids) in executables {
+            if !stale(&hash)? {
+                continue;
             }
-            self.start_text_reset(crate::search::Index { id, fields: 1 })?;
+            for id in ids {
+                if id < 1 << 31 {
+                    self.write_op(|db| register_root_text_site(db, id))?;
+                }
+                self.start_text_reset(crate::search::Index { id, fields: 1 })?;
+            }
         }
         Ok(())
     }
