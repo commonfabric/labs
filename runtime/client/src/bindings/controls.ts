@@ -364,6 +364,7 @@ export function registerRowControls() {
           height:2em; flex:none; flex-direction:row; font-size:1em;
           font-weight:inherit; overflow:hidden }
         :host([variant=circle]) a[data-face] { width:2em }
+        :host([variant=chip]) a[data-face] .avatar { display:grid }
         a[data-face] .avatar { display:grid; flex:none; box-sizing:border-box;
           width:2em; height:2em; padding:.16em; background:var(--ring,none) }
         a[data-face] .disc { display:grid; place-items:center; width:100%;

@@ -291,6 +291,14 @@ describe("controls", { ignore: unitOnly }, () => {
       await hosted.locator("a[data-face=unknown]").waitFor();
       expect(await name.textContent()).toBe("ada@example.com");
       expect(await ring()).toBe("none");
+      // A chip keeps the circle, where the ring and the seal are drawn.
+      await hosted.evaluate((node) => node.setAttribute("variant", "chip"));
+      expect(
+        await hosted.locator(".avatar").evaluate((node) =>
+          getComputedStyle(node).display
+        ),
+      ).toBe("grid");
+      await hosted.evaluate((node) => node.removeAttribute("variant"));
       const reserved = await box();
 
       // The viewer's own understanding: their name, a grey ring, no seal,
