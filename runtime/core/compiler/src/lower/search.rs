@@ -436,10 +436,10 @@ impl<'a> Lower<'a, '_> {
             let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
                 return Err(f.fail("expected a literal principal kind"));
             };
-            let kind = if literal.value == "authored-by" {
-                atom_kind::AUTHORED_BY
-            } else {
-                atom_kind::REPRESENTS_PRINCIPAL
+            let kind = match literal.value.as_str() {
+                "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
+                _ => atom_kind::REPRESENTS_PRINCIPAL,
             };
             let mut trace = source.trace.clone();
             let mut values = vec![];
@@ -694,7 +694,14 @@ impl<'a> Lower<'a, '_> {
                     ));
                 }
             };
-            self.derived_request(f, c.span, &sink, &text, interval, None)?;
+            self.derived_request(
+                f,
+                c.span,
+                &sink,
+                &text,
+                interval,
+                effects::Response::Embedding,
+            )?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {

@@ -237,6 +237,7 @@ test("CFC API surface preserves the authored runtime value shape", () => {
     "AddIntegrity",
     "RepresentsCurrentUser",
     "AuthoredByCurrentUser",
+    "AuthoredForCurrentUser",
     "RequiresIntegrity",
     "MaxConfidentiality",
     "AnyOf",

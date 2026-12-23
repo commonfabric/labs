@@ -50,16 +50,19 @@ pub fn viewer_role_type() -> TypeDef {
     }
 }
 
-/// Whether a session sent the event a handler runs for. Only a session's
-/// own event states something new in its principal's name (LABEL-108).
+/// Who sent the event a handler runs for. Only a session's own event states
+/// something new in its principal's name (LABEL-108).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventOrigin {
     /// No session sent it (LABEL-99). A rule's firing, a connector's response
     /// and a model's tool call run as a principal who did not write their data.
     #[default]
     Engine,
-    /// An authenticated session sent it, or the host replays one it sent.
+    /// The principal's own session sent it, or the host replays one it sent.
     Session,
+    /// A session that acts for the principal sent it (IDENT-13). It represents
+    /// the principal, who did not write its data.
+    Delegate,
 }
 
 /// Provenance of field reads in one handler's entry block (LABEL-108).
@@ -710,6 +713,8 @@ tagged! {
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        // The stored response to the request a demand rule's query computes for these rows.
+        110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 

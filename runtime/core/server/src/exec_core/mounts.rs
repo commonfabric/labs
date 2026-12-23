@@ -632,8 +632,12 @@ fn application(
     }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
-            relations.insert(key.relation);
+        let mut pending = vec![&value];
+        while let Some(value) = pending.pop() {
+            if let Value::Reference(Reference::Row(key)) = &*value.value {
+                relations.insert(key.relation);
+            }
+            pending.extend(value.children());
         }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays
@@ -649,6 +653,7 @@ fn application(
         }
     }
     relations.retain(|id| child.relations.contains_key(id));
+    crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
@@ -675,6 +680,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
