@@ -82,6 +82,9 @@ export interface SearchOptions {
   readonly exclude?: readonly PersonReference[];
   readonly allowAddress?: boolean;
   readonly includeSelf?: boolean;
+
+  /** Aborted when a newer search replaces this one, or the list closes. */
+  readonly signal?: AbortSignal;
 }
 
 /** The embedding host's answers. */
@@ -230,24 +233,32 @@ function token(value: string | undefined) {
 }
 
 /**
- * How many people a group shows, of the references it was given: one for
- * each person the host tells apart. Two references with one token are one
- * person; a reference the host has no token for is someone of their own.
- * Undefined where any answer is unreadable: the list cannot be counted.
+ * The people of a group, of the references it was given: one for each
+ * person the host tells apart. Two references with one token are one
+ * person. A reference with no token is someone of their own: one the host
+ * does not know, one not yet answered, and one whose answer could not be
+ * read, which is drawn blank and still counted.
  */
 export function distinctPeople(
   answered: readonly (readonly [PersonReference, PersonAnswer | undefined])[],
-): PersonReference[] | undefined {
+): PersonReference[] {
   const seen = new Set<string>();
   const people: PersonReference[] = [];
   for (const [reference, answer] of answered) {
-    if (answer?.state === "unreadable") return;
     const key = answer?.person ? "t:" + answer.person : referenceKey(reference);
     if (seen.has(key)) continue;
     seen.add(key);
     people.push(reference);
   }
   return people;
+}
+
+/** Whether a list could not be read at all: it has people, and no answer for any of them. */
+export function unreadableList(
+  answers: readonly (PersonAnswer | undefined)[],
+): boolean {
+  return answers.length > 0 &&
+    answers.every((answer) => answer?.state === "unreadable");
 }
 
 /**

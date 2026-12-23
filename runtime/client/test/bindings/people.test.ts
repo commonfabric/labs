@@ -14,6 +14,7 @@ import {
   type PersonReference,
   personReference,
   sentReference,
+  unreadableList,
 } from "../../src/bindings/people.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 
@@ -107,13 +108,13 @@ describe("a host's answer", () => {
   });
 
   it("takes a picture only from this origin", () => {
-    const origin = "https://cfs.example";
+    const origin = "https://host.example";
     const picture = (value: string, ...page: [string | undefined] | []) =>
       checkedAnswer(
         { state: "yours", name: "Ada", picture: value },
         page.length ? page[0] : origin,
       ).picture;
-    expect(picture("/people/picture/1")).toBe("/people/picture/1");
+    expect(picture("/pictures/1")).toBe("/pictures/1");
     for (
       const value of [
         "//evil.example/a",
@@ -127,8 +128,8 @@ describe("a host's answer", () => {
       ]
     ) expect(picture(value)).toBeUndefined();
     // A page with no origin of its own has no pictures.
-    expect(picture("/people/picture/1", undefined)).toBeUndefined();
-    expect(picture("/people/picture/1", "null")).toBeUndefined();
+    expect(picture("/pictures/1", undefined)).toBeUndefined();
+    expect(picture("/pictures/1", "null")).toBeUndefined();
   });
 
   it("keeps the address of someone unknown only where it is an address", () => {
@@ -191,12 +192,21 @@ describe("a group", () => {
     ]);
   });
 
-  it("cannot be counted where any answer is unreadable", () => {
+  it("counts a reference whose answer could not be read as a person of their own", () => {
     expect(
-      distinctPeople([[ada, { state: "yours", name: "Ada" }], [bob, {
-        state: "unreadable",
-      }]]),
-    ).toBe(undefined);
+      distinctPeople([[ada, { state: "yours", name: "Ada", person: "p1" }], [
+        bob,
+        { state: "unreadable" },
+      ], [{ address: "cy@example.com" }, { state: "unreadable" }]]),
+    ).toEqual([ada, bob, { address: "cy@example.com" }]);
+  });
+
+  it("is a list that could not be read only where no answer could", () => {
+    const lost: PersonAnswer = { state: "unreadable" };
+    expect(unreadableList([lost, lost])).toBe(true);
+    expect(unreadableList([lost, { state: "unknown" }])).toBe(false);
+    expect(unreadableList([lost, undefined])).toBe(false);
+    expect(unreadableList([])).toBe(false);
   });
 
   it("keeps a token only from an answer that names someone", () => {

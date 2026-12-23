@@ -253,6 +253,7 @@ describe("controls", { ignore: unitOnly }, () => {
               providePeople(document.querySelector("main"), {
                 resolve(references) {
                   host.batches.push(references);
+                  if (host.hold) return new Promise(() => {});
                   return Promise.resolve(references.map((reference) =>
                     host.answers[reference.address ?? reference.principal] ??
                       { state: "unknown" }
@@ -423,6 +424,24 @@ describe("controls", { ignore: unitOnly }, () => {
       await bare.locator("a").click();
       await bare.evaluate((node) => Reflect.set(node, "variant", "circle"));
       expect(await bare.locator(".name").isVisible()).toBe(false);
+      // A click on a face before the host has answered is still the
+      // viewer's and not the page's: it is stopped, and opens nothing.
+      const before = await page.evaluate(() => {
+        const host = Reflect.get(globalThis, "host");
+        host.hold = true;
+        const early = document.createElement("cf-profile-badge");
+        early.id = "early";
+        Reflect.set(early, "person", { address: "early@example.com" });
+        document.querySelector("main")!.append(early);
+        return [host.heard.length, host.opened.length];
+      });
+      await page.locator("#early a").click();
+      expect(
+        await page.evaluate(() => {
+          const host = Reflect.get(globalThis, "host");
+          return [host.heard.length, host.opened.length];
+        }),
+      ).toEqual(before);
       expect(errors).toEqual([]);
     });
   });
@@ -449,8 +468,10 @@ describe("controls", { ignore: unitOnly }, () => {
             <script type="module">
               import {componentBindings, providePeople} from "/controls.js";
               globalThis.host = { heard: [], searches: [], found: [], offline: false,
-                hold: false, pending: [] };
+                hold: false, pending: [], signals: [] };
               for (const type of ["click", "input", "change", "keydown", "keyup",
+                "focusin", "focusout", "pointerdown", "pointerup", "mousedown",
+                "mouseup", "dblclick", "contextmenu",
                 "keypress", "beforeinput", "paste", "cf-pick-address",
                 "cf-pick-principal", "cf-change", "cf-input"]) {
                 // What reaches the element is what a template's listener hears.
@@ -466,8 +487,9 @@ describe("controls", { ignore: unitOnly }, () => {
                       ? { state: "proved", name: "Bob B", principal: reference.principal }
                       : { state: "unknown", address: reference.address }));
                 },
-                search(text, options) {
+                search(text, { signal, ...options }) {
                   host.searches.push([text, options]);
+                  host.signals.push(signal);
                   if (host.hold) {
                     return new Promise((done) => host.pending.push(done));
                   }
@@ -494,6 +516,23 @@ describe("controls", { ignore: unitOnly }, () => {
           Object.assign(Reflect.get(globalThis, "host"), { found, offline });
         }, [found, offline] as const);
       expect(await input.getAttribute("placeholder")).toBe("Add a guest");
+      // A pattern's hint is kept short beside what the host answers.
+      await finder.evaluate((node) => {
+        Reflect.set(node, "placeholder", "p".repeat(300));
+        Reflect.set(node, "label", "l".repeat(300));
+      });
+      expect((await input.getAttribute("placeholder"))?.length).toBe(80);
+      expect((await input.getAttribute("aria-label"))?.length).toBe(80);
+      await finder.evaluate((node) => {
+        Reflect.set(node, "placeholder", "Add a guest");
+        Reflect.set(node, "label", "");
+      });
+      // Where the viewer points and focuses inside the control stays there.
+      await input.click();
+      await input.dblclick();
+      await finder.locator("[role=status]").dispatchEvent("mousedown");
+      await input.blur();
+      expect(await host("heard")).toEqual([]);
       // The control has no value for a page to read.
       expect(
         await finder.evaluate((node) =>
@@ -623,6 +662,14 @@ describe("controls", { ignore: unitOnly }, () => {
       });
       await input.fill("a");
       await input.fill("ad");
+      // The older search is told to stop; the newer is not.
+      expect(
+        await page.evaluate(() =>
+          Reflect.get(globalThis, "host").signals.slice(-2).map((
+            signal: AbortSignal,
+          ) => signal.aborted)
+        ),
+      ).toEqual([true, false]);
       await page.evaluate(() => {
         const [older, newer] = Reflect.get(globalThis, "host").pending;
         const row = (adds: string) => [{
@@ -671,7 +718,8 @@ describe("controls", { ignore: unitOnly }, () => {
             <script type="module">
               import {componentBindings, providePeople} from "/controls.js";
               globalThis.host = { heard: [], batches: [], opened: [], offline: false };
-              for (const type of ["click", "cf-change", "cf-open"]) {
+              for (const type of ["click", "cf-change", "cf-open", "keydown",
+                "keyup", "focusin", "focusout"]) {
                 document.querySelector("#group").addEventListener(type, (event) =>
                   host.heard.push(type));
               }
@@ -679,7 +727,8 @@ describe("controls", { ignore: unitOnly }, () => {
                 resolve(references) {
                   host.batches.push(references.length);
                   return Promise.resolve(references.map((reference) =>
-                    host.offline ? { state: "unreadable" }
+                    host.offline || reference.address?.startsWith("u")
+                    ? { state: "unreadable" }
                     // two references the host knows as one person
                     : reference.address === "ada@example.com" || reference.principal
                     ? { state: "yours", name: "Ada with a very long name indeed", person: "p1" }
@@ -803,6 +852,44 @@ describe("controls", { ignore: unitOnly }, () => {
       await group.click();
       expect((await host<unknown[][]>("opened"))[0].length).toBe(5);
       expect(await host("heard")).toEqual([]);
+
+      // The keyboard reaches the row and opens the list; the page hears none.
+      const row = group.locator(".faces");
+      expect(await row.getAttribute("role")).toBe("button");
+      await row.focus();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press(" ");
+      await page.keyboard.press("a");
+      await row.blur();
+      expect((await host<unknown[]>("opened")).length).toBe(3);
+      expect(await host("heard")).toEqual([]);
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").opened.length = 1;
+      });
+
+      // One answer that could not be read is one blank face, still counted:
+      // it does not blank the people beside it.
+      await people(["a@x.example", "u1@x.example", "u2@x.example"]);
+      await faces.nth(2).locator("a[data-face=unreadable]").waitFor();
+      expect(await faces.count()).toBe(3);
+      expect(await group.locator(".quiet").isHidden()).toBe(true);
+      expect(await faces.nth(0).locator("a").getAttribute("data-face")).toBe(
+        "yours",
+      );
+
+      // More references than the host is asked about are still counted.
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").batches.length = 0;
+      });
+      await people(
+        Array.from({ length: 205 }, (_, index) => `m${index}@x.example`),
+      );
+      await more.waitFor();
+      await faces.nth(3).locator("a[data-face=yours]").waitFor();
+      expect(await more.textContent()).toBe("+201");
+      expect(
+        (await host<number[]>("batches")).reduce((sum, one) => sum + one, 0),
+      ).toBeLessThanOrEqual(201);
 
       // A list the host cannot read is one quiet line: no face, no count.
       await page.evaluate(() => {

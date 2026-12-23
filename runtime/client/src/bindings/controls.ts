@@ -19,7 +19,11 @@ import {
   personReference,
   type PersonResult,
   referenceKey,
+  unreadableList,
 } from "./people.ts";
+
+/** The most of a pattern's hint a finder shows. */
+const HINT_LIMIT = 80;
 
 /** The most references a group asks its host about. */
 const GROUP_LIMIT = 200;
@@ -402,12 +406,15 @@ export function registerRowControls() {
       // A click on a face asks the host to open that person. The pattern
       // hears nothing of it: the click stops here.
       this.#badge.addEventListener("click", (event) => {
-        if (!this.#reference || !this.#answer) return;
+        // A profile display is not a face: its link is the pattern's own.
+        if (this.#person === undefined) return;
+        // A click on a face never reaches the pattern, answered or not.
         event.preventDefault();
         event.stopPropagation();
-        if (this.#answer.state !== "unreadable") {
-          this.#people?.open(this.#reference);
-        }
+        if (
+          this.#reference && this.#answer &&
+          this.#answer.state !== "unreadable"
+        ) this.#people?.open(this.#reference);
       });
     }
 
@@ -584,6 +591,7 @@ export function registerRowControls() {
     #results: PersonResult[] = [];
     #highlighted = -1;
     #search = 0;
+    #asking: AbortController | undefined;
 
     /** People the page already holds by an address, for the host to leave out. */
     excludeAddresses: readonly PersonReference[] = [];
@@ -648,6 +656,21 @@ export function registerRowControls() {
           "select",
         ]
       ) this.#input.addEventListener(type, (e) => e.stopPropagation());
+      // Where the viewer's focus and pointer are inside the control says
+      // when they type and what they look at: none of it leaves the tree.
+      for (
+        const type of [
+          "focusin",
+          "focusout",
+          "pointerdown",
+          "pointerup",
+          "mousedown",
+          "mouseup",
+          "click",
+          "dblclick",
+          "contextmenu",
+        ]
+      ) this.shadowRoot!.addEventListener(type, (e) => e.stopPropagation());
       this.#input.addEventListener("keydown", (event) => this.#key(event));
       // A press on a row picks it. Holding the press off the field keeps
       // the field's focus, so the list does not close under the click.
@@ -691,21 +714,29 @@ export function registerRowControls() {
 
     /** @inheritDoc */
     render() {
-      this.#input.placeholder = this.placeholder;
+      // The hint is the pattern's text, beside a field the host answers:
+      // it is kept short, so it cannot stand in for an answer.
+      const hint = this.placeholder.slice(0, HINT_LIMIT);
+      this.#input.placeholder = hint;
       this.#input.setAttribute(
         "aria-label",
-        this.label || this.placeholder || "Find a person",
+        this.label.slice(0, HINT_LIMIT) || hint || "Find a person",
       );
     }
 
     /** Asks the host who the typed text names, and draws its newest answer. */
     #ask() {
       const search = ++this.#search;
+      // The search this one replaces is told to stop.
+      this.#asking?.abort();
+      this.#asking = undefined;
       const text = this.#input.value.trim();
       if (!text) return this.#close();
       const people = peopleFor(this);
       if (!people) return this.#say("People are not available here");
+      const asking = this.#asking = new AbortController();
       people.search(text, {
+        signal: asking.signal,
         exclude: [...this.excludePrincipals, ...this.excludeAddresses],
         allowAddress: this.allowAddress,
         includeSelf: this.includeSelf,
@@ -738,6 +769,8 @@ export function registerRowControls() {
 
     #close() {
       this.#search++;
+      this.#asking?.abort();
+      this.#asking = undefined;
       this.#say("");
     }
 
@@ -826,9 +859,19 @@ export function registerRowControls() {
    * It draws up to `max` faces (5 unless given), or one fewer and "+N" for
    * the rest. Each face is 28px and overlaps the one before by 8px. Its
    * height is fixed, and its width depends only on how many it shows,
-   * never on a name. A list the host cannot read is drawn as one quiet
-   * line, with no face and no count. A click asks the host to open the
-   * list; the pattern hears nothing.
+   * never on a name. Before the host answers, every reference has a place,
+   * so the group only ever narrows, by the references the host knows as
+   * one person. That width may depend on the host's answer because a
+   * pattern has no sink that reads layout: a compiled template cannot
+   * measure an element, and nothing here reaches an attribute or an event.
+   * A control that gave patterns such a sink would have to fix this width.
+   *
+   * A reference whose answer could not be read is a person of their own,
+   * drawn blank. A list none of whose answers could be read is one quiet
+   * line, with no face and no count. Past the first 200 references the
+   * host is not asked, and each further one is counted as one more person.
+   * A click, or Enter or Space on the row, asks the host to open the list;
+   * the pattern hears nothing.
    */
   class PeopleGroup extends Control {
     readonly #faces = document.createElement("span");
@@ -840,6 +883,7 @@ export function registerRowControls() {
     >();
     #people: People | undefined;
     #references: PersonReference[] = [];
+    #unasked = 0;
     #drawn = "";
     #principals: readonly PersonReference[] = [];
     #addresses: readonly PersonReference[] = [];
@@ -851,7 +895,8 @@ export function registerRowControls() {
         :host { display:inline-flex; align-items:center; height:28px;
           vertical-align:middle; cursor:pointer; white-space:nowrap;
           align-self:flex-start; flex:none }
-        .faces { display:inline-flex; height:28px }
+        .faces { display:inline-flex; height:28px; border-radius:14px }
+        .faces:focus-visible { outline:2px solid var(--cf-theme-color-primary,#4979fa); outline-offset:2px }
         /* Each face is backed and edged by the surface, so the one before
            it does not show through where they overlap. */
         .faces cf-profile-badge { font-size:14px; pointer-events:none;
@@ -865,7 +910,7 @@ export function registerRowControls() {
         [hidden] { display:none }
       `);
       this.#faces.className = "faces";
-      this.#faces.setAttribute("role", "group");
+      this.#faces.setAttribute("role", "button");
       this.#more.className = "more";
       this.#quiet.className = "quiet";
       this.#quiet.textContent = "A group you can't see";
@@ -876,9 +921,22 @@ export function registerRowControls() {
         // shadow tree, before the element a template could listen on.
         event.preventDefault();
         event.stopPropagation();
-        if (!this.#quiet.hidden || !this.#references.length) return;
-        this.#people?.openList(this.#references);
+        this.#open();
       });
+      // The row of faces is a button for the keyboard too.
+      this.#faces.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        this.#open();
+      });
+      for (
+        const type of ["keydown", "keyup", "keypress", "focusin", "focusout"]
+      ) this.shadowRoot!.addEventListener(type, (e) => e.stopPropagation());
+    }
+
+    #open() {
+      if (!this.#quiet.hidden || !this.#references.length) return;
+      this.#people?.openList(this.#references);
     }
 
     /** The people named by a principal. */
@@ -918,13 +976,18 @@ export function registerRowControls() {
     /** @inheritDoc */
     render() {
       const references = new Map<string, PersonReference>();
+      const unasked = new Set<string>();
       for (const one of [...this.#principals, ...this.#addresses]) {
         const reference = personReference(one);
-        if (reference && references.size < GROUP_LIMIT) {
-          references.set(referenceKey(reference), reference);
-        }
+        if (!reference) continue;
+        const key = referenceKey(reference);
+        if (references.has(key)) continue;
+        if (references.size < GROUP_LIMIT) references.set(key, reference);
+        else unasked.add(key);
       }
       this.#references = [...references.values()];
+      if (unasked.size !== this.#unasked) this.#drawn = "";
+      this.#unasked = unasked.size;
       this.#people = peopleFor(this);
       for (const [key, watched] of this.#watched) {
         if (references.has(key)) continue;
@@ -949,28 +1012,34 @@ export function registerRowControls() {
     }
 
     #draw() {
-      const people = distinctPeople(
-        this.#references.map((reference) =>
-          [
-            reference,
-            this.#watched.get(referenceKey(reference))?.answer,
-          ] as const
+      const answers = this.#references.map((reference) =>
+        this.#watched.get(referenceKey(reference))?.answer
+      );
+      const quiet = unreadableList(answers);
+      const people = quiet ? [] : distinctPeople(
+        this.#references.map((reference, index) =>
+          [reference, answers[index]] as const
         ),
       );
-      const shown = groupShown(people?.length ?? 0, this.max);
-      const faces = people?.slice(0, shown.faces) ?? [];
-      const drawn = JSON.stringify([!people, shown.more, faces]);
+      // References past the most the host is asked about are counted, each
+      // as a person of their own, and never dropped: the count may be high
+      // by those the host would have known as one, and is never low.
+      const count = quiet ? 0 : people.length + this.#unasked;
+      const shown = groupShown(count, this.max);
+      const faces = people.slice(0, shown.faces);
+      const drawn = JSON.stringify([quiet, shown.more, faces]);
       if (drawn === this.#drawn) return;
       this.#drawn = drawn;
-      this.#quiet.hidden = !!people;
+      this.#quiet.hidden = !quiet;
       this.#more.hidden = !shown.more;
       this.#more.textContent = shown.more ? "+" + shown.more : "";
       // Said inside the shadow tree: nothing of the host's answer is put
       // on the element the pattern's template holds.
       this.#faces.setAttribute(
         "aria-label",
-        people ? "A group of " + people.length : "",
+        quiet ? "" : "A group of " + count + ". Open the list.",
       );
+      this.#faces.tabIndex = quiet || !count ? -1 : 0;
       this.#faces.replaceChildren(...faces.map((reference) => {
         // The same face as anywhere else: it asks the host who this is.
         const one = document.createElement("cf-profile-badge");
