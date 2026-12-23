@@ -11,6 +11,10 @@ use std::{
 const REFERENCES: usize = 12;
 /// How often a page composes the same instance after it has met a cycle.
 const REPEATS: usize = 16;
+/// How many instances one read composes beyond the first two references of
+/// each path. The index is the number of references from the page to the
+/// instance that refers, so the references of a page itself come first.
+const COMPOSED: [usize; 3] = [4096, 2048, 1024];
 
 /// What the paths inside one page have in common.
 #[derive(Default)]
@@ -30,6 +34,8 @@ pub(crate) struct ReadPath<'a> {
     /// References since the start of the page.
     distance: usize,
     page: Rc<Page>,
+    /// What the whole read has composed beyond the first two references.
+    composed: Rc<Cell<usize>>,
 }
 
 impl<'a> ReadPath<'a> {
@@ -40,17 +46,18 @@ impl<'a> ReadPath<'a> {
             depth: 0,
             distance: 0,
             page: Default::default(),
+            composed: Default::default(),
         }
     }
 
     /// Follows a reference to another instance (XSPACE-59). The reader takes
-    /// the instance as unavailable when it is already on the path or the path
-    /// is too long.
+    /// the instance as unavailable when it is already on the path, the path is
+    /// too long or the read has composed too much.
     ///
     /// Instances that show each other have far more paths than members. Once a
     /// page has met a cycle, it therefore composes each instance a limited
-    /// number of times. The first two references of a path and those of a page
-    /// itself are always followed.
+    /// number of times. The first two references of a path are always
+    /// followed.
     pub fn enter(&'a self, instance: Identifier) -> Option<Self> {
         let mut above = Some(self);
         while let Some(path) = above {
@@ -65,8 +72,14 @@ impl<'a> ReadPath<'a> {
         }
         let mut repeats = self.page.composed.borrow_mut();
         let repeats = repeats.entry(instance).or_default();
-        if self.distance > 1 && self.page.cyclic.get() && *repeats >= REPEATS {
-            return None;
+        if self.depth > 1 {
+            let limit = COMPOSED[self.distance.min(COMPOSED.len() - 1)];
+            if self.composed.get() >= limit
+                || self.distance > 1 && self.page.cyclic.get() && *repeats >= REPEATS
+            {
+                return None;
+            }
+            self.composed.set(self.composed.get() + 1);
         }
         *repeats += 1;
         Some(Self {
@@ -169,6 +182,29 @@ mod tests {
                 compose(&near, PAGES);
             }
         }
+        assert!(list.composed.get() <= COMPOSED[0]);
+    }
+
+    /// Without a cycle, layers that each refer to all of the next one have far
+    /// more paths than instances too.
+    #[test]
+    fn a_read_of_many_layers_is_bounded_and_keeps_the_first_references() {
+        fn layers(path: &ReadPath<'_>, layer: usize) -> usize {
+            (0..3)
+                .filter_map(|n| path.enter(id(10 * layer + n)))
+                .map(|next| 1 + layers(&next, layer + 1))
+                .sum()
+        }
+        let start = ReadPath::new(id(0));
+        // The twelfth layer alone has 3^12 paths.
+        assert_eq!(layers(&start, 1), 3 + 9 + COMPOSED[2]);
+        // Every page inside this one still starts with its own references.
+        let first = start.enter(id(1000)).unwrap();
+        let second = first.enter(id(1001)).unwrap();
+        assert!(second.enter(id(1002)).is_none());
+        let page = second.alone();
+        let own = page.enter(id(1002)).unwrap();
+        assert!(own.enter(id(1003)).is_some());
     }
 
     #[test]
