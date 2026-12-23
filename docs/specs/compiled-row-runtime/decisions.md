@@ -69,6 +69,7 @@ These decisions govern the modules listed here.
 | Space membership in labels is evaluated by a point lookup against published space roles rather than by expanding member lists into per-principal disjunctions | The owner | LABEL-110, XSPACE-61 |
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
 | A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
+| An agent's access lasts 30 days by default | The owner, 2026-12-23 | IDENT-8, for a delegation of the kind `acts-for`. A deployment may set another bound. The lifetimes of the other kinds are not part of this ruling |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
