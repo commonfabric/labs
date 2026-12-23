@@ -1011,25 +1011,15 @@ async fn a_draft_that_an_unsettled_event_can_clear_is_not_given_to_a_new_session
     }
 }
 
-/// CLIENT-7: the rows of the new session contain the save, so the browser's
-/// repeated run of the handler no longer clears the draft.
+/// CLIENT-7: the browser learns only from the receipt that the draft was saved.
 #[tokio::test]
-async fn a_draft_that_a_repeated_run_leaves_is_not_given_to_a_new_session() {
-    let [source, _] = draft_pages();
-    let guarded = source.replace(
-        "  s.saved = s.draft",
-        "  if (s.saved !== \"\") return;\n  s.saved = s.draft",
-    );
-    assert_ne!(guarded, source);
-    let mut app = Harness::install(compile(&guarded), &[1]).await;
+async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
+    let [_, source] = draft_pages();
+    let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
-    assert!(
-        app.resumed_values(0)
-            .is_some_and(|values| !values.is_empty())
-    );
-    app.reconnect(0).await;
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
+    assert_eq!(app.view(0).one("span").text, "");
     let saved = app.settle(save).await;
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
