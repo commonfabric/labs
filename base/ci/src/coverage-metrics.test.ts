@@ -894,6 +894,28 @@ test("collectMeasuredSetDebt counts the files the report named", async () => {
   });
 });
 
+test("collectMeasuredSetDebt adds up reports it reads one at a time", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    const bakery = path.join(rootDir, "runtime/bakery/src/main.ts");
+    // The first report ends without a newline, and each reaches a line the
+    // other does not.
+    async function* reports() {
+      yield `SF:${bakery}\nDA:1,1\nDA:2,0\nend_of_record`;
+      yield `SF:${bakery}\nDA:1,0\nDA:2,1\nend_of_record\n`;
+    }
+    assertEquals(
+      await collectMeasuredSetDebt({
+        rootDir,
+        lcov: reports(),
+        member: "runtime/bakery",
+        members: [member("runtime/bakery")],
+        sources: SOURCES,
+      }),
+      { uncoveredLines: 0, files: 1 },
+    );
+  });
+});
+
 test("a measured set and its source group are two readings of one report", async () => {
   await withMembers([
     "runtime/bakery",

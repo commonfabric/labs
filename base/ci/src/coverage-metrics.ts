@@ -8,7 +8,11 @@
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import * as posix from "@std/path/posix";
-import { type LcovFileCoverage, parseLcovReports } from "./lcov.ts";
+import {
+  addLcovReport,
+  type LcovFileCoverage,
+  parseLcovReports,
+} from "./lcov.ts";
 import { normalizeLcovInstancePaths } from "./write-coverage-lcov.ts";
 import type {
   CoverageMember,
@@ -132,12 +136,14 @@ export function sourceFilesUnder(
 }
 
 /**
- * What one measured set's figure is read from, where `lcov` is the joined
- * LCOV of everything the set's units produced.
+ * What one measured set's figure is read from, where `lcov` is the LCOV of
+ * everything the set's units produced: one report, or several read in turn.
+ * The reports of a large set can exceed the longest string the engine allows,
+ * so they are never joined.
  */
 export interface MeasuredSetDebtOptions {
   rootDir: string;
-  lcov: string;
+  lcov: string | AsyncIterable<string>;
 
   /** Which files count, and which of their lines. */
   sources: CoverageSources;
@@ -151,6 +157,13 @@ export interface MeasuredSetDebtOptions {
    * line belongs to one member rather than to two.
    */
   members: readonly CoverageMember[];
+}
+
+/** The text of each report at `paths`, read when it is asked for. */
+export async function* readReports(
+  paths: readonly string[],
+): AsyncGenerator<string> {
+  for (const at of paths) yield await Deno.readTextFile(at);
 }
 
 /** What one measured set's report came to over its member's lines. */
@@ -181,13 +194,19 @@ export async function collectMeasuredSetDebt(
   options: MeasuredSetDebtOptions,
 ): Promise<MeasuredSetDebt> {
   const sourceFiles = await collectMemberSourceFiles(options);
+  const reports = typeof options.lcov === "string"
+    ? [options.lcov]
+    : options.lcov;
+  const coverage = new Map<string, LcovFileCoverage>();
+  for await (const report of reports) {
+    addLcovReport(coverage, report, {
+      instrumented: options.sources.instrumented,
+      mapPath: (sourcePath) => lcovKey(options.rootDir, sourcePath),
+    });
+  }
   const scored = await collectFileCoverageDebt({
     sourceFiles,
-    coverage: parseLcov(
-      options.lcov,
-      options.rootDir,
-      options.sources.instrumented,
-    ),
+    coverage,
     sources: options.sources,
   });
   return {

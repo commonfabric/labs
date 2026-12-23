@@ -34,6 +34,7 @@ import {
   collectGroupDebt,
   collectMeasuredSetDebt,
   lcovKey,
+  readReports,
 } from "./coverage-metrics.ts";
 import { addLcovReport, type LcovFileCoverage } from "./lcov.ts";
 import { collectSetReports, recordInSpool } from "./coverage-gate.ts";
@@ -205,11 +206,9 @@ export async function measuredSetFigures(
     if (found === undefined || found.length === 0) continue;
     // A set's units are spread over as many lanes as the packer liked, so
     // its figure is the union of what each of them reached.
-    const lcov = (await Promise.all(found.map((at) => Deno.readTextFile(at))))
-      .join("\n");
     const debt = await collectMeasuredSetDebt({
       rootDir: options.root,
-      lcov,
+      lcov: readReports(found),
       member: ref.set.member,
       members,
       sources: repository.coverage.sources,
