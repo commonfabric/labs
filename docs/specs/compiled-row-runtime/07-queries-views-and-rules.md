@@ -778,7 +778,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
-  naming the row, and the record of the request says that the rule ran.
+  naming the row, and the record of the request says that the rule ran. A row
+  that passes a bound is reported for one writer only, where the rule does not
+  run again for another one because nothing that it reads has changed.
 - **VIEW-110.** A trigger query that sends an event for each row of a stored
   collection is evaluated one row at a time, where the event of one row cannot
   depend on another row. This holds where the call is in the callback of a
