@@ -91,6 +91,86 @@ fn logged(query: &QueryDef) -> bool {
         })
 }
 
+/// Whether `op` computes with its operands, or reads only rows that its query
+/// declares. Others read a role, the members, an index, an outcome, or an
+/// export of the instance that a row refers to.
+fn computes(op: &Operation) -> bool {
+    use Operation::*;
+    match op {
+        Library { op, .. } => op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
+        Constant { .. }
+        | Not { .. }
+        | BoolEq { .. }
+        | NumberArithmetic { .. }
+        | IntArithmetic { .. }
+        | DecimalArithmetic { .. }
+        | NumberCompare { .. }
+        | IntCompare { .. }
+        | DecimalCompare { .. }
+        | NumberNegate { .. }
+        | IntNegate { .. }
+        | DecimalNegate { .. }
+        | Convert { .. }
+        | RecordNew { .. }
+        | RecordGet { .. }
+        | RecordWith { .. }
+        | OptionalNone
+        | OptionalSome { .. }
+        | OptionalIsSome { .. }
+        | OptionalGet { .. }
+        | UnionNew { .. }
+        | UnionTag { .. }
+        | UnionGet { .. }
+        | EnumEq { .. }
+        | ArrayNew { .. }
+        | ArrayLen { .. }
+        | ArrayGet { .. }
+        | ArrayPush { .. }
+        | ArraySet { .. }
+        | ArraySlice { .. }
+        | ArrayConcat { .. }
+        | ArrayPop { .. }
+        | ArrayShift { .. }
+        | ArraySplice { .. }
+        | ArrayReverse { .. }
+        | ArrayFill { .. }
+        | ArraySort { .. }
+        | MapNew { .. }
+        | MapGet { .. }
+        | MapSet { .. }
+        | MapHas { .. }
+        | MapDelete { .. }
+        | MapSize { .. }
+        | MapEntries { .. }
+        | MapClear { .. }
+        | SetNew { .. }
+        | SetAdd { .. }
+        | SetHas { .. }
+        | SetDelete { .. }
+        | SetSize { .. }
+        | SetValues { .. }
+        | SetClear { .. }
+        | RefEq { .. }
+        | RowGet { .. }
+        | RowExists { .. }
+        | RowScan { .. }
+        | RowSeek { .. }
+        | FieldGet { .. }
+        | Query { .. }
+        | Issue { .. }
+        | LocalGet { .. }
+        | LocalSet { .. }
+        | Block { .. }
+        | If { .. }
+        | Switch { .. }
+        | Loop { .. }
+        | Call { .. }
+        | Copy { .. }
+        | Null => true,
+        _ => false,
+    }
+}
+
 /// The relations that decide the events of `rule`, and whether they also
 /// depend on who evaluates it. Returns `None` where anything else can decide
 /// them: a clock, a wish, a response, or rows of another instance.
@@ -140,22 +220,10 @@ fn reads(
             _ => return None,
         }
     }
-    // The verifier declares a read of the membership as one of the viewer.
     let functions = query.dependencies(plan).1;
     for id in reachable(plan, functions.iter().copied())? {
-        let function = plan.functions.get(id.0 as usize)?;
-        let known = |c: &ContextValue| matches!(c, ContextValue::Principal | ContextValue::Owner);
-        let body = &function.body;
-        if !function.effects.context.iter().all(known)
-            || body.reads_space_members()
-            || body.reads_viewer_role()
-            || body.contains_op(|op| {
-                matches!(
-                    op,
-                    Operation::Embedding { .. } | Operation::TextSearch { .. }
-                )
-            })
-        {
+        let body = &plan.functions.get(id.0 as usize)?.body;
+        if body.contains_op(|op| !computes(op)) {
             return None;
         }
     }
@@ -179,10 +247,10 @@ fn reads(
 impl Live {
     pub(super) fn cut(&self) -> HostResult<Cut> {
         Ok(self.reader.borrow_mut().read(|s| {
-            let head = s.image_positions()?;
+            let (generation, batch) = s.log_head()?;
             Ok(Cut {
-                generation: head.generation,
-                batch: head.batch,
+                generation,
+                batch,
                 unlogged: s.unlogged_row_writes()?,
             })
         })?)

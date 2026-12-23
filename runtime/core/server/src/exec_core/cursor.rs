@@ -484,18 +484,20 @@ pub(crate) fn markers(
     plan: &ExecutablePlan,
     functions: impl IntoIterator<Item = FunctionId>,
 ) -> Option<BTreeSet<RelationId>> {
-    let mut found = BTreeSet::new();
-    if plan.rules.is_empty() {
-        return Some(found);
+    let writer = |r: &RuleDef| matches!(r.principal, RulePrincipal::Writer { .. });
+    if !plan.rules.values().any(writer) {
+        return Some(BTreeSet::new());
     }
+    let found = std::cell::RefCell::new(BTreeSet::new());
     for id in reachable(plan, functions)? {
-        let body = &plan.functions.get(id.0 as usize)?.body;
-        let calls = plan.rules.keys().filter(|id| {
-            body.contains_op(|op| matches!(op, Operation::Issue { rule, .. } if rule == *id))
+        plan.functions.get(id.0 as usize)?.body.contains_op(|op| {
+            if let Operation::Issue { rule, .. } = op {
+                found.borrow_mut().insert(RelationId(rule.0));
+            }
+            false
         });
-        found.extend(calls.map(|id| RelationId(id.0)));
     }
-    Some(found)
+    Some(found.into_inner())
 }
 
 /// `functions` with every function that they call, also through a query.
@@ -986,7 +988,9 @@ fn scanned(
             }
             continue;
         }
-        named.extend(sources(plan, &plan.queries.get(&rule.query)?.inputs)?);
+        let query = plan.queries.get(&rule.query)?;
+        named.extend(sources(plan, &query.inputs)?);
+        named.extend(markers(plan, query.dependencies(plan).1)?);
     }
     loop {
         let before = named.len();

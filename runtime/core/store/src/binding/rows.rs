@@ -185,6 +185,14 @@ impl Snapshot<'_> {
         crate::log::meta(self.db, UNLOGGED)
     }
 
+    /// The generation and the number of the last batch in the log.
+    pub fn log_head(&self) -> Result<(u64, u64)> {
+        Ok((
+            crate::log::meta(self.db, "generation")?,
+            crate::log::meta(self.db, "batch")?,
+        ))
+    }
+
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);

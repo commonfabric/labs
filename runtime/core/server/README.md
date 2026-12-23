@@ -209,7 +209,9 @@ applying the limit.
 
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
 with a full load of the instance. The server panics if the two evaluations
-disagree on rows, labels, positions, dependencies, or bounds. The comparison
+disagree on rows, labels, positions, dependencies, or bounds. It also evaluates
+each rule that a commit skips because nothing that its query reads has changed,
+and panics if that rule has an event to send. The comparison
 deliberately scans relations and disables page reuse. Leave it unset when
 measuring indexed read costs. It does not apply to projections over already
 resident inputs. The server reads the setting once at startup. It has no field
