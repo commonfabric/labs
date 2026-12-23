@@ -946,15 +946,12 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
