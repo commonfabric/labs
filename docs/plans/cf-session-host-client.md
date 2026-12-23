@@ -39,7 +39,7 @@ private to the client crate.
 
 ## Decisions
 
-Decisions 1, 2 and 8 are approved. The others are proposed.
+Decisions 1, 2, 8 and 10 are approved. The others are proposed.
 
 1. **Follows share the session's one connection**, as they do in `cf session`
    today.
@@ -63,6 +63,8 @@ Decisions 1, 2 and 8 are approved. The others are proposed.
    See [Key file permissions](#key-file-permissions).
 9. **CFS policy stays in CFS.** Labs verifies signatures and history. CFS decides
    which delegation scopes it accepts.
+10. **Requests run concurrently**, as they do in `cf session` today. There is no
+    mode that runs them in order.
 
 ## Stage 1: complete the client crate
 
@@ -141,9 +143,9 @@ The client crate ends a subscription whose queue fills, so test a slow reader
 with several follows on the one connection. In recovery mode, such a follow is
 interrupted and opened again.
 
-CFS relies on requests running in order. `cf session` runs them concurrently.
-Before stage 5, find the callers in CFS that send dependent requests from
-different threads. A caller that waits for each reply needs no change.
+`cfs-row-client` runs requests in order. Before stage 5, find the callers in CFS
+that send dependent requests from different threads, and make each wait for the
+reply it depends on. A caller that already waits needs no change.
 
 ## Stage 4: relayed review
 
@@ -211,10 +213,9 @@ after the other. Stage 5 needs all of them.
 
 ## Questions for the CFS maintainers
 
-1. Does any caller depend on requests from different threads running in order?
-2. Should the move wait until `row-runtime` merges into CFS `main`? Stages 1 to 4
+1. Should the move wait until `row-runtime` merges into CFS `main`? Stages 1 to 4
    do not depend on the answer.
-3. Is blob transfer needed? `row_client.py` describes it as not yet available. This
+2. Is blob transfer needed? `row_client.py` describes it as not yet available. This
    plan leaves it out.
 
 ## Completion
