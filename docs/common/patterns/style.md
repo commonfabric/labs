@@ -147,16 +147,22 @@ these limits:
   ignored. The enclosing theme supplies that entry, or the default theme where
   there is none.
 
-A `style` applies as a whole, so one refused declaration removes every
-declaration in the attribute. Where the refusal is reported depends on its cause:
+Where a refused declaration is reported depends on its cause:
 
-- The compiler reports a declaration written out in the `style` itself that
-  breaks one of the first two limits, at its place in the source.
+- The compiler reports a declaration that no style can hold, such as
+  `float: left` or one that breaks one of the first two limits, where constants
+  decide it: written out in the `style`, held in a constant outside the pattern,
+  or returned by a helper. It names the declaration and the place of the `style`
+  value.
+- `cf test` reports such a declaration when a stored or entered value decides
+  it, or a condition decides one part of it, as in
+  `` `float: ${s.wide ? "none" : "left"}` ``. It renders the view of each
+  instance that the test created, after the last step, and names the
+  declaration. On a server, the view shows nothing while it holds one.
 - The browser console reports a variable that is not available, under "Pattern
   rendering issues", with the refused `declaration`. For a computed style it
-  names the property and leaves out the value.
-- The server removes a computed style that breaks one of the first two limits.
-  Neither the compiler nor the browser reports it.
+  names the property and leaves out the value. A `style` applies as a whole, so
+  one unavailable variable removes every declaration in the attribute.
 
 ## Theme-First Workflow
 
