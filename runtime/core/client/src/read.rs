@@ -958,7 +958,7 @@ mod tests {
         };
         Export {
             id: VIEW,
-            name: "topics".into(),
+            name: "entries".into(),
             kind: ExportKind::View,
             description: None,
             parameters: vec![],
@@ -1006,12 +1006,12 @@ mod tests {
 
     #[test]
     fn an_update_names_only_the_fields_its_export_declares() -> Result<()> {
-        let titles = export(["title", "note"]);
+        let entries = export(["title", "note"]);
         let named = json!([{"title": "Soup"}, ["note"]]);
         let numbered = json!([{"7": "Soup"}, [9]]);
         let other = Export {
             id: VIEW + 1,
-            ..titles.clone()
+            ..entries.clone()
         };
         // A query sends the rows of a view with another ID.
         let query = Export {
@@ -1019,12 +1019,12 @@ mod tests {
             ..other.clone()
         };
         for (slot, support, export, expected) in [
-            (0, None, Some(&titles), &named),
+            (0, None, Some(&entries), &named),
             (0, None, Some(&query), &named),
             (0, None, Some(&other), &numbered),
             (0, None, None, &numbered),
-            (1, None, Some(&titles), &numbered),
-            (0, Some(RelationId(3)), Some(&titles), &numbered),
+            (1, None, Some(&entries), &numbered),
+            (0, Some(RelationId(3)), Some(&entries), &numbered),
         ] {
             let edit = sent(slot, update(support), export)?;
             assert_eq!(edit["op"], "update");
