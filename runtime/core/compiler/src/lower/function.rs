@@ -1877,8 +1877,7 @@ impl<'a> Lower<'a, '_> {
                 )
             }
             Expression::LogicalExpression(l) => {
-                let condition = matches!(self.graph.checked(&f.file, s), Ok(Ty::Bool));
-                if condition && l.operator.as_str() != "??" && self.undefined(f, &l.left) {
+                if self.is_condition(f, s) && self.undefined(f, &l.left) {
                     return match l.operator.as_str() {
                         "&&" => self.condition(f, &l.left),
                         _ => self.condition(f, &l.right),

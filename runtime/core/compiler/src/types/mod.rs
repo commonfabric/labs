@@ -25,8 +25,10 @@ mod calls;
 pub(crate) mod exchange;
 mod expressions;
 pub(crate) mod matches;
+mod temporal;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
+pub(crate) use temporal::{DateUse, Temporal};
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
@@ -135,6 +137,9 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+    /// A value of the standard `Temporal` object, and the constructor of one.
+    Temporal(Temporal),
+    Constructor(Temporal),
 }
 /// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,7 +256,7 @@ impl Ty {
                 | Self::Bytes
                 | Self::Vector(_)
                 | Self::Headers(_)
-        )
+        ) || matches!(self, Self::Union(parts) if parts.iter().all(Self::always_true))
     }
     /// Reports whether the type says that a value is there. A type parameter
     /// can stand for a type whose values can be absent.
@@ -464,6 +469,8 @@ impl Ty {
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+            Self::Temporal(kind) => kind.name(),
+            Self::Constructor(_) => "Binding",
         }
     }
 }
@@ -655,9 +662,13 @@ pub(crate) struct Facts<'a> {
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,
+    /// The `&&` and `||` of which only the truth matters. Their operands need
+    /// no type in common.
+    pub conditions: Set<(String, u32, u32)>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    /// Calls and properties that `dates.ts` answers, by their place.
+    pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
@@ -694,6 +705,8 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// Whether the checker reads a test again to narrow what it tested.
+    narrows: bool,
     /// The number of loops around the code being checked.
     loops: usize,
     /// What holds at every `continue` of the innermost loop.
@@ -749,6 +762,7 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        narrows: false,
         loops: 0,
         continues: None,
         breaks: None,

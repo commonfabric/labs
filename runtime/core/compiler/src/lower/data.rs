@@ -404,6 +404,7 @@ impl<'a> Lower<'a, '_> {
         target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        let checked = &checked.undated();
         let ty = match self.plan.types[target.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => target,
@@ -527,6 +528,20 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let v = self.present(f, v)?;
+        if let Some(value) = self.date_property(f, &v, span)? {
+            return Ok(value);
+        }
+        self.held_member(f, v, name, span)
+    }
+
+    /// Reads a member that the value itself holds.
+    pub(super) fn held_member(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<Value> {
         if name == "length"
             && let Some(groups) = self.matches.get(&v.ty)
         {
@@ -788,6 +803,21 @@ impl<'a> Lower<'a, '_> {
                     && let Ok(index) = name.parse()
                 {
                     return lower.match_text(frame, &row, index);
+                }
+                // The fields of a tuple have numbers and no names.
+                if let TypeDef::Record { fields } = &lower.plan.types[row.ty.0 as usize]
+                    && !lower.names.contains_key(&row.ty)
+                {
+                    if name == "length" {
+                        let value = Number::new(fields.len() as f64);
+                        let value = Literal::Number { value };
+                        let mut length = lower.literal(frame, TypeDef::Number, value);
+                        length.trace = row.trace;
+                        return Ok(length);
+                    }
+                    if let Ok(index) = name.parse() {
+                        return lower.tuple_field(frame, &row, index);
+                    }
                 }
                 if name == "length" {
                     match lower.plan.types[row.ty.0 as usize] {
@@ -1248,16 +1278,23 @@ impl Frame {
 impl<'a> Lower<'a, '_> {
     /// Whether every value of the type is true in a condition.
     pub(super) fn always_true(&self, ty: TypeId) -> bool {
-        matches!(
-            self.plan.types[ty.0 as usize],
+        match &self.plan.types[ty.0 as usize] {
             TypeDef::Reference { .. }
-                | TypeDef::Record { .. }
-                | TypeDef::Array { .. }
-                | TypeDef::Set { .. }
-                | TypeDef::Map { .. }
-                | TypeDef::Bytes
-                | TypeDef::Vector { .. }
-        )
+            | TypeDef::Record { .. }
+            | TypeDef::Array { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Map { .. }
+            | TypeDef::Bytes
+            | TypeDef::Vector { .. } => true,
+            TypeDef::Union { cases } => cases.values().all(|&case| self.always_true(case)),
+            _ => false,
+        }
+    }
+
+    /// Whether only the truth of the `&&` or `||` at `span` matters.
+    pub(super) fn is_condition(&self, f: &Frame, span: Span) -> bool {
+        let place = (f.file.clone(), span.start, span.end);
+        self.graph.facts.conditions.contains(&place)
     }
 
     /// Evaluates a condition to a boolean.
@@ -1368,9 +1405,7 @@ impl<'a> Lower<'a, '_> {
         let op = expression.operator.as_str();
         let right = &expression.right;
         let span = expression.span;
-        // The checker gives this type to a condition, whose operands need no
-        // type in common.
-        let truth = op != "??" && matches!(self.graph.checked(&f.file, span), Ok(Ty::Bool));
+        let truth = self.is_condition(f, span);
         let left = if truth { self.truthy(f, left)? } else { left };
         if op == "&&" && self.always_true(left.ty) {
             return self.expr(f, right);
