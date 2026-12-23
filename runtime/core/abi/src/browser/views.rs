@@ -270,6 +270,7 @@ fn view_edits_limit_classes_across_view_boundaries() {
 #[test]
 fn a_session_result_keeps_its_values_and_labels() {
     use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::schema;
     let slot = |field| FieldUse {
         relation: RelationId(3),
         field: FieldId(field),
@@ -311,9 +312,12 @@ fn a_session_result_keeps_its_values_and_labels() {
     input.finish().unwrap();
     assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
     // The server allows the tab to name these rows from now on.
-    let mut delta = 1u32.to_le_bytes().to_vec();
-    delta.push(4);
-    delta.extend(&bytes);
-    let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
-    assert_eq!(named, [[9; 32]; 2]);
+    #[cfg(feature = "tooling")]
+    {
+        let mut delta = 1u32.to_le_bytes().to_vec();
+        delta.push(4);
+        delta.extend(&bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
+        assert_eq!(named, [[9; 32]; 2]);
+    }
 }
