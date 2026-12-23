@@ -256,7 +256,7 @@ fn evidence(mut label: Label) -> Label {
 
 impl Execution<'_> {
     /// The instance of another space that a handle stored here names.
-    pub(super) fn elsewhere(
+    pub(super) fn foreign_instance(
         &self,
         known: &BTreeMap<Id, ExternalInstance>,
         handle: Id,
@@ -316,7 +316,7 @@ impl Execution<'_> {
             .collect::<BTreeSet<_>>();
         let mut spaces = providers
             .into_iter()
-            .map(|id| self.elsewhere(known, id).map(|at| at.space));
+            .map(|id| self.foreign_instance(known, id).map(|at| at.space));
         let space = spaces.next()??;
         if spaces.any(|other| other != Some(space))
             || self.carries(plan, handler, instance).ok()? != Carried::Exports
@@ -360,7 +360,7 @@ impl Execution<'_> {
         let Value::Reference(Reference::Handle(handle)) = *target.value else {
             return Ok(None);
         };
-        let Some(to) = self.elsewhere(known, handle) else {
+        let Some(to) = self.foreign_instance(known, handle) else {
             return Ok(None);
         };
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
@@ -564,7 +564,9 @@ impl Live {
         named.is_some_and(|id| {
             let homes = &self.application.homes;
             let person = peer.session.principal;
-            self.execution().elsewhere(&BTreeMap::new(), id).is_some()
+            self.execution()
+                .foreign_instance(&BTreeMap::new(), id)
+                .is_some()
                 || homes.external(person, Some(&peer.verified), id).is_some()
         })
     }

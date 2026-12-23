@@ -267,3 +267,34 @@ impl Shared {
         answer.map(Some).ok_or_else(|| "Missing call answer".into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::Directory;
+
+    #[test]
+    fn a_delivery_waits_until_the_runtime_of_the_host_is_known() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = Directory::open(root.path(), Default::default())?;
+        let shared = &directory.shared;
+        let route = Route {
+            source: [1; 32],
+            destination: [2; 32],
+            person: PrincipalId([3; 32]),
+        };
+        shared.start_calls(route);
+        let progress = || shared.calling.lock().unwrap().get(&route).copied();
+        assert!(progress() == Some(Progress::Stalled));
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            // The first request to any space makes the runtime known. The
+            // delivery then finds no call and ends.
+            drop(shared.turn([4; 32]).await);
+            shared.tasks.close();
+            shared.tasks.wait().await;
+        });
+        assert!(progress().is_none());
+        Ok(())
+    }
+}

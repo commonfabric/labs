@@ -2608,7 +2608,7 @@ impl Execution<'_> {
                 for ((id, interface), mut mark) in edge_marks {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
-                    let target = self.elsewhere(&external, id);
+                    let target = self.foreign_instance(&external, id);
                     if let Some(target) = target
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
