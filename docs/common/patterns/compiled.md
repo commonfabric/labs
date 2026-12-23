@@ -456,7 +456,8 @@ because they change how a screen reader presents elements outside the view.
 `aria-dropeffect` and `aria-grabbed` are deprecated and refused too.
 
 In `cf test`, a control's name comes from its `aria-label`, or else from the
-text and the `aria-label` attributes inside it. `aria-labelledby` is not read.
+text inside it and the `aria-label` of each `svg` inside it. The labels of other
+elements inside it and `aria-labelledby` are not read.
 
 ## Static vector graphics
 
