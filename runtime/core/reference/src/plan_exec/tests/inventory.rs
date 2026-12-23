@@ -742,12 +742,7 @@ fn inventory_types(plan: &mut ExecutablePlan) {
         (AVAILABLE, TypeDef::Available { value: INT }),
         (REASON, TypeDef::UnavailableReason),
         (TIME, TypeDef::Time),
-        (
-            NULL,
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null,
-            },
-        ),
+        (NULL, TypeDef::Null),
         (pair_id, pair),
         (
             query_signature,

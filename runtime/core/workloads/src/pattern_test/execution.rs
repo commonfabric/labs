@@ -1160,6 +1160,19 @@ impl Runner<'_> {
                 _,
                 Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
             ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (
+                TypeDef::Union { cases },
+                Shape::Union(shapes),
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => {
+                let (tag, ty) = value::nullable_case(&plan, cases, false)
+                    .ok_or("unsupported union argument")?;
+                let shape = shapes.get(tag as usize).ok_or("missing union case")?;
+                Value::Union {
+                    tag,
+                    payload: self.event_value(actor, index, ty, shape, expr)?,
+                }
+            }
             (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
                 let element = *element;
                 Value::Array(

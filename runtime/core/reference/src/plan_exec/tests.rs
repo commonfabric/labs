@@ -868,35 +868,6 @@ fn writing_undefined_clears_an_optional_stored_field() {
 }
 
 #[test]
-fn null_cannot_enter_a_stored_field_even_if_verification_is_bypassed() {
-    let mut fixture = Fixture::new();
-    let mut plan = plan();
-    let null_type = add_type(
-        &mut plan,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
-    );
-    let mut body = Body::new(&[OTHER]);
-    let null = body.add(Operation::Null, Some(null_type));
-    body.add(
-        Operation::RowSet {
-            row: v(0),
-            field: FIELD,
-            value: null,
-        },
-        None,
-    );
-    let invalid = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
-    let result = fixture.run(&plan, invalid, vec![fixture.link()], 128);
-    assert_eq!(
-        result.result.unwrap_err().fault,
-        RunFault::NullInStoredValue
-    );
-    assert!(result.changes.is_empty());
-}
-
-#[test]
 fn a_callee_keeps_its_branch_label_after_returning_to_the_handler() {
     let mut fixture = Fixture::new();
     let (plan, main, _) = generated(Scenario::Call, 17);
@@ -2031,7 +2002,7 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
 }
 
 #[test]
-fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
+fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {
         let mut fixture = Fixture::new();
         let mut plan = plan();
@@ -2059,10 +2030,10 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
             },
         );
         let collection = fixture.public(Value::Reference(Reference::Handle(handle)));
-        for (leaf, valid) in [(Value::Int(9), true), (Value::Null, false)] {
+        for leaf in [Value::Int(9), Value::Null] {
             let value = fixture.public(Value::Record(BTreeMap::from([(
                 0,
-                fixture.public(Value::Array(vec![fixture.public(leaf)])),
+                fixture.public(Value::Array(vec![fixture.public(leaf.clone())])),
             )])));
             let run = fixture.run(
                 &plan,
@@ -2070,13 +2041,21 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
                 vec![collection.clone(), value, collection.clone()],
                 256,
             );
-            if valid {
-                assert!(run.result.is_ok());
-                assert_eq!(run.changes.len(), 1);
-            } else {
-                assert_eq!(run.result.unwrap_err().fault, RunFault::NullInStoredValue);
-                assert!(run.changes.is_empty());
-            }
+            assert!(run.result.is_ok());
+            assert_eq!(run.changes.len(), 1);
+            let (Change::Collection(CollectionEdit::Append { value, .. })
+            | Change::Collection(CollectionEdit::Insert { value, .. })) = &run.changes[0].change
+            else {
+                panic!("{:?}", run.changes[0])
+            };
+            let Value::Record(fields) = &*value.value else {
+                panic!("{value:?}")
+            };
+            let Value::Array(items) = &*fields[&0].value else {
+                panic!("{value:?}")
+            };
+            assert_eq!((fields.len(), items.len()), (1, 1));
+            assert_eq!(*items[0].value, leaf);
         }
     }
 }
@@ -2478,4 +2457,29 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn only_a_number_that_is_nan_equals_nothing_also_as_a_case_of_a_union() {
+    let fixture = Fixture::new();
+    let number = |value: f64| Value::Number(Number::new(value));
+    let case = |value| Value::Union {
+        tag: 1,
+        payload: fixture.public(value),
+    };
+    for value in [
+        number(f64::NAN),
+        case(number(f64::NAN)),
+        Value::Some(fixture.public(case(number(f64::NAN)))),
+    ] {
+        assert!(value.is_nan(), "{value:?}");
+    }
+    for value in [
+        number(0.0),
+        case(number(0.0)),
+        case(Value::Null),
+        Value::Null,
+    ] {
+        assert!(!value.is_nan(), "{value:?}");
+    }
 }
