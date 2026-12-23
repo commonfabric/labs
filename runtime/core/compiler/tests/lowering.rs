@@ -12217,6 +12217,16 @@ export default pattern((s: PatternState<State>) => ({ count: s.books.length }));
 }
 
 #[test]
+fn collection_defaults_reject_rows_of_one_person() {
+    let source = r#"import { type Default, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { books: PerUser<Default<{ title: string }[], [{ title: "Dawn" }]>> };
+export default pattern((s: PatternState<State>) => ({ count: s.books.length }));"#;
+    let diagnostic = refused(&request(source), "PLAN-50");
+    let message = "starting rows require a per-space collection of plain scalar fields";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+}
+
+#[test]
 fn collection_defaults_reject_linked_children() {
     let mut request = composites::home();
     let child = request.modules.get_mut("library.tsx").unwrap();
@@ -12250,7 +12260,7 @@ interface Dish { text: string; menu?: Menu }
 interface Course { text: string; from?: { menus: Menu[] } }
 interface Reply { text: string; parent?: Reply }
 interface Said extends Statement { text: string }
-interface Rating { text: string; stars: Default<number, 3>; by?: string; at?: { place: string } }
+interface Rating { text: string; stars: Default<number, 3>; by?: string; at?: { place: string }; taste?: "good" | "bad" }
 type Inner = { name: string; menus: Default<Menu[], []>; reviews: LIST };
 export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
 interface Kind { make: PatternRef<{ name: string; reviews: Review[] }, Shown> }
@@ -12399,7 +12409,7 @@ fn a_creation_takes_each_form_of_a_list() {
         (ratings, "[{ text }]", true),
         (
             ratings,
-            "[{ text, stars: 5, by: text, at: { place: text } }]",
+            r#"[{ text, stars: 5, by: text, at: { place: text }, taste: "good" }]"#,
             true,
         ),
         (
@@ -12461,6 +12471,41 @@ fn a_creation_takes_each_form_of_a_list() {
             argument.is_some_and(|ty| matches!(plan.types[ty.0 as usize], TypeDef::Record { .. }));
         assert_eq!(record, written, "{list} {reviews}");
     }
+}
+
+#[test]
+fn two_handlers_write_first_rows_of_one_type() {
+    let call = |rows: &str| {
+        format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {rows} }});
+  s.bakeries.push({{ bakery }});"#
+        )
+    };
+    let mut shop = bakery("Default<Review[], []>", &call("[{ text }]"));
+    let source = shop.modules.values_mut().next().unwrap();
+    let second = format!(
+        "const again = handler<{{ text: string }}, State>(({{ text }}, s) => {{ {} }});\nexport default",
+        call("[{ text }, { text }]")
+    );
+    *source = source
+        .replace("export default", &second)
+        .replace("create: create(s),", "create: create(s), again: again(s),");
+    let (_, plan) = linked(&shop);
+    let written = plan.functions.iter().filter_map(|function| {
+        let steps = &function.body.instructions;
+        let created = steps.iter().find_map(|step| match &step.operation {
+            Operation::InstanceCreate { bindings, .. } => Some(bindings),
+            _ => None,
+        })?;
+        let mut results = created.values().filter_map(|value| {
+            let step = (value.0 as usize).checked_sub(function.body.parameters.len())?;
+            Some(steps[step].result?.0)
+        });
+        results.find(|&ty| matches!(plan.types[ty as usize], TypeDef::Record { .. }))
+    });
+    let written: Vec<_> = written.collect();
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0], written[1]);
 }
 
 #[test]
