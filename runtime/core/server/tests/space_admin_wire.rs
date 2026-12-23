@@ -414,6 +414,7 @@ async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -896,6 +897,7 @@ async fn authority_is_rechecked_for_every_directory_request() {
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -2037,6 +2039,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
     let link = Delegation::issue(
         &key(1),
         key(4).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         scope,
         start,
@@ -2783,6 +2786,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3005,6 +3009,7 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3267,6 +3272,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -4019,6 +4025,7 @@ async fn t_conn_13_one_form() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -5595,6 +5602,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,

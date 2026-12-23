@@ -424,8 +424,23 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
-        let verified =
-            commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
+        // A plan that links others is checked together with them.
+        let assets;
+        let checked;
+        let verified = if plan.sub_plans.is_empty() {
+            checked = self
+                .application
+                .checked(installed)
+                .ok_or("Invalid issue plan")?;
+            checked.verified()
+        } else {
+            assets = self.application.assets(self.core.store(), installed.hash)?;
+            assets
+                .root(installed.hash)
+                .ok_or("Invalid issue plan")?
+                .installed
+                .verified()
+        };
 
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
@@ -850,7 +865,19 @@ impl Live {
             let Some(request) = target.owning_row else {
                 continue;
             };
+            let batch = pending.causing_batch.ok_or("Missing notice batch")?;
+            let notice = |status: String| Notice {
+                requester: e.principal().0,
+                source: self.core.space_id(),
+                queue: target.instance,
+                request,
+                status,
+                ingress: e.ingress(),
+                batch,
+            };
+            // A notice follows its row's insertion, so a missing row was removed.
             let Some(row) = reader.read(|s| s.get(relation, &request))? else {
+                notices.push(notice("removed".into()));
                 continue;
             };
             if row.owner != target.instance
@@ -866,19 +893,13 @@ impl Live {
             let Some(Stored::Text(state)) = row.fields.get(&fields["status"]) else {
                 continue;
             };
-            notices.push(Notice {
-                requester: e.principal().0,
-                source: self.core.space_id(),
-                queue: target.instance,
-                request,
-                status: if target.handler == crate::connectors::CANCEL_NOTICE {
+            notices.push(notice(
+                if target.handler == crate::connectors::CANCEL_NOTICE {
                     "canceled".into()
                 } else {
                     String::from_utf8(state.clone())?
                 },
-                ingress: e.ingress(),
-                batch: pending.causing_batch.ok_or("Missing notice batch")?,
-            });
+            ));
         }
         Ok(notices)
     }
@@ -1132,7 +1153,18 @@ impl Response {
                 commonfabric_core_exec::outbox::native::decode(&task.schema, &json, &label)?;
             client::encode_field(plan, ty, &Datum::new(value, label.clone())).ok()
         };
-        if let Some(result) = decode() {
+        let source = task
+            .unbounded
+            .then(|| {
+                live.reader
+                    .borrow_mut()
+                    .read(|s| s.get(crate::connectors::requests(), &self.request.request_id))
+            })
+            .transpose()
+            .map_err(|_| ReasonClass::Invalid)?
+            .flatten();
+        // An unbounded result takes its label from the request's row.
+        if let Some(result) = decode().filter(|_| !task.unbounded || source.is_some()) {
             out.insert(3, result);
         } else {
             out.insert(0, Stored::text(&"Agent request failed".into()));
@@ -1144,12 +1176,7 @@ impl Response {
             use crate::directory::system::REQUESTS;
             let queue = crate::connectors::requests();
             let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
-            if let Some(request) = live
-                .reader
-                .borrow_mut()
-                .read(|s| s.get(queue, &self.request.request_id))
-                .map_err(|_| ReasonClass::Invalid)?
-            {
+            if let Some(request) = source {
                 let labels =
                     LabelStore::open(live.core.store()).map_err(|_| ReasonClass::Policy)?;
                 let actual = *request

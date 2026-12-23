@@ -49,7 +49,8 @@ result.
 A host that serves the build from its own origin imports the build's main
 module, which starts the shell only on the shell's own page.
 `DeviceIdentity.request` makes the page's key and accepts the `represents`
-statement the host has signed for it, and `mountAddress` draws an address in an
+statement the host has signed for it, which names the server's identity and
+opens a session on that server alone, and `mountAddress` draws an address in an
 element of the host's document. The server lists the host's origin in
 `host_origins`. The device's seed is in that origin's storage, so the host
 serves nothing untrusted from it. The

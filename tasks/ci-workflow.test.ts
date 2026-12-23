@@ -702,6 +702,7 @@ interface Workflow {
   name: string;
   on: Record<string, unknown>;
   env?: Record<string, string | number>;
+  concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
 }
 
@@ -1856,6 +1857,32 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
     assertStringIncludes(summary.run!, "binary_sha256");
   }
+});
+
+test("a merge lets the publication in progress finish", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  assertEquals(release.concurrency, {
+    group: "compiled-row-publish-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
+});
+
+test("the Topics comparison runs without a passing version, and skips its upload only without a finding", async () => {
+  const { jobs } = await parsedWorkflow("topics-timing.yml");
+  const job = jobs["topics-timing"];
+  // An empty value in an argument of its own is refused.
+  const compare = job.steps!.find((s) => s.run?.includes("bench-topics-guard"));
+  assertStringIncludes(compare!.run!, '--passed="$PASSED"');
+  const look = job.steps!.find((step) => step.id === "slowdowns")!;
+  assertEquals(look.if, "always()");
+  assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');
+  const upload = namedStep(job, "📤 Upload the slowdowns for the Topic");
+  assertEquals(
+    upload.if,
+    "always() && steps.slowdowns.outputs.none != 'true'",
+  );
+  assertEquals(upload.with?.name, "benchmark-finding");
+  assertEquals(upload.with?.["if-no-files-found"], "error");
 });
 
 test("Watershed receives successful main publications", async () => {
