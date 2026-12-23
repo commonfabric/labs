@@ -549,6 +549,7 @@ impl Machine<'_, '_, '_> {
                         return Err(Failure::read_refused());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            world.withheld.read_instance(&handle);
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
@@ -563,18 +564,18 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let (value, bytes) = source
-                                .call(
-                                    self.environment,
-                                    contract,
-                                    &arguments[1],
-                                    self.labels,
-                                    &mut remaining,
-                                )
-                                .map_err(|err| match err {
-                                    crate::Refusal::Limit => Failure::limit(),
-                                    _ => Failure::read_refused(),
-                                })?;
+                            let result = source.call(
+                                self.environment,
+                                contract,
+                                &arguments[1],
+                                self.labels,
+                                &mut remaining,
+                            );
+                            world.withheld.record(source.withheld_read());
+                            let (value, bytes) = result.map_err(|err| match err {
+                                crate::Refusal::Limit => Failure::limit(),
+                                _ => Failure::read_refused(),
+                            })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
@@ -585,13 +586,15 @@ impl Machine<'_, '_, '_> {
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
+                        let member = (
+                            handle,
+                            interface,
+                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                        );
+                        world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
-                            .get(&(
-                                handle,
-                                interface,
-                                (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
-                            ))
+                            .get(&member)
                             .ok_or_else(Failure::read_refused)?;
                         if !matches!(*status.value, Value::Bool(_)) {
                             return Err(Failure::invalid_value());
@@ -599,13 +602,15 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
+                    let member = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    world.withheld.read_member(&member);
                     let mut value = world
                         .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
+                        .get(&member)
                         .cloned()
                         .ok_or_else(Failure::read_refused)?;
                     self.use_read_label(&value.label)?;

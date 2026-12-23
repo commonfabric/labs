@@ -19,6 +19,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
+use super::remote::{Arrivals, NoRemoteView, RemoteView};
 use super::restore::{Restore, read_restore, record_bound};
 use super::{
     Follow, SpaceId,
@@ -268,6 +269,8 @@ impl SpaceSlot {
         &mut self,
         apply: impl FnOnce(Live) -> HostResult<Live>,
     ) -> HostResult<()> {
+        #[cfg(any(test, debug_assertions))]
+        let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
@@ -861,8 +864,12 @@ pub(crate) struct Shared {
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
+    /// Answers for the spaces that other servers host.
+    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    /// Signals each new answer to the events that wait for one.
+    pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.
-    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
     /// gate admits it.
     recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
@@ -1046,6 +1053,7 @@ impl Directory {
                 spaces: BTreeMap::new(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1061,7 +1069,22 @@ impl Directory {
             shared: Arc::default(),
             spaces: BTreeMap::new(),
         };
-        Self::open_with(path, policy, effects, gate)
+        Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
+    }
+
+    /// Opens a directory that reads the spaces `gate` has no view of from
+    /// `remote`.
+    pub fn with_remote_view(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        remote: Arc<dyn RemoteView>,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::default(),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), remote)
     }
 
     pub(crate) fn with_space_effects(
@@ -1080,6 +1103,7 @@ impl Directory {
                     .collect(),
             },
             None,
+            Arc::new(NoRemoteView),
         )
     }
 
@@ -1088,6 +1112,7 @@ impl Directory {
         policy: CreationPolicy,
         effects: Registries,
         gate: Option<Arc<dyn InterconnectGate>>,
+        remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
@@ -1165,6 +1190,8 @@ impl Directory {
             departed_consumers: Default::default(),
             weak: weak.clone(),
             gate,
+            remote,
+            arrivals: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
@@ -1206,6 +1233,7 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        shared.remote.attach(Arrivals::new(shared.weak.clone()));
         let mut deadlines = Vec::new();
         let mut resume = Vec::new();
         let deferred = if shared.gate.is_some() {
