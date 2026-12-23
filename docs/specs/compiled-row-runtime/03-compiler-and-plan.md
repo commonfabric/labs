@@ -121,11 +121,14 @@ modules declare, and a list of diagnostics.
   and a defect in the verifier are two defects.
 - **PLAN-96.** Each plan a compile emits has a _source record_: the
   identity of the bundle, the specifier of the module and the name of the
-  export that declare the plan's pattern, and the compiler's version. A
-  bundle that is stored holds the lock the compile returned. Compiling a
-  stored bundle again with the version its record names therefore changes
-  no lock and gives the plan the record belongs to, byte for byte, and
-  anyone who holds the bundle can check that.
+  export that declare the plan's pattern, and the compiler's version. The
+  version is a number. Every change after which the compiler can give
+  another plan for the same source adds a line to a list in the compiler,
+  and the version is the length of that list. A bundle that is stored
+  holds the lock the compile returned. Compiling a stored bundle again
+  with the version its record names therefore changes no lock and gives
+  the plan the record belongs to, byte for byte, and anyone who holds the
+  bundle can check that.
 
 ### The lock
 
