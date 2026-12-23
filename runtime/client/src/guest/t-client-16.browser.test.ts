@@ -7,14 +7,32 @@ import type { GuestGrant } from "@commonfabric/pattern-language/guest";
 import { describe, it } from "@commonfabric/test-support/test";
 import type { Page } from "playwright-core";
 
-import { chrome, run, serve, unitOnly } from "../../integration/browser.ts";
+import {
+  chrome,
+  root,
+  run,
+  serve,
+  unitOnly,
+} from "../../integration/browser.ts";
 import type { BrowserGuest } from "./browser-guest.ts";
 import type * as Guest from "./mod.ts";
 
 declare global {
   interface Window {
+    /** Locations refused to the frames a document embeds. */
+    blocked: string[];
     fixture: BrowserGuest;
   }
+}
+
+/** Runs in the document that embeds a guest, whose policy its frame obeys. */
+function recordBlocked() {
+  self.blocked = [];
+  document.addEventListener("securitypolicyviolation", (event) => {
+    if (event.effectiveDirective === "frame-src") {
+      self.blocked.push(event.blockedURI);
+    }
+  });
 }
 
 const space = "1".repeat(64);
@@ -23,9 +41,14 @@ const prefix = `/spaces/${space}/plans/${plan}/files/`;
 const picture =
   '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="5"/>';
 
-/** Loads browser modules and records all HTTP requests outside the shell. */
+/**
+ * Loads browser modules and records all HTTP requests outside the shell.
+ * With `held`, the page admits only its server's scripts, and each guest
+ * sits in the server's holder document as it does in the shell.
+ */
 async function exercise(
   test: (page: Page, requests: string[]) => Promise<void>,
+  held = false,
 ) {
   const bundle = (entry: string) =>
     run(Deno.execPath(), [
@@ -36,10 +59,13 @@ async function exercise(
       "--frozen",
       entry,
     ]);
-  const [adapter, component, script] = await Promise.all([
+  const [adapter, component, script, holder] = await Promise.all([
     bundle("runtime/client/src/guest/mod.ts"),
     bundle("runtime/ui/src/v2/row-components.ts"),
     bundle("runtime/client/src/guest/browser-guest.ts"),
+    Deno.readTextFile(
+      new URL("runtime/core/server/src/guest-frame.html", root),
+    ),
   ]);
   const files = new Map([
     ["index.html", '<img src="cf-asset:pic.svg">'],
@@ -53,9 +79,14 @@ async function exercise(
       return new Response('<!doctype html><link rel="icon" href="data:,">', {
         headers: {
           "Content-Type": "text/html",
-          "Content-Security-Policy": "frame-src 'none'",
+          "Content-Security-Policy": held
+            ? "script-src 'self'; frame-src 'self'"
+            : "frame-src 'none'",
         },
       });
+    }
+    if (held && path === "/.guest") {
+      return new Response(holder, { headers: { "Content-Type": "text/html" } });
     }
     if (path === "/host.js" || path === "/component.js") {
       return new Response(path === "/host.js" ? adapter : component, {
@@ -72,9 +103,11 @@ async function exercise(
   }, (origin) =>
     chrome(async (page) => {
       await page.goto(origin);
+      await page.evaluate(recordBlocked);
       await page.evaluate(setup, {
         space,
         plan,
+        held,
         files: Array.from(files, ([specifier, text]) => {
           const bytes = new TextEncoder().encode(text);
           return {
@@ -93,6 +126,7 @@ async function exercise(
 async function setup(options: {
   space: string;
   plan: string;
+  held: boolean;
   files: Guest.GuestFile[];
 }) {
   const module = new URL("/host.js", location.href).href;
@@ -104,6 +138,7 @@ async function setup(options: {
     "private",
     options.space,
     options.plan,
+    options.held ? new URL("/.guest", location.href) : undefined,
   );
   const [html, script, image] = options.files;
   const calls: number[] = [];
@@ -201,14 +236,7 @@ async function setup(options: {
     });
     return { element, frame };
   }
-  const blocked: string[] = [];
-  document.addEventListener("securitypolicyviolation", (event) => {
-    if (event.effectiveDirective === "frame-src") {
-      blocked.push(event.blockedURI);
-    }
-  });
   const state = {
-    blocked,
     add,
     calls,
     presenceLabels,
@@ -232,7 +260,7 @@ declare global {
 }
 
 /** Waits for the document and its first complete projection. */
-async function open(page: Page, grants: GuestGrant[] = []) {
+async function open(page: Page, grants: GuestGrant[] = [], held = false) {
   const index = await page.evaluate(async (grants) => {
     const { frames, add } = self.state;
     const item = await add(grants);
@@ -241,7 +269,11 @@ async function open(page: Page, grants: GuestGrant[] = []) {
   }, grants);
   const element = await page.locator("cf-iframe").nth(index).locator("iframe")
     .elementHandle();
-  const frame = (await element!.contentFrame())!;
+  let frame = (await element!.contentFrame())!;
+  if (held) {
+    const guest = await frame.locator("iframe").elementHandle();
+    frame = (await guest!.contentFrame())!;
+  }
   await frame.waitForLoadState();
   await frame.evaluate(async () => {
     await self.fixture.ready;
@@ -282,199 +314,266 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
       });
     }));
 
-  it("inherits the host theme in a native control and a live opaque guest", () =>
-    exercise(async (page) => {
-      await page.evaluate(async () => {
-        const provider = document.createElement("cf-theme");
-        const inner = document.createElement("cf-theme");
-        const button = document.createElement("cf-button");
-        provider.append(inner);
-        inner.append(button);
-        document.body.append(provider);
-        if (
-          !("setHostTheme" in provider) ||
-          typeof provider.setHostTheme !== "function"
-        ) throw new Error("Missing host hook");
-        provider.setHostTheme({
-          density: "compact",
-          colorScheme: "dark",
-          colors: { primary: "#345678" },
-          tokens: {
-            "--cf-theme-color-text": "#123456",
-            "--cf-theme-color-background": "url(https://foreign.invalid/)",
-            "--unrelated": "private",
-          },
-        });
-        self.state.frames.push(await self.state.add([], undefined, inner));
-      });
-      const frame = await (await page.locator("iframe").elementHandle())!
-        .contentFrame();
-      const read = () =>
-        frame!.evaluate(async () => {
-          const guest = await self.fixture.ready;
-          const root = document.documentElement;
-          return {
-            scheme: root.dataset.colorScheme,
-            density: root.dataset.density,
-            color: getComputedStyle(document.body).color,
-            text: guest.theme["--cf-theme-color-text"],
-            primary: guest.theme["--cf-theme-color-primary"],
-            spacing: guest.theme["--cf-theme-spacing-normal"],
-            origin: self.origin,
-            unrelated: guest.theme["--unrelated"] ?? null,
-            external: JSON.stringify(guest.theme).includes("foreign.invalid"),
-          };
-        });
-      const native = await page.locator("cf-button").evaluate((button) => {
-        const style = getComputedStyle(button);
-        return [
-          style.getPropertyValue("--cf-theme-color-text"),
-          style.getPropertyValue("--cf-theme-spacing-normal"),
-        ];
-      });
-      expect(native[0]).toBe("#123456");
-      expect(native[1]).toBeTruthy();
-      expect(await read()).toEqual({
-        scheme: "dark",
-        density: "compact",
-        color: "rgb(18, 52, 86)",
-        text: native[0],
-        primary: "#345678",
-        spacing: native[1],
-        origin: "null",
-        unrelated: null,
-        external: false,
-      });
-      await page.evaluate(() => {
-        const provider = document.querySelector("cf-theme")!;
-        if (
-          "setHostTheme" in provider &&
-          typeof provider.setHostTheme === "function"
-        ) {
-          provider.setHostTheme({
-            density: "spacious",
-            colorScheme: "light",
-            colors: { text: "#654321" },
+  for (const held of [false, true]) {
+    const where = held ? " in the server's holder document" : "";
+    it(
+      "inherits the host theme in a native control and a live opaque guest" +
+        where,
+      () =>
+        exercise(async (page) => {
+          await page.evaluate(async () => {
+            const provider = document.createElement("cf-theme");
+            const inner = document.createElement("cf-theme");
+            const button = document.createElement("cf-button");
+            provider.append(inner);
+            inner.append(button);
+            document.body.append(provider);
+            if (
+              !("setHostTheme" in provider) ||
+              typeof provider.setHostTheme !== "function"
+            ) throw new Error("Missing host hook");
+            provider.setHostTheme({
+              density: "compact",
+              colorScheme: "dark",
+              colors: { primary: "#345678" },
+              tokens: {
+                "--cf-theme-color-text": "#123456",
+                "--cf-theme-color-background": "url(https://foreign.invalid/)",
+                "--unrelated": "private",
+              },
+            });
+            self.state.frames.push(await self.state.add([], undefined, inner));
           });
-        }
-      });
-      await frame!.locator("html[data-density=spacious]").waitFor({
-        state: "attached",
-      });
-      const updated = await read();
-      expect(updated).toMatchObject({
-        scheme: "light",
-        text: "#654321",
-        color: "rgb(101, 67, 33)",
-      });
-      expect(updated.spacing).not.toBe(native[1]);
-    }));
-
-  it("isolates two opaque guests and blocks network and extra scripts", () =>
-    exercise(async (page, requests) => {
-      const one = await open(page);
-      const two = await open(page, ["pointer-lock", "gamepad", "autoplay"]);
-      await two.evaluate(() => {
-        self.name = "other";
-      });
-      await one.evaluate(() => self.fixture.broadcast("one"));
-      await two.evaluate(() => self.fixture.broadcast("two"));
-      expect(await one.evaluate(() => self.fixture.received)).toEqual([
-        "one",
-      ]);
-      expect(await two.evaluate(() => self.fixture.received)).toEqual([
-        "two",
-      ]);
-      const result = await one.evaluate(() => self.fixture.isolation());
-      expect(result).toMatchObject({
-        origin: "null",
-        storage: true,
-        cookie: true,
-        dom: true,
-        top: true,
-        siblings: 0,
-        indexed: true,
-        named: true,
-        worker: true,
-        popup: true,
-        fetched: false,
-        status: 0,
-        title: "",
-      });
-      expect(result!.violations.sort()).toEqual([
-        "connect-src",
-        "connect-src",
-        "connect-src",
-        "connect-src",
-        "frame-src",
-        "script-src-elem",
-        "script-src-elem",
-      ]);
-      expect(
-        await page.locator("iframe").evaluateAll((frames) =>
-          frames.map(
-            (f) => [f.getAttribute("sandbox"), f.getAttribute("allow")],
-          )
-        ),
-      ).toEqual([
-        ["allow-scripts", null],
-        ["allow-scripts allow-pointer-lock", "gamepad *; autoplay *"],
-      ]);
-      expect(
-        await one.evaluate(async () => {
-          const { assets } = await self.fixture.ready;
-          const inline = document.images[0];
-          const blob = new Image();
-          blob.src = (await assets.url("pic.svg"))!;
-          await Promise.all([inline.decode(), blob.decode()]);
-          return [
-            inline.src.startsWith("data:image/svg+xml;base64,"),
-            inline.naturalWidth,
-            blob.src.startsWith("blob:"),
-            blob.naturalWidth,
-            new TextDecoder().decode(await assets.bytes("pic.svg")),
+          const outer = page.locator("cf-iframe iframe");
+          const guest = held ? outer.contentFrame().locator("iframe") : outer;
+          const frame = await (await guest.elementHandle())!.contentFrame();
+          // A frame hides the page behind it where its color scheme differs from
+          // that of the document around it.
+          const schemes = async () => [
+            await outer.evaluate((frame) =>
+              getComputedStyle(frame).colorScheme
+            ),
+            await guest.evaluate((frame) =>
+              getComputedStyle(frame).colorScheme
+            ),
           ];
-        }),
-      ).toEqual([true, 7, true, 7, picture]);
-      expect(requests.sort()).toEqual(
-        ["art/pic.svg", "guest.js", "index.html"].map((name) => prefix + name),
-      );
-    }));
-  it("blocks guest navigation to the shell and to another origin", () =>
-    exercise(async (page, requests) => {
-      const shell = new URL(page.url()).origin;
-      const expected: string[] = [];
-      await serve((request) => {
-        requests.push(request.url);
-        return new Response(null, { status: 404 });
-      }, async (other) => {
-        for (const origin of [shell, other]) {
-          for (const kind of ["location", "refresh", "anchor"] as const) {
-            const guest = await open(page);
-            expect(await guest.evaluate(() => location.href)).toBe(
-              "about:srcdoc",
-            );
-            const url = origin + "/blocked/" + kind;
-            // Chrome redacts the path of a cross-origin violation.
-            expected.push(origin === shell ? url : origin);
-            await Promise.all([
-              page.waitForEvent("framenavigated", (frame) => frame === guest),
-              guest.evaluate((attempt) => self.fixture.isolation(attempt), {
-                kind,
-                url,
-              }),
-            ]);
-            await page.evaluate(() =>
-              self.state.frames.at(-1)!.frame.unmount()
-            );
+          const read = () =>
+            frame!.evaluate(async () => {
+              const guest = await self.fixture.ready;
+              const root = document.documentElement;
+              return {
+                scheme: root.dataset.colorScheme,
+                density: root.dataset.density,
+                color: getComputedStyle(document.body).color,
+                text: guest.theme["--cf-theme-color-text"],
+                primary: guest.theme["--cf-theme-color-primary"],
+                spacing: guest.theme["--cf-theme-spacing-normal"],
+                origin: self.origin,
+                unrelated: guest.theme["--unrelated"] ?? null,
+                external: JSON.stringify(guest.theme).includes(
+                  "foreign.invalid",
+                ),
+              };
+            });
+          const native = await page.locator("cf-button").evaluate((button) => {
+            const style = getComputedStyle(button);
+            return [
+              style.getPropertyValue("--cf-theme-color-text"),
+              style.getPropertyValue("--cf-theme-spacing-normal"),
+            ];
+          });
+          expect(native[0]).toBe("#123456");
+          expect(native[1]).toBeTruthy();
+          expect(await read()).toEqual({
+            scheme: "dark",
+            density: "compact",
+            color: "rgb(18, 52, 86)",
+            text: native[0],
+            primary: "#345678",
+            spacing: native[1],
+            origin: "null",
+            unrelated: null,
+            external: false,
+          });
+          expect(await schemes()).toEqual(["dark", "dark"]);
+          await page.evaluate(() => {
+            const provider = document.querySelector("cf-theme")!;
+            if (
+              "setHostTheme" in provider &&
+              typeof provider.setHostTheme === "function"
+            ) {
+              provider.setHostTheme({
+                density: "spacious",
+                colorScheme: "light",
+                colors: { text: "#654321" },
+              });
+            }
+          });
+          await frame!.locator("html[data-density=spacious]").waitFor({
+            state: "attached",
+          });
+          const updated = await read();
+          expect(updated).toMatchObject({
+            scheme: "light",
+            text: "#654321",
+            color: "rgb(101, 67, 33)",
+          });
+          expect(updated.spacing).not.toBe(native[1]);
+          expect(await schemes()).toEqual(["light", "light"]);
+          // The mount's own handle carries a scheme the element did not report.
+          await page.evaluate(() => {
+            const { element, frame } = self.state.frames.at(-1)!;
+            element.style.colorScheme = "dark";
+            frame.refresh();
+          });
+          if (held) {
+            await guest.evaluate((frame) => {
+              const root = frame.ownerDocument.documentElement;
+              if (root.style.colorScheme === "dark") return;
+              return new Promise<void>((resolve) => {
+                new MutationObserver(() => resolve()).observe(root, {
+                  attributeFilter: ["style"],
+                });
+              });
+            });
           }
-        }
-      });
-      expect(requests.sort()).toEqual(
-        ["art/pic.svg", "guest.js", "index.html"].map((name) => prefix + name),
-      );
-      expect(await page.evaluate(() => self.state.blocked)).toEqual(expected);
-    }));
+          expect(await schemes()).toEqual(["dark", "dark"]);
+        }, held),
+    );
+
+    it(
+      "isolates two opaque guests and blocks network and extra scripts" + where,
+      () =>
+        exercise(async (page, requests) => {
+          const one = await open(page, [], held);
+          const two = await open(
+            page,
+            ["pointer-lock", "gamepad", "autoplay"],
+            held,
+          );
+          await two.evaluate(() => {
+            self.name = "other";
+          });
+          await one.evaluate(() => self.fixture.broadcast("one"));
+          await two.evaluate(() => self.fixture.broadcast("two"));
+          expect(await one.evaluate(() => self.fixture.received)).toEqual([
+            "one",
+          ]);
+          expect(await two.evaluate(() => self.fixture.received)).toEqual([
+            "two",
+          ]);
+          const result = await one.evaluate(() => self.fixture.isolation());
+          expect(result).toMatchObject({
+            origin: "null",
+            storage: true,
+            cookie: true,
+            dom: true,
+            top: true,
+            siblings: 0,
+            indexed: true,
+            named: true,
+            worker: true,
+            popup: true,
+            fetched: false,
+            status: 0,
+            title: "",
+          });
+          // The holder's policy reports what it refuses beside the guest's own.
+          const refused = held
+            ? [...new Set(result!.violations)]
+            : result!.violations;
+          expect(refused.sort()).toEqual(
+            held ? ["connect-src", "frame-src", "script-src-elem"] : [
+              "connect-src",
+              "connect-src",
+              "connect-src",
+              "connect-src",
+              "frame-src",
+              "script-src-elem",
+              "script-src-elem",
+            ],
+          );
+          expect(
+            await page.locator("iframe").evaluateAll((frames) =>
+              frames.map(
+                (f) => [f.getAttribute("sandbox"), f.getAttribute("allow")],
+              )
+            ),
+          ).toEqual([
+            ["allow-scripts", null],
+            ["allow-scripts allow-pointer-lock", "gamepad *; autoplay *"],
+          ]);
+          expect(
+            await one.evaluate(async () => {
+              const { assets } = await self.fixture.ready;
+              const inline = document.images[0];
+              const blob = new Image();
+              blob.src = (await assets.url("pic.svg"))!;
+              await Promise.all([inline.decode(), blob.decode()]);
+              return [
+                inline.src.startsWith("data:image/svg+xml;base64,"),
+                inline.naturalWidth,
+                blob.src.startsWith("blob:"),
+                blob.naturalWidth,
+                new TextDecoder().decode(await assets.bytes("pic.svg")),
+              ];
+            }),
+          ).toEqual([true, 7, true, 7, picture]);
+          expect(requests.sort()).toEqual(
+            ["art/pic.svg", "guest.js", "index.html"].map((name) =>
+              prefix + name
+            ),
+          );
+        }, held),
+    );
+    it(
+      "blocks guest navigation to the shell and to another origin" + where,
+      () =>
+        exercise(async (page, requests) => {
+          const shell = new URL(page.url()).origin;
+          const expected: string[] = [];
+          const blocked: string[] = [];
+          await serve((request) => {
+            requests.push(request.url);
+            return new Response(null, { status: 404 });
+          }, async (other) => {
+            for (const origin of [shell, other]) {
+              for (const kind of ["location", "refresh", "anchor"] as const) {
+                const guest = await open(page, [], held);
+                const embedder = guest.parentFrame()!;
+                if (held) await embedder.evaluate(recordBlocked);
+                expect(await guest.evaluate(() => location.href)).toBe(
+                  "about:srcdoc",
+                );
+                const url = origin + "/blocked/" + kind;
+                // Chrome redacts the path of a cross-origin violation, and every
+                // location is cross-origin to the holder's opaque origin.
+                expected.push(origin === shell && !held ? url : origin);
+                await guest.evaluate(
+                  (attempt) => self.fixture.isolation(attempt),
+                  { kind, url },
+                );
+                await embedder.waitForFunction(() => self.blocked.length);
+                for (
+                  const uri of await embedder.evaluate(() =>
+                    self.blocked.splice(0)
+                  )
+                ) blocked.push(uri);
+                await page.evaluate(() =>
+                  self.state.frames.at(-1)!.frame.unmount()
+                );
+              }
+            }
+          });
+          expect(requests.sort()).toEqual(
+            ["art/pic.svg", "guest.js", "index.html"].map((name) =>
+              prefix + name
+            ),
+          );
+          expect(blocked).toEqual(expected);
+        }, held),
+    );
+  }
 
   it("ignores extra window messages and keeps the original port", () =>
     exercise(async (page) => {

@@ -47,6 +47,7 @@ fn write_literal(out: &mut Writer, value: &Literal, depth: usize) -> Result<()> 
             out.byte(5)?;
             blob_out(out, &value.0)
         }
+        Literal::Null => out.byte(6),
         Literal::Unit => out.byte(super::UNIT_LITERAL),
         Literal::Array { elements } => {
             out.byte(8)?;
@@ -561,6 +562,7 @@ mod tests {
                 params: vec![Literal::Array {
                     elements: vec![
                         Literal::Unit,
+                        Literal::Null,
                         Literal::None,
                         Literal::Array { elements: vec![] },
                         Literal::Record {

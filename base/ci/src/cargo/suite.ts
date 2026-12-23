@@ -4,7 +4,10 @@
  * module records a Deno test.
  */
 
-import { skipListOf } from "@commonfabric/test-support/records";
+import {
+  skipListOf,
+  unqualifiedName,
+} from "@commonfabric/test-support/records";
 import * as path from "@std/path";
 import {
   claimsIdentity,
@@ -156,6 +159,13 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     }
   }
   const records = { ...options.records, qualifiedByFile: true };
+  const targetOf = (unit: string): CargoTarget => {
+    const target = byUnit.get(unit);
+    if (target === undefined) {
+      throw new Error(`the suite ${options.id} holds no unit ${unit}`);
+    }
+    return target;
+  };
   const packages = [...new Set(options.targets.map((t) => t.package))].sort();
   const suite: Suite = {
     id: options.id,
@@ -175,6 +185,23 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       return byUnit.get(unit)?.sources ?? [];
     },
 
+    // A target run whole is one test, written in all its files. Any other
+    // test is named for its module path and then its own name.
+    filesOfTest(unit, test) {
+      const target = targetOf(unit);
+      if (!target.harness) return target.sources;
+      const segments = unqualifiedName(unit, test.n).split("::").slice(0, -1);
+      for (let depth = segments.length; depth >= 0; depth--) {
+        const files = target.modules.get(segments.slice(0, depth).join("::"));
+        if (files !== undefined) return files;
+      }
+      throw new Error(`the target ${unit} has no root module`);
+    },
+
+    filesHoldingTests(unit) {
+      return targetOf(unit).tested;
+    },
+
     locate(record) {
       return claimsIdentity(suite, record.test) &&
           record.file !== undefined && byUnit.has(record.file)
@@ -183,13 +210,7 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     },
 
     async command(requests, context) {
-      const targets = requests.map(({ unit }) => {
-        const target = byUnit.get(unit);
-        if (target === undefined) {
-          throw new Error(`the suite ${options.id} holds no unit ${unit}`);
-        }
-        return target;
-      });
+      const targets = requests.map(({ unit }) => targetOf(unit));
       if (targets.length === 0) return [];
       const chosen = new Set(targets.map((target) => target.unit));
       const coverage: PlannedCoverage[] = [];

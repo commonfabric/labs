@@ -34,6 +34,7 @@ async function withBoard(
   const dir = await Deno.makeTempDir();
   const board = {
     address: topic,
+    viewer: "did:key:alice",
     env: {},
     scope: "Alice",
     path: join(dir, "board"),
