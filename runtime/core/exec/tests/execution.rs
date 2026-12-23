@@ -4714,11 +4714,12 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
-/// The library operations that the compared queries call.
+/// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
@@ -4758,7 +4759,6 @@ fn oracle_run(
     args: &[Datum],
     labels: &mut LabelDictionary,
 ) -> oracle::Run {
-    use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
     interpret(
         evaluator.plan(),
         function,
@@ -4768,13 +4768,7 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &[
-                (Op::StringLength, "length"),
-                (Op::StringLess, "less"),
-                (Op::StringGreater, "greater"),
-            ]
-            .map(|(op, name)| (LibraryOpId(op as u32), oracle::LibraryOp::String(name)))
-            .into(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
