@@ -562,7 +562,7 @@
     ],
     [
       "Type error",
-      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result??''}})"
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const text:string|undefined=page.result; return {out:text??''}})"
     ]
   ],
   "substitutions_and_guards": [
