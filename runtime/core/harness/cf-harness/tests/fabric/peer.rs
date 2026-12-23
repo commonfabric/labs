@@ -281,7 +281,7 @@ impl Peer {
                     request_id: d.request_id,
                     lineage: lineage(d.instance),
                     plan_hash: plan,
-                    system: false,
+                    system: d.instance == INBOX,
                     exports: exports(d.instance, plan),
                     existence: Some(ObservationLabel {
                         id: 1,

@@ -53,6 +53,8 @@ pub struct CreationPolicy {
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
+    #[serde(skip)]
+    pub supplied: Arc<super::system::Supplied>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -1123,8 +1125,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let mut policy = policy;
-        policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
         if !policy
             .endorsed_plans

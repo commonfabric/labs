@@ -70,20 +70,11 @@ impl Engine {
             .client
             .system_lineage("proposals")
             .ok_or("Deployment has no proposal pattern")?;
-        let row = self
+        let (address, d) = self
             .client
-            .catalog_row(&home, "instances", lineage)
+            .supplied_instance(&home, lineage)
             .await?
             .ok_or("No Home inbox")?;
-        let address = client::at(
-            &home,
-            Entity::Row(client::fixed(row["1"].as_str().ok_or("Missing inbox")?)?),
-            vec![],
-        )?;
-        let d = self.client.describe_labeled(&address).await?;
-        if d.lineage.0 != lineage {
-            return Err("Invalid inbox lineage".into());
-        }
         Ok((address, d.plan_hash.0))
     }
 

@@ -27,6 +27,8 @@ pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()>
     publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])
 }
 
+/// Publishes each pattern whose plan differs from its last release. Then the
+/// directory recognizes every release of the Proposals pattern.
 fn publish_patterns(
     directory: &Directory,
     key: &SigningKey,
@@ -135,6 +137,10 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
+    let proposals = PROPOSALS.plan.header.lineage;
+    if patterns.iter().any(|p| p.plan.header.lineage == proposals) {
+        dir.policy.supplied.load(&live.core, session.principal)?;
+    }
     checkpoint(&dir.space_root(id), id, live.core.store())?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
@@ -201,6 +207,83 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
                 .files
                 .is_some()
         );
+    }
+}
+
+/// EFFECT-54. Each release has its own plan hash and may number its exports
+/// differently.
+#[tokio::test]
+async fn startup_recognizes_every_release_of_the_proposals() {
+    use super::PROPOSALS_SOURCE;
+    use commonfabric_core_ir::plan::VerbId;
+
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[10; 32]);
+    let open = || {
+        Directory::open(
+            root.path(),
+            crate::directory::CreationPolicy {
+                creators: [(key.did().to_string(), 1)].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let release = |(from, to)| {
+        let source = PROPOSALS_SOURCE.replace(from, to);
+        assert_ne!(source, PROPOSALS_SOURCE);
+        Pattern::compile(
+            &[("main.tsx", &source)],
+            Some(PROPOSALS.plan.header.lineage.0),
+            Default::default(),
+        )
+    };
+    let earlier = [
+        ("Agent proposals", "Offers"),
+        // The arguments of a verb are numbered in the order of their names.
+        (
+            "interface Decision {",
+            "interface Decision {\n  note: string;",
+        ),
+        (
+            "  {\n    proposalId: string;",
+            "  {\n    category: string;\n    proposalId: string;",
+        ),
+    ]
+    .map(release);
+    let other = release(("Agent proposals", "Requests"));
+    {
+        let dir = open();
+        for pattern in &earlier {
+            publish_patterns(&dir, &key, &[pattern]).unwrap();
+        }
+    }
+    let dir = open();
+    let policy = &dir.shared.policy;
+    // The plan of this server needs no publication.
+    assert!(policy.supplied.contains(PROPOSALS.hash()));
+    assert!(!policy.supplied.contains(earlier[0].hash()));
+    publish(&dir, &key).unwrap();
+    for pattern in earlier.iter().chain([&*PROPOSALS]) {
+        let hash = pattern.hash();
+        let release = policy.supplied.proposals(hash).unwrap();
+        assert_eq!(release.propose, Some(pattern.verb("propose")));
+        assert!(!policy.reviews(hash, VerbId(pattern.verb("propose"))));
+        let arguments = pattern.compiled.updated_lock.verb_fields();
+        let delegate = release.delegate.unwrap() as usize;
+        assert_eq!(arguments[&pattern.verb("propose")][delegate], "delegate");
+        for name in ["approve", "reject", "expire"] {
+            assert!(policy.reviews(hash, VerbId(pattern.verb(name))), "{name}");
+            let verb = pattern.verb(name);
+            let decision = release.decisions.iter().find(|s| s.verb == verb).unwrap();
+            assert!(decision.inputs.values().eq(&arguments[&verb]), "{name}");
+        }
+        let view = commonfabric_core_ir::plan::ViewId(release.view.unwrap());
+        let output = &pattern.plan.interface.outputs[&view];
+        assert_eq!(output.name.current.index_key(), b"proposals");
+    }
+    for plan in [other.hash(), HOME_ROOT.hash()] {
+        assert!(!policy.supplied.contains(plan));
     }
 }
 

@@ -4235,12 +4235,12 @@ impl Shared {
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
                     let mut d = p.describe(m, access, peer, &live.core, names)?;
-                    d.system = super::system::standalone(p.hash);
+                    d.system = self.policy.supplied.contains(p.hash);
                     for e in &mut d.exports {
                         if e.callable.is_some() {
-                            e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
-                                s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
-                            });
+                            e.needs_person |= self
+                                .policy
+                                .reviews(p.hash, commonfabric_core_ir::plan::VerbId(e.id));
                         }
                     }
                     // RULING-PENDING(LABEL-100) Use the very existence check
@@ -12269,20 +12269,6 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         ));
     }
 
-    /// EFFECT-54. A deployment can configure another verb of the same plan as
-    /// reviewed. Its gesture still signs a nonce from the server.
-    #[test]
-    fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
-        use crate::directory::{Surface, system};
-        let [approve, ..] = system::decisions();
-        assert!(system::decision_view(&approve).is_some());
-        let propose = Surface {
-            verb: system::PROPOSALS.verb("propose"),
-            ..approve
-        };
-        assert_eq!(system::decision_view(&propose), None);
-    }
-
     /// CLIENT-90. The check of the evidence refuses such a session by itself,
     /// also where an earlier rule refuses the call.
     #[tokio::test]
@@ -12291,10 +12277,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         use commonfabric_core_exec::cfc;
         use commonfabric_core_kernel::{LabelDictionary, trusted::Refusal};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let policy = super::super::CreationPolicy {
-            reviewed_actions: system::decisions().into(),
-            ..Default::default()
-        };
+        let policy = super::super::CreationPolicy::default();
         let plan = system::PROPOSALS.hash();
         let handler = system::PROPOSALS.verb("approve");
         let surface = policy.surface(plan, handler, None).unwrap();

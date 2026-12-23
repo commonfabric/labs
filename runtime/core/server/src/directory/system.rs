@@ -1,17 +1,21 @@
 //! The exact executable hashes and field IDs of the bundled row patterns.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
     lock::Edits as LockEdits,
 };
+use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance};
+use commonfabric_core_identity::releases::{
+    Action, PublicationStatement, SignedStatement, Statement,
+};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, VerbId, decode_executable};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
 
 use super::Surface;
-use crate::auth::hex;
+use crate::{HostResult, auth::hex};
 
 pub const PROPOSALS_SOURCE: &str =
     include_str!("../../../../../patterns/system/proposals/main.tsx");
@@ -165,37 +169,170 @@ pub static REQUESTS: LazyLock<Pattern> =
 mod publication;
 pub(crate) use publication::publish;
 
-pub(crate) fn standalone(hash: PlanHash) -> bool {
-    hash == PROPOSALS.hash() || hash == REQUESTS.hash()
+/// Whether an installation without a directory runs `plan` as an instance of
+/// its own beside the root.
+pub(crate) fn standalone(plan: PlanHash) -> bool {
+    plan == PROPOSALS.hash() || plan == REQUESTS.hash()
 }
 
-/// The verbs of the Proposals pattern that need a person's gesture.
-const DECISIONS: [&str; 3] = ["approve", "reject", "expire"];
+/// One release of the deployment's own Proposals pattern (EFFECT-54).
+pub(crate) struct Proposals {
+    pub plan: PlanHash,
+    /// The only verb that is not a decision of the owner.
+    pub propose: Option<u32>,
+    /// The argument of `propose` that names the signing delegate.
+    pub delegate: Option<u32>,
+    /// The view that shows the person what a decision is about.
+    pub view: Option<u32>,
+    /// The verbs that need a person's gesture.
+    pub decisions: Vec<Surface>,
+}
 
-/// The view that shows the person what a decision without a template is
-/// about. Only decisions on the deployment's own proposals have one.
-pub(super) fn decision_view(surface: &Surface) -> Option<u32> {
-    if !DECISIONS
-        .iter()
-        .any(|name| surface.matches_export(PROPOSALS.hash(), VerbId(PROPOSALS.verb(name))))
-    {
-        return None;
+impl Proposals {
+    /// Reads the numbers of a release from its plan, and the names of the
+    /// arguments from its lock.
+    fn new(hash: PlanHash, plan: &ExecutablePlan, lock: &PlanLock) -> Self {
+        let interface = &plan.interface;
+        let arguments = lock.verb_fields();
+        let verb = |name: &str| {
+            let mut verbs = interface.verbs.iter();
+            verbs
+                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
+                .map(|(id, _)| id.0)
+        };
+        let mut views = interface.outputs.iter();
+        let decision = |name| {
+            let verb = verb(name)?;
+            Some(Surface {
+                plan: hex(&hash.0),
+                kind: super::SurfaceKind::Verb,
+                verb,
+                template: hex(&hash.0),
+                // The shell has no template to number the action, so it
+                // signs the verb.
+                action: verb.to_string(),
+                purpose: format!("{name} a Home proposal"),
+                inputs: (0..)
+                    .zip(arguments.get(&verb).into_iter().flatten().cloned())
+                    .collect(),
+            })
+        };
+        let propose = verb("propose");
+        Self {
+            plan: hash,
+            propose,
+            delegate: propose
+                .and_then(|verb| arguments.get(&verb)?.iter().position(|n| n == "delegate"))
+                .map(|id| id as u32),
+            view: views
+                .find(|(_, output)| output.name.current.index_key() == b"proposals")
+                .map(|(view, _)| view.0),
+            decisions: ["approve", "reject", "expire"]
+                .into_iter()
+                .filter_map(decision)
+                .collect(),
+        }
     }
-    let mut outputs = PROPOSALS.plan.interface.outputs.iter();
-    outputs
-        .find(|(_, output)| output.name.current.index_key() == b"proposals")
-        .map(|(view, _)| view.0)
 }
 
-pub(super) fn decisions() -> [Surface; 3] {
-    DECISIONS.map(|name| Surface {
-        plan: hex(&PROPOSALS.hash().0),
+/// The plans whose verbs the server binds to rules of its own. A Home can
+/// run an earlier release of the Proposals pattern than the one in this
+/// server, and the same rules apply to it.
+#[derive(Default)]
+pub struct Supplied {
+    earlier: OnceLock<Vec<Proposals>>,
+}
+
+impl Supplied {
+    /// The release that `plan` is, if this deployment supplies it.
+    pub(crate) fn proposals(&self, plan: PlanHash) -> Option<&Proposals> {
+        static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
+            let lock = &PROPOSALS.compiled.updated_lock;
+            Proposals::new(PROPOSALS.hash(), &PROPOSALS.plan, lock)
+        });
+        if plan == CURRENT.plan {
+            return Some(&CURRENT);
+        }
+        self.earlier.get()?.iter().find(|r| r.plan == plan)
+    }
+
+    pub(crate) fn contains(&self, plan: PlanHash) -> bool {
+        plan == REQUESTS.hash() || self.proposals(plan).is_some()
+    }
+
+    /// Adds every release of the pattern that this deployment published.
+    fn load(&self, core: &SpaceInstance, publisher: PrincipalId) -> HostResult<()> {
+        let mut releases = BTreeMap::new();
+        let recorded = core
+            .releases(publisher, PROPOSALS.plan.header.lineage)
+            .map_err(|e| format!("Missing proposals releases: {e:?}"))?;
+        for record in recorded {
+            let signed = SignedStatement::decode_stored(&record.bytes)?;
+            let Statement::Publication(PublicationStatement {
+                action: Action::Release { plan, .. },
+                ..
+            }) = signed.statement
+            else {
+                continue;
+            };
+            let hash = PlanHash(plan);
+            let bytes = core
+                .executable_bytes(hash)?
+                .ok_or("Missing plan of a proposals release")?;
+            let lock = core
+                .store()
+                .source_lock(hash)?
+                .ok_or("Missing lock of a proposals release")?;
+            let lock = PlanLock::parse(std::str::from_utf8(&lock)?)
+                .map_err(|e| format!("Invalid lock of a proposals release: {e:?}"))?;
+            let release = Proposals::new(hash, &decode_executable(&bytes)?, &lock);
+            releases.insert(plan, release);
+        }
+        self.earlier
+            .get_or_init(|| releases.into_values().collect());
+        Ok(())
+    }
+}
+
+/// EFFECT-54. A deployment can configure another verb of the same plan as
+/// reviewed. Its gesture still signs a nonce from the server.
+#[test]
+fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Offers");
+    let earlier = Pattern::compile(
+        &[("main.tsx", &source)],
+        Some(PROPOSALS.plan.header.lineage.0),
+        BTreeMap::new(),
+    );
+    let releases = [&*PROPOSALS, &earlier];
+    assert_ne!(releases[0].hash(), releases[1].hash());
+    let propose = releases.map(|pattern| Surface {
+        plan: hex(&pattern.hash().0),
         kind: super::SurfaceKind::Verb,
-        verb: PROPOSALS.verb(name),
-        template: hex(&PROPOSALS.hash().0),
-        // The shell has no template to number the action, so it signs the verb.
-        action: PROPOSALS.verb(name).to_string(),
-        purpose: format!("{name} a Home proposal"),
-        inputs: [(0, "proposalId".into()), (1, "settlement".into())].into(),
-    })
+        verb: pattern.verb("propose"),
+        template: hex(&[2; 32]),
+        action: "Propose".into(),
+        purpose: "propose".into(),
+        inputs: BTreeMap::new(),
+    });
+    let lock = &earlier.compiled.updated_lock;
+    let release = Proposals::new(earlier.hash(), &earlier.plan, lock);
+    let policy = super::CreationPolicy {
+        reviewed_actions: propose.into(),
+        supplied: Supplied {
+            earlier: vec![release].into(),
+        }
+        .into(),
+        ..Default::default()
+    };
+    for pattern in releases {
+        let view = |name| {
+            let surface = policy.surface(pattern.hash(), pattern.verb(name), None);
+            surface.unwrap().1
+        };
+        assert_eq!(view("propose"), None);
+        for name in ["approve", "reject", "expire"] {
+            assert!(view(name).is_some(), "{name}");
+        }
+    }
 }

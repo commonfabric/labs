@@ -95,6 +95,7 @@ pub(super) struct Worker {
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
+    pub(super) supplied: Arc<super::system::Supplied>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
@@ -452,6 +453,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             failed_triggers: Default::default(),

@@ -65,11 +65,11 @@ else.
   instance's existence label, in the format of CALL-28.
   Tagged field 9, which has no content, is present where the server
   supplies the instance's plan itself and enforces rules of its own for its
-  verbs. Two patterns have it: `Proposals` (EFFECT-54) and
-  `HarnessRequests`, the queue of agent requests. The server also supplies
-  the space instance, whose description has no such field. A lineage says
-  which pattern an instance runs, not who supplies its plan. With the field,
-  a client needs no list of plan hashes.
+  verbs. Two patterns have it: `Proposals` (EFFECT-54), in each release
+  that the deployment published, and `HarnessRequests`, the queue of agent
+  requests. The server also supplies the space instance, whose description
+  has no such field. A lineage says which pattern an instance runs, not who
+  supplies its plan. With the field, a client needs no list of plan hashes.
 - **READ-5.** `described` also carries, for each export, the description
   its author wrote, which the compiler takes from the comment on the
   declaration and stores in the plan's `debug` section

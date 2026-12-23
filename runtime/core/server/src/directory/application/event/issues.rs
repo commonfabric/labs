@@ -836,15 +836,9 @@ impl Live {
                             *used += 1;
                         }
                         let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
-                        let reviewed =
-                            plan.handlers[&rule.handler]
-                                .exported_verb
-                                .is_some_and(|verb| {
-                                    settings
-                                        .reviewed_actions
-                                        .iter()
-                                        .any(|s| s.matches_export(installed.hash, verb))
-                                });
+                        let reviewed = plan.handlers[&rule.handler]
+                            .exported_verb
+                            .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
