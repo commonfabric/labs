@@ -4615,10 +4615,14 @@ impl Shared {
                 let mut deferred = false;
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
+                    let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
                     let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
                     if bytes.is_none() {
+                        // The view keeps its earlier window and state.
                         d.window = old;
-                        deferred = d.application.as_ref().is_some_and(|read| read.deferred);
+                        if let Some(read) = &mut d.application {
+                            deferred = std::mem::replace(&mut read.deferred, was_deferred);
+                        }
                     } else if let Some(read) = &d.application {
                         live.queue_missing_requests(peer, m.sub_id, read);
                     }

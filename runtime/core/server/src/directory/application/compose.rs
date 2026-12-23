@@ -4347,12 +4347,16 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 (subscribe("available", true, 2), 2, 41),
                 (window.clone(), 1, 42),
             ] {
-                let mut reply = exchange(&mut socket, message).await;
-                // A frame of an earlier refresh can still be on its way.
-                while matches!(reply, ServerMessage::Frame(_)) {
-                    reply = socket::receive(&mut socket).await;
-                }
-                busy(reply, sub_id, request_id);
+                let limit = std::time::Duration::from_secs(20);
+                let reply = tokio::time::timeout(limit, async {
+                    let mut reply = exchange(&mut socket, message).await;
+                    // A frame of an earlier refresh can still be on its way.
+                    while matches!(reply, ServerMessage::Frame(_)) {
+                        reply = socket::receive(&mut socket).await;
+                    }
+                    reply
+                });
+                busy(reply.await.expect("no refusal"), sub_id, request_id);
             }
             drop(shared.turn(consumer).await.unwrap());
             quiet(false).await;
