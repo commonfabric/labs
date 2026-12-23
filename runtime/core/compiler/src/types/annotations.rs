@@ -662,6 +662,17 @@ impl<'a> Checker<'a, '_> {
                 _ => items.push(t),
             }
         }
+        if items.contains(&T::Opaque) {
+            // Every value of parsed JSON has this type, also `null`.
+            if null || items.iter().any(|item| *item != T::Opaque) {
+                return Err(self.error(
+                    s,
+                    "`unknown` covers every value of parsed JSON, also `null`. Write it alone, \
+                     and do not mix such values with others in a list or a choice.",
+                ));
+            }
+            items.truncate(1);
+        }
         let mut t = if items.len() == 1 {
             items.remove(0)
         } else if items.is_empty() {
@@ -1262,6 +1273,16 @@ impl<'a> Checker<'a, '_> {
     fn stored_at(&mut self, t: &Ty, s: Span, name: &str, input: bool) -> Result<()> {
         self.step(|c| {
             match t {
+                T::Opaque => {
+                    return Err(c.error(
+                        s,
+                        &format!(
+                            "`unknown` in {name} cannot be stored, sent or shown. {UNKNOWN} \
+                             Declare the type of a parsed text with `type`, because an \
+                             `interface` declares a stored row."
+                        ),
+                    ));
+                }
                 T::Array(x, _) => {
                     if matches!(&**x, T::Undefined | T::Optional(_)) {
                         return Err(c.error(
