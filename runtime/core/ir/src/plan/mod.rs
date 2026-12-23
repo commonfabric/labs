@@ -830,6 +830,8 @@ pub struct InterfaceDef {
     pub text_exports: PlanMap<ViewId, InputId>,
     /// Instance arguments that bind a verb to the captured occurrence.
     pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// The export that supplies each member input of a mounted child.
+    pub member_inputs: PlanMap<InputId, MemberInput>,
     /// Integrity checks on referenced event data, before dispatch.
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
@@ -1020,6 +1022,10 @@ impl Wire for InterfaceDef {
             self.record_names.write(writer)?;
             self.sequences.write(writer)?;
         }
+        if !self.member_inputs.is_empty() {
+            writer.tag(0xf1)?;
+            self.member_inputs.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1161,6 +1167,13 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf1) {
+            reader.tag()?;
+            interface.member_inputs = Wire::read(reader)?;
+            if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -1169,6 +1182,13 @@ record! {
     MemberSetter {
         field: ExportFieldId,
         verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberInput {
+        instance: InputId,
+        export: ExportFieldId,
     }
 }
 

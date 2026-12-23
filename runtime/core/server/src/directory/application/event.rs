@@ -2579,18 +2579,21 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
-                    live.project_handle(
-                        peer,
-                        &mut host,
-                        &verified,
-                        (id, interface, &mut mark),
-                        external.get(&id).copied(),
-                        (&mut labels, &mut Default::default()),
-                    )
-                    .ok_or_else(|| {
+                    let projected = live
+                        .project_handle(
+                            peer,
+                            &mut host,
+                            &verified,
+                            (id, interface, &mut mark),
+                            external.get(&id).copied(),
+                            (&mut labels, &mut Default::default()),
+                        )
+                        .ok_or(ReasonClass::NotFound)
+                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
+                    if let Err(class) = projected {
                         self.application.remote.borrow_mut().missing.clear();
-                        ReasonClass::NotFound
-                    })?;
+                        return Err(class);
+                    }
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);

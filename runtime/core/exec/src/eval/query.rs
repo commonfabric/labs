@@ -92,28 +92,47 @@ impl QueryOutput {
         input: InputId,
         array: Datum,
     ) -> Option<Self> {
+        Self::array_rows(identity, collection, input, &array, false)
+    }
+
+    // Only a direct projection carries provider occurrence identities.
+    // Ordinary arrays can repeat a copied element at several positions.
+    pub(super) fn array_rows(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: &Datum,
+        member: bool,
+    ) -> Option<Self> {
         let Value::Array(items) = &*array.value else {
             return None;
         };
         let rows = items
             .iter()
             .enumerate()
-            .map(|(index, record)| OutputRow {
-                id: mint(
-                    identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal: index as u64,
-                    },
-                ),
-                record: record.clone(),
-                order: ordinal(index),
+            .map(|(index, record)| {
+                let occurrence = record.query_cursor().filter(|_| member);
+                OutputRow {
+                    id: mint(
+                        identity,
+                        &Cause::Occurrence {
+                            collection: occurrence.map_or(collection, |cursor| cursor.id),
+                            ingress: u64::from(input.0),
+                            ordinal: if occurrence.is_some() {
+                                0
+                            } else {
+                                index as u64
+                            },
+                        },
+                    ),
+                    record: record.clone(),
+                    order: ordinal(index),
+                }
             })
             .collect();
         Some(Self {
             rows,
-            existence: array.label,
+            existence: array.label.clone(),
             cursors: Default::default(),
         })
     }
@@ -473,7 +492,7 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             if matches!(*value.value, Value::Reason(_))
-                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+                && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
                     parameter: parameter.id,
@@ -1436,6 +1455,51 @@ impl Read<'_, '_> {
                 ),
             ),
             Operator::Input { input, arguments } => {
+                self.evaluator.world.withheld.read_input(input);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = self.evaluator.world.member_arrays.get(input) {
+                    use crate::runtime::ArraySource;
+                    let (handle, array, member) = match source {
+                        ArraySource::Member(handle, interface, field) => (
+                            *handle,
+                            self.evaluator
+                                .world
+                                .member_values
+                                .get(&(*handle, *interface, Some(*field)))
+                                .ok_or(Refusal::Refused)?,
+                            true,
+                        ),
+                        ArraySource::Passed(handle, value) => (*handle, value, true),
+                        ArraySource::Capture(parent, value) => (*parent, value, false),
+                    };
+                    let declaration = &self.evaluator.plan.inputs[input];
+                    if !self.meets_integrity(declaration.requires_integrity, array)? {
+                        return Err(Refusal::Refused);
+                    }
+                    // The optional discriminator controls whether there can be rows.
+                    let array = if matches!(
+                        self.evaluator.plan.types[declaration.ty.0 as usize],
+                        TypeDef::Optional { .. }
+                    ) {
+                        self.observe(&array.label)?;
+                        match &*array.value {
+                            Value::Some(value) => value,
+                            Value::Undefined => return Ok(vec![]),
+                            _ => return Err(Refusal::InvalidInput),
+                        }
+                    } else {
+                        array
+                    };
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        handle,
+                        *input,
+                        array,
+                        member,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
                 }
@@ -2181,7 +2245,8 @@ impl Read<'_, '_> {
         if relation.is_some_and(|rel| rel != key.relation) {
             return Err(Refusal::InvalidInput);
         }
-        self.existence(key.relation)?;
+        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        self.observe(&label)?;
         if !self.evaluator.in_scope(key) {
             return Ok(None);
         }

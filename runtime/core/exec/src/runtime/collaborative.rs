@@ -112,7 +112,7 @@ impl World {
         let Some(declared) = self.field_labels.get(&(key.relation, *field)) else {
             return false;
         };
-        let Ok(membership) = crate::cfc::membership(self, key.relation, labels) else {
+        let Ok(membership) = crate::cfc::row_membership(self, key, labels) else {
             return false;
         };
         matches!(&*value.value, Value::Text(_))
@@ -144,7 +144,7 @@ impl World {
             row.fields.get(&field),
             labels,
         )?;
-        let membership = cfc::membership(self, key.relation, labels)?;
+        let membership = cfc::row_membership(self, &key, labels)?;
         value.label = cfc::join(labels, &value.label, &membership)?;
         value.label = cfc::join(labels, &value.label, &row.existence)?;
         if !matches!(*value.value, Value::Text(_))
