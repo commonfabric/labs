@@ -3138,7 +3138,7 @@ export const Page = pattern((s:PatternState<State>)=>({{
 
 // DATA-34. A pattern computes an optional field as a value that is present or
 // `undefined`. A reader takes it in the same way as a stored one, from a record
-// of its own shape and from a wider one.
+// of its own shape and from a wider one. A caller can also pass one to a query.
 #[tokio::test]
 async fn a_reader_takes_the_optional_fields_that_its_provider_computes() {
     let wide = r#"
@@ -3156,7 +3156,9 @@ const room = (title:string):Room => ({
     size: title==="shut" ? undefined : 9,
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    room:room(s.title), [UI]: <p>{s.title}</p>
+    room:room(s.title),
+    find:(q:{text:string;limit?:number})=>({all:true,limit:q.limit ?? 0}),
+    [UI]: <p>{s.title}</p>
 }));
 "#;
     let same = wide.replace("breaks:number;", "").replace("breaks:1,", "");
@@ -3166,8 +3168,9 @@ type Door = {kind:"key";code?:number}|{kind:"none"};
 type Room = {door:Door;open?:{hours:number};size?:number};
 const shown = (room:Room):string =>
     `${room.door.kind==="key" ? room.door.code ?? 0 : -1} ${room.open?.hours ?? 0} ${room.size ?? 0}`;
-export const Page = pattern((s:PatternState<{card:InstanceRef<{room:Room}>}>)=>({
-    [UI]: <p>{shown(s.card.room)}</p>
+type Card = {room:Room;find:(q:{text:string;limit?:number})=>{limit:number}};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
+    [UI]: <p>{`${shown(s.card.room)} ${s.card.find({text:"a",limit:3}).limit}`}</p>
 }));
 "#;
     let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
@@ -3189,11 +3192,11 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{room:Room}>}>)=>(
             );
         }
         for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "5 4 9");
+            shows(open(&server, 2, app, lock).await, "5 4 9 3");
         }
         bind_title(&mut owner, near, source.1, &shop, n + 1, text("shut")).await;
         for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "0 0 0");
+            shows(open(&server, 2, app, lock).await, "0 0 0 3");
         }
         bind_title(&mut owner, near, source.1, &shop, n + 2, text("B")).await;
     }

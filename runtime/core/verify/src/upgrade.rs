@@ -1063,8 +1063,7 @@ impl ConsumerContract<'_> {
                     };
                     presence_and_evidence(old, &x.ty, next, &y.ty)
                         && (self.read.contains(&(*id, *column))
-                            || old.accepts_export(x.ty.ty, next, y.ty.ty)
-                            || old.reads_type(x.ty.ty, next, y.ty.ty))
+                            || old.accepts_export(x.ty.ty, next, y.ty.ty))
                         && same_column_label(
                             old,
                             old.views[id].query,

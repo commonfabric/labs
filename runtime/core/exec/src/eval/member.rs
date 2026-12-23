@@ -194,8 +194,18 @@ fn translate(
                         result.insert(column.target, v.clone());
                     }
                     Some(v) => {
-                        let v = translate(v, &column.value, labels, remaining)?;
-                        result.insert(column.target, v);
+                        let next = match (&*v.value, &column.value) {
+                            (_, Translation::Optional(_) | Translation::OptionalColumn(_)) => None,
+                            // An optional column of a row has a wrapper.
+                            (Value::Some(inner), _) if column.optional => Some(inner),
+                            _ => None,
+                        };
+                        let mut value =
+                            translate(next.unwrap_or(v), &column.value, labels, remaining)?;
+                        if next.is_some() {
+                            value.label = join(labels, &value.label, &v.label)?;
+                        }
+                        result.insert(column.target, value);
                     }
                     None if column.optional => {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
@@ -512,11 +522,17 @@ impl QuerySource {
         let plan = self.plan.plan();
         let (shape, argument, window) = match member {
             Member::Method(id) => {
+                let query = &contract.queries[&id];
                 let binding = reader
                     .plan
-                    .member_query(&contract.queries[&id], &plan)
+                    .member_query(query, &plan)
                     .ok_or(Refusal::InvalidInput)?;
-                let argument = translate(&args[0], &binding.argument, labels, remaining)?;
+                let [parameter] = query.parameters.as_slice() else {
+                    return Err(Refusal::InvalidInput);
+                };
+                let changed = bare(&reader.plan.types, parameter.ty, &args[0], labels)?;
+                let argument = changed.as_ref().unwrap_or(&args[0]);
+                let argument = translate(argument, &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
             }
             Member::Window(id) => {
@@ -728,10 +744,12 @@ mod tests {
             let given = source(given);
             let changed = bare(&types, TypeId(2), &given, &mut labels).unwrap();
             assert_eq!(changed, input.map(|v| source(Some(v))));
-            let input = changed.unwrap_or(given);
-            let result = translate(&input, &shape, &mut labels, &mut 20).unwrap();
             let expected = read.map(|v| (0, v)).into_iter().collect();
-            assert_eq!(result, record(expected, &bare_whole));
+            let expected = record(expected, &bare_whole);
+            for input in [Some(given), changed].into_iter().flatten() {
+                let result = translate(&input, &shape, &mut labels, &mut 20).unwrap();
+                assert_eq!(result, expected);
+            }
         }
     }
 
