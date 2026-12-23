@@ -9,8 +9,8 @@ use std::{
     time::SystemTime,
 };
 
-use commonfabric_core_client::{Client, Credentials, Failure, Journal, Result, now, usage};
-use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_client::{Client, Credentials, Failure, Journal, Result, now, random, usage};
+use commonfabric_core_identity::{Delegation as Link, MlDsa65Did};
 use commonfabric_core_server::launch::{self, Options, Ready};
 use serde_json::{Value, json};
 
@@ -339,6 +339,89 @@ fn agent_provider(
     })
 }
 
+/// Gives the key in `agent.key` a delegation for the longest lifetime that
+/// the server accepts, and writes the provider entry that uses it. The
+/// delegation that `agent.link` held until then is revoked.
+async fn agent(client: &mut Client, local: &Path, key: &Path, ready: &Ready) -> Result<PathBuf> {
+    let agent = local.join("agent.key");
+    if !agent.try_exists()? {
+        keys::generate(&agent)?;
+    }
+    let home = client.home_address()?.to_string();
+    let link = local.join("agent.link");
+    // A file from another home or deployment holds nothing to revoke here.
+    let replaced = fs::read(&link)
+        .ok()
+        .and_then(|bytes| Link::decode(&bytes).ok())
+        .filter(|old| {
+            old.issuer == *client.principal()
+                && old.server.as_ref() == Some(client.deployment())
+                && old.holds_at(now())
+        });
+    let temp = tempfile::tempdir_in(local)?;
+    let out = temp.path().join("agent.link");
+    let issue = Delegation::Issue {
+        home: home.clone(),
+        delegate: keys::signer(Some(&agent))?.did().to_string(),
+        acts_for: true,
+        expires: Some(space::valid_from(now()) + ready.acts_for_ms),
+        no_expiry: false,
+        grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
+        out: out.clone(),
+    };
+    change_delegation(client, &issue, key).await?;
+    opens_session(&agent, &out, ready).await?;
+    if let Some(old) = replaced {
+        let id = hex::encode(old.id);
+        let revoke = Delegation::Revoke {
+            home: home.clone(),
+            id,
+        };
+        change_delegation(client, &revoke, key).await?;
+    }
+    fs::rename(out, &link)?;
+    let provider = local.join("agent-provider.json");
+    let entry = agent_provider(&home, &ready.identity, &agent, &link, local);
+    replace_private(&provider, &serde_json::to_vec_pretty(&entry)?)?;
+    Ok(provider)
+}
+
+async fn change_delegation(client: &mut Client, action: &Delegation, key: &Path) -> Result<()> {
+    let result = space::delegate(client, random()?, action, &mut |_| Ok(false), Some(key)).await?;
+    if result["status"] != "committed" {
+        return Err(Failure(result).into());
+    }
+    Ok(())
+}
+
+/// Checks that the server lets the agent in. It records a delegation to a
+/// revoked key, and refuses the key's sessions.
+async fn opens_session(agent: &Path, link: &Path, ready: &Ready) -> Result<()> {
+    let credentials = Credentials {
+        signer: keys::signer(Some(agent))?,
+        deployment: Some(ready.identity.parse()?),
+        chain: vec![Link::decode(&fs::read(link)?)?],
+        scope: None,
+    };
+    let journal = Journal(link.with_file_name("journal"));
+    let server = format!("ws://{}", ready.address);
+    match Client::connect(&server, Arc::new(credentials), journal, None).await {
+        Err(error)
+            if error
+                .downcast_ref::<Failure>()
+                .is_some_and(|failure| failure.0["reason"] == "authentication") =>
+        {
+            Err(format!(
+                "The server refuses the agent's key {}, as it does after a revocation. \
+                 Remove the file and run the command again to give the agent a new key.",
+                agent.display()
+            )
+            .into())
+        }
+        result => result.map(drop),
+    }
+}
+
 async fn setup(
     cli: &Cli,
     args: &Dev,
@@ -367,31 +450,7 @@ async fn setup(
     let home = client.home_address()?.to_string();
     install::home(&mut client, Some(entry), None, args.home_entry.is_none()).await?;
     if args.agent {
-        let agent = local.join("agent.key");
-        if !agent.try_exists()? {
-            keys::generate(&agent)?;
-        }
-        let link = local.join("agent.link");
-        let temp = tempfile::tempdir_in(local)?;
-        let out = temp.path().join("agent.link");
-        let action = Delegation::Issue {
-            home: home.clone(),
-            delegate: keys::signer(Some(&agent))?.did().to_string(),
-            acts_for: true,
-            expires: Some(space::valid_from(now()) + ready.acts_for_ms),
-            no_expiry: false,
-            grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
-            out: out.clone(),
-        };
-        let result =
-            space::delegate(&mut client, cli, &action, &mut |_| Ok(false), Some(key)).await?;
-        if result["status"] != "committed" {
-            return Err(Failure(result).into());
-        }
-        fs::rename(out, &link)?;
-        let provider = local.join("agent-provider.json");
-        let entry = agent_provider(&home, &ready.identity, &agent, &link, local);
-        replace_private(&provider, &serde_json::to_vec_pretty(&entry)?)?;
+        let provider = agent(&mut client, local, key, ready).await?;
         println!("Agent provider {}", provider.display());
     }
     println!("Open http://{}/", ready.address);
@@ -431,6 +490,90 @@ mod tests {
         fs::remove_file(dir.path().join("assets/map.js")).unwrap();
         assert!(!complete(&build, dir.path()));
         assert!(!complete(&json!({"files":[]}), dir.path()));
+    }
+
+    /// The delegations that the home lists, each with whether it is revoked.
+    async fn listed(client: &mut Client, key: &Path) -> Vec<(String, bool)> {
+        let home = client.home_address().unwrap().to_string();
+        let list = Delegation::List { home };
+        let id = random().unwrap();
+        let reply = space::delegate(client, id, &list, &mut |_| Ok(false), Some(key))
+            .await
+            .unwrap();
+        let updates = reply["edits"].as_array().unwrap().iter();
+        updates
+            .filter(|edit| edit["op"] == "update")
+            .map(|edit| {
+                let fields = &edit["fields"];
+                let id = fields["1"].as_str().unwrap().to_owned();
+                (id, fields["4"].as_bool().unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_holds_one_link_within_the_limit_of_the_server() {
+        const LIMIT: u64 = 3_600_000;
+        let [dir, local] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let (dir, local) = (dir.path(), local.path());
+        let key = local.join("dev.key");
+        keys::generate(&key).unwrap();
+        let mut deployment = sample_init(dir.to_owned());
+        deployment.creator_key = vec![key.to_str().unwrap().into()];
+        init(&deployment, true).unwrap();
+        let config = dir.join("server.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["acts_for_ms"] = json!(LIMIT);
+        fs::write(&config, settings.to_string()).unwrap();
+        let options = Options {
+            base: dir.to_owned(),
+            listen: Some(([127, 0, 0, 1], 0).into()),
+            ..Default::default()
+        };
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(launch::serve(config, options, Some(send)));
+        let ready = recv.await.unwrap();
+        let credentials = Credentials {
+            signer: keys::signer(Some(&key)).unwrap(),
+            deployment: None,
+            chain: vec![],
+            scope: None,
+        };
+        let journal = Journal(local.join("journal"));
+        let server_url = format!("ws://{}", ready.address);
+        let mut client = Client::connect(&server_url, Arc::new(credentials), journal, None)
+            .await
+            .unwrap();
+        client.create(true, None, random().unwrap()).await.unwrap();
+
+        let held = || Link::decode(&fs::read(local.join("agent.link")).unwrap()).unwrap();
+        agent(&mut client, local, &key, &ready).await.unwrap();
+        let first = held();
+        assert_eq!(first.expires, Some(first.not_before + LIMIT));
+        agent(&mut client, local, &key, &ready).await.unwrap();
+        let second = held();
+        let mut links = listed(&mut client, &key).await;
+        links.sort_by_key(|(_, revoked)| *revoked);
+        assert_eq!(
+            links,
+            [
+                (hex::encode(second.id), false),
+                (hex::encode(first.id), true)
+            ]
+        );
+
+        let revoke = Delegation::Revoke {
+            home: client.home_address().unwrap().to_string(),
+            id: second.delegate.to_string(),
+        };
+        change_delegation(&mut client, &revoke, &key).await.unwrap();
+        let error = agent(&mut client, local, &key, &ready).await.unwrap_err();
+        let path = local.join("agent.key").display().to_string();
+        assert!(error.to_string().contains(&path), "{error}");
+        assert_eq!(held().id, second.id);
+        drop(client);
+        ready.stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[test]

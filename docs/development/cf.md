@@ -31,6 +31,9 @@ JSON object into the `providers` list of a
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
+A renewal revokes the link it replaces. If the server refuses the agent's
+key, for example because you revoked it, the command names the key file and
+stops. Remove that file to give the agent a new key.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -806,8 +809,11 @@ the server that the link names. A profile control statement names none, so
 revoke it at the profile's home on every server that has one. Release
 statements that the delegate signed before the revocation stay valid.
 
-An issued file can still authorize
-a session even if recording failed. Treat it as an active delegation.
+If the home space refuses to record the link, the command removes the file.
+After a refusal for policy, the message states the link's lifetime and the
+server setting that limits it. If the command ends without an answer, for
+example because the connection closed, the file stays. It can still authorize
+a session, so treat it as an active delegation.
 
 ## Retiring an identity
 

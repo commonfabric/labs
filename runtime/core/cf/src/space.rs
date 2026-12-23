@@ -1,7 +1,7 @@
 //! Command-specific arguments for the reserved space interface.
 
 use commonfabric_core_client::{
-    Address, Client, Confirmation, Entity, Result, at, fixed, now, random, usage,
+    Address, Client, Confirmation, Entity, Id, Result, at, fixed, now, random, usage,
 };
 use commonfabric_core_identity::{
     Delegation as Link, Kind, Revocation, Scope, Target, parse_mldsa65_did,
@@ -61,7 +61,7 @@ pub(crate) fn valid_from(issued: u64) -> u64 {
 
 pub(crate) async fn delegate(
     client: &mut Client,
-    cli: &Cli,
+    event: Id,
     action: &Action,
     review: Confirmation<'_>,
     key: Option<&std::path::Path>,
@@ -81,6 +81,7 @@ pub(crate) async fn delegate(
     if root.did() != client.principal() {
         return Err(usage("Expected issuer's root key").into());
     }
+    let mut lifetime = None;
     let (name, arguments) = match action {
         Action::Issue {
             delegate,
@@ -125,6 +126,7 @@ pub(crate) async fn delegate(
                 valid_from(issued),
                 expires,
             )?;
+            lifetime = expires.map(|end| end - link.not_before);
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
@@ -150,16 +152,38 @@ pub(crate) async fn delegate(
         }
         Action::List { .. } => unreachable!(),
     };
-    client
-        .call(&export(home, name)?, arguments, event_id(cli)?, review)
-        .await
+    let mut reply = client
+        .call(&export(home, name)?, arguments, event, review)
+        .await?;
+    // Without a definite refusal the home can hold the link, so its file stays.
+    if let Action::Issue { acts_for, out, .. } = action
+        && matches!(reply["status"].as_str(), Some("refused" | "rejected"))
+    {
+        std::fs::remove_file(out)?;
+        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "policy") {
+            let setting = if *acts_for {
+                "acts_for_ms"
+            } else {
+                "represents_ms"
+            };
+            reply["message"] = json!(format!(
+                "The server did not record the delegation, and {} is removed. The delegation \
+                 lasts {:.1} days. The server's setting `{setting}` limits this, to 30 days by \
+                 default. For a shorter delegation, set --expires to an earlier Unix time in \
+                 milliseconds.",
+                out.display(),
+                lifetime as f64 / 86_400_000.0,
+            ));
+        }
+    }
+    Ok(reply)
 }
 
 pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Result<Value> {
     use Command::*;
     let (space, name, args) = match &cli.command {
         Delegation(action) => {
-            return delegate(client, cli, action, review, cli.key.as_deref()).await;
+            return delegate(client, event_id(cli)?, action, review, cli.key.as_deref()).await;
         }
         Members { space } => (space, "members", Value::Null),
         Lineages { space } => (space, "lineages", Value::Null),
