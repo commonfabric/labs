@@ -397,7 +397,8 @@ enum SnapshotRows {
         root: Arc<image::Root>,
         reader: Reader,
         relations: BTreeSet<RelationId>,
-        // The plan's defaults for singletons that have no row yet.
+        // The plan's defaults and the root's bound values for singletons that
+        // have no row yet.
         defaults: Vec<ConfirmedRow>,
         classes: BTreeMap<u32, usize>,
     },
@@ -1294,6 +1295,12 @@ impl BrowserBindings {
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
             }
+            // A bound instance is in no stored row until the first write.
+            let mut externals = externals.clone();
+            let bound = snapshot_externals_from_rows(store, plan, &defaults)?;
+            if !bound.is_empty() {
+                Arc::make_mut(&mut externals).extend(bound.iter());
+            }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
                 reader: self.reader(principal, policy.instance),
@@ -1310,7 +1317,7 @@ impl BrowserBindings {
                 hash,
                 identity: store.space_identity()?,
                 classes,
-                externals: externals.clone(),
+                externals,
                 policy,
                 rows,
             });

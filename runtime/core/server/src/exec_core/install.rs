@@ -903,9 +903,8 @@ impl BrowserBindings {
             if previous.as_ref().is_some_and(|old| old != &current) {
                 return Err("Incompatible installed state bindings".into());
             }
-            // The instance holds the values bound to its inputs. The first
-            // descriptor of a root made with explicit bindings has no
-            // columns, so this plan's lock names them.
+            // The instance holds the values bound to its inputs. A plan without
+            // an input's column does not use the value.
             let mut bound = seed::Bound::new();
             if root
                 && let Some(instance) = store.read(|s| s.instance(Id::from_bytes(owner)))?
@@ -913,10 +912,6 @@ impl BrowserBindings {
                 && let bindings = store.read(|s| s.bindings(instance.id))?
                 && !bindings.is_empty()
             {
-                if inputs.is_empty() {
-                    let lock = installed_lock(store, *hash)?.ok_or("Missing root source")?;
-                    inputs = resolve_inputs(&lock, plan, instance, &bindings)?.inputs;
-                }
                 if bindings.values().any(|b| seed::bound_value(b).is_none()) {
                     return Err("Invalid root bindings".into());
                 }

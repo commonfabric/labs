@@ -162,7 +162,8 @@ fn installations(dir: &Path, space: [u8; 32]) -> Vec<Vec<u8>> {
 }
 
 /// Opens the page as a browser does and checks the text in its first message.
-async fn shows(server: &Server, viewer: u8, app: Space, page: u32, expected: &[&str]) {
+/// Returns that message's rows.
+async fn shows(server: &Server, viewer: u8, app: Space, page: u32, expected: &[&str]) -> Vec<u8> {
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
     let bytes = exchange(&mut tab, subscription(app.0, app.1, page)).await;
     let reply = ServerMessage::decode(&bytes).unwrap();
@@ -175,6 +176,7 @@ async fn shows(server: &Server, viewer: u8, app: Space, page: u32, expected: &[&
             "The page lacks {value:?}"
         );
     }
+    first.rows
 }
 
 struct Upgraded {
@@ -302,22 +304,25 @@ async fn a_saved_revision_adds_state_to_an_ordinary_instance() {
 }
 
 const TEXT: &str = r#"
-import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-type State = {title:string; body:Text};
+import {pattern,type Default,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {title:TITLE; body:Text};
 export const Page = pattern((s:PatternState<State>)=>({
     body:s.body.length === 0 ? "empty" : "filled", [UI]: <main>{s.title}<p>{s.body.slice(0)}</p></main>
 }));
 "#;
 
 /// A text without a default needs no value when a root is made.
-#[tokio::test]
-async fn a_bound_root_opens_with_an_empty_collaborative_text() {
+async fn check_text(title: &str, bound: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), 99).await;
-    let bound = |lock: &PlanLock| [(input(lock, "title"), text("bound"))].into();
-    let modules = [("main.tsx", TEXT)];
+    let bindings = |lock: &PlanLock| {
+        let title = bound.then(|| (input(lock, "title"), text("bound")));
+        title.into_iter().collect()
+    };
+    let source = TEXT.replace("TITLE", title);
+    let modules = [("main.tsx", source.as_str())];
     let (frame, lock, space) =
-        install_instance(&server, 10, "main.tsx", &modules, bound, true).await;
+        install_instance(&server, 10, "main.tsx", &modules, bindings, true).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };
@@ -333,6 +338,16 @@ async fn a_bound_root_opens_with_an_empty_collaborative_text() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn a_bound_root_opens_with_an_empty_collaborative_text() {
+    check_text("string", true).await;
+}
+
+#[tokio::test]
+async fn a_root_without_bindings_opens_with_an_empty_collaborative_text() {
+    check_text(r#"Default<string,"bound">"#, false).await;
+}
+
 const LIST: &str = r#"
 import {pattern,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
 type State = {SCALAR items:Default<{title:string}[],[]>};
@@ -340,11 +355,13 @@ export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.items.length}
 "#;
 
 const LINKED: &str = r#"
-import {pattern,type PatternState,type Default,type InstanceRef,type Members,type PerUser,UI} from "@commonfabric/pattern-language";
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type Members,type PerUser,UI} from "@commonfabric/pattern-language";
 interface Named { label:string }
 type State = {SCALAR items:Default<{title:string}[],[]>; note:Default<string,"initial note">; card?:InstanceRef<{title:string}>};
+const change = handler<void,Pick<State,"note">>((_,s)=>{s.note = "changed note";});
 export const Page = pattern((s:PatternState<State>)=>({
-    note:s.note, linked:s.card === undefined ? "absent" : "present", [UI]: <p>{s.note}SHOWN</p>
+    change:change(s), linked:s.card === undefined ? "absent" : "present",
+    [UI]: <p>{s.note}{s.card === undefined ? "no card" : "card"}SHOWN</p>
 }));
 "#;
 
@@ -355,12 +372,20 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [
 
 const MINE: &str = r#"mine:PerUser<Default<string,"initial mine">>;"#;
 
+/// What stores the shared row after an instance is bound.
+#[derive(PartialEq)]
+enum First {
+    Page,
+    Verb,
+}
+
 /// Binds the optional input that the second revision adds, before any page of
-/// that revision opens. A scalar of the first revision already has a row, which
-/// the bind writes. Otherwise opening the page stores the row, which has to
-/// keep the bound instance. `scalar` is in the first revision, and `added` and
-/// `shown` are in the second one.
-async fn check_bound(scalar: &str, added: &str, shown: &str) {
+/// that revision opens. A shared scalar of the first revision already has a
+/// row, which the bind writes. Otherwise opening the page stores the row, which
+/// has to keep the bound instance, and so does a verb that writes to the row
+/// `first`. `scalar` is in the first revision, and `added` and `shown` are in
+/// the second one.
+async fn check_bound(first: First, scalar: &str, added: &str, shown: &str) {
     let source = LIST.replace("SCALAR", scalar);
     let linked_source = LINKED.replace("SCALAR", added).replace("SHOWN", shown);
     let dir = tempfile::tempdir().unwrap();
@@ -382,8 +407,15 @@ async fn check_bound(scalar: &str, added: &str, shown: &str) {
     let input = input(&lock, "card");
     bind_input(&mut owner, space, app.1, input, 42, Value::Ref(card.1)).await;
     assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
-    shows(&server, 1, app, view(&lock, "[UI]"), &["initial note"]).await;
+    let note = if first == First::Verb {
+        invoke_unit(&mut owner, app, "change", 44).await;
+        "changed note"
+    } else {
+        "initial note"
+    };
     for _ in 0..2 {
+        let page = shows(&server, 1, app, view(&lock, "[UI]"), &[note]).await;
+        assert_value(&page, Value::Ref(card.1));
         let mut owner = server.connect(1).await;
         assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
         server.stop().await;
@@ -400,7 +432,8 @@ async fn check_bound(scalar: &str, added: &str, shown: &str) {
         };
         let lock = upgrade(&mut owner, app.0, source, &lock, &retired, next).await;
         for _ in 0..2 {
-            shows(&server, 1, app, view(&lock, "[UI]"), &["initial note"]).await;
+            let page = shows(&server, 1, app, view(&lock, "[UI]"), &[note]).await;
+            assert_value(&page, Value::Ref(card.1));
             let mut owner = server.connect(1).await;
             let rows = rows(&mut owner, app, view(&lock, "linked"), None).await;
             assert_value(&rows, text("present"));
@@ -413,22 +446,108 @@ async fn check_bound(scalar: &str, added: &str, shown: &str) {
 
 #[tokio::test]
 async fn an_upgraded_root_keeps_an_instance_bound_before_its_first_scalar_row() {
-    check_bound("", "", "").await;
+    check_bound(First::Page, "", "", "").await;
+}
+
+#[tokio::test]
+async fn a_verb_that_stores_the_first_scalar_row_keeps_the_bound_instance() {
+    check_bound(First::Verb, "", "", "").await;
 }
 
 #[tokio::test]
 async fn an_upgraded_root_keeps_an_instance_bound_before_its_first_shared_row() {
-    check_bound(MINE, MINE, "{s.mine}").await;
+    check_bound(First::Page, MINE, MINE, "{s.mine}").await;
 }
 
 #[tokio::test]
 async fn an_upgraded_root_keeps_an_instance_bound_beside_a_member_collection() {
     let shown = "{s.cards.map(card=><b>{card.label}</b>)}";
-    check_bound("", "cards:Members<Named>;", shown).await;
+    check_bound(First::Page, "", "cards:Members<Named>;", shown).await;
 }
 
 #[tokio::test]
 async fn an_upgraded_root_keeps_an_instance_bound_to_its_existing_scalar_row() {
     let note = r#"note:Default<string,"initial note">;"#;
-    check_bound(note, "", "").await;
+    check_bound(First::Page, note, "", "").await;
+}
+
+const WISHED: &str = r#"
+import {pattern,type PatternState,type Default,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; note:Default<string,"initial note">; card?:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({card:s.card, [UI]: <p>{s.note}</p>}));
+"#;
+
+const WISHING: &str = r#"
+import {pattern,type PatternState,type InstanceRef,type Wish} from "@commonfabric/pattern-language";
+type State = {card?:Wish<InstanceRef<{title:string}>,"home","card">};
+export const Page = pattern((s:PatternState<State>)=>({title:s.card === undefined ? "missing" : s.card.title}));
+"#;
+
+/// Another space reads the bound instance through the home, before and after
+/// the home stores the row that holds it. The instance is in a third space.
+#[tokio::test]
+async fn a_wish_follows_an_instance_bound_before_a_homes_first_scalar_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 3}, "sender_role": true, "invitation_lifetime_ms": 60_000,
+    });
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let source = LIST.replace("SCALAR", "");
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, lock, space) =
+        install_instance(&server, 1, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = upgrade(&mut owner, home.0, WISHED.into(), &lock, &[], FIRST_SAVE).await;
+
+    let modules = [("main.tsx", WISHING)];
+    let (frame, wishing, reader) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), false).await;
+    let Value::Bytes(reading) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let reader: Space = (reader.0, reading.as_slice().try_into().unwrap());
+    let title = view(&wishing, "title");
+    assert_value(
+        &rows(&mut owner, reader, title, None).await,
+        text("missing"),
+    );
+
+    let cards = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let card = pattern(&mut owner, cards, CARD, 40).await;
+    let card = instance(&mut owner, cards, &card, 41, &[("title", text("present"))]).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&card.0),
+        hex::encode(card.1)
+    );
+    bind_input(
+        &mut owner,
+        space,
+        home.1,
+        input(&lock, "card"),
+        42,
+        text(&address),
+    )
+    .await;
+    assert_value(
+        &rows(&mut owner, reader, title, None).await,
+        text("present"),
+    );
+    shows(&server, 1, home, view(&lock, "[UI]"), &["initial note"]).await;
+    for _ in 0..2 {
+        let mut owner = server.connect(1).await;
+        assert_value(
+            &rows(&mut owner, reader, title, None).await,
+            text("present"),
+        );
+        server.stop().await;
+        server = Server::start(dir.path(), 99).await;
+    }
+    server.stop().await;
 }

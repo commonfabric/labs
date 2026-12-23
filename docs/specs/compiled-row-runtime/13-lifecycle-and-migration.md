@@ -195,8 +195,9 @@ that space's queue.
   The space's root follows the same rule: the values it was made with stay
   in its rows, and its relations and columns are those of the installed
   plan and its lock, whether a save or a release installed them. A value
-  bound to an input before a row holds the input's field is in that row
-  when it is first stored, and every read before that answers with it.
+  can be bound to an input before any row holds the input's field. The
+  first stored row then includes the value, and reads before that return
+  it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
