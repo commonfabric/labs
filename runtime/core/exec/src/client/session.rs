@@ -5,7 +5,10 @@
 //! (CLIENT-54).
 
 use super::*;
-use crate::runtime::{Destination, Run};
+use crate::{
+    Reference,
+    runtime::{Destination, Run},
+};
 
 /// Every session value that the committed run of one event wrote.
 #[derive(Clone, Debug, PartialEq)]
