@@ -2041,7 +2041,9 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    world.wishes.no_export(installed.hash, input);
+                    if peer.read_access(live).is_some_and(|role| role.can_read()) {
+                        world.wishes.no_export(installed.hash, input);
+                    }
                     for (&q, query) in &plan.queries {
                         for param in &query.parameters {
                             if matches!(param.source,ParameterSource::Input{input:i} if i==input) {

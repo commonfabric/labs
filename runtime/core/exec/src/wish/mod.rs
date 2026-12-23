@@ -128,21 +128,21 @@ impl Evaluator<'_> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
-        if sources.absent.contains(&(self.plan.hash(), id)) {
-            return Err(Unavailable::Export);
-        }
         // LABEL-98: Use the reader's session and clearance through the entire
         // source query, including reads by a rule.
         let space = match spec.source {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
-        let root = sources
-            .roots
-            .get(&space)
-            .ok_or(Unavailable::Space)?
-            .as_ref()
-            .ok_or(Unavailable::Root)?;
+        let Some(root) = sources.roots.get(&space) else {
+            let absent = sources.absent.contains(&(self.plan.hash(), id));
+            return Err(if absent {
+                Unavailable::Export
+            } else {
+                Unavailable::Space
+            });
+        };
+        let root = root.as_ref().ok_or(Unavailable::Root)?;
         if root.refused(&spec.name) {
             return Err(Unavailable::Refused);
         }

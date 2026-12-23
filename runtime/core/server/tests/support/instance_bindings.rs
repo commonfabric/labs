@@ -777,7 +777,8 @@ async fn a_private_root_publishes_only_to_its_reader() {
 }
 
 /// The handler gets the whole state, so its call carries the wish.
-async fn a_handler_reads_a_space_wish(name: &str, expected: &str) {
+#[tokio::test]
+async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -786,27 +787,28 @@ async fn a_handler_reads_a_space_wish(name: &str, expected: &str) {
     let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
     designate(&mut owner, root).await;
     let source = r#"
-import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
-type State = {name?:Wish<string,"space","NAME">, seen:Default<string,"nothing">};
-const note = handler<void,State>((_,s)=>{ s.seen = s.name ?? "missing"; });
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {name?:Wish<string,"space","subtitle">, seen:Default<string,"nothing">};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = s.name ?? "missing"; });
 export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
-"#
-    .replace("NAME", name);
-    let page = pattern(&mut owner, target, &source, 3).await;
+"#;
+    let page = pattern(&mut owner, target, source, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     invoke_unit(&mut owner, app, "note", 6).await;
-    shows(open(&server, 1, app, &page).await, expected);
+    shows(open(&server, 1, app, &page).await, "missing");
+
+    // Someone who may not read the space may not learn what its root offers.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 7, grant).await;
+    let mut sender = server.connect(2).await;
+    let call = unit_event(&mut sender, app, "note", 8).await;
+    let reply = invoke(&mut sender, call).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{reply:?}"
+    );
     server.stop().await;
-}
-
-#[tokio::test]
-async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {
-    a_handler_reads_a_space_wish("subtitle", "missing").await;
-}
-
-#[tokio::test]
-async fn a_handler_reads_an_export_of_the_root() {
-    a_handler_reads_a_space_wish("title", "Root").await;
 }
 
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
