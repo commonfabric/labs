@@ -28,7 +28,7 @@ import type {
   DomSelection,
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
-import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
@@ -160,6 +160,9 @@ interface HoleWriter {
   readonly node: DomNode;
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
+
+  /** Names that `write` restores before its component receives the value. */
+  readonly shape?: ValueShape;
 
   /** Names the declaration a style sink refuses in a value. */
   readonly refused?: ReturnType<typeof makeWriter>["refused"];
@@ -310,6 +313,9 @@ export interface RendererOptions {
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** Names of the disclosed string literal unions, by hole and tag. */
+    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
 
     /** A challenge protocol can prepare the binding before activation. */
     onFocus: boolean;
@@ -776,6 +782,7 @@ export class Renderer {
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
+            shape,
             write: shape ? namedWriter(shape, write) : write,
             refused,
           };
@@ -864,8 +871,11 @@ export class Renderer {
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
         const columns = new Map<string, number>();
+        const cases = new Map<string, ReadonlyMap<number, string>>();
         for (const id of review.discloses) {
-          columns.set(String(id), definition.holes.get(id)!.field);
+          const hole = definition.holes.get(id)!;
+          columns.set(String(id), hole.field);
+          if (hole.cases) cases.set(String(id), hole.cases);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
           disclosed[id] = String(value);
@@ -880,6 +890,7 @@ export class Renderer {
           disclosed,
           view,
           columns,
+          cases,
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -1000,8 +1011,7 @@ export class Renderer {
           if (!attr) return;
           if (attr.kind === "Hole") {
             const value = mounted.shown.get(attr.hole);
-            if (value === undefined) return;
-            return String(attr.shape ? restoreNames(attr.shape, value) : value);
+            return value === undefined ? undefined : String(value);
           }
           const value = constants.get(attr.value);
           if (
@@ -1146,12 +1156,15 @@ export class Renderer {
       }
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
+    // A review discloses the name that the component received.
+    const shape = writers.find((writer) => writer.shape)?.shape;
+    const shown = accepted && shape ? restoreNames(shape, value) : value;
     if (
       accepted &&
-      (typeof value === "boolean" || typeof value === "string" ||
-        typeof value === "number" || typeof value === "bigint")
+      (typeof shown === "boolean" || typeof shown === "string" ||
+        typeof shown === "number" || typeof shown === "bigint")
     ) {
-      mounted.shown.set(hole, value);
+      mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
   }
 

@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
 mod keyed;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use keyed::ProviderIndexes;
 pub use keyed::{KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
@@ -50,7 +52,8 @@ pub use commonfabric_core_store::schema::outcome::Limit;
 /// budget for a rule or a bounded subrun.
 pub const HANDLER_BASE_FUEL: u64 = 1_000_000;
 
-/// CORE-111 upper bound on additional storage work per admitted payload byte.
+/// CORE-111 upper bound on additional work to store or parse each admitted
+/// payload byte.
 /// Binary costs one unit per byte. A two-byte UTF-16 code unit costs at most
 /// three units in the storage key, including an unpaired surrogate.
 pub const HANDLER_FUEL_PER_BYTE: u64 = 2;

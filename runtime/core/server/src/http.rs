@@ -1117,6 +1117,7 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
 pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
+    pub(crate) routed_sessions: crate::resolve::RoutedSessions,
     lookups: LookupPool,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
@@ -1194,6 +1195,7 @@ pub async fn serve(
     let state = Arc::new(HttpState {
         builds: Mutex::new(Arc::new(builds)),
         peers: Mutex::default(),
+        routed_sessions: Default::default(),
         directory,
         compiler,
         compile_frame,
@@ -1449,7 +1451,7 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
     endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
 }
 
-/// Serves each stream a router opens as a session of its own.
+/// Serves each stream a router opens under a lease of its own.
 async fn router_connection(
     state: Arc<HttpState>,
     gate: Arc<dyn crate::interconnect::InterconnectGate>,
@@ -1459,9 +1461,9 @@ async fn router_connection(
     let Ok(connection) = incoming.await else {
         return;
     };
-    let router_id = crate::interconnect::router_identity(&connection);
+    let router = crate::interconnect::connected_router(&connection);
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
+        let (state, gate, router) = (state.clone(), gate.clone(), router.clone());
         state.clone().connections.spawn(async move {
             let header = tokio::time::timeout(
                 ROUTED_HEADER_TIMEOUT,
@@ -1474,7 +1476,7 @@ async fn router_connection(
                         state,
                         gate,
                         require_session_binding,
-                        router_id,
+                        router,
                         header,
                         send,
                         recv,

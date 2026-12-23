@@ -1,0 +1,67 @@
+name: Topics page timing
+
+# Times the Topics page of main against the baseline commit named in
+# runtime/client/bench/topics-timing-baseline.json, both on one machine, and
+# writes the comparison to the run's summary. With --report-only a slowdown is
+# reported and the run passes.
+on:
+  schedule:
+    - cron: "30 9 * * *" # Every night in the team's time zones
+  workflow_dispatch: {} # Allow manual trigger
+
+permissions:
+  contents: read
+
+jobs:
+  topics-timing:
+    name: "Time the Topics page against the baseline"
+    runs-on: ubuntu-32-core
+    timeout-minutes: 130
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The baseline is an older commit.
+          persist-credentials: false
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+
+      - name: 🔍 Verify lock file & install dependencies
+        uses: ./.github/actions/deno-install
+
+      - name: 🔧 Install the Rust toolchain
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: 🔧 Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: 🔧 Verify Playwright and its stable Chrome channel
+        working-directory: runtime/client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏋️ Compare the Topics page with the baseline
+        timeout-minutes: 120
+        run: >
+          deno task bench-topics-guard --report-only
+          --output "$RUNNER_TEMP/topics-timing.json"
+
+      - name: 📤 Upload the comparison
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: topics-timing
+          path: ${{ runner.temp }}/topics-timing.json
+          retention-days: 90
+          if-no-files-found: ignore

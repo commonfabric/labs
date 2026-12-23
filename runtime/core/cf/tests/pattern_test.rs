@@ -592,6 +592,50 @@ export const setup = test("ledger", (t) => {
 }
 
 #[test]
+fn parses_json_rows_in_a_handler_and_a_derived_value() {
+    let dir = scenario(
+        r#"import { handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { id: string; total: number; note?: string }
+type State = { orders: Default<Order[], []>; raw: Default<string, "[]"> };
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  const orders: Order[] = JSON.parse(text);
+  for (const order of orders) s.orders.push(order);
+  s.raw = JSON.stringify(orders.map((order) => ({ id: order.id, note: order.note, total: order.total })));
+});
+const total = (raw: string): number => {
+  const orders: { total: number }[] = JSON.parse(raw);
+  return orders.reduce((sum: number, order) => sum + order.total, 0);
+};
+export default pattern((s: PatternState<State>) => ({
+  notes: s.orders.map((order) => order.note ?? order.id),
+  raw: s.raw,
+  total: total(s.raw),
+  load: load(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Orders from "./main.tsx";
+export const orders = test("orders", (t) => {
+  const ada = t.owner("Ada");
+  const app = Orders({});
+  return [
+    ada.sees(app.total, 0),
+    ada.sends(app.load, { text: '[{"total":1,"id":"a","extra":null},{"id":"b","total":2,"note":"x"}]' }),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.raw, '[{"id":"a","total":1},{"id":"b","note":"x","total":2}]'),
+    ada.sees(app.total, 3),
+    ada.sends(app.load, { text: '[{"id":"c","total":4},{"id":"d"}]' }).refused("handler"),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.total, 3),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS orders\n"
+    );
+}
+
+#[test]
 fn decodes_enum_cases_in_inputs_and_events() {
     let dir = scenario(
         r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
@@ -634,6 +678,103 @@ export const theme = test("theme", (t) => {
     let source = fs::read_to_string(&path).unwrap();
     fs::write(&path, source.replace(r#""dark""#, r#""sepia""#)).unwrap();
     assert!(run(dir.path(), &["main.test.ts"], 2).contains("sepia"));
+}
+
+#[test]
+fn views_show_union_values_in_text_names_and_reviews() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Color = "green" | "yellow";
+type State = {
+  on: Default<boolean, false>;
+  count: Default<number, 3>;
+  color: Default<Color, "green">;
+  spare?: Color;
+  limit?: number | string;
+  saved: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Card">;
+};
+const toggle = handler<void, State>((_, s) => {
+  s.on = !s.on;
+  s.color = "yellow";
+  s.spare = "green";
+  s.limit = s.on ? 1.5 : "few";
+});
+const save = handler<void, State>((_, s) => { s.saved = "saved"; });
+export default pattern((s: PatternState<State>) => {
+  const shown = s.on ? s.count : "none";
+  return {
+    saved: s.saved, toggle: toggle(s),
+    [UI]: <div>
+      <p>{shown}</p>
+      <i>{s.color}</i>
+      <b>{s.spare}</b>
+      <em>{s.limit}</em>
+      <button onClick={toggle(s)}>{s.color}</button>
+      <button aria-label={s.color}>Labeled color</button>
+      <button onClick={toggle(s)}>{shown}</button>
+      <select aria-label={s.spare} />
+      <cf-chip interactive label={s.color} onClick={toggle(s)} />
+      <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+        <button data-ui-action="Save" discloses={[shown, s.color]} onClick={save(s)}>Save</button>
+      </section>
+    </div>,
+  };
+});"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Card from "./main.tsx";
+export const scalars = test("number or string", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("p", "").textContent, "none"),
+    ada.presses(button("none")),
+    ada.sees(control("p", "").textContent, "3"),
+    ada.sees(control("em", "").textContent, "1.5"),
+    ada.presses(button("3")),
+    ada.sees(control("em", "").textContent, "few"),
+    ada.sees(card.saved, ""),
+  ];
+});
+export const optional = test("optional", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("b", "").textContent, ""),
+    ada.sees(control("em", "").textContent, ""),
+    ada.lacks(control("combobox", "green")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("b", "").textContent, "green"),
+    ada.sees(control("combobox", "green").textContent, ""),
+  ];
+});
+export const literals = test("string literals", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("i", "").textContent, "green"),
+    ada.sees(control("button", "green").all.textContent, ["green", "Labeled color", ""]),
+    ada.lacks(button("yellow")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("i", "").textContent, "yellow"),
+    ada.lacks(button("green")),
+  ];
+});
+export const review = test("review", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.presses(button("Save")),
+    ada.sees(card.saved, "saved"),
+  ];
+});"#,
+    );
+    let output = run(dir.path(), &["main.test.ts"], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS number or string\nPASS optional\nPASS string literals\nPASS review\n"
+    );
 }
 
 #[test]

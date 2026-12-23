@@ -6,14 +6,15 @@ mod first_view;
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::interconnect::{
-    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, WritePermit, read_frame,
-    write_frame,
+    ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
+    WritePermit, read_frame, write_frame,
 };
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
+    resolve::RoutedSession,
 };
 use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
@@ -1983,21 +1984,27 @@ async fn multiplex(
     result
 }
 
-/// Serves one interconnect stream as one session: the header's principal
-/// acting as itself, confined to the header's space, while `gate` admits
-/// that space at the header's epoch. A refusal is the stream's last frame.
-/// The router renews and ends the client's session, so a session that ends
-/// here for any other reason ends the stream without a CRAB `closing`.
+/// Serves one interconnect stream under a lease of its own: the header's
+/// principal acting as itself, confined to the header's space, while `gate`
+/// admits that space at the header's epoch. The stream shares the identifiers
+/// sent to its client with the other streams of the same routed session. A
+/// refusal is the stream's last frame. The router renews and ends the
+/// client's session, so a session that ends here for any other reason ends
+/// the stream without a CRAB `closing`.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
     require_session_binding: bool,
-    router_identity: Option<String>,
+    router: Option<ConnectedRouter>,
     header: StreamOpenHeader,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
+    let routed_session = router
+        .as_ref()
+        .and_then(|router| RoutedSession::new(router, &header));
+    let router_identity = router.map(|router| router.name);
     let authority = state
         .auth
         .deployment
@@ -2033,6 +2040,7 @@ pub(super) async fn routed(
             return;
         }
     };
+    let opened_on = header.opened_on();
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -2088,6 +2096,7 @@ pub(super) async fn routed(
             &client_kind,
             &authority,
             router_identity.clone(),
+            opened_on.as_ref(),
             require_session_binding,
         )
         .ok()
@@ -2100,6 +2109,9 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(session) = routed_session {
+                routing.peer.share_ids(state.routed_sessions.join(session));
+            }
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {

@@ -145,10 +145,6 @@ Map.keys	handler	fixture.tsx	1	PLAN-61	unsupported constructor
 Map.keys	view	fixture.tsx	1	PLAN-61	unsupported constructor
 Map.values	handler	fixture.tsx	1	PLAN-61	unsupported constructor
 Map.values	view	fixture.tsx	1	PLAN-61	unsupported constructor
-JSON.parse	handler	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.parse	view	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.stringify	handler	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.stringify	view	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 Collection.insertBefore	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.insertAfter	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.moveBefore	pattern	fixture.tsx	9	PLAN-61	write one value
@@ -164,7 +160,6 @@ map and set iteration	handler	fixture.tsx	1	PLAN-61	unsupported constructor
 map and set iteration	view	fixture.tsx	1	PLAN-61	unsupported constructor
 constant RegExp construction	handler	fixture.tsx	1	PLAN-61	expected a regular expression literal
 constant RegExp construction	view	fixture.tsx	1	PLAN-61	expected a regular expression literal
-malformed typed JSON boundary	pattern	fixture.tsx	4	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 branch program 1	handler	fixture.tsx	4	PLAN-61	expected a union
 branch program 1	view	fixture.tsx	4	PLAN-61	expected a union
 branch program 2	handler	fixture.tsx	4	PLAN-61	expected a union

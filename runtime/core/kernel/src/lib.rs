@@ -72,6 +72,7 @@ pub enum Atom {
     User(String),
     Service(String),
     DisplayableToUser(String),
+    /// The last second of access, counted from the Unix epoch.
     Expires(u64),
     Ttl(u64),
     ModulePolicy(Box<PolicyRef>),
@@ -272,6 +273,7 @@ pub struct Label {
 
 /// Exact facts the caller has authenticated for one access check.
 pub struct Principal<'a> {
+    /// Seconds since the Unix epoch, for comparison with [`Atom::Expires`].
     now: u64,
     facts: &'a [Atom],
 }
