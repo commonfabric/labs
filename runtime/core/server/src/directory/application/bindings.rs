@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::install,
+    exec_core::{demand::passes_collection, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -245,16 +245,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
-        if hash == installed.hash {
-            continue;
-        }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if crate::exec_core::demand::needs_mounted_window(&child) {
+        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
+        plans.push(child.executable());
     }
-    Some(false)
+    Some(passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
