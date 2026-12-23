@@ -3509,12 +3509,13 @@ export const Page=pattern((s:PatternState<State>)=>({
     }
     let check = unit_event(&mut owner, app, "check", 8).await;
     let reply = invoke(&mut owner, check).await;
-    assert_eq!(refusal(&reply), ReasonClass::NotFound);
+    assert_eq!(refusal(&reply).class(), ReasonClass::NotFound);
     server.stop().await;
 }
 
-/// The members of the board's space can read its count. The handler can use
-/// it, but cannot store it where the members of its own space read it.
+/// Shows what a handler can do with a value of another space on the same
+/// server, whose audience is the members of that space. It can use the value
+/// and return it, but not store it where the members of its own space read it.
 #[tokio::test]
 async fn a_handler_reads_an_instance_of_another_space() {
     let (_dir, server, mut owner, [near, other, _]) = three_spaces().await;
@@ -3538,15 +3539,75 @@ export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s),
     }
     let copy = unit_event(&mut owner, app, "copy", 9).await;
     let reply = invoke(&mut owner, copy).await;
-    assert_eq!(refusal(&reply), ReasonClass::Policy);
+    assert_eq!(refusal(&reply).class(), ReasonClass::Policy);
     server.stop().await;
 }
 
-fn refusal(frame: &FrameMessage) -> ReasonClass {
+/// A handler that calls a verb of another instance is refused for the reason
+/// that the person would get for calling the verb. Only another person can
+/// read the note.
+#[tokio::test]
+async fn a_forwarded_call_is_refused_as_a_direct_call_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Reader=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+type State={text:Confidential<Default<string,"open">,Reader>};
+type Board={note:Confidential<string,Reader>};
+export const Page=pattern((s:PatternState<State>):Board=>({note:s.text}));
+"#
+    .replace("READER", &did(&id(2)));
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{note:string}>;count:Default<number,0>};
+const check=handler<{},State>((_,s)=>{if(s.board.note==="open") s.count=1;});
+const stop=handler<{},State>((_,s)=>{s.count=2;if(s.count===2) throw new Error("no");});
+const touch=handler<{},State>((_,s)=>{s.count+=1;});
+export const Page=pattern((s:PatternState<State>)=>({
+    check:check(s), stop:stop(s), touch:touch(s), [UI]:<p>{`${s.count}`}</p>
+}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{check:Verb<{}>;stop:Verb<{}>;touch:Verb<{}>}>};
+const check=handler<{},State>((_,s)=>{s.reader.check({});});
+const stop=handler<{},State>((_,s)=>{s.reader.stop({});});
+const touch=handler<{},State>((_,s)=>{s.reader.touch({});});
+export const Page=pattern((s:PatternState<State>)=>({check:check(s), stop:stop(s), touch:touch(s)}));
+"#;
+    let lock = pattern(&mut owner, space, &board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 5).await;
+    let inputs = [("reader", Value::Ref(app.1))];
+    let sender = instance(&mut owner, space, &lock, 6, &inputs).await;
+    let no = call::Detail::Handler("no".encode_utf16().collect());
+    for (n, target, verb, class, detail) in [
+        (7, app, "check", ReasonClass::NotFound, None),
+        (8, sender, "check", ReasonClass::NotFound, None),
+        (9, app, "stop", ReasonClass::Handler, Some(&no)),
+        (10, sender, "stop", ReasonClass::Handler, Some(&no)),
+    ] {
+        let event = unit_event(&mut owner, target, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        let reason = refusal(&reply);
+        assert_eq!((reason.class(), reason.detail()), (class, detail), "{n}");
+        shows(open(&server, 1, app, &page).await, "0");
+    }
+    invoke_unit(&mut owner, sender, "touch", 11).await;
+    shows(open(&server, 1, app, &page).await, "1");
+    server.stop().await;
+}
+
+fn refusal(frame: &FrameMessage) -> &call::Reason {
     match &frame.replies[0].kind {
-        Outcome::Rejected { reason } => reason.class(),
+        Outcome::Rejected { reason } => reason,
         Outcome::Receipt(receipt) => match &receipt.disposition {
-            Disposition::Refused { reason } => reason.class(),
+            Disposition::Refused { reason } => reason,
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),

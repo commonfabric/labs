@@ -3,16 +3,23 @@
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
+    self as exec, Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
     eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, MemoPosition};
 
 mod members;
 pub use commonfabric_core_compiler::PlanLock as Lock;
 pub use members::*;
+
+/// Bounds one run of a handler in a frame.
+const FUEL: u64 = 16_777_216;
+
+/// What a run staged and its disposition for the caller, or the disposition of
+/// a run that staged nothing. The label is that of the result or the detail.
+type Invocation = (Result<(Run, Disposition), Disposition>, Option<Label>);
 
 /// Resolves a structural contract against this declaration's own installed lock.
 pub struct Declaration<'a> {
@@ -637,11 +644,61 @@ impl Frame {
         event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
+        checked(
+            self.evaluate(
+                decl,
+                identity,
+                labels,
+                handler,
+                event,
+                |eval, args, labels| eval.run_handler(handler, args, ingress, labels, FUEL),
+            )
+            .and_then(|run| run),
+        )
+    }
+
+    /// Runs `handler` for a caller with the clearance `viewer`, who gets the
+    /// disposition that a direct call gives. An error is that of a state input
+    /// with no value.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        ingress: u64,
+        viewer: &Clearance,
+    ) -> Result<Invocation, exec::Refusal> {
+        self.evaluate(
+            decl,
+            identity,
+            labels,
+            handler,
+            event,
+            |eval, args, labels| eval.invoke_labeled(handler, args, ingress, labels, FUEL, viewer),
+        )
+    }
+
+    /// Calls `run` with the event and the state inputs of `handler`.
+    fn evaluate<T>(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        run: impl FnOnce(&Evaluator, Vec<Datum>, &mut LabelDictionary) -> T,
+    ) -> Result<T, exec::Refusal> {
         if self.read_only || self.hash != decl.plan.hash() {
-            return Err("Plan changed".into());
+            return Err(exec::Refusal::Refused);
         }
-        let plan = decl.plan.executable();
-        let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
+        let def = decl
+            .plan
+            .handlers
+            .get(&handler)
+            .ok_or(exec::Refusal::Missing)?;
         let bindings = Default::default();
         let authority = Default::default();
         let mut eval = Evaluator::new(
@@ -655,13 +712,12 @@ impl Frame {
         eval.origin = self.origin;
         let mut args = vec![event];
         for &input in def.state.values() {
-            args.push(if let Some(v) = self.arguments.get(&input) {
-                v.clone()
-            } else {
-                checked(eval.input(input, labels)).map_err(|e| format!("Input {input:?}: {e}"))?
+            args.push(match self.arguments.get(&input) {
+                Some(value) => value.clone(),
+                None => eval.input(input, labels)?,
             });
         }
-        checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
+        Ok(run(&eval, args, labels))
     }
 
     pub fn query(

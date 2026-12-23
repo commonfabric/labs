@@ -2911,18 +2911,19 @@ impl Execution<'_> {
         if world.withheld.read().is_some() {
             return Err(self.application.unread(&world, ReasonClass::Unavailable));
         }
+        let ended = |d: Disposition, observation| {
+            let failure = match &d {
+                Disposition::Refused { reason } => Some(reason.class()),
+                _ => None,
+            };
+            let mut prepared = declined(d)?;
+            prepared.2.issue_failure = failure;
+            prepared.0.commit_decision.record_observation(observation);
+            Ok(prepared)
+        };
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
-            Err(d) => {
-                let failure = match &d {
-                    Disposition::Refused { reason } => Some(reason.class()),
-                    _ => None,
-                };
-                let mut prepared = declined(d)?;
-                prepared.2.issue_failure = failure;
-                prepared.0.commit_decision.record_observation(observation);
-                return Ok(prepared);
-            }
+            Err(d) => return ended(d, observation),
         };
         let fetched = fetched.into_inner();
         world
@@ -3066,7 +3067,7 @@ impl Execution<'_> {
             borrowed = recipient.borrowed;
             let (handler, argument) = frame
                 .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| self.application.unread(&frame.world, ReasonClass::Policy))?;
             let verb = forwarded.plan.handlers[&handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
@@ -3083,16 +3084,33 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Policy);
             }
-            run = frame
-                .run(
+            // The caller learns what a direct call of the verb would say.
+            let (_, display) = recipient.policy.session(&recipient.session, 0, &labels)?;
+            let (execution, observation) = frame
+                .invoke(
                     &destination,
                     &self.application.identity,
                     &mut labels,
                     handler,
                     argument,
                     event.ingress,
+                    &display,
                 )
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|error| self.application.unread(&frame.world, error.into()))?;
+            if frame.world.withheld.read().is_some() {
+                return Err(self
+                    .application
+                    .unread(&frame.world, ReasonClass::Unavailable));
+            }
+            match execution {
+                Ok((received, seen)) => {
+                    run = received;
+                    if seen == Disposition::Undisclosed {
+                        disposition = seen;
+                    }
+                }
+                Err(d) => return ended(d, observation),
+            }
             world = frame.world;
             (id, &*forwarded, required.max(role), recipient.policy)
         } else {
