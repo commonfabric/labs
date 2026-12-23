@@ -18,18 +18,23 @@ export const svgTags = new Set([
   "ellipse",
 ]);
 
-const coordinate = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i;
+/** A CSS number that is finite. A browser ignores a number that ends in a dot. */
+function coordinate(value: string) {
+  return /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value) &&
+    Number.isFinite(Number(value));
+}
 
 /**
  * Accepts literal geometry and paint with no CSS functions, and what names or
- * hides the drawing for assistive technology.
+ * hides the drawing for assistive technology. The plan verifier accepts the
+ * same values, and `runtime/core/verify/vectors/svg.json` tests both.
  */
 function valid(name: string, value: string) {
   switch (name) {
     case "aria-hidden":
       return value === "true" || value === "false";
     case "aria-label":
-      return true;
+      return value.isWellFormed();
     case "role":
       return /^(?:img|none|presentation)$/.test(value);
     case "fill":
@@ -42,22 +47,23 @@ function valid(name: string, value: string) {
     case "stroke-linejoin":
       return /^(round|bevel|miter)$/.test(value);
     case "opacity":
-      return coordinate.test(value) && Number(value) >= 0 && Number(value) <= 1;
+      return coordinate(value) && Number(value) <= 1 &&
+        !/^-[^e]*[1-9]/i.test(value);
     case "viewBox":
     case "points": {
-      const values = value.trim().split(/[\s,]+/);
+      const values = value.split(/[\t\n\f\r ,]/).filter((part) => part !== "");
       return (name === "viewBox"
         ? values.length === 4
-        : values.length % 2 === 0) &&
-        values.every((part) => coordinate.test(part));
+        : values.length > 0 && values.length % 2 === 0) &&
+        values.every(coordinate);
     }
     case "d":
-      return /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\s-]+$/.test(value);
+      return /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\t\n\f\r -]*$/.test(value);
     default:
       return /^(?:width|height|cx|cy|r|rx|ry|x[12]?|y[12]?|stroke-width)$/.test(
         name,
       ) &&
-        coordinate.test(value.replace(/(?:%|px)$/, ""));
+        coordinate(value.replace(/(?:%|px)$/, ""));
   }
 }
 
@@ -67,11 +73,10 @@ export function writeGeometry(
   name: string,
   value: unknown,
 ) {
-  if (
-    (typeof value !== "string" && typeof value !== "number" &&
-      typeof value !== "boolean") ||
-    !valid(name, String(value))
-  ) return false;
-  element.setAttribute(name, String(value));
+  const text = name === "aria-hidden" && typeof value === "boolean"
+    ? String(value)
+    : value;
+  if (typeof text !== "string" || !valid(name, text)) return false;
+  element.setAttribute(name, text);
   return true;
 }
