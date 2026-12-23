@@ -15,10 +15,10 @@ fn hole(value: u32) -> Attribute {
     }
 }
 
-fn attributes(pairs: &[(&str, Attribute)]) -> PlanTable<Text, Attribute> {
+fn table<T: Clone>(pairs: &[(&str, T)]) -> PlanTable<Text, T> {
     pairs
         .iter()
-        .map(|(name, attribute)| (Text::from(*name), attribute.clone()))
+        .map(|(name, value)| (Text::from(*name), value.clone()))
         .collect()
 }
 
@@ -38,18 +38,28 @@ fn reviewed(node: u32) -> EventBinding {
 }
 
 fn element(
-    attributes: PlanTable<Text, Attribute>,
+    attributes: &[(&str, Attribute)],
     events: &[(&str, EventBinding)],
     children: Vec<TemplateNode>,
 ) -> TemplateNode {
     TemplateNode::Element {
         tag: Text::from("div"),
-        attributes,
+        attributes: table(attributes),
         children,
-        events: events
-            .iter()
-            .map(|(name, event)| (Text::from(*name), event.clone()))
-            .collect(),
+        events: table(events),
+    }
+}
+
+fn component(
+    properties: &[(&str, Attribute)],
+    events: &[(&str, EventBinding)],
+    children: Vec<TemplateNode>,
+) -> TemplateNode {
+    TemplateNode::Component {
+        component: Text::from("cf-button"),
+        properties: table(properties),
+        events: table(events),
+        children,
     }
 }
 
@@ -61,8 +71,9 @@ fn template(root: TemplateNode) -> TemplateDef {
     }
 }
 
-fn strings(values: &[&str]) -> Vec<Constant> {
-    values
+/// String constants 0 to 4, then a constant that is not a string.
+fn constants() -> Vec<Constant> {
+    let mut constants: Vec<Constant> = ["Send", "chat", "owner  device", "  ", "outer"]
         .iter()
         .map(|value| Constant::Value {
             ty: ROW,
@@ -70,13 +81,22 @@ fn strings(values: &[&str]) -> Vec<Constant> {
                 value: Text::from(*value),
             },
         })
-        .collect()
+        .collect();
+    constants.push(Constant::Value {
+        ty: ROW,
+        value: Literal::Unit,
+    });
+    constants
 }
+
+const BLANK: u32 = 3;
+const NOT_TEXT: u32 = 5;
+const MISSING: u32 = 9;
 
 #[test]
 fn shown_holes_are_the_text_and_property_holes_of_this_template_only() {
     let root = element(
-        attributes(&[("title", hole(1)), ("class", constant(0))]),
+        &[("title", hole(1)), ("class", constant(0))],
         &[],
         vec![
             TemplateNode::Hole { hole: HoleId(2) },
@@ -84,9 +104,8 @@ fn shown_holes_are_the_text_and_property_holes_of_this_template_only() {
                 value: Text::from("fixed"),
             },
             TemplateNode::Fragment {
-                children: vec![TemplateNode::Component {
-                    component: Text::from("cf-card"),
-                    properties: attributes(&[(
+                children: vec![component(
+                    &[(
                         "value",
                         Attribute::Named {
                             hole: HoleId(3),
@@ -96,52 +115,55 @@ fn shown_holes_are_the_text_and_property_holes_of_this_template_only() {
                                 fields: Vec::new(),
                             }),
                         },
-                    )]),
-                    events: PlanTable::new(),
-                    children: Vec::new(),
-                }],
+                    )],
+                    &[],
+                    vec![TemplateNode::Hole { hole: HoleId(4) }],
+                )],
             },
             TemplateNode::Region {
-                selector: HoleId(9),
+                selector: HoleId(8),
                 arms: PlanMap::new(),
                 default: None,
+            },
+            TemplateNode::MemberView {
+                member: HoleId(9),
+                interface: InterfaceId(0),
+                view: VIEW,
             },
         ],
     );
     let shown: Vec<HoleId> = root.shown_holes().into_iter().collect();
-    assert_eq!(shown, vec![HoleId(1), HoleId(2), HoleId(3)]);
-    assert!(
-        TemplateNode::Text {
-            value: Text::from("fixed")
-        }
-        .shown_holes()
-        .is_empty()
-    );
+    assert_eq!(shown, vec![HoleId(1), HoleId(2), HoleId(3), HoleId(4)]);
 }
 
 #[test]
 fn a_reviewed_action_reads_its_contract_from_the_control_and_nearest_surface() {
-    let constants = strings(&["Send", "chat", "owner  device", "  "]);
-    let control = element(
-        attributes(&[("data-ui-action", constant(0))]),
-        &[("click", reviewed(5))],
-        Vec::new(),
-    );
-    let surface = element(
-        attributes(&[
-            ("data-ui-pattern", constant(1)),
-            ("data-ui-event-integrity", constant(2)),
-        ]),
+    let outer_surface = [
+        ("data-ui-pattern", constant(4)),
+        ("data-ui-event-integrity", constant(2)),
+    ];
+    let inner_surface = [
+        ("data-ui-pattern", constant(1)),
+        ("data-ui-event-integrity", constant(2)),
+    ];
+    let action = [("data-ui-action", constant(0))];
+    let template = template(element(
+        &outer_surface,
         &[],
-        vec![TemplateNode::Fragment {
-            children: vec![control],
-        }],
-    );
-    let template = template(surface);
+        vec![
+            component(
+                &inner_surface,
+                &[],
+                vec![TemplateNode::Fragment {
+                    children: vec![component(&action, &[("click", reviewed(5))], Vec::new())],
+                }],
+            ),
+            element(&action, &[("click", reviewed(7))], Vec::new()),
+        ],
+    ));
+    let constants = constants();
 
     assert!(template.has_reviewed_event());
-    assert!(template.reviewed(5).is_some());
-    assert!(template.reviewed(6).is_none());
     let (event, contract) = template.reviewed_action(5, &constants).unwrap();
     assert_eq!(event, &reviewed(5));
     assert_eq!(
@@ -152,37 +174,61 @@ fn a_reviewed_action_reads_its_contract_from_the_control_and_nearest_surface() {
             required_event_integrity: vec!["owner".to_owned(), "device".to_owned()],
         }
     );
+    let (_, sibling) = template.reviewed_action(7, &constants).unwrap();
+    assert_eq!(sibling.trusted_pattern, "outer");
     assert!(template.reviewed_action(6, &constants).is_none());
-    let sites: Vec<u32> = template.reviewed_sites().keys().copied().collect();
-    assert_eq!(sites, vec![5]);
+
+    let sites = template.reviewed_sites();
+    assert_eq!(sites.keys().copied().collect::<Vec<_>>(), vec![5, 7]);
+    assert_eq!(sites[&7].event, &reviewed(7));
 }
 
 #[test]
-fn a_reviewed_action_has_no_contract_without_a_surface_or_with_an_unusable_declaration() {
-    let constants = strings(&["Send", "chat", "owner", "  "]);
+fn a_reviewed_action_has_no_contract_without_a_surface() {
     let lone = template(element(
-        attributes(&[("data-ui-action", constant(0))]),
+        &[("data-ui-action", constant(0))],
         &[("click", reviewed(5))],
         Vec::new(),
     ));
     assert!(lone.reviewed(5).is_some());
-    assert!(lone.reviewed_action(5, &constants).is_none());
+    assert!(lone.reviewed_action(5, &constants()).is_none());
+}
 
-    for action in [constant(3), hole(1), constant(9)] {
-        let declared = template(element(
-            attributes(&[
-                ("data-ui-pattern", constant(1)),
-                ("data-ui-event-integrity", constant(2)),
-                ("data-ui-action", action),
-            ]),
-            &[("click", reviewed(5))],
-            Vec::new(),
-        ));
-        assert!(declared.reviewed_action(5, &constants).is_none());
+#[test]
+fn a_reviewed_action_refuses_a_blank_missing_or_non_constant_declaration() {
+    let good = [
+        ("data-ui-pattern", constant(1)),
+        ("data-ui-event-integrity", constant(2)),
+        ("data-ui-action", constant(0)),
+    ];
+    let declared = |attributes: &[(&str, Attribute)]| {
+        template(element(attributes, &[("click", reviewed(5))], Vec::new()))
+            .reviewed_action(5, &constants())
+            .map(|(_, contract)| contract)
+    };
+    assert!(declared(&good).is_some());
+    for replaced in 0..good.len() {
+        for bad in [
+            constant(BLANK),
+            constant(NOT_TEXT),
+            constant(MISSING),
+            hole(1),
+        ] {
+            let mut attributes = good.clone();
+            attributes[replaced].1 = bad.clone();
+            assert!(
+                declared(&attributes).is_none(),
+                "{} as {bad:?}",
+                good[replaced].0
+            );
+        }
     }
+}
 
+#[test]
+fn a_handler_event_is_not_a_reviewed_site() {
     let unreviewed = template(element(
-        attributes(&[("data-ui-pattern", constant(1))]),
+        &[("data-ui-pattern", constant(1))],
         &[(
             "click",
             EventBinding {
@@ -193,5 +239,6 @@ fn a_reviewed_action_has_no_contract_without_a_surface_or_with_an_unusable_decla
         Vec::new(),
     ));
     assert!(!unreviewed.has_reviewed_event());
+    assert!(unreviewed.reviewed(5).is_none());
     assert!(unreviewed.reviewed_sites().is_empty());
 }
