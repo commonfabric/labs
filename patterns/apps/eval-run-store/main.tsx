@@ -86,19 +86,39 @@ export type RemoveRunEvent = {
   key: string;
 };
 
+function normalizeSuite(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
 function normalizeKey(suite: string, runId: string): string {
-  return `${suite.trim().toLowerCase()}:${runId.trim()}`;
+  return `${normalizeSuite(suite)}:${runId.trim()}`;
+}
+
+function assertNonNegativeInt(value: number): void {
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error("Score count must be a non-negative integer.");
+  }
+}
+
+function assertNonNegativeFinite(value: number): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("Duration and cost must be non-negative finite numbers.");
+  }
+}
+
+function escapeMarkdownText(raw: string): string {
+  return raw.replace(/[\\`*_\[\]\(\)<>\r\n|]/g, " ");
 }
 
 function pillStyle(passed: number, failed: number): string {
   const base =
-    "display:inline-flex;align-items:center;padding:3px 10px;border-radius:9999px;font-size:0.85rem;font-weight:600;white-space:nowrap;";
+    "display:inline-flex;align-items:center;padding:3px 10px;border-radius:9999px;font-size:0.85rem;font-weight:600;white-space:nowrap;border:1px solid var(--cf-theme-border, currentColor);";
   if (failed === 0 && passed > 0) {
     return base +
-      "background-color:rgba(33,193,123,0.16);color:#166534;border:1px solid #21c17b;";
+      "background-color:var(--cf-theme-surface-muted, transparent);color:var(--cf-theme-success, var(--cf-theme-text, inherit));";
   }
   return base +
-    "background-color:rgba(250,204,21,0.22);color:#854d0e;border:1px solid #eab308;";
+    "background-color:var(--cf-theme-surface-muted, transparent);color:var(--cf-theme-warning, var(--cf-theme-text, inherit));";
 }
 
 const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
@@ -120,12 +140,25 @@ const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
     state,
     { issuer, time },
   ) => {
-    const suite = rawSuite.trim().toLowerCase();
+    const suite = normalizeSuite(rawSuite);
     const runId = rawRunId.trim();
     const runLabel = rawLabel.trim();
     if (suite === "" || runId === "") {
       throw new Error("suite and runId are required.");
     }
+    if (suite.includes(":")) {
+      throw new Error("suite must not contain ':'.");
+    }
+    const safeNotReached = notReached ?? 0;
+    const safeNotJudged = notJudged ?? 0;
+    const safeDurationMin = durationMin ?? 0;
+    const safeCostUsd = costUsd ?? 0;
+    assertNonNegativeInt(passed);
+    assertNonNegativeInt(failed);
+    assertNonNegativeInt(safeNotReached);
+    assertNonNegativeInt(safeNotJudged);
+    assertNonNegativeFinite(safeDurationMin);
+    assertNonNegativeFinite(safeCostUsd);
     const key = normalizeKey(suite, runId);
     const date = rawDate.trim() || new Date(time).toISOString().slice(0, 10);
     const commit = rawCommit.trim() || "unknown";
@@ -140,10 +173,10 @@ const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
       existing.commit = commit;
       existing.passed = passed;
       existing.failed = failed;
-      existing.notReached = notReached ?? 0;
-      existing.notJudged = notJudged ?? 0;
-      existing.durationMin = durationMin ?? 0;
-      existing.costUsd = costUsd ?? 0;
+      existing.notReached = safeNotReached;
+      existing.notJudged = safeNotJudged;
+      existing.durationMin = safeDurationMin;
+      existing.costUsd = safeCostUsd;
       existing.summary = summary;
       existing.updatedAt = time;
     } else {
@@ -156,10 +189,10 @@ const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
         commit,
         passed,
         failed,
-        notReached: notReached ?? 0,
-        notJudged: notJudged ?? 0,
-        durationMin: durationMin ?? 0,
-        costUsd: costUsd ?? 0,
+        notReached: safeNotReached,
+        notJudged: safeNotJudged,
+        durationMin: safeDurationMin,
+        costUsd: safeCostUsd,
         summary,
         updatedAt: time,
       });
@@ -222,9 +255,12 @@ function formatLatestSummaryMarkdown(rows: readonly EvalRunItem[]): string {
     .map((r) => {
       const earlier = rows.filter((x) => x.suite === r.suite).length - 1;
       const hist = earlier > 0 ? ` (+${earlier} earlier)` : "";
-      const safeLabel = r.runLabel.replace(/[\\`*_\[\]\(\)\r\n]/g, " ");
-      const safeSummary = r.summary.replace(/[\\`*_\[\]\(\)\r\n]/g, " ");
-      return `- **${r.suite.toUpperCase()}** · ${safeLabel} (${r.date}) — **${r.passed} pass / ${r.failed} fail**${hist} · \`${r.commit}\` — ${safeSummary}`;
+      const safeSuite = escapeMarkdownText(r.suite.toUpperCase());
+      const safeLabel = escapeMarkdownText(r.runLabel);
+      const safeDate = escapeMarkdownText(r.date);
+      const safeCommit = escapeMarkdownText(r.commit);
+      const safeSummary = escapeMarkdownText(r.summary);
+      return `- **${safeSuite}** · ${safeLabel} (${safeDate}) — **${r.passed} pass / ${r.failed} fail**${hist} · \`${safeCommit}\` — ${safeSummary}`;
     })
     .join("\n");
 }
@@ -245,7 +281,7 @@ export const EvalRunStore = pattern(
       runItems,
       bySuite: (q: { suite: string }) =>
         state.runs
-          .filter((r) => r.suite === q.suite)
+          .filter((r) => r.suite === normalizeSuite(q.suite))
           .toSorted(compareRunsNewestFirst)
           .map(projectRun),
       activity: state.activity,
@@ -254,7 +290,7 @@ export const EvalRunStore = pattern(
       [UI]: (
         <cf-vstack
           gap="4"
-          style="padding:18px;max-width:960px;margin:0 auto;font-family:system-ui,-apple-system,sans-serif;"
+          style="padding:18px;max-width:960px;margin:0 auto;"
         >
           <cf-card>
             <cf-hstack

@@ -93,6 +93,40 @@ export const upsertAndReaderAcl = test(
       owner.sends(store.removeRun, { key: "s1:run-5" }),
       owner.sees(store.runCount, 1),
       owner.sees(store.runItems, [{ key: "s1:run-6" }]),
+      // bySuite normalizes casing and whitespace like recordRun.
+      owner.sees(store.bySuite, [{ key: "s1:run-6" }]).given({ suite: " S1 " }),
+      // Reject invalid suite delimiter and negative/non-integer metrics.
+      writer.sends(store.recordRun, {
+        suite: "a:b",
+        runId: "c",
+        runLabel: "Colon suite",
+        date: "2026-12-22",
+        commit: "abc1234",
+        passed: 1,
+        failed: 0,
+        summary: "Should fail.",
+      }).refused("handler"),
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "bad-count",
+        runLabel: "Negative",
+        date: "2026-12-22",
+        commit: "abc1234",
+        passed: -1,
+        failed: 0,
+        summary: "Should fail.",
+      }).refused("handler"),
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "bad-cost",
+        runLabel: "Negative cost",
+        date: "2026-12-22",
+        commit: "abc1234",
+        passed: 1,
+        failed: 0,
+        costUsd: -0.5,
+        summary: "Should fail.",
+      }).refused("handler"),
     ];
   },
 );
