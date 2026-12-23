@@ -370,8 +370,23 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
-        let verified =
-            commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
+        // A plan that links others is checked together with them.
+        let assets;
+        let checked;
+        let verified = if plan.sub_plans.is_empty() {
+            checked = self
+                .application
+                .checked(installed)
+                .ok_or("Invalid issue plan")?;
+            checked.verified()
+        } else {
+            assets = self.application.assets(self.core.store(), installed.hash)?;
+            assets
+                .root(installed.hash)
+                .ok_or("Invalid issue plan")?
+                .installed
+                .verified()
+        };
 
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
