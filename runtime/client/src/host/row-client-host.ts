@@ -1148,7 +1148,8 @@ export class RowClientHost {
             () => core.deliver(control.finish()),
             (payload) => {
               for (const sub of this.#subscriptions.values()) {
-                sub.sessionValues = undefined;
+                // The last session may have ended before it corrected a view.
+                sub.sessionValues &&= new Uint8Array();
               }
               if (!payload.length) return;
               const read = new FrameReader(payload, "payload");

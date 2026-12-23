@@ -264,12 +264,24 @@ struct SessionOverlay {
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
-    /// The fields that a later committed event can have changed on the server
-    /// while this browser could not repeat its run.
+    /// The fields that a later event can have changed on the server. This
+    /// browser cannot tell, because it could not repeat the server's run or
+    /// repeated it on newer rows.
     uncertain: PlanKeys<FieldUse>,
 }
 
 impl SessionOverlay {
+    /// Notes that `event`, which has ended, can have changed these fields.
+    fn doubt(&mut self, event: &Pending) {
+        if self.ordinal < event.ordinal
+            && self.space == event.space
+            && self.instance == event.instance
+            && self.plan == event.plan
+        {
+            self.uncertain.extend(event.session_writes.iter().cloned());
+        }
+    }
+
     fn belongs(&self, request: &BrowserSubscription) -> bool {
         self.space == request.space
             && self.instance == request.instance
@@ -502,7 +514,8 @@ impl BrowserCore {
     /// Some values are left out. A selected row and a confidential value are
     /// forgotten here too, so that a handler does not act on something that the
     /// page no longer shows. A value that an event can have replaced stays, as
-    /// it does while the connection lasts.
+    /// it does while the connection lasts. So do values that are too large to
+    /// send.
     pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
         let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
         ids.into_iter()
@@ -975,6 +988,9 @@ impl BrowserCore {
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
+                for overlay in &mut self.session_local {
+                    overlay.doubt(&entry);
+                }
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
@@ -1003,19 +1019,9 @@ impl BrowserCore {
                 }
                 if let Some(edits) = recovered.remove(&entry.id) {
                     entry.edits = edits;
-                } else if entry.edits.is_empty()
-                    && (entry.handler.is_none() || entry.confirmed_mixed.is_some())
-                {
+                } else {
                     for overlay in &mut self.session_local {
-                        if overlay.ordinal < entry.ordinal
-                            && overlay.space == entry.space
-                            && overlay.instance == entry.instance
-                            && overlay.plan == entry.plan
-                        {
-                            overlay
-                                .uncertain
-                                .extend(entry.session_writes.iter().cloned());
-                        }
+                        overlay.doubt(&entry);
                     }
                 }
                 for (&old, &new) in &rekeys {

@@ -1011,6 +1011,32 @@ async fn a_draft_that_an_unsettled_event_can_clear_is_not_given_to_a_new_session
     }
 }
 
+/// CLIENT-7: the rows of the new session contain the save, so the browser's
+/// repeated run of the handler no longer clears the draft.
+#[tokio::test]
+async fn a_draft_that_a_repeated_run_leaves_is_not_given_to_a_new_session() {
+    let [source, _] = draft_pages();
+    let guarded = source.replace(
+        "  s.saved = s.draft",
+        "  if (s.saved !== \"\") return;\n  s.saved = s.draft",
+    );
+    assert_ne!(guarded, source);
+    let mut app = Harness::install(compile(&guarded), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    assert!(
+        app.resumed_values(0)
+            .is_some_and(|values| !values.is_empty())
+    );
+    app.reconnect(0).await;
+    let save = app.submit(0, click("Save draft"));
+    app.lose_reply(&save).await;
+    let saved = app.settle(save).await;
+    assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "Bread");
+    assert_eq!(app.resumed_values(0), Some(vec![]));
+    app.shutdown().await;
+}
+
 /// CLIENT-7: another plan can use the same field for something else.
 #[tokio::test]
 async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {

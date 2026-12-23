@@ -647,6 +647,11 @@ describe("host", () => {
     const [withheld, unchanged] = reconnect();
     expect(withheld!.positions).toBeUndefined();
     expect(unchanged!.positions).toBeDefined();
+    f.resumed.clear();
+    const [unanswered] = reconnect();
+    expect(unanswered!.positions).toBeUndefined();
+    f.transport.receive(first(unanswered!, 1n));
+    expect(reconnect()[0]!.positions).toBeDefined();
     expect(f.errors).toEqual([]);
     await f.host.close();
   });

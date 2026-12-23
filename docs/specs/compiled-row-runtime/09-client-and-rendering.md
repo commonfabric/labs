@@ -70,10 +70,11 @@ dedicated worker.
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a value
   that has a confidentiality label or refers to a row, and forgets it. It
-  keeps, but does not send, a value that an event may have replaced: one that
-  has no outcome yet, or a committed one that the client could not run itself.
-  If it leaves out a value, or sends one, the `subscribe` names no positions,
-  because changes alone would not correct a view that shows it. The server
+  keeps, but does not send, values that are too large for the message, and a
+  value that an event may have replaced, if the event has no outcome yet or
+  ended without the client knowing which value it left. If it leaves out a
+  value, or sends one, the `subscribe` names no positions, because changes
+  alone would not correct a view that shows it. The server
   drops all values of the message if the client does not hold the plan, or if
   one of them is not a value that an edit in that plan could have sent. The
   fields of an embedded pattern are not carried. A view of a branch does not

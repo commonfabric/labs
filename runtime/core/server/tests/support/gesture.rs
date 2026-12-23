@@ -743,6 +743,33 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
+    /// Returns what the page would bring to a new session, or nothing if it
+    /// reads no value of its own.
+    #[allow(dead_code)]
+    pub fn resumed_values(&mut self, index: usize) -> Option<Vec<u8>> {
+        let viewer = &mut self.viewers[index];
+        let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
+        match success(&reply) {
+            [] => None,
+            // A count of one, the subscription's number, and a blob.
+            edits => {
+                assert_eq!(edits[..4], 1u32.to_le_bytes());
+                assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
+                Some(edits[12..].to_vec())
+            }
+        }
+    }
+
+    /// Sends an event and loses the connection with the reply to it.
+    #[allow(dead_code)]
+    pub async fn lose_reply(&mut self, submission: &Submission) {
+        let viewer = &mut self.viewers[submission.actor];
+        let event = submission.event.clone().unwrap();
+        viewer.send(ClientMessage::Event(event)).await;
+        receive(&mut viewer.socket).await;
+        self.reconnect(submission.actor).await;
+    }
+
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
@@ -752,18 +779,11 @@ impl Harness {
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
+        let values = self.resumed_values(index);
         let viewer = &mut self.viewers[index];
         viewer.socket.close(None).await.unwrap();
-        let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
-        let (positions, session_values) = match success(&reply) {
-            [] => (Some(viewer.positions), vec![]),
-            // A count of one, the subscription's number, and a blob.
-            edits => {
-                assert_eq!(edits[..4], 1u32.to_le_bytes());
-                assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
-                (None, edits[12..].to_vec())
-            }
-        };
+        let positions = values.is_none().then_some(viewer.positions);
+        let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
         socket.instance = viewer.socket.instance;
         viewer.socket = socket;
