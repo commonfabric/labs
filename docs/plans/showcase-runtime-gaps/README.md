@@ -16,7 +16,9 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
-| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building in #10989, a draft; cause found: nobody who is let in later has rows for `PerUser` values |
+| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building in #10989, a draft; nobody who is let in later has rows for `PerUser` values. The second cause is item 23 |
+| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | | ☐ | | | ☐ | ☐ | decided: unavailable at its own place, not absent |
+| 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after #10872 |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ☐ | #10891 | | ☐ | ☐ | being fixed in #10891 with a browser test; the builder does not start on it |
@@ -111,8 +113,8 @@ all five visitors, the first included. This stops every pattern that is shared b
 
 **Build.**
 - A missing `PerUser` row reads as the field's default for every visitor. Reading it stores nothing.
-- A visitor without a home or a profile, and one whose profile cannot be loaded, gets the page with the wish absent.
-- There may be two causes. Find both. If they are separate, make two changes.
+- A visitor whose home offers no profile gets the page with the wish absent.
+- The second cause, an offer that exists and does not fit or cannot be read, is item 23.
 
 **Confirm.**
 - [ ] `1-new-visitors/main.tsx`: six new people open the page one after another, then all reload. Nobody is refused.
@@ -120,6 +122,49 @@ all five visitors, the first included. This stops every pattern that is shared b
 - [ ] The server is restarted and all twelve open their page again.
 - [ ] Bar 42 without the script that stores values for people first: six new people get in.
 - [ ] One person's `PerUser` value is not visible to another in the page or with `cf read`.
+
+### 23. A wish that does not fit leaves the rest of the page
+
+Test patterns: [`cases/1-new-visitors/profile-wish`](cases/1-new-visitors/profile-wish).
+
+**Fault.** The page declares a profile with two fields, and Home's record has a third, `picture?`. The shapes do not match, and
+the whole page is refused with "Pattern subscription refused", for people with and without a profile. The log says only
+`HostError`.
+
+**Build.** A wish has three states, and a page can tell them apart.
+- *Absent* (`undefined`): only where the space or the home says that it offers no such value. LANG-114 requires this, because a
+  page offers to make a profile exactly then.
+- *Unavailable with a reason* (DATA-93, VIEW-79): the offer has another shape, may not be read, or cannot be loaded.
+  This also holds for an optional wish. An expression without a guard shows nothing at its own place, and the rest of the page is
+  shown (LANG-92). `isUnavailable` and the other guards see it. #10884 already shows the rest of a view when a value in it
+  fails, so look there first.
+- *There.*
+- A handler that needs such a wish is refused with a message that names the wish. A handler that does not need it runs.
+- The server logs the name of the wish and the reason, such as "shape". The page's author sees the reason too, where one is
+  shown today.
+- The branch `claude/part-lookup` (SHOW-21) changes how a wish in a part of a page is found. Compare before you start.
+- If this turns out to be much larger than one pull request, say so in the Topic first. Do not use "absent" in between.
+
+**Confirm.**
+- [ ] `profile-wish/main.tsx`, unchanged: people with a complete Home, with and without a profile, open the page and reload it.
+  "The next rehearsal" is shown and the name is empty.
+- [ ] With `picture?: BlobRef` added, the name of a person with a profile is shown, and a person without one reads as absent.
+- [ ] A page that offers to make a profile does not offer it to a person whose profile does not fit.
+- [ ] When the home changes to a shape that fits, the open page shows the value.
+- [ ] The log names the wish and "shape".
+
+### 24. A page can wish for some of the fields of a record
+
+**Why.** Without it every page must repeat Home's profile record exactly, and a new field in Home breaks all of them. DATA-34 lets
+a source export fields that the reader does not ask for. #10872 builds this for exported values that are read through an
+`InstanceRef`, and leaves wishes exact.
+
+**Build.** After #10872, apply its matching by name to wishes: extra fields in the offered record are left out, a missing or
+retyped field is item 23's "does not fit". The label of each delivered field stays as #10872 defines it.
+
+**Confirm.**
+- [ ] `profile-wish/main.tsx`, unchanged, shows the name of a person who has a profile.
+- [ ] A field that is added to Home's record later changes nothing for an open page.
 
 ### 2. Keep buttons working after an update that adds a field
 
