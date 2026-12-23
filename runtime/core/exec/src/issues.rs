@@ -8,7 +8,11 @@ use commonfabric_core_ir::{
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod reads;
+#[cfg(not(target_arch = "wasm32"))]
 mod trigger;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reads::{Reads, markers, reads};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, trigger};
 
