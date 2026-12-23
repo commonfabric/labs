@@ -97,6 +97,7 @@ export const COMPILER_TESTS: Readonly<Record<string, readonly string[]>> = {
     "base/pattern-language/guest/",
     "base/pattern-language/src/",
     "base/pattern-language/test/harness/",
+    "base/static/assets/types/",
     "patterns/apps/lunch-poll/main.tsx",
   ],
   "base/pattern-language/test/table-parity.test.ts": [
