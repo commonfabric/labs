@@ -3042,8 +3042,15 @@ struct Relay {
 }
 
 impl Relay {
-    fn start(s: &Server) -> Self {
+    /// A server that admits this relay's address as a development origin.
+    fn start() -> (Server, Self) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = Server::deployed(9, json!({}));
+        let path = dir.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["dev_origins"] = json!([format!("http://{}", listener.local_addr().unwrap())]);
+        fs::write(path, config.to_string()).unwrap();
+        let s = Server::launch(dir, 9);
         let relay = Self {
             origin: format!("ws://{}", listener.local_addr().unwrap()),
             open: Default::default(),
@@ -3079,7 +3086,7 @@ impl Relay {
                 kept.extend([client, server]);
             }
         });
-        relay
+        (s, relay)
     }
 
     fn admit(&self, open: bool) {
@@ -3154,25 +3161,25 @@ fn a_session_installs_inspects_and_recovers_events_without_another_command() {
         session.ask(json!({"id":8,"op":"source","space":space,"plan_hash":saved["plan_hash"]}));
     assert_eq!(source["modules"], bundle["modules"]);
 
-    let instance = s.ok(&[
-        "instantiate",
-        space.as_str().unwrap(),
-        lineage.as_str().unwrap(),
-    ])["instance"]
-        .clone();
-    let rooted = session.ask(json!({
-        "id":9,"op":"set_root","space":space,"instance":instance,"event":event(8)
+    // Only an instance of the lineage that a space was created with can be its root.
+    let rooted = session.ask(json!({"id":9,"op":"create","root":lineage,"event":event(9)}));
+    let home = rooted["address"].as_str().unwrap();
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&["save", home, "main.tsx", "--first", "--lock", "lock"]);
+    let instance = s.ok(&["instantiate", home, lineage.as_str().unwrap()])["instance"].clone();
+    let designated = session.ask(json!({
+        "id":10,"op":"set_root","space":home,"instance":instance,"event":event(8)
     }));
-    assert_eq!(rooted["status"], "committed", "{rooted}");
-    let resolved = session.ask(json!({"id":10,"op":"resolve","address":space}));
-    assert_eq!(resolved["address"], instance);
+    assert_eq!(designated["status"], "committed", "{designated}");
     let described = session.ask(json!({"id":11,"op":"describe","address":instance}));
     assert_eq!(described["status"], "described");
+    let root = session.ask(json!({"id":12,"op":"resolve","address":format!("{home}/~root")}));
+    assert_eq!(root["address"], instance);
 
     let count = format!("{}/count", instance.as_str().unwrap());
-    let plain = session.ask(json!({"id":12,"op":"read","address":count}));
+    let plain = session.ask(json!({"id":13,"op":"read","address":count}));
     let labeled =
-        session.ask(json!({"id":13,"op":"read","address":count,"labeled":true,"compact":true}));
+        session.ask(json!({"id":14,"op":"read","address":count,"labeled":true,"compact":true}));
     assert!(plain["projection"].is_string() && labeled.get("projection").is_none());
     let update = |reply: &Value| {
         reply["edits"]
@@ -3187,28 +3194,27 @@ fn a_session_installs_inspects_and_recovers_events_without_another_command() {
     assert!(update(&labeled)["field_labels"].is_object());
     assert!(update(&plain).get("field_labels").is_none());
     let both =
-        session.fail(json!({"id":14,"op":"read","address":count,"labeled":true,"named":true}));
+        session.fail(json!({"id":15,"op":"read","address":count,"labeled":true,"named":true}));
     assert_eq!(both["status"], "usage");
 
-    let replayed = session.ask(json!({"id":15,"op":"replay","event":event(4)}));
+    let replayed = session.ask(json!({"id":16,"op":"replay","event":event(4)}));
     assert_eq!(replayed["revision"], 1, "{replayed}");
-    let kept = session.ask(json!({"id":16,"op":"retire","event":event(4)}));
+    let kept = session.ask(json!({"id":17,"op":"retire","event":event(4)}));
     assert_eq!(kept["status"], "committed", "{kept}");
     assert_eq!(
-        session.ask(json!({"id":17,"op":"pending"})),
+        session.ask(json!({"id":18,"op":"pending"})),
         json!({"status":"journal","entries":[]})
     );
-    let cleared = session.ask(json!({"id":18,"op":"clear","event":event(4)}));
+    let cleared = session.ask(json!({"id":19,"op":"clear","event":event(4)}));
     assert_eq!(cleared["status"], "cleared");
-    let unknown = session.fail(json!({"id":19,"op":"probe","event":event(4)}));
+    let unknown = session.fail(json!({"id":20,"op":"probe","event":event(4)}));
     assert_eq!(unknown["journal"], "unknown", "{unknown}");
     session.close();
 }
 
 #[test]
 fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge() {
-    let s = Server::start();
-    let relay = Relay::start(&s);
+    let (s, relay) = Relay::start();
     relay.admit(true);
     let created = s.ok(&["create"]);
     let space = relay.through(&s, created["address"].as_str().unwrap());
@@ -3256,8 +3262,7 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
 
 #[test]
 fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
-    let s = Server::start();
-    let relay = Relay::start(&s);
+    let (s, relay) = Relay::start();
     let (space, saved) = release_fixture(&s);
     let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
         .as_str()
@@ -3337,7 +3342,7 @@ fn follows_catch_up_after_the_host_stops_reading() {
     let mut writer = Session::start(&s, &s.origin, &[]);
     for id in 1..=WRITES {
         let reply = writer.ask(json!({
-            "id":id,"op":"call","address":format!("{app}/add"),"args":{"1":"row"},
+            "id":id,"op":"call","address":format!("{app}/add"),"args":{"title":"row"},
             "event":format!("{id:064x}")
         }));
         assert_eq!(reply["status"], "committed", "{reply}");
@@ -3395,8 +3400,9 @@ fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
     session.close();
 
     let mut session = Session::start(&s, &s.origin, &["--relay-review"]);
-    let plain = session.ask(call(2, "call"));
-    assert_ne!(plain["status"], "committed", "{plain}");
+    let plain = session.fail(call(2, "call"));
+    assert_eq!(plain["class"], "evidence", "{plain}");
+    assert_eq!(plain["journaled"], false, "{plain}");
     let mut decide = |id: u64, answer: &dyn Fn(&Value) -> Value| {
         session.send(call(id, "call_reviewed"));
         let asked = session.receive();

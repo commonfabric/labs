@@ -17,8 +17,8 @@ use std::{
 };
 
 use commonfabric_core_client::{
-    Address, Client, ClientError, Condition, Delivery, Edit, Entity, Failure, Id, Journal,
-    LabeledOutcome, Result, Retirement, Save, SourceBundle, Surface, at, fixed, random, usage,
+    Address, Client, ClientError, Condition, Delivery, Edit, Entity, Id, Journal, LabeledOutcome,
+    Result, Retirement, Save, SourceBundle, Surface, at, fixed, random, usage,
 };
 use serde_json::{Map, Value, json};
 use tokio::{
