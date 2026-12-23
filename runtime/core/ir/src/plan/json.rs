@@ -638,12 +638,7 @@ impl Message {
 }
 
 fn is_null(ty: &TypeDef) -> bool {
-    matches!(
-        ty,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null
-        }
-    )
+    matches!(ty, TypeDef::Null)
 }
 
 /// Reports whether a path can name the field without quotes.

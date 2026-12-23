@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::exec_core::diagnostics;
-use commonfabric_core_exec::availability::{Reason, Unavailable};
+use commonfabric_core_exec::availability::Reason;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_verify::MemberResult;
@@ -178,16 +178,21 @@ impl Declaration<'_> {
                 withheld.insert(input, source);
                 continue;
             }
-            match projected_member(world, id, interface, export) {
+            let value = projected_member(world, id, interface, export);
+            // A list that failed is the source of its rows too, so that a view
+            // of them fails for the same reason.
+            if self.plan.array_type(required).is_some()
+                && value.as_ref().is_some_and(|value| {
+                    !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
+                })
+            {
+                world.member_arrays.insert(
+                    input,
+                    commonfabric_core_exec::runtime::ArraySource::Member(id, interface, export),
+                );
+            }
+            match value {
                 Some(value) if !matches!(*value.value, Value::Reason(_)) => {
-                    if self.plan.array_type(required).is_some() {
-                        world.member_arrays.insert(
-                            input,
-                            commonfabric_core_exec::runtime::ArraySource::Member(
-                                id, interface, export,
-                            ),
-                        );
-                    }
                     arguments.insert(input, value);
                 }
                 reason => {
@@ -433,7 +438,12 @@ impl Frame {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     let datum = lookup(&name, &column.ty, None, labels)?;
                     datum.map(|d| {
-                        if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
+                        if wrap_some
+                            && !matches!(
+                                *d.value,
+                                Value::Undefined | Value::Some(_) | Value::Reason(_)
+                            )
+                        {
                             let l = d.label.clone();
                             Datum::new(Value::Some(d), l)
                         } else {
@@ -483,7 +493,6 @@ impl Frame {
                 Some(crate::http::web_view(provider).is_some()),
             );
         }
-        let flag = |b| Datum::new(Value::Bool(b), label.clone());
         for slot in windows {
             world.member_values.remove(&slot);
             world.member_unavailable.remove(&slot);
@@ -491,7 +500,8 @@ impl Frame {
         for (slot, value) in projected {
             match value {
                 Ok(value) => {
-                    world.member_unavailable.insert(slot, flag(false));
+                    let status = unavailable(Some(&value), &label, labels)?;
+                    world.member_unavailable.insert(slot, status);
                     world.member_values.insert(slot, value);
                 }
                 Err(Unreadable::Refused(reason)) => {
@@ -587,6 +597,7 @@ impl Frame {
         if self.hash != decl.plan.hash() {
             return Err("Plan changed".into());
         }
+        counters.take_failure_or_bound();
         let output = match Evaluator::new(
             &decl.plan,
             &self.world,
@@ -607,7 +618,16 @@ impl Frame {
                 if let Reason::Error { kind, .. } = &unavailable.reason {
                     report_export(decl, view, kind == "Limit");
                 }
-                return Ok(Err(Unreadable::Refused(unavailable.label)));
+                // The label says what the failure of the whole view depends on.
+                let Some(mut datum) = counters.take_failure_or_bound() else {
+                    return Ok(Err(Unreadable::Refused(unavailable.label)));
+                };
+                if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
+                    let floor = self.world.policies.get(&policy);
+                    let floor = floor.ok_or("Missing export policy")?;
+                    datum.label = labels.join_ids(&datum.label, floor)?;
+                }
+                return self.projection(view, datum, labels);
             }
         };
         if let Some(shape) = shape
@@ -647,26 +667,11 @@ impl Frame {
                             counted.extend(datum.children());
                         }
                     }
-                    let reason = Reason::Error {
-                        kind: "Limit".into(),
-                        message: String::new(),
-                    };
-                    let reason =
-                        Unavailable { label, reason }.deliver(self.session.clearance(), labels);
-                    return Ok(Err(Unreadable::Refused(reason.label)));
+                    Datum::new(Value::Reason(UnavailableReason::Error), label)
                 }
                 value => checked(value)?,
             };
-            if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
-                return Ok(Err(Unreadable::Refused(labels.public())));
-            }
-            return Ok(Ok(Projection {
-                view,
-                datum,
-                provider: self.hash,
-                instance: self.instance,
-                occurrence: self.instance,
-            }));
+            return self.projection(view, datum, labels);
         }
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
@@ -697,8 +702,9 @@ impl Frame {
         }
         // A direct singleton copy carries the original field's evidence. Comparing
         // the resulting words alone cannot distinguish a copy from a computation.
-        if let Some(input) =
-            commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
+        if datum.reason().is_none()
+            && let Some(input) =
+                commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
             && let Some((row, field)) = self.world.inputs.get(&input)
         {
             let source = self
@@ -721,6 +727,15 @@ impl Frame {
             )?;
             datum.label = labels.intern(certified)?;
         }
+        self.projection(view, datum, labels)
+    }
+
+    fn projection(
+        &self,
+        view: ViewId,
+        datum: Datum,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<MemberOutcome<Projection>> {
         if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
             return Ok(Err(Unreadable::Refused(labels.public())));
         }
@@ -821,9 +836,9 @@ impl Frame {
         )?;
         let slot = (projected.occurrence, interface, Some(field));
         let availability = labels.join_ids(&row.existence, &source.label)?;
-        self.world
-            .member_unavailable
-            .insert(slot, Datum::new(Value::Bool(!readable), availability));
+        let value = Some(&projected.datum).filter(|_| readable);
+        let status = unavailable(value, &availability, labels)?;
+        self.world.member_unavailable.insert(slot, status);
         if readable {
             self.world
                 .member_values
@@ -894,7 +909,9 @@ impl Frame {
             let (provider, projected) = resolve(id)?;
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
             let mut sufficient = true;
-            for policy in &policies {
+            // A row shows that its value failed. No other value has evidence.
+            let failed = projected.datum.reason().is_some();
+            for policy in policies.iter().filter(|_| !failed) {
                 let floor = self
                     .world
                     .integrity
@@ -943,6 +960,23 @@ impl Frame {
         }
         Ok(run.changes.pop().unwrap())
     }
+}
+
+/// Whether a reader finds an export unavailable. `value` is absent if the
+/// reader may not read it. The computation of a value that the reader may read
+/// could have failed or not, so either answer has the label of the value.
+fn unavailable(
+    value: Option<&Datum>,
+    label: &TimedLabel,
+    labels: &mut LabelDictionary,
+) -> HostResult<Datum> {
+    let mut label = label.clone();
+    if let Some(value) = value {
+        let read = value.joined_label(labels)?;
+        label = labels.join_ids(&label, &read)?;
+    }
+    let available = value.is_some_and(|value| value.reason().is_none());
+    Ok(Datum::new(Value::Bool(!available), label))
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
@@ -1368,5 +1402,34 @@ impl Frame {
             .insert((source.instance, interface, field), link);
         self.world.borrowed_text.insert(address, (value, history));
         Ok(version)
+    }
+}
+
+#[test]
+fn a_reader_learns_whether_a_value_failed_under_the_label_of_the_value() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_kernel::Atom;
+    let mut labels = LabelDictionary::new();
+    let mut label = |name: &str| {
+        let confidential = Label {
+            confidentiality: vec![vec![Atom::User(name.into())]],
+            integrity: vec![],
+        };
+        labels.intern(confidential).unwrap()
+    };
+    let (handle, secret) = (label("handle"), label("secret"));
+    let failed = Datum::new(Value::Reason(UnavailableReason::Error), secret.clone());
+    let read = Datum::new(Value::Bool(true), secret.clone());
+    let both = labels.join_ids(&handle, &secret).unwrap();
+    let cases = [
+        (Some(&failed), true, &both),
+        (Some(&read), false, &both),
+        // A reader who may not read the value gets one answer for both.
+        (None, true, &handle),
+    ];
+    for (value, expected, label) in cases {
+        let status = unavailable(value, &handle, &mut labels).unwrap();
+        assert_eq!(*status.value, Value::Bool(expected));
+        assert_eq!(&status.label, label);
     }
 }
