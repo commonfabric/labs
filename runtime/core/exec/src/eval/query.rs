@@ -1087,10 +1087,12 @@ impl Read<'_, '_> {
             .skip(results.len())
         {
             let usage = &demand[i];
+            // The first match depends on every row before it, also on those that
+            // an earlier step rejected.
             let by_row = matches!(
                 node.operator,
                 Operator::Scan { .. }
-                    | Operator::Project { .. }
+                    | Operator::Project { first: false, .. }
                     | Operator::Lookup { .. }
                     | Operator::Filter { .. }
                     | Operator::Map { .. }
@@ -1660,7 +1662,6 @@ impl Read<'_, '_> {
             display_reads,
             ..inputs
         };
-        // The first match depends on every row before it.
         let first = matches!(operator, Operator::Project { first: true, .. });
         for row in input {
             let start = output.len();

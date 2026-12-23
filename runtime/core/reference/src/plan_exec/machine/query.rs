@@ -75,10 +75,7 @@ impl<'p> Machine<'p, '_, '_> {
             row.label = self.labels.join_ids(&label, &row.label)?;
         }
         let value = match cardinality {
-            Cardinality::Many => {
-                self.reserve_query_values(rows.len(), 32)?;
-                Value::Array(rows)
-            }
+            Cardinality::Many => return self.query_array(rows, label),
             Cardinality::OptionalRow => match rows.len() {
                 0 => Value::Undefined,
                 1 => Value::Some(rows.pop().expect("one row")),
@@ -86,6 +83,12 @@ impl<'p> Machine<'p, '_, '_> {
             },
         };
         Ok(Datum::new(value, label))
+    }
+
+    /// Charges the array of a query's rows and gives it the label of the result.
+    pub(super) fn query_array(&mut self, rows: Vec<Datum>, label: TimedLabel) -> Step<Datum> {
+        self.reserve_query_values(rows.len(), 32)?;
+        Ok(Datum::new(Value::Array(rows), label))
     }
 
     /// Evaluates the output's dependencies in graph order and observes its

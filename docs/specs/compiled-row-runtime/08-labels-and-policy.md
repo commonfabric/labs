@@ -1138,7 +1138,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   LABEL-94, a `~space` membership verb, a handler that enqueues an outbox
   entry, or a handler whose flow fails a confidentiality or integrity check
   is refused before entering the live root.
-- **T-LABEL-59. One row and another.** A list has public tasks and one
+- **T-LABEL-44. One row and another.** A list has public tasks and one
   private task. Mapped or filtered, it gives a private row for the private
   task and public rows for the others. For each spelling that lets one row
   learn about another (the index and array arguments of a callback, a

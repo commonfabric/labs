@@ -221,7 +221,7 @@ pub(super) fn execute(
         ),
         Entry::Query(id) => machine
             .query_rows(id, arguments, 0)
-            .map(|(rows, label)| Datum::new(Value::Array(rows), label)),
+            .and_then(|(rows, label)| machine.query_array(rows, label)),
     }
     .and_then(|result| {
         let result = machine.freeze(result, 0)?;

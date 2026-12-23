@@ -363,6 +363,9 @@ fn a_row_shows_nothing_of_a_private_row_it_does_not_cover() {
         "{ list: s.tasks.filter((t) => t.parent?.text !== \"b\").map((t) => ({ v: t.rank })) }",
         "{ first: s.tasks.find((t) => t.text !== \"b\") }",
         "{ first: s.tasks.find((t) => t.text !== \"b\")?.rank }",
+        "{ first: s.tasks.filter((t) => t.text !== \"b\").find((t) => t.rank > 0) }",
+        "{ first: s.tasks.filter((t) => t.text !== \"b\").find((t) => t.rank > 0)?.rank }",
+        "{ first: s.tasks.filter((t) => t.text !== \"b\").map((t) => ({ v: t.rank })).find((t) => t.v > 0) }",
         "{ list: s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1).map((t) => ({ v: t.rank })) }",
         "{ list: s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1).slice(0, 2) }",
         "{ list: s.tasks.toReversed().map((t) => ({ v: t.text })) }",
@@ -385,6 +388,25 @@ fn a_row_shows_nothing_of_a_private_row_it_does_not_cover() {
 
 /// A view can show a part of its query's rows. Which rows those are depends on
 /// the rows before them.
+/// The compiler puts a window after a first match. A plan without the window
+/// is valid too, and its row depends on the rows that an earlier step rejected.
+#[test]
+fn a_first_match_covers_the_rows_that_an_earlier_filter_rejected() {
+    let list = "{ list: s.tasks.filter((t) => t.text !== \"b\").filter((t) => t.rank > 0) }";
+    let mut seen = vec![];
+    for secret in ["a", "b"] {
+        let mut tasks = with_secret(list, secret);
+        let query = tasks.plan.views.values().next().unwrap().query;
+        let nodes = &mut tasks.plan.queries.get_mut(&query).unwrap().nodes;
+        let Operator::Project { first, .. } = &mut nodes[2].operator else {
+            panic!("{:?}", nodes[2]);
+        };
+        *first = true;
+        seen.push(tasks.seen());
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
 #[test]
 fn a_row_that_a_window_of_a_view_shows_covers_the_whole_list() {
     let mut tasks = with_secret("{ list: s.tasks.filter((t) => t.text !== \"z\") }", "a");
