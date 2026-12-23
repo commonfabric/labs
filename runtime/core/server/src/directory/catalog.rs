@@ -544,8 +544,11 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
         {
             if matches!(read_registration(root, id)?, Registration::Unknown) {
                 super::create::remove_unpublished(root, id)?;
-            } else {
-                super::create::remove_data(root, id)?;
+            } else if let Err(error) =
+                super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked))
+            {
+                crate::auth::log_error("Cannot remove a deleted space", error);
+                tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
             }
         }
     }
