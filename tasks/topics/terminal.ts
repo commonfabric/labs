@@ -103,7 +103,7 @@ export async function show(
     end();
   };
   let failure: { error: unknown } | undefined;
-  let finished = false;
+  let thrown: { error: unknown } | undefined;
   const input = Deno.stdin.readable.getReader();
   Deno.stdin.setRaw(true);
   try {
@@ -146,39 +146,41 @@ export async function show(
       throw failure === undefined ? error : together([failure.error, error]);
     }
     if (failure !== undefined) throw failure.error;
-    finished = true;
-  } finally {
-    given = true;
-    clearTimeout(timer);
-    Deno.removeSignalListener("SIGWINCH", resize);
-    for (const signal of ENDING_SIGNALS) Deno.removeSignalListener(signal, end);
-    Deno.removeSignalListener("SIGHUP", hangUp);
-    await input.cancel().catch(() => {});
-    input.releaseLock();
-    // Each step of giving the terminal back is tried whatever became of
-    // the others, since a terminal that hung up may have gone or may still
-    // be there.
-    const problems: unknown[] = [];
-    for (
-      const step of [
-        () => Deno.stdin.setRaw(false),
-        () =>
-          output(
-            (view.modes?.give ?? "") + `${CSI}?7h` + RESET + term.showCursor +
-              term.leaveAltScreen,
-          ),
-      ]
-    ) {
-      try {
-        step();
-      } catch (error) {
-        problems.push(error);
-      }
-    }
-    // What went wrong giving it back is said only when nothing else went
-    // wrong first, and the terminal did not hang up.
-    if (finished && !hungUp && problems.length > 0) throw together(problems);
+  } catch (error) {
+    thrown = { error };
   }
+  // The terminal is given back however the view ended.
+  given = true;
+  clearTimeout(timer);
+  Deno.removeSignalListener("SIGWINCH", resize);
+  for (const signal of ENDING_SIGNALS) Deno.removeSignalListener(signal, end);
+  Deno.removeSignalListener("SIGHUP", hangUp);
+  await input.cancel().catch(() => {});
+  input.releaseLock();
+  // Each step of giving the terminal back is tried whatever became of
+  // the others, since a terminal that hung up may have gone or may still
+  // be there.
+  const problems: unknown[] = [];
+  for (
+    const step of [
+      () => Deno.stdin.setRaw(false),
+      () =>
+        output(
+          (view.modes?.give ?? "") + `${CSI}?7h` + RESET + term.showCursor +
+            term.leaveAltScreen,
+        ),
+    ]
+  ) {
+    try {
+      step();
+    } catch (error) {
+      problems.push(error);
+    }
+  }
+  // What went wrong giving it back is said only when nothing else went
+  // wrong first, and the terminal did not hang up.
+  if (thrown !== undefined) throw thrown.error;
+  if (!hungUp && problems.length > 0) throw together(problems);
 }
 
 /** `errors`, the one alone, or else all together, each saying what it says. */
