@@ -24,7 +24,7 @@ use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
     layout,
-    routing::Subscriber,
+    routing::{HeldBy, Subscriber},
 };
 use crate::{
     HostResult,
@@ -888,6 +888,8 @@ pub(crate) struct Shared {
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// The peer streams that read each space.
+    pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
@@ -1178,6 +1180,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
             effects,
@@ -1226,7 +1229,7 @@ impl Directory {
         };
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
-            shared.schedule_issue(id, ingress, deadline, Default::default());
+            shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
         }
         for id in resume {
             shared.deliver_once_admitted(id);
@@ -1739,6 +1742,10 @@ impl Shared {
     /// Whether this directory answers to `gate`.
     pub(crate) fn answers_to(&self, gate: &Arc<dyn InterconnectGate>) -> bool {
         self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    pub(crate) fn gate(&self) -> Option<Arc<dyn InterconnectGate>> {
+        self.gate.clone()
     }
 
     /// Admits a write to `id` that no routed stream carries. A directory
@@ -2324,7 +2331,7 @@ impl Shared {
             let mut deadlines = vec![];
             reconcile(self, active, &mut deadlines)?;
             for (id, ingress, deadline) in deadlines {
-                self.schedule_issue(id, ingress, deadline, Default::default());
+                self.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         turn.slot.record = Registration::Unknown;
@@ -2359,7 +2366,7 @@ impl Shared {
         // Opening an ungated directory schedules these.
         if let Some(shared) = self.weak.upgrade() {
             for (id, ingress, deadline) in deadlines {
-                shared.schedule_issue(id, ingress, deadline, Default::default());
+                shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
         }
         let mut recovering = self.recovering.lock().unwrap();

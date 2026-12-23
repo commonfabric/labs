@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
+pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -2170,19 +2171,27 @@ impl Execution<'_> {
             Some((live, peer)) => {
                 // Reviewing the action evaluates the mounted template, which
                 // reads relations the handler's effects do not name.
-                let named = if !full && let Input::Verb(_, message, ..) = input {
-                    // Admission checks the existence of every reference, even
-                    // when the handler never reads any of the row's fields.
-                    let argument = commonfabric_core_abi::Core::pending_arguments(
-                        &message.arguments,
-                        &commonfabric_core_kernel::LabelDictionary::new().public(),
-                    )
-                    .ok_or(ReasonClass::Invalid)?;
-                    client::event_relations(plan, definition.argument_row_type, &argument)
-                        .and_then(|targets| super::cursor::handler(plan, handler, targets))
-                } else {
-                    None
+                // Admission checks the existence of every reference, even
+                // when the handler never reads any of the row's fields.
+                let supplied;
+                let argument = match input {
+                    _ if full => None,
+                    Input::Verb(_, message, ..) => {
+                        supplied = commonfabric_core_abi::Core::pending_arguments(
+                            &message.arguments,
+                            &commonfabric_core_kernel::LabelDictionary::new().public(),
+                        )
+                        .ok_or(ReasonClass::Invalid)?;
+                        Some(&supplied)
+                    }
+                    Input::Issue(_, _, _, argument, _) => Some(argument),
+                    _ => None,
                 };
+                let named = argument.and_then(|argument| {
+                    let ty = definition.argument_row_type;
+                    let targets = client::event_relations(plan, ty, argument)?;
+                    super::cursor::handler(plan, handler, targets)
+                });
                 let windows = named
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
@@ -2714,10 +2723,12 @@ impl Execution<'_> {
                 {
                     return Err(ReasonClass::Policy);
                 }
+                self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
                 trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
                     .ok_or(ReasonClass::Policy)?;
                 evaluator.trigger = Some(&trigger);
+                evaluator.used = Some(&self.used);
                 arg
             }
             Input::Member(id, key) => {
@@ -2866,37 +2877,11 @@ impl Execution<'_> {
         }
         let mut effects = Effects::default();
         if let Input::Issue(_, rule, ..) = input
-            && let RulePrincipal::Writer {
-                agent: false,
-                output,
-                ..
-            } = plan.rules[&rule].principal
+            && let Some((value, label)) =
+                commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
         {
-            let TypeDef::Record { fields } = &plan.types[output.0 as usize] else {
-                return Err(ReasonClass::Invalid);
-            };
-            let ty = fields.get(&2).ok_or(ReasonClass::Invalid)?.ty;
-            let value = run.result.as_ref().map_err(|_| ReasonClass::Invalid)?;
-            let result = if matches!(plan.types[definition.result.0 as usize], TypeDef::Unit)
-                && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
-            {
-                commonfabric_core_store::schema::Value::Bool(true)
-            } else {
-                client::encode_field(plan, ty, value)?
-            };
-            let label = commonfabric_core_exec::outbox::native::disclosure(value, &mut labels)
-                .ok_or(ReasonClass::Policy)?;
-            let label = labels
-                .join_ids(&label, &run.branch_label)
-                .map_err(|_| ReasonClass::Policy)?;
-
-            effects.issue_result = Some((
-                result,
-                labels
-                    .resolve(&label)
-                    .map_err(|_| ReasonClass::Policy)?
-                    .clone(),
-            ));
+            let label = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            effects.issue_result = Some((value, label.clone()));
         }
 
         effects.external = external;
@@ -3603,29 +3588,14 @@ impl Execution<'_> {
         }
         // Include all versions and user partitions of an owner's markers in
         // the deletion batch, so undo and log replay restore them together.
-        if !overlay.deletes.is_empty() {
-            let owners = overlay
-                .deletes
-                .iter()
-                .map(|(_, id)| *id)
-                .collect::<std::collections::BTreeSet<_>>();
-            for (&rule, def) in &plan.rules {
-                if !matches!(def.principal, RulePrincipal::Writer { .. }) {
-                    continue;
-                }
-                let marker = relation_key(RelationId(rule.0));
-                let rows = self
-                    .reader
-                    .borrow_mut()
-                    .read(|s| s.scan_relation(marker))
-                    .map_err(|_| ReasonClass::Invalid)?;
-                overlay.deletes.extend(
-                    rows.into_iter()
-                        .filter(|m| owners.contains(&m.owner))
-                        .map(|m| (marker, m.id)),
-                );
-            }
-        }
+        let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
+        let markers = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
+            self.reader
+                .borrow_mut()
+                .read(|s| s.scan_relation(marker))
+                .map_err(|_| ReasonClass::Invalid)
+        })?;
+        overlay.deletes.extend(markers);
         if let Disposition::Committed {
             positions: next, ..
         } = &mut disposition
@@ -4413,9 +4383,7 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.refused_writer.clone(), None),
     };
-    if let Some(child) = &effects.child
-        && caller.is_some()
-    {
+    if let Some(child) = &effects.child {
         child.prepare(store, actor)?;
     }
     let mut text = ExecSpaceCore::directory_text(
@@ -4516,10 +4484,7 @@ fn commit_batch(
                     }
                     writer.record_provenance(ingress, &proof)?;
                 }
-                if caller.is_some() {
-                    effects.commit(writer, ingress, actor, creator_delegate)?;
-                }
-                Ok(())
+                effects.commit(writer, ingress, actor, creator_delegate)
             })),
             coarse_time_ms: time,
             ..Default::default()
@@ -4729,6 +4694,7 @@ impl super::Worker {
         );
         let execution = Execution {
             render_slice: Default::default(),
+            used: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
