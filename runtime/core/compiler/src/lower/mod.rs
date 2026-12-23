@@ -23,6 +23,7 @@ mod interface;
 mod issue;
 mod iteration;
 mod json;
+mod null;
 mod query;
 mod removal;
 mod schema;

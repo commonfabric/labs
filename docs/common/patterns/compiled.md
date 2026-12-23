@@ -201,9 +201,9 @@ view, such a result is unavailable, and the other values stay.
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
 
-`JSON.parse` takes no `null`: the compiler refuses a declared type that contains
-it, and `JSON.stringify` refuses to write one. If a service sends `null` in a
-field that you do not use, leave the field out of the type.
+If a service sends `null` for a field, declare `note: string | null`. If it can
+also leave the field out, declare `note?: string | null`. A `null` in a field
+declared `note?: string` does not match.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
 more than 1,048,576 UTF-16 code units, the unit that `length` counts. The work
@@ -215,6 +215,35 @@ more.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Tell `null` from a missing value
+
+A field that is left out and a field that holds `null` are different values.
+`note?: string` can be left out, `note: string | null` can hold `null`, and
+`note?: string | null` allows both. Compare with `=== undefined` and
+`=== null` to tell them apart.
+
+`??` replaces only a missing value. It keeps a `null`, which differs from
+JavaScript:
+
+```ts
+// Shown as a compiled pattern.
+export const shown = (note: string | null): string =>
+  note === null ? "none" : note;
+```
+
+With `note ?? "none"`, the result can be `null`, so the compiler refuses it
+where a `string` is needed. Your editor shows the type `string` there, because
+it uses the rules of TypeScript. `note || "none"` replaces `null` and the empty
+string.
+
+`row?.note` reads nothing from a missing row or from `null` and gives
+`undefined`. If you have to tell a missing row from a missing note, check the
+row first.
+
+A stored field cannot hold `null` yet. If a missing value can stand for `null`,
+store it in an optional field: `issue.closed = closed === null ? undefined :
+closed`. The stored field then no longer tells the two apart.
 
 ## Choose the lifetime and the readers
 
