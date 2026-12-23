@@ -1745,7 +1745,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     that is converted and stored.
   - `sha256(bytes)` gives the SHA-256 hash (FIPS 180-4) as 32 bytes. JavaScript
     offers this only as an asynchronous function, and a function of a pattern
-    does not wait.
+    does not wait. It takes two units for each byte, so a handler can hash up to
+    about 490,000 bytes.
   - A field stores bytes in its row, and every reader of the field receives all
     of them. `BlobRef` (LANG-124) is the type for a file that a person picks.
 

@@ -54,6 +54,11 @@ pub const CONVERSIONS: &[(&str, &str, &str)] = &[
         "abc",
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     ),
+    (
+        "const held: { file?: Uint8Array } = { file: Uint8Array.fromHex(text) }; if (held.file) s.out = sha256(held.file).toHex();",
+        "41",
+        "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd",
+    ),
 ];
 
 /// A handler that runs `body` on the event's `text`.

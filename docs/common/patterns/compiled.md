@@ -251,7 +251,8 @@ the field receives all of its bytes. For a file that a person picks, use
 
 A handler can decode the longest text that an event carries. It can do less with
 the bytes afterwards: reading them as text and storing that text, as above, fits
-for roughly 400,000 characters of base64. For more, send several events.
+for roughly 400,000 characters of base64, and `sha256` for roughly 490,000
+bytes. For more, send several events.
 
 To compare two `Uint8Array` values or put one into `JSON.stringify`, convert
 them with `toHex()` or `toBase64()` first.

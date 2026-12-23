@@ -251,7 +251,7 @@ mod tests {
                 other => panic!("{other}"),
             };
             let args = case["inputs"].as_array().unwrap().iter().map(data);
-            let result = operation(args.collect(), &mut Fuel::new(1_000));
+            let result = operation(args.collect(), &mut Fuel::new(2_000));
             let expected = &case["output"];
             if expected.get("fault").is_some() {
                 assert!(refused(result).contains("expects"), "{case}");
@@ -295,13 +295,15 @@ mod tests {
 
     #[test]
     fn a_conversion_pays_for_its_input_and_checks_its_operands() {
-        for (operation, value, options) in [
-            (from_base64 as Operation, Data::text("AAAAAAAA"), 1),
-            (from_hex, Data::text("AAAAAAAA"), 0),
-            (encode, Data::text("AAAAAAAA"), 0),
-            (to_base64, Data::Bytes(vec![0; 8]), 2),
-            (to_hex, Data::Bytes(vec![0; 8]), 0),
-            (decode, Data::Bytes(vec![0; 8]), 2),
+        for (operation, value, options, cost) in [
+            (from_base64 as Operation, Data::text("AAAAAAAA"), 1, 8),
+            (from_hex, Data::text("AAAAAAAA"), 0, 8),
+            (encode, Data::text("AAAAAAAA"), 0, 8),
+            (to_base64, Data::Bytes(vec![0; 8]), 2, 8),
+            (to_hex, Data::Bytes(vec![0; 8]), 0, 8),
+            (decode, Data::Bytes(vec![0; 8]), 2, 8),
+            // A hash of any length works on one block at least.
+            (sha256, Data::Bytes(vec![0; 8]), 0, 64 + 8),
         ] {
             let args = |value: &Data| -> Vec<_> {
                 [value.clone()]
@@ -309,12 +311,12 @@ mod tests {
                     .chain(flags(&vec![false; options]))
                     .collect()
             };
-            assert!(operation(args(&value), &mut Fuel::new(8)).is_ok());
-            let poor = operation(args(&value), &mut Fuel::new(7));
+            assert!(operation(args(&value), &mut Fuel::new(cost)).is_ok());
+            let poor = operation(args(&value), &mut Fuel::new(cost - 1));
             assert_eq!(poor, Err(crate::Fault::Fuel.into()));
             for wrong in [vec![], args(&Data::Null), vec![value.clone(); options + 1]] {
                 if wrong != args(&value) {
-                    let result = operation(wrong, &mut Fuel::new(8));
+                    let result = operation(wrong, &mut Fuel::new(cost));
                     assert_eq!(result, Err(Error::InvalidOperands));
                 }
             }

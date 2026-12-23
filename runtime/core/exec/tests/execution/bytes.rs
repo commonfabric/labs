@@ -78,11 +78,6 @@ fn an_event_pays_for_decoding_the_text_that_it_carries() {
         ("Uint8Array.fromBase64(text)", "AAAA", 786_432.),
         ("Uint8Array.fromHex(text)", "00ff", 524_288.),
         ("new TextEncoder().encode(text)", "abcd", 1_048_576.),
-        (
-            "sha256(new TextEncoder().encode(text.slice(0, 800_000)))",
-            "abcd",
-            32.,
-        ),
     ] {
         let source = piece.repeat(1_048_576 / 4);
         let (app, run) = handled(&format!("s.size = {call}.length;"), &source);
@@ -102,33 +97,41 @@ fn an_event_pays_for_decoding_the_text_that_it_carries() {
         let (_, run) = handled(body, &"YWJj".repeat(length / 4));
         assert_eq!(run.result.is_ok(), fits, "{length}: {}", run.fuel_used);
     }
+    let body = "s.out = sha256(new TextEncoder().encode(text)).toHex();";
+    let hash = "6f176bee58a3fa43c9f55469b8d40a70b5c835b79222c446580161d1ee53d76c";
+    assert_eq!(written(body, &"abcd".repeat(120_000)), text(hash));
+    let (_, run) = handled(body, &"abcd".repeat(130_000));
+    assert_eq!(run.result.unwrap_err().fault, RunFault::FuelExhausted);
 }
 
 #[test]
 fn both_executors_give_a_conversion_the_label_of_its_source() {
     let mut app = App::new(
         r#"
-        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        import {handler, pattern, sha256, type Default, type PatternState} from '@commonfabric/pattern-language';
         type State = { out: Default<string, ""> };
         const file = (text: string) => ({ name: "a", content: Uint8Array.fromHex(text) });
-        const read = (text: string): string => {
+        const read = (text: string) => {
             const bytes = Uint8Array.fromHex(text);
-            return new TextDecoder().decode(bytes) + bytes.toBase64() + bytes.toHex() + bytes.length;
+            const all = new TextDecoder().decode(bytes) + bytes.toBase64() + bytes.toHex();
+            return { all, size: bytes.length };
         };
+        const hashed = (text: string): Uint8Array => sha256(Uint8Array.fromHex(text));
         const strict = (text: string): string =>
             new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.fromHex(text));
         const encoded = (text: string): Uint8Array => new TextEncoder().encode(text);
         const load = handler<{text: string}, State>(({text}, s) => {
             const made = file(text);
-            s.out = made.name + made.content.toHex() + read(text) + strict(text) + encoded(text).toHex();
+            s.out = made.name + made.content.toHex() + read(text).all + strict(text) +
+                encoded(text).toHex() + hashed(text).toHex();
         });
         export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
     "#,
     );
     let private = vec![vec![Atom::User("alice".into())]];
-    for (source, results) in [("41", 4), ("ff", 3), ("4", 1)] {
+    for (source, results) in [("41", 5), ("ff", 4), ("4", 1)] {
         let found = app.compare_executors(source);
-        assert_eq!(found.len(), 4, "{source}");
+        assert_eq!(found.len(), 5, "{source}");
         assert_eq!(
             found.iter().filter(|result| result.is_ok()).count(),
             results

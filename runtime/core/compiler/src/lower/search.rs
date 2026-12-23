@@ -648,7 +648,7 @@ impl<'a> Lower<'a, '_> {
             ));
         }
         if name == "sha256" {
-            let bytes = self.expr(f, args[0])?;
+            let bytes = self.method_operand(f, args[0])?;
             return Ok(self.library(f, Op::BytesSha256, TypeDef::Bytes, vec![bytes]));
         }
         if name == "toVector" {

@@ -4766,6 +4766,15 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 /// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
     use commonfabric_core_verify::BootstrapLibraryOp::*;
+    let bytes = [
+        BytesFromBase64,
+        BytesFromHex,
+        BytesFromText,
+        BytesToBase64,
+        BytesToHex,
+        BytesToText,
+        BytesSha256,
+    ];
     [
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
@@ -4773,8 +4782,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
     ]
+    .into_iter()
+    .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
-    .into()
+    .collect()
 }
 
 fn oracle_query(

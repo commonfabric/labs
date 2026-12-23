@@ -1010,6 +1010,7 @@ for (
     ...hashSamples,
   ]
 ) {
+  // The vectors check the hash against an implementation of its own.
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   add("bytes", "sha256", [bytes], () => hash);
 }
