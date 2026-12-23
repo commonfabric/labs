@@ -127,7 +127,7 @@ describe("compare-row-plans", () => {
           comparer: compiler,
         });
         const kinds = new Set(shelf.differences.map(({ kind }) => kind));
-        expect(kinds).toEqual(new Set(["code", "interface", "stored data"]));
+        expect(kinds).toEqual(new Set(["interface", "stored data"]));
         expect(shelf.differences.some(({ urgent }) => urgent)).toBe(false);
         expect(shelf.failure).toBeUndefined();
         expect(shelf.relocked).toBeUndefined();
@@ -177,17 +177,20 @@ describe("compare-row-plans", () => {
     it("says where only another lock lets the source compile", async () => {
       const compiler = await compilerPath();
       await withTree(async (root) => {
-        const after = await editing(root, "s/boxes/crates/g", compiler);
+        // Each label has a number in the lock, and this one goes away.
+        const checked = 's/RequiresIntegrity<number, "Approval">/number/';
+        const after = await editing(root, checked, compiler);
         const [shelf] = await compareRowPlans(root, {
           before: compiler,
           after,
           comparer: compiler,
         });
         expect(shelf.relocked).toContain("PLAN-11");
+        expect(shelf.failure).toBeUndefined();
         const kinds = shelf.differences.filter(({ urgent }) => urgent)
           .map(({ kind }) => kind);
         expect(kinds).toContain("identifier retired");
-      });
+      }, LABELLED);
     });
 
     it("compares the rest where the base compiler refuses one source", async () => {

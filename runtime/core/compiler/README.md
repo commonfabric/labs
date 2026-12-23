@@ -72,10 +72,11 @@ verification.
 
 `commonfabric-compiler --compare BEFORE_DIR AFTER_DIR` lists the differences
 between two output directories of one entry as JSON, each with a kind from the
-fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). The later
-compile has to start from the lock that the earlier one wrote. `refused` lists
-the earlier plans that this build's verifier no longer accepts.
-`deno task compare-row-plans` runs it over every pattern of the base commit.
+fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
+the kinds that a reviewer looks at first. The later compile has to start from
+the lock that the earlier one wrote. `refused` lists the earlier plans that this
+build's verifier no longer accepts. `deno task compare-row-plans` runs it over
+every pattern of the base commit.
 
 ## Module exchange declarations
 

@@ -30,9 +30,11 @@ reference in `patterns-legacy/`.
 `deno task compare-row-plans` runs where a change reaches the compiler. It
 compiles the patterns of the base commit with that commit's compiler and with
 the changed one, and writes how the plans differ into the job summary, by kind.
-A label that became looser, a pattern that no longer compiles, and an earlier
-plan that the verifier now refuses also raise a warning. The task fails only
-where it cannot compare.
+These also raise a warning: a label that became looser, other writers of a
+field, a lock number that is no longer used, a pattern that one of the
+compilers refuses, and an earlier plan that the verifier now refuses. `code`
+stands for a difference that the comparison did not look into. The task fails
+only where it cannot compare.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
