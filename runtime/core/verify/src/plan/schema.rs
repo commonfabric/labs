@@ -266,16 +266,13 @@ impl<'a> Schema<'a> {
                     kind: RefKind::RowRef { .. } | RefKind::Instance { .. },
                 }
                 | TypeDef::Blob
-                | TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                } => true,
+                | TypeDef::Null => true,
+                // Only the operations of JSON read an unknown value (LANG-142).
+                TypeDef::Opaque => false,
                 _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
             };
-            let mut unstorable = matches!(
-                ty,
-                TypeDef::FunctionLocal { .. } | TypeDef::Map { .. } | TypeDef::Set { .. }
-            )
-            .then_some(id);
+            let mut unstorable =
+                matches!(ty, TypeDef::Map { .. } | TypeDef::Set { .. }).then_some(id);
             let mut reference = matches!(ty, TypeDef::Reference { .. });
             let mut library_type = profile::is_scalar(ty)
                 || matches!(
@@ -283,9 +280,7 @@ impl<'a> Schema<'a> {
                     TypeDef::Record { .. }
                         | TypeDef::Array { .. }
                         | TypeDef::Optional { .. }
-                        | TypeDef::FunctionLocal {
-                            ty: FunctionType::Null
-                        }
+                        | TypeDef::Null
                 );
             visit_types(ty, |id| {
                 unstorable = unstorable.or(schema.unstorable_types[id.0 as usize]);
@@ -359,9 +354,6 @@ impl<'a> Schema<'a> {
     pub fn storable(&self, id: TypeId) -> Check {
         self.ty(id)?;
         match self.unstorable_types[id.0 as usize] {
-            Some(leaf) if matches!(self.ty(leaf)?, TypeDef::FunctionLocal { .. }) => {
-                Err(StoredNull(leaf))
-            }
             Some(leaf) => Err(StoredCollection(leaf)),
             None => Ok(()),
         }
@@ -595,21 +587,11 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
-            (
-                TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                },
-                JsonShape::Scalar,
-            ) => Ok(()),
+            (TypeDef::Opaque | TypeDef::Null, JsonShape::Scalar) => Ok(()),
             (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
                 numbered(types, 2)?;
                 require(
-                    matches!(
-                        self.ty(types[&0])?,
-                        TypeDef::FunctionLocal {
-                            ty: FunctionType::Null
-                        }
-                    ),
+                    matches!(self.ty(types[&0])?, TypeDef::Null),
                     InvalidConstant,
                 )?;
                 child(*value, types[&1])?;
@@ -621,7 +603,7 @@ impl<'a> Schema<'a> {
                             shape: JsonShape::Nullable { .. },
                             ..
                         }
-                    ),
+                    ) && !matches!(self.ty(types[&1])?, TypeDef::Opaque),
                     InvalidConstant,
                 )
             }
@@ -659,8 +641,10 @@ impl<'a> Schema<'a> {
                     let Constant::Json { shape, .. } = self.constant(*id)? else {
                         return Err(InvalidConstant);
                     };
+                    // An opaque case would match every value.
                     require(
-                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. })
+                            && !matches!(self.ty(*ty)?, TypeDef::Opaque),
                         InvalidConstant,
                     )
                 })
@@ -776,6 +760,7 @@ impl<'a> Schema<'a> {
     fn literal(&self, id: TypeId, literal: &Literal) -> Check {
         match (self.ty(id)?, literal) {
             (TypeDef::Unit, Literal::Unit)
+            | (TypeDef::Null, Literal::Null)
             | (TypeDef::Bool, Literal::Bool { .. })
             | (TypeDef::Int, Literal::Int { .. })
             | (TypeDef::Time, Literal::Time { .. })
@@ -1034,13 +1019,7 @@ impl<'a> Schema<'a> {
                             relation: id,
                             field,
                         })
-                        && matches!(
-                            self.ty(def.ty.ty)?,
-                            TypeDef::Bool
-                                | TypeDef::String
-                                | TypeDef::Number
-                                | TypeDef::Enum { .. }
-                        ),
+                        && is_plain_scalar(&self.plan.types, def.ty.ty),
                     InvalidRelationShape,
                 )?;
             }

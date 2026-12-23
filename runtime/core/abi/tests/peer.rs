@@ -6,7 +6,7 @@ use commonfabric_core_abi::peer::*;
 use commonfabric_core_exec::client::views::Field;
 use commonfabric_core_ir::{
     bundle::content_hash,
-    plan::{PlanHash, RelationId},
+    plan::{PlanHash, RelationId, UnavailableReason},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
@@ -70,17 +70,30 @@ fn image() -> Image {
         role: ReadRole::Reader,
         audience_label: readers(&["alice", "bob"]),
         existence_label: Label::default(),
-        fields: BTreeMap::from([(
-            "title".into(),
-            Field {
-                wrapped: false,
-                value: Some(Value::text(&"Kettle".into())),
-                labels: vec![readers(&["alice"])],
-                references: [([2; 32], RelationId(4)), ([1; 32], RelationId(3))]
-                    .into_iter()
-                    .collect(),
-            },
-        )]),
+        fields: BTreeMap::from([
+            (
+                "price".into(),
+                Field {
+                    wrapped: false,
+                    reason: Some(UnavailableReason::Error),
+                    value: None,
+                    labels: vec![readers(&["alice"])],
+                    references: Default::default(),
+                },
+            ),
+            (
+                "title".into(),
+                Field {
+                    wrapped: false,
+                    reason: None,
+                    value: Some(Value::text(&"Kettle".into())),
+                    labels: vec![readers(&["alice"])],
+                    references: [([2; 32], RelationId(4)), ([1; 32], RelationId(3))]
+                        .into_iter()
+                        .collect(),
+                },
+            ),
+        ]),
         pending: BTreeMap::from([
             ("avatar".into(), Pending::Waiting),
             ("inherited".into(), Pending::Separate),
@@ -200,6 +213,16 @@ fn kind(bytes: &[u8]) -> u8 {
 fn t_xspace_18_every_message_has_one_encoding_that_reads_back() {
     round_trip(requests());
     round_trip(replies());
+}
+
+#[test]
+fn a_failed_value_has_exactly_one_label() {
+    for labels in [vec![], vec![readers(&["alice"]), readers(&["bob"])]] {
+        let mut image = image();
+        image.fields.get_mut("price").unwrap().labels = labels;
+        let bytes = Framed::from(Reply::Image(Box::new(image))).encode();
+        assert!(Framed::<Reply>::decode(&bytes.unwrap()).is_err());
+    }
 }
 
 #[test]

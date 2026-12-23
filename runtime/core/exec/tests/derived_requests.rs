@@ -1,6 +1,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, sync::OnceLock};
+#[path = "support/compiler.rs"]
+mod compiler;
+
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::OnceLock};
 
 use commonfabric_core_exec::{
     demand::Consumer,
@@ -48,10 +51,7 @@ impl Drop for Temp {
 fn plan() -> &'static [u8] {
     static PLAN: OnceLock<Vec<u8>> = OnceLock::new();
     PLAN.get_or_init(|| {
-        let dir = Temp::new();
-        let source = dir.0.join("main.ts");
-        fs::write(
-            &source,
+        compiler::compile(
             r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
             interface Input { query: PerSpace<string> }
             export const Search=pattern<Input,{ waiting:boolean }>(s=>{
@@ -59,29 +59,7 @@ fn plan() -> &'static [u8] {
                 return {waiting:answer.pending};
             });"#,
         )
-        .unwrap();
-        let output = Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "run",
-                "--locked",
-                "--quiet",
-                "-p",
-                "commonfabric-core-compiler",
-                "--",
-                "--compile",
-            ])
-            .arg(source)
-            .arg("--out-dir")
-            .arg(&dir.0)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::read(dir.0.join("root.plan")).unwrap()
+        .plan_bytes
     })
 }
 

@@ -497,6 +497,53 @@ fn native_http() {
 }
 
 #[test]
+fn a_response_gives_its_status_and_the_headers_that_the_request_lists() {
+    let report = run(
+        r#"import {pattern,fetch,type PatternState} from "@commonfabric/pattern-language";
+type State={path:string};
+export default pattern((s:PatternState<State>)=>{
+ const page=fetch({url:s.path,responseHeaders:["Link","Retry-After"]});
+ const plain=fetch({url:"/plain",sink:"plain"});
+ const slow=page.result?.headers.get("Retry-After");
+ return {
+  text:page.result?.text ?? "none",
+  status:page.result?.status ?? 0,
+  ok:page.result?.ok ?? false,
+  next:page.result?.headers.get("Link") ?? "absent",
+  wait:slow===undefined?"now":slow,
+  plain:plain.result===undefined?(plain.error ?? "none"):`${plain.result.status}${plain.result.text}`,
+ };
+});"#,
+        r#"import {test, mock, wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const pages=test("pages",t=>{
+ const a=t.owner("ada");
+ const p=P({path:"/1"});
+ return [
+  mock("http",{ok:"one",headers:{"link":"</2>; rel=next","ETag":"unlisted"}}),
+  mock("plain",{ok:"",status:304,headers:{"Link":"unasked"}}),
+  a.sees(p.text,"none"),a.sees(p.plain,"none"),wait(1),
+  a.sees(p.text,"one"),a.sees(p.status,200),a.sees(p.ok,true),
+  a.sees(p.next,"</2>; rel=next"),a.sees(p.wait,"now"),a.sees(p.plain,"304"),
+ ];
+});
+export const busy=test("busy",t=>{
+ const a=t.owner("ada");
+ const p=P({path:"/1"});
+ return [
+  mock("http",{ok:"later",status:429,headers:{"Retry-After":"30"}}),
+  a.sees(p.status,0),wait(1),
+  a.sees(p.status,429),a.sees(p.ok,false),a.sees(p.text,"later"),
+  a.sees(p.next,"absent"),a.sees(p.wait,"30"),
+ ];
+});"#,
+        2,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn native_dialog_tool() {
     let report = run(
         r#"import {pattern,handler,llmDialog,type PatternState} from "@commonfabric/pattern-language";
