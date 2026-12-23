@@ -135,6 +135,9 @@ pub(crate) struct Peer {
     pub(super) id: SpaceId,
     pub engine: bool,
     router_identity: std::sync::OnceLock<Option<String>>,
+    /// What proves this session's viewer to other servers. It is dropped with
+    /// the session, after which nothing here may use it.
+    evidence: std::sync::OnceLock<Arc<commonfabric_core_abi::peer::ForwardedSession>>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -228,6 +231,7 @@ impl Peer {
                 authority: identity.1,
                 engine,
                 router_identity: std::sync::OnceLock::new(),
+                evidence: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 reviews: Mutex::default(),
@@ -417,6 +421,19 @@ impl Peer {
 
     pub(crate) fn mark_routed(&self, router_identity: Option<String>) {
         let _ = self.router_identity.set(router_identity);
+    }
+
+    /// Keeps `evidence` for as long as this session, and lends it to `remote`
+    /// for this viewer's reads. Called before the session dispatches anything.
+    pub(crate) fn lend(
+        &self,
+        remote: &dyn super::remote::RemoteView,
+        evidence: commonfabric_core_abi::peer::ForwardedSession,
+    ) {
+        if let Ok(authority) = self.verified.read_authority() {
+            let evidence = self.evidence.get_or_init(|| Arc::new(evidence));
+            remote.admit(self.session.principal, authority, evidence);
+        }
     }
 
     /// Replaces this session's identifiers with those of the routed session
@@ -2616,6 +2633,7 @@ impl Shared {
                 None,
             ));
         }
+        self.schedule_views(id, live.view_expiry());
         Ok(())
     }
 
@@ -3511,6 +3529,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3520,7 +3540,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;
@@ -5005,6 +5026,8 @@ pub(super) enum Publication {
     Releases,
     Home(BTreeSet<SpaceId>),
     Merge,
+    /// The time in seconds. No row, right or plan changed.
+    Clock(i64),
     Space,
     Departed(SpaceId, Vec<(u32, u32)>),
     Private,
@@ -5048,6 +5071,10 @@ impl Live {
 
     pub(super) fn publish_home(&mut self, id: BTreeSet<SpaceId>) -> HostResult<()> {
         self.release(None, true, None, Publication::Home(id))
+    }
+
+    pub(super) fn publish_clock(&mut self, now: i64) -> HostResult<()> {
+        self.release(None, true, None, Publication::Clock(now))
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
@@ -5242,6 +5269,8 @@ impl Live {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
+                        (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
+                        (_, Publication::Clock(_)) => return true,
                         (Some(read), Publication::Application(instance, destination, _)) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.

@@ -280,10 +280,14 @@ export declare function onInsert(
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
 
-/** Reads the one subject attested by the projected label. */
+/**
+ * Reads the one subject attested by the projected label. `"authored-by"` names
+ * the person who wrote the value. `"authored-for"` names that person too, and
+ * also the person for whom an agent wrote it.
+ */
 export declare function principalOf(
   value: unknown,
-  kind: "authored-by" | "represents-principal",
+  kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined;
 
 /**
@@ -589,7 +593,10 @@ interface DemandOptions {
   /** Repeatability declaration checked against the installation. */
   repeatable?: true;
 
-  /** Duration of one cache bucket, in milliseconds. */
+  /**
+   * Duration of one cache bucket, in milliseconds. The shortest is 60000, one
+   * minute.
+   */
   freshness_interval_ms?: number;
 
   /** Maximum requests per second at this site and label class. */
