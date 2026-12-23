@@ -847,11 +847,16 @@ export function registerRowControls() {
     /** Constructs the row of faces, its count and its quiet line. */
     constructor() {
       super(`
+        /* Its own width, also where a column would stretch it. */
         :host { display:inline-flex; align-items:center; height:28px;
-          vertical-align:middle; cursor:pointer; white-space:nowrap }
+          vertical-align:middle; cursor:pointer; white-space:nowrap;
+          align-self:flex-start; flex:none }
         .faces { display:inline-flex; height:28px }
+        /* Each face is backed and edged by the surface, so the one before
+           it does not show through where they overlap. */
         .faces cf-profile-badge { font-size:14px; pointer-events:none;
-          flex:none; border-radius:50%;
+          flex:none; border-radius:50%; position:relative;
+          background:var(--cf-theme-color-surface,#fff);
           box-shadow:0 0 0 1.5px var(--cf-theme-color-surface,#fff) }
         .faces cf-profile-badge + cf-profile-badge { margin-left:-8px }
         .more { margin-left:6px; font-size:12px; font-weight:600;

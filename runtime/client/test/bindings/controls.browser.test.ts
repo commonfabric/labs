@@ -665,7 +665,7 @@ describe("controls", { ignore: unitOnly }, () => {
         return route.fulfill({
           contentType: "text/html",
           body: `<!doctype html>
-            <main><cf-people id="group"></cf-people>
+            <main style="display:flex;flex-direction:column;width:600px"><cf-people id="group"></cf-people>
               <cf-profile-badge id="beside" variant="circle"></cf-profile-badge></main>
             <cf-people id="bare"></cf-people>
             <script type="module">
