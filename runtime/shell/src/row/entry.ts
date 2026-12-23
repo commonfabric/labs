@@ -115,13 +115,16 @@ async function deployment(initial?: SignedDescription): Promise<Deployment> {
   return server;
 }
 
+/** Returns the immutable path of a file every build has. */
+function buildPath({ manifest }: VerifiedBuild, name: string) {
+  return manifest.files.find((f) => f.name === name)!.path;
+}
+
 /** Keeps the worker and core together when the entry uses a signed listing. */
-function resources({ manifest }: VerifiedBuild): PatternAssets {
-  const path = (name: string) =>
-    manifest.files.find((f) => f.name === name)!.path;
+function resources(build: VerifiedBuild): PatternAssets {
   return {
-    worker: path("worker.js"),
-    wasm: path("commonfabric_core_wasm.wasm"),
+    worker: buildPath(build, "worker.js"),
+    wasm: buildPath(build, "commonfabric_core_wasm.wasm"),
   };
 }
 
@@ -201,6 +204,10 @@ async function browserRuntime(
   const inlinePatterns = new Set<
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
+  const patternAssets = async (): Promise<PatternAssets> => ({
+    ...(assets ?? resources(await verifiedBuild(server, "startup"))),
+    guestHolder: "/.guest",
+  });
   let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -588,7 +595,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -712,7 +719,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -842,20 +849,22 @@ export async function startRowShell(
       );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
-      const url = URL.createObjectURL(await build.file("main.js").blob());
-      try {
-        const module = await import(url);
-        if (typeof module.startRowShell === "function") {
-          // This build consumed the device link before it loaded the next.
-          await module.startRowShell(
-            initialUrl,
-            resources(build),
-            { kind: "absent" },
-            build.signedDescription,
-          );
-        }
-      } finally {
-        URL.revokeObjectURL(url);
+      // The page's policy admits a script only from the server, and the
+      // path contains the digest of the bytes just verified.
+      const main = new URL(buildPath(build, "main.js"), location.origin).href;
+      // The page's own module is still evaluating while it awaits this call,
+      // so an import of it here would never settle.
+      const module = main === import.meta.url
+        ? { startRowShell }
+        : await import(main);
+      if (typeof module.startRowShell === "function") {
+        // This build consumed the device link before it loaded the next.
+        await module.startRowShell(
+          initialUrl,
+          resources(build),
+          { kind: "absent" },
+          build.signedDescription,
+        );
       }
       return;
     }

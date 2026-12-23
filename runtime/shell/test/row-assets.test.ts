@@ -1065,7 +1065,7 @@ it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
     );
     await writer(room);
     await open(room);
-    const guest = page.frameLocator("cf-iframe iframe");
+    const guest = page.frameLocator("cf-iframe iframe").frameLocator("iframe");
     await guest.getByText("true", { exact: true }).waitFor();
     const press = async (name: string) => {
       await page.getByRole("button", { name, exact: true }).click();
@@ -2282,90 +2282,6 @@ describe("row-assets", () => {
         rows: Array(512).fill({ 0: "Ada", 1: "", 2: [], 3: "Other" }),
       });
       for (let i = 0; i < 8; i++) await cli("call", board + "/file", batch);
-      // Temporary diagnostic: records what replaces the text as it is typed.
-      const began = Date.now();
-      let wrong = 0;
-      const say = (text: string) =>
-        console.log(
-          `DIAG ${Date.now() - began} ` +
-            text.replaceAll("\n", " / ").slice(0, 900),
-        );
-      page.on("console", (m) => say("console " + m.type() + " " + m.text()));
-      page.on("pageerror", (e) => say("pageerror " + e.message));
-      page.on("websocket", (socket) => {
-        const note =
-          (way: string) => (frame: { payload: string | Uint8Array }) =>
-            say(
-              `${way} ${frame.payload.length} type=${
-                typeof frame.payload === "string" ? "text" : frame.payload[5]
-              }`,
-            );
-        socket.on("framesent", note("sent"));
-        socket.on("framereceived", note("received"));
-      });
-      await page.addInitScript(() => {
-        const log: string[] = [];
-        Object.assign(globalThis, { typingLog: log });
-        const native = Object.getOwnPropertyDescriptor(
-          HTMLInputElement.prototype,
-          "value",
-        )!;
-        Object.defineProperty(HTMLInputElement.prototype, "value", {
-          ...native,
-          set(this: HTMLInputElement, value: string) {
-            if (this.placeholder.startsWith("Search")) {
-              log.push(
-                `${Date.now()} write ${JSON.stringify(value)} over ` +
-                  JSON.stringify(native.get!.call(this)),
-              );
-            }
-            native.set!.call(this, value);
-          },
-        });
-        addEventListener("input", (event) => {
-          const field = event.composedPath()[0];
-          if (
-            field instanceof HTMLInputElement &&
-            field.placeholder.startsWith("Search")
-          ) {
-            log.push(
-              `${Date.now()} input ${JSON.stringify(native.get!.call(field))}`,
-            );
-          }
-        }, true);
-      });
-      for (let visit = 0; visit < 4; visit++) {
-        say(`visit ${visit}`);
-        await page.goto("about:blank");
-        try {
-          await open(board);
-          const field = input(page, "Search");
-          const rows = page.locator("aside li button");
-          await rows.nth(49).waitFor();
-          say("board shown");
-          await field.pressSequentially("lun");
-          say("typed");
-          await settled(page);
-          const list = await rows.allTextContents();
-          const text = await field.inputValue();
-          if (list[0] !== "#1 Lunch · 0 comments" || text !== "lun") wrong++;
-          say(`input=${text} rows=${list.length} first=${list[0]}`);
-          const log = await page.evaluate(() =>
-            (globalThis as unknown as { typingLog: string[] }).typingLog
-          );
-          for (const line of log) {
-            const [at, ...rest] = line.split(" ");
-            say(`page ${Number(at) - began} ${rest.join(" ")}`);
-          }
-          await field.clear();
-          await settled(page);
-        } catch (error) {
-          wrong++;
-          say("failed " + error);
-          say("body " + await page.locator("body").innerText());
-        }
-      }
-      expect(wrong).toBe(0);
       await open(board);
       const search = input(page, "Search");
       const topics = page.locator("aside li button");

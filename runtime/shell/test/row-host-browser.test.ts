@@ -590,8 +590,83 @@ describe("row-host-browser", () => {
   );
 });
 
+/**
+ * Draws the guest in the shell, whose policy admits no inline script, from
+ * sign-in through its other panels, an update and the embedded route.
+ */
+async function exerciseShell(
+  page: Page,
+  address: string,
+  url: string,
+  seed: Uint8Array,
+) {
+  const violations: string[] = [];
+  await page.exposeFunction("violated", (violation: string) => {
+    violations.push(violation);
+  });
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => {
+      Reflect.get(globalThis, "violated")(
+        event.effectiveDirective + " " + event.blockedURI,
+      );
+    });
+  });
+  const route = rowLocation(new URL(url), { address, embed: false });
+  await page.goto(
+    route.href + "#k=" +
+      seed.toBase64({ alphabet: "base64url", omitPadding: true }),
+  );
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const holder = page.locator("cf-iframe iframe");
+  const frame = holder.contentFrame().locator("iframe");
+  const button = frame.contentFrame().locator("button");
+  await button.filter({ hasText: /^0$/ }).waitFor();
+  await page.locator('cf-map .map-pin[title="Park"]').waitFor();
+  for (const element of [holder, frame]) {
+    expect(await element.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(await element.getAttribute("title")).toBe("Board");
+  }
+  expect(await button.getAttribute("data-popup")).toBe("blocked");
+  expect(await button.getAttribute("data-navigation")).toBe("blocked");
+  expect(
+    await button.evaluate(() => [
+      self.origin,
+      location.href,
+      parent.length,
+      parent.parent.length,
+    ]),
+  ).toEqual(["null", "about:srcdoc", 0, 0]);
+  await button.click();
+  await frame.contentFrame().locator("button[data-outcome=committed]")
+    .filter({ hasText: /^2$/ }).waitFor();
+
+  await page.getByRole("link", { name: "Inspector" }).click();
+  await page.getByRole("button", { name: "Show source history" }).waitFor();
+  await page.getByRole("link", { name: "Members" }).click();
+  await page.getByRole("button", { name: "Make single-use link" }).waitFor();
+  await page.getByRole("link", { name: "History" }).click();
+  await page.getByLabel("History position").waitFor();
+
+  await page.goto(route.href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  await page.evaluate(() =>
+    history.replaceState({ ...history.state, cfUpdate: true }, "")
+  );
+  await page.reload();
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(await page.evaluate(() => history.state.cfUpdate)).toBeUndefined();
+
+  await page.goto(rowLocation(new URL(url), { address, embed: true }).href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(violations).toEqual([]);
+}
+
+/** Where the installed pattern is drawn, and which pattern it is. */
+type Surface = "host" | "shell" | "links";
+
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
-async function compiledGuest(page: Page, links = false) {
+async function compiledGuest(page: Page, surface: Surface = "host") {
+  const links = surface === "links";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -724,6 +799,10 @@ addEventListener("message",function listen(event) {
           "https://tile.openstreetmap.org/**",
           (route) => route.abort(),
         );
+        if (surface === "shell") {
+          await exerciseShell(page, address, url, seed);
+          return;
+        }
         if (links) {
           const client = await RowDriver.connectDirectory(
             url,
@@ -814,8 +893,16 @@ describe("compiled guest", () => {
   it(
     "renders a sandboxed guest across origins and commits its verb before a fresh mount",
     { ignore: noChrome },
-    () => chrome(compiledGuest),
+    () => chrome((page) => compiledGuest(page)),
   );
+
+  it("draws the guest in the shell under its page policy", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, "shell")));
+
+  it("draws the guest in the shell under its page policy in WebKit", {
+    ignore: !playwrightInstalled("webkit"),
+  }, () => webkit((page) => compiledGuest(page, "shell")));
 });
 
 const linkPattern = `
@@ -1047,9 +1134,9 @@ async function exerciseLinks(
 describe("links and title", () => {
   it("T-CLIENT-31 hands requests to an embedder and navigates from the shell", {
     ignore: noChrome,
-  }, () => chrome((page) => compiledGuest(page, true)));
+  }, () => chrome((page) => compiledGuest(page, "links")));
 
   it("T-CLIENT-31 follows released links in WebKit", {
     ignore: !playwrightInstalled("webkit"),
-  }, () => webkit((page) => compiledGuest(page, true)));
+  }, () => webkit((page) => compiledGuest(page, "links")));
 });

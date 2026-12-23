@@ -72,6 +72,13 @@ export interface PatternAssets {
 
   /** Browser core path. */
   wasm: string;
+
+  /**
+   * Path of the document that holds a guest frame. A page whose policy
+   * admits no inline script needs one. Without it, the page embeds each
+   * guest itself.
+   */
+  guestHolder?: string;
 }
 
 /**
@@ -163,6 +170,9 @@ export async function mountPattern(
       device.principal,
       () => current.welcome,
       report,
+      assets.guestHolder === undefined
+        ? undefined
+        : new URL(assets.guestHolder, location.origin),
     );
     const provider = document.createElement("cf-theme");
     // A previous build may have registered the element in this document.
