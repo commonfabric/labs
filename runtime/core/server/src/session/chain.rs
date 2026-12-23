@@ -98,6 +98,26 @@ impl Policy {
             != Some(false)
     }
 
+    /// Whether the revocation of one of `session`'s delegations, or of its
+    /// read grant, is on record, so that no later check can accept them.
+    /// Unavailable records are no such evidence: they refuse the session for
+    /// as long as they are unavailable.
+    pub(crate) fn on_record(&self, session: &crate::interconnect::SessionDelegation) -> bool {
+        let revoked = |issuer: &MlDsa65Did, id, delegate: &MlDsa65Did| {
+            self.revocations.revoked(issuer, id, delegate) == Some(true)
+        };
+        session
+            .chain
+            .iter()
+            .filter_map(|link| Delegation::decode(link).ok())
+            .any(|link| revoked(&link.issuer, link.id, &link.delegate))
+            || session
+                .reads_for
+                .as_ref()
+                .and_then(|grant| ReadDelegation::decode(grant).ok())
+                .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
+    }
+
     fn accepts(&self, link: &Delegation) -> bool {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,

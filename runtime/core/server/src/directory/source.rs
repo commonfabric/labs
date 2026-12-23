@@ -27,7 +27,10 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{LineageId, PlanHash, decode_plan, executable_hash},
 };
-use commonfabric_core_store::binding::{self, SourceFiles, SourcePlan};
+use commonfabric_core_store::{
+    binding::{self, SourceFiles, SourcePlan},
+    history,
+};
 use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
 
 // PLAN-104 reports the verified bindings, including those of linked plans.
@@ -230,6 +233,15 @@ impl Reply<'_> {
     }
 
     fn diagnostic(&mut self, rule: &str, message: impl Into<String>) -> Option<Vec<u8>> {
+        self.classified(ReasonClass::Invalid, rule, message)
+    }
+
+    fn classified(
+        &mut self,
+        class: ReasonClass,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Option<Vec<u8>> {
         let error = wire::Diagnostic {
             file: self.entry.into(),
             line: 1,
@@ -239,7 +251,7 @@ impl Reply<'_> {
             severity: wire::Severity::Error,
         };
         self.failure(
-            ReasonClass::Invalid,
+            class,
             SaveResult::Rejected {
                 diagnostics: vec![error],
             },
@@ -254,6 +266,13 @@ impl Reply<'_> {
                 return self.diagnostic(
                     "migration-required",
                     "The schema change requires a migration",
+                );
+            }
+            SaveRefusal::TooLarge => {
+                return self.classified(
+                    reason.class(),
+                    "commit-pages",
+                    "The save is larger than one commit can hold",
                 );
             }
             SaveRefusal::Compile => {
@@ -913,13 +932,11 @@ impl Live {
             Err(AdminError::Refused(class)) => {
                 return Ok((reply.failure(class, SaveResult::Refused), false));
             }
-            // Nothing of the commit remains (STORE-83).
-            Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
-                return Ok((
-                    reply.failure(ReasonClass::Budget, SaveResult::Refused),
-                    false,
-                ));
-            }
+            // On a branch, the save itself is the commit.
+            Err(
+                AdminError::Store(binding::Error::WalBudgetExceeded)
+                | AdminError::History(history::Error::Store(binding::Error::WalBudgetExceeded)),
+            ) => return Ok((reply.refusal(SaveRefusal::TooLarge), false)),
             Err(e) => return Err(format!("Save failed: {e:?}").into()),
         };
         let links = prepared.declarations[..prepared.declarations.len() - 1]

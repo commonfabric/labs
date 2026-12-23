@@ -588,7 +588,7 @@ describe("runner-view", () => {
             expect(titled("W".repeat(kept + 2))).toBe(cut);
           });
 
-          it("outlines each runner's slot strongly, labeling an idle one faintly with its runner's name, or its first letter where that is too long", () => {
+          it("outlines each idle runner's slot strongly, and nothing under a job's ball, labeling an idle one faintly with its runner's name, or its first letter where that is too long", () => {
             const elements = mount();
             const { view } = viewOf(elements);
             view.show(
@@ -602,7 +602,6 @@ describe("runner-view", () => {
             const ball = onlyBall(elements);
             const slots = outlines(elements.chrome);
             expect(slots.map(({ x, y, color }) => [x - ball.x, y - ball.y, color])).toEqual([
-              [0, 0, "#202020"],
               [24, 0, "#202020"],
               [48, 0, "#202020"],
             ]);
@@ -610,15 +609,25 @@ describe("runner-view", () => {
             expect(labels).toEqual([{ text: "2", color: "#909090" }, { text: "b", color: "#909090" }]);
           });
 
-          it("outlines a place in a box of places strongly and solid under the ball of a job it holds, and faintly and dotted while it is empty", () => {
+          it("draws nothing for a place in a box of places under the ball of a job settled in it, outlines it strongly while the ball arrives, and faintly and dotted while it is empty, fading in between", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            const rings = () => outlines(elements.chrome).map(({ color, dash }) => [color, dash.length > 0]);
+            const rings = () => outlines(elements.chrome).map(({ color, alpha, dash }) => [color, alpha, dash.length > 0]);
             view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, true);
-            expect(rings()).toEqual([["#202020", false]]);
+            expect(rings()).toEqual([]);
             view.show(boardOf([], { runners: [], recent: [HOSTED_KIND] }), noOutcome, false);
+            expect(rings()).toEqual([]);
+            browser.frame(SLOT_CHANGE_S / 2);
+            expect(rings()).toEqual([["#909090", 0.5, true]]);
             browser.frameUntil(() => browser.framesAsked === 0);
-            expect(rings()).toEqual([["#909090", true]]);
+            expect(rings()).toEqual([["#909090", 1, true]]);
+            view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            browser.frame(SLOT_CHANGE_S);
+            expect(onlyBall(elements).r).toBeLessThan(outlines(elements.chrome)[0].r);
+            expect(rings()).toEqual([["#202020", 1, false]]);
+            browser.frameUntil(() => browser.framesAsked === 0);
+            expect(rings()).toEqual([]);
           });
 
           it("outlines an offline runner's slot in red and crosses it out", () => {
@@ -822,19 +831,20 @@ describe("runner-view", () => {
           it("grows a new place out of an empty one, unless the board is shown afresh or the view is to stay still", () => {
             const elements = mount();
             const { view } = viewOf(elements);
+            const idle = boardOf([], { runners: [runner("ci-mac-01-1")] });
             view.show(boardOf([], { runners: [] }), noOutcome, true);
-            view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, false);
+            view.show(idle, noOutcome, false);
             expect(firstSlot(elements.chrome)).toEqual({ color: "#909090", drawn: 0.5, dot: 0 });
             browser.frame(SLOT_CHANGE_S);
             expect(firstSlot(elements.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
 
-            view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, true);
+            view.show(idle, noOutcome, true);
             expect(firstSlot(elements.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
 
             const still = mount();
             const { view: stillView } = viewOf(still, true);
             stillView.show(boardOf([], { runners: [] }), noOutcome, true);
-            stillView.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, false);
+            stillView.show(idle, noOutcome, false);
             expect(firstSlot(still.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
           });
 
@@ -897,11 +907,11 @@ describe("runner-view", () => {
           it("draws each running job's ball in its run's color in its runner's slot, and draws no more frames after", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            const board = boardOf([job(1, 7, { runner: "ci-mac-01-1" }), job(2, 8, { runner: "ci-mac-01-2" })], {
-              runners: [...RUNNERS, runner("ci-mac-01-3")],
-            });
-            view.show(board, noOutcome, true);
+            const runners = [...RUNNERS, runner("ci-mac-01-3")];
+            const board = boardOf([job(1, 7, { runner: "ci-mac-01-1" }), job(2, 8, { runner: "ci-mac-01-2" })], { runners });
+            view.show(boardOf([], { runners }), noOutcome, true);
             const [first, second] = outlines(elements.chrome);
+            view.show(board, noOutcome, true);
             browser.frame();
             expect(shown(elements)).toEqual([
               // Each ball covers its slot's ring, a pixel wide, whole.
@@ -934,6 +944,33 @@ describe("runner-view", () => {
             expect([after.x - before.x, after.y - before.y, after.r]).toEqual([24, 0, 10]);
           });
 
+          it("keeps the ring of a slot a job's ball moves to until the ball settles there, then drops it at once, and outlines the slot it left", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const places = () => outlines(elements.chrome).map(({ x, y }) => [x, y]);
+            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })]), noOutcome, true);
+            browser.frame();
+            const left = onlyBall(elements);
+            const [arrival] = places();
+            expect(arrival).not.toEqual([left.x, left.y]);
+            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-2" })]), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            browser.frame(SLOT_CHANGE_S);
+            expect(onlyBall(elements).x).toBeLessThan(arrival[0]);
+            expect(places()).toEqual([[left.x, left.y], arrival]);
+            // The arrival's ring is whole on every frame that shows the ball
+            // short of its place or its size, and gone on every frame that
+            // shows it in place.
+            const target = () => outlines(elements.chrome).filter(({ x, y }) => x === arrival[0] && y === arrival[1]);
+            browser.frameUntil(() => {
+              const { x, y, r } = onlyBall(elements);
+              const rest = x === arrival[0] && y === arrival[1] && r === left.r;
+              expect(target().map(({ alpha }) => alpha)).toEqual(rest ? [] : [1]);
+              return browser.framesAsked === 0;
+            }, 1000, 1 / 60);
+            expect(places()).toEqual([[left.x, left.y]]);
+          });
+
           it("puts a running job in its new slot at once while the view is to stay still", () => {
             const elements = mount();
             const { view } = viewOf(elements, true);
@@ -944,6 +981,8 @@ describe("runner-view", () => {
             browser.frame();
             expect(onlyBall(elements).x - before.x).toBe(24);
             expect(browser.framesAsked).toBe(0);
+            // Only the slot the ball left has a ring.
+            expect(outlines(elements.chrome).map(({ x, y }) => [x, y])).toEqual([[before.x, before.y]]);
           });
 
           it("grows a ball coming onto the board into sight, and puts it there whole while the view is to stay still", () => {
@@ -1278,9 +1317,9 @@ describe("runner-view", () => {
             const ball = onlyBall(elements);
             pointAt(elements.board, ball.x, ball.y);
             expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
-            // The slot's ring, which the ball covers.
-            const [ring] = outlines(elements.chrome);
-            pointAt(elements.board, ring.x - ring.r, ring.y);
+            // Where the slot's ring is when the slot is empty, which the ball
+            // covers.
+            pointAt(elements.board, ball.x - ball.r + 0.5, ball.y);
             expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
             // The corner of the slot, outside the ball.
             pointAt(elements.board, ball.x - ball.r + 1, ball.y - ball.r + 1);
@@ -1300,6 +1339,7 @@ describe("runner-view", () => {
               noOutcome,
               false,
             );
+            browser.frameUntil(() => browser.framesAsked === 0);
             const names = outlines(elements.chrome).map(({ x, y }) => {
               pointAt(elements.board, x, y);
               return [named(elements), elements.board.style.cursor];
@@ -1346,13 +1386,15 @@ describe("runner-view", () => {
               ...[runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true })),
               runner("ci-mac-01-3", false),
             ];
+            view.show(boardOf([], { runners }), noOutcome, true);
+            const slots = outlines(elements.chrome);
             view.show(
               boardOf([job(1, 7, { runner: "ci-mac-01-1" }), job(2, 7, { runner: "ci-mac-01-3" })], { runners }),
               noOutcome,
               true,
             );
             browser.frame();
-            const names = outlines(elements.chrome).map(({ x, y }) => {
+            const names = slots.map(({ x, y }) => {
               pointAt(elements.board, x, y);
               return named(elements);
             });
