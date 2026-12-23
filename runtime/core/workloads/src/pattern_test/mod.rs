@@ -28,6 +28,7 @@ mod effects;
 mod execution;
 mod gesture;
 mod presence;
+mod rules;
 mod setup;
 mod value;
 
@@ -173,7 +174,14 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                 }
                 let run = test.steps.iter().try_for_each(|step| {
                     current = Some(step);
-                    runner.step(&step.action)
+                    runner.step(&step.action).map_err(|detail| {
+                        let notes = std::mem::take(&mut runner.rules.notes);
+                        [detail]
+                            .into_iter()
+                            .chain(notes)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
                 });
                 result.batch_log = runner
                     .store
@@ -247,6 +255,7 @@ struct Runner<'a> {
     instances: Vec<Instance<'a>>,
     store: effects::Writer,
     effects: effects::Effects,
+    rules: rules::Rules,
     labels: LabelDictionary,
     public: u32,
     seed: [u8; 32],
@@ -302,13 +311,21 @@ impl Runner<'_> {
     }
 
     fn step(&mut self, action: &Action) -> Result<()> {
+        self.rules.begin_step();
         match action {
             Action::Mock(s, r) => {
                 self.effects.mock(s, r.clone());
                 Ok(())
             }
             Action::Wait(ms) => {
-                self.time = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                let end = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                while let Some(due) = self.rules.next_due(end) {
+                    self.time = due;
+                    self.expire_presence();
+                    self.settle()?;
+                    self.send_held()?;
+                }
+                self.time = end;
                 self.expire_presence();
                 self.settle()
             }
