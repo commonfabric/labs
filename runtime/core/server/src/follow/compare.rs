@@ -80,7 +80,8 @@ pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
 }
 
 /// Returns true if the bundle may have been written on another server. A
-/// compile in this process needs an operator who trusts it (SERVER-50).
+/// compile in this process needs an operator who trusts it (SERVER-50). A
+/// follow that has ended counts too, because its release can still run.
 fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
     let follows = live.core.store().list_follows()?;
     Ok(follows
