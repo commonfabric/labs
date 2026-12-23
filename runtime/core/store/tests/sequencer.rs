@@ -1375,7 +1375,10 @@ fn position_reads_reject_a_stale_generation_after_restore() {
 
 #[test]
 fn an_intact_plan_that_no_longer_decodes_has_the_lineage_that_runs_it() -> Result<()> {
-    use commonfabric_core_ir::{bundle::content_hash, plan::encode_executable};
+    use commonfabric_core_ir::{
+        bundle::content_hash,
+        plan::{PlanHash, encode_executable},
+    };
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("space");
