@@ -968,8 +968,8 @@ async function main() {
 A low-level try/catch is appropriate where the error is an answer rather than a
 failure. An `isFeatureSupported(): boolean` function, for example, can call
 something that throws when a feature is missing and translate the error into
-`false` (are all of the ED25519 features we need supported natively on this
-platform? if not, use a polyfill). Neither outcome is fatal, so the error is
+`false` (does this browser support the WebAuthn PRF extension? if not, offer
+another way to sign in). Neither outcome is fatal, so the error is
 not thrown on to be handled elsewhere.
 
 ### Avoid Singletons

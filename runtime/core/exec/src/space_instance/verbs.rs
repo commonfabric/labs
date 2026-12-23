@@ -13,7 +13,7 @@ use commonfabric_core_store::{
 
 use super::{
     ChangeCause, MembershipChange, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId,
-    Subject, VerifiedReview,
+    Subject, VerifiedReview, invitations::InvitationState,
 };
 
 pub use commonfabric_core_store::schema::admin::SpaceVerb;
@@ -130,6 +130,14 @@ impl SpaceInstance {
                 Err(Reason::new(ReasonClass::Policy))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
+            } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
+                // Without evidence of a gesture, an owner deletes only what no
+                // other subject can read (SPACE-26).
+                match self.shared(actor, now_ms) {
+                    Ok(false) => self.check(session, verb, None).map(|_| None),
+                    Ok(true) => Err(Reason::new(ReasonClass::Evidence)),
+                    Err(class) => Err(Reason::new(class)),
+                }
             } else {
                 self.verify(crypto, session, id, digest, evidence, now_ms)
                     .and_then(|proof| {
@@ -194,6 +202,32 @@ impl SpaceInstance {
 
     fn other_owner(&self, subject: Subject) -> bool {
         self.owners().any(|id| Subject::Principal(id) != subject)
+    }
+
+    /// Whether anyone but `actor` can read something of the space: a subject
+    /// other than `actor` with an entry of any role, a publication, or an
+    /// active invitation. In a home space a `sender` entry does not count,
+    /// since a sender there only delivers to its person (SPACE-13).
+    fn shared(&self, actor: super::PrincipalId, now_ms: i64) -> Result<bool, ReasonClass> {
+        let home = self.metadata.is_home;
+        let entries = self
+            .store
+            .members()
+            .snapshot()
+            .ok_or(ReasonClass::Unavailable)?;
+        let members = entries.iter().any(|e| {
+            e.member.subject != Subject::Principal(actor)
+                && !(home && e.member.role == Role::Sender)
+        });
+        let publications = self
+            .store
+            .list_publications()
+            .map_err(|_| ReasonClass::Unavailable)?;
+        let invited = self
+            .invitations(actor, now_ms)?
+            .iter()
+            .any(|i| i.state == InvitationState::Active);
+        Ok(members || !publications.is_empty() || invited)
     }
 
     // RULING-PENDING(SPACE-13). No transition may remove the final owner

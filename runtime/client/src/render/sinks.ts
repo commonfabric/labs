@@ -1,6 +1,6 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 
-import { writeStyle } from "./css.ts";
+import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
 
@@ -76,6 +76,9 @@ interface Writer {
 
   /** Releases resources held by the sink. */
   readonly dispose?: () => void;
+
+  /** Names the declaration a style sink refuses, as `refusedDeclaration()`. */
+  readonly refused?: (value: unknown, constant: boolean) => string | undefined;
 }
 
 const NAME = /^[a-z_][a-z0-9_.:-]*$/i;
@@ -94,8 +97,14 @@ const URL_ATTRIBUTES = new Set([
   "usemap",
   "xlink:href",
 ]);
+// The ARIA attributes here change how a screen reader presents elements
+// outside the one that carries them.
 const BLOCKED_ATTRIBUTES = new Set([
   "archive",
+  "aria-activedescendant",
+  "aria-flowto",
+  "aria-modal",
+  "aria-owns",
   "attributionsrc",
   "codebase",
   "http-equiv",
@@ -230,6 +239,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-theme", "theme".split(" ")],
+  ["cf-url-param", "name value".split(" ")],
   ["cf-vscroll", "fadeEdges flex showScrollbar snapToBottom".split(" ")],
   [
     "cf-vstack",
@@ -261,8 +271,8 @@ export function makeWriter(
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
-  const field = (sink.kind === "ComponentProperty" ? sink.property : name)
-    ?.toLowerCase();
+  const target = sink.kind === "ComponentProperty" ? sink.property : name;
+  const field = target?.toLowerCase();
   const style = sink.kind === "Style"
     ? field === "style" || field === "transition"
     : field === "style" &&
@@ -270,6 +280,16 @@ export function makeWriter(
         (component && sink.kind === "ComponentProperty"));
   return {
     dispose: writer.dispose,
+    refused:
+      target !== undefined && (sink.kind === "Style" || field === "style")
+        ? (value, constant) =>
+          refusedDeclaration(
+            node as DomElement,
+            target,
+            scalarText(value) ?? value,
+            constant,
+          )
+        : undefined,
     write(value) {
       try {
         const accepted = writer.write(value);
@@ -404,28 +424,31 @@ export function safeUrl(value: string): boolean {
   return URL.canParse(value, "https://row-client.invalid/");
 }
 
-/** Structural record columns are numbered in field-name order. */
+/**
+ * Reads a position by its field names. A plan without names numbers the
+ * columns in field-name order.
+ */
 function mapPosition(value: unknown) {
-  if (
-    !isPlainObject(value) || typeof value[0] !== "number" ||
-    typeof value[1] !== "number"
-  ) {
+  if (!isPlainObject(value)) throw new TypeError("Expected a map position");
+  const lat = value.lat ?? value[0], lng = value.lng ?? value[1];
+  if (typeof lat !== "number" || typeof lng !== "number") {
     throw new TypeError("Expected a map position");
   }
-  return { lat: value[0], lng: value[1] };
+  return { lat, lng };
 }
 
-/** Restores the map's named properties at the compiled row boundary. */
+/** Checks the values that a view supplies for the map's properties. */
 function mapProperty(property: string, value: unknown) {
   if (property === "center") return mapPosition(value);
   if (property !== "markers") return value;
   if (!Array.isArray(value)) throw new TypeError("Expected map markers");
   return value.map((item: unknown) => {
-    if (
-      !isPlainObject(item) ||
-      item[1] !== undefined && typeof item[1] !== "string"
-    ) throw new TypeError("Expected a map marker");
-    return { position: mapPosition(item[0]), title: item[1] };
+    if (!isPlainObject(item)) throw new TypeError("Expected a map marker");
+    const title = item.title ?? item[1];
+    if (title !== undefined && typeof title !== "string") {
+      throw new TypeError("Expected a map marker");
+    }
+    return { position: mapPosition(item.position ?? item[0]), title };
   });
 }
 

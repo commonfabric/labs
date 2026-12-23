@@ -13,7 +13,9 @@ pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
 /// Binds publication to the source lineage so a directory writer can find
 /// its projections without loading unrelated plans. A definition without a
-/// lineage cannot establish that directory writes reached the index.
+/// lineage cannot establish that directory writes reached the index. The
+/// store reads the lineage, the hash and the query to find the projections
+/// that a plan or a commit leaves behind.
 fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
     let mut bytes = lineage.0.to_vec();
     bytes.extend(hash.0);
@@ -58,18 +60,19 @@ impl ExecSpaceCore {
         hash: PlanHash,
         query: QueryId,
     ) -> binding::Result<Option<Site>> {
-        let bytes = directory_definition(plan.header.lineage, hash, query);
-        if let Some(ordinal) = snapshot.text_site(&bytes)? {
-            return Ok(Site::new(plan, &plan.queries[&query], ordinal));
-        }
-        let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? else {
+        let Some(mut site) = Site::new(plan, &plan.queries[&query], 0) else {
             return Ok(None);
         };
-        let mut site = Site::new(plan, &plan.queries[&query], ordinal);
-        if let Some(site) = &mut site {
+        let bytes = directory_definition(plan.header.lineage, hash, query);
+        if let Some(ordinal) = snapshot.text_site(&bytes)? {
+            site.index.id = ordinal;
+        } else if let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? {
+            site.index.id = ordinal;
             site.scan_only = true;
+        } else {
+            return Ok(None);
         }
-        Ok(site)
+        Ok(Some(site))
     }
 
     /// Installs missing sites before admitting a directory write. A new
@@ -184,7 +187,7 @@ impl DirectoryText {
     }
 
     pub(crate) fn prepare(&self) -> impl DeriveHook {
-        Prepare([self.sites.clone(), self.roots.clone()], Vec::new())
+        Prepare(vec![self.sites.clone(), self.roots.clone()], Vec::new())
     }
 }
 
@@ -452,10 +455,74 @@ pub(super) fn root_writes(
             Ok(())
         })?;
     }
-    Ok(Prepare([roots, directory], Vec::new()))
+    Ok(Prepare(vec![roots, directory], Vec::new()))
 }
 
-pub(super) struct Prepare(pub [Sites; 2], Vec<Change>);
+/// Finds a lineage's published sites, whichever executable and layout each
+/// one serves.
+fn published_sites(
+    snapshot: &binding::Snapshot,
+    lineage: LineageId,
+) -> binding::Result<Vec<Sites>> {
+    let published = snapshot.published_text_sites(&lineage.0)?;
+    let hashes: BTreeSet<_> = published
+        .keys()
+        .filter_map(|definition| definition.get(32..)?.first_chunk())
+        .map(|&hash| PlanHash(hash))
+        .collect();
+    let mut sites = Vec::new();
+    for hash in hashes {
+        let bytes = snapshot
+            .plan_bytes(hash)?
+            .ok_or(Error::Format("Missing application plan"))?;
+        let plan =
+            decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+        let mut layouts = [Sites::new(), Sites::new()];
+        for (&id, query) in &plan.queries {
+            let definitions = [
+                definition(lineage, hash, id),
+                directory_definition(lineage, hash, id),
+            ];
+            for (layout, definition) in layouts.iter_mut().zip(definitions) {
+                if let Some(&ordinal) = published.get(&definition)
+                    && let Some(site) = Site::new(&plan, query, ordinal)
+                {
+                    layout.entry(lineage).or_default().insert(id, site);
+                }
+            }
+        }
+        sites.extend(layouts);
+    }
+    Ok(sites)
+}
+
+/// Maintains the published sites of every lineage whose rows a batch
+/// changes, for a batch that no single plan produced.
+#[derive(Default)]
+pub(crate) struct PublishedText(Prepare);
+
+impl DeriveHook for PublishedText {
+    fn flush(&mut self, relation: RelationKey, view: &BatchView) -> binding::Result<DerivedRows> {
+        self.0.flush(relation, view)
+    }
+
+    fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
+        let lineages: BTreeSet<_> = view.changes().keys().map(|(r, _)| r.lineage).collect();
+        self.0.0.clear();
+        for lineage in lineages {
+            self.0.0.extend(published_sites(view.snapshot(), lineage)?);
+        }
+        self.0.finish(view)
+    }
+
+    fn write_indexes(&mut self, writer: &Writer) -> binding::Result<()> {
+        self.0.write_indexes(writer)
+    }
+}
+
+/// Maintains the postings of each layout's sites.
+#[derive(Default)]
+pub(super) struct Prepare(pub Vec<Sites>, Vec<Change>);
 
 impl DeriveHook for Prepare {
     fn flush(&mut self, _: RelationKey, _: &BatchView) -> binding::Result<DerivedRows> {
@@ -825,22 +892,39 @@ pub(crate) mod tests {
 
     #[test]
     fn retired_directory_site_forgets_deleted_rows() {
-        rebuild_directory_site(None, false);
+        rebuild_directory_site(None, Between::Writes);
     }
 
     #[test]
     fn retired_directory_site_reindexes_updated_rows() {
-        rebuild_directory_site(Some("replacement"), false);
+        rebuild_directory_site(Some("replacement"), Between::Writes);
     }
 
     #[test]
     fn retired_site_recovers_orphaned_and_changed_members() {
         for replacement in [Some("replacement"), None] {
-            rebuild_directory_site(replacement, true);
+            rebuild_directory_site(replacement, Between::Interrupted);
         }
     }
 
-    fn rebuild_directory_site(replacement: Option<&str>, interrupted: bool) {
+    // LIFE-17. A plan without a search can write rows and never look for the
+    // projections of the plan before it.
+    #[test]
+    fn a_returning_plan_rebuilds_a_site_that_another_plan_did_not_maintain() {
+        for replacement in [Some("replacement"), None] {
+            rebuild_directory_site(replacement, Between::OtherPlan);
+        }
+    }
+
+    /// What reaches the rows between two uses of one site.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Writes,
+        Interrupted,
+        OtherPlan,
+    }
+
+    fn rebuild_directory_site(replacement: Option<&str>, between: Between) {
         use commonfabric_core_store::search::{Access, RowMode, Source, Window};
 
         let dir = tempfile::tempdir().unwrap();
@@ -867,13 +951,20 @@ pub(crate) mod tests {
             ExecSpaceCore::ensure_directory_text(store, &plan, hash).unwrap()
         };
         let index = ensure(&mut store, hash).sites[&plan.header.lineage][&QUERY].index;
-        if interrupted {
-            store.write(|w| w.unpublish_text_site(index)).unwrap();
+        let successor = PlanHash([7; 32]);
+        match between {
+            Between::Writes => {}
+            Between::Interrupted => store.write(|w| w.unpublish_text_site(index)).unwrap(),
+            Between::OtherPlan => store
+                .write(|w| w.advance_instances(&plan, successor))
+                .unwrap(),
         }
         let new = replacement.map(|text| row(1, text));
-        let other = if interrupted {
+        let other = if between == Between::OtherPlan {
+            None
+        } else if between == Between::Interrupted {
             // Bypass retirement to reproduce a stale unpublished projection.
-            ensure(&mut store, PlanHash([7; 32]))
+            Some(ensure(&mut store, successor))
         } else {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
             if let Some(row) = &new {
@@ -881,24 +972,24 @@ pub(crate) mod tests {
             } else {
                 overlay.deletes.push((relation, old.id));
             }
-            ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
-                .unwrap()
+            Some(
+                ExecSpaceCore::directory_text(&mut store, Some(&plan), successor, &overlay)
+                    .unwrap(),
+            )
         };
         store
             .write(|w| {
-                change(
-                    w,
-                    &other.sites[&plan.header.lineage][&QUERY],
-                    Some(&old),
-                    new.as_ref(),
-                )?;
+                if let Some(other) = &other {
+                    let site = &other.sites[&plan.header.lineage][&QUERY];
+                    change(w, site, Some(&old), new.as_ref())?;
+                }
                 match &new {
                     Some(row) => w.upsert(relation, row),
                     None => w.delete(relation, &old.id).map(|_| ()),
                 }
             })
             .unwrap();
-        if !interrupted {
+        if between == Between::Writes {
             store
                 .retain_and_reclaim(binding::Retention {
                     keep_from: 0,
@@ -910,6 +1001,9 @@ pub(crate) mod tests {
             assert_eq!(store.wal_bytes().unwrap(), 0);
             let bytes = std::fs::read(store.path()).unwrap();
             assert!(!bytes.windows(token.len()).any(|s| s == token.as_bytes()));
+        }
+        if between == Between::OtherPlan {
+            store.write(|w| w.advance_instances(&plan, hash)).unwrap();
         }
         let rebuilt = ensure(&mut store, hash);
         assert_eq!(rebuilt.sites[&plan.header.lineage][&QUERY].index, index);

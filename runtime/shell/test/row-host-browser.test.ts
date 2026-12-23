@@ -10,10 +10,7 @@
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
-import {
-  createPlanLockForTestingOnly as createPlanLock,
-  serializePlanLockForTestingOnly as serializePlanLock,
-} from "@commonfabric/pattern-language/for-testing-only";
+import { emptyPlanLockForTestingOnly as emptyPlanLock } from "@commonfabric/pattern-language/for-testing-only";
 import {
   type Bytes,
   type Control,
@@ -26,10 +23,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   chrome,
   type Page,
-  playwrightInstalled,
   webkit,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
+import { playwrightInstalled } from "../../client/integration/playwright.ts";
 import {
   createSpace,
   instantiate,
@@ -96,7 +93,7 @@ globalThis.host = {
     return request.did;
   },
   async accept(hex, principal) {
-    device = await request.accept(Uint8Array.fromHex(hex), principal);
+    device = await request.accept(Uint8Array.fromHex(hex), principal, { server: identity });
     return describe(device);
   },
   async renew(hex) {
@@ -104,7 +101,7 @@ globalThis.host = {
     return String(device.expires);
   },
   async restore() {
-    device = await row.DeviceIdentity.restore(localStorage);
+    device = await row.DeviceIdentity.restore(localStorage, undefined, identity);
     return device && describe(device);
   },
   async mount(id, address) {
@@ -201,11 +198,17 @@ function hostServer() {
 }
 
 /** Signs a `represents` delegation from the person to the page's key. */
-function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
+function delegation(
+  person: SigningKey,
+  delegate: string,
+  server: string,
+  lifetimeMs: bigint,
+) {
   const notBefore = BigInt(Date.now()) - 1000n;
   return encodeDelegation(issueDelegation(person, {
     kind: "represents",
     delegate,
+    server,
     scope: fullScope,
     notBefore,
     expires: notBefore + lifetimeMs,
@@ -409,7 +412,7 @@ async function drive(page: Page) {
         // The page gives out only its key's identifier, and the host signs
         // for it where the person's key is.
         const did = await page.evaluate(() => host.request());
-        const first = delegation(owner, did, 600_000n);
+        const first = delegation(owner, did, deployment.identity, 600_000n);
         expect(
           await page.evaluate(
             ([s, p]) => host.accept(s, p),
@@ -460,7 +463,7 @@ async function drive(page: Page) {
         let previous = first;
         for (const lifetime of [1_200_000n, 1_800_000n]) {
           const closedBefore = sessions.filter((s) => !s.open).length;
-          const newer = delegation(owner, did, lifetime);
+          const newer = delegation(owner, did, deployment.identity, lifetime);
           await page.evaluate((s) => host.renew(s), newer);
           await closedAt(closedBefore + 2);
           await page.evaluate(() => host.settled());
@@ -525,7 +528,7 @@ async function drive(page: Page) {
         const brief = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, brief, 15_000n), owner.did],
+          [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
         await counter("third", 5).waitFor();
@@ -540,7 +543,10 @@ async function drive(page: Page) {
         const stranger = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, stranger, 600_000n), owner.did],
+          [
+            delegation(owner, stranger, deployment.identity, 600_000n),
+            owner.did,
+          ],
         );
         for (
           const path of ["/.well-known/cf-server", "/build-manifest.json"]
@@ -593,8 +599,83 @@ describe("row-host-browser", () => {
   );
 });
 
+/**
+ * Draws the guest in the shell, whose policy admits no inline script, from
+ * sign-in through its other panels, an update and the embedded route.
+ */
+async function exerciseShell(
+  page: Page,
+  address: string,
+  url: string,
+  seed: Uint8Array,
+) {
+  const violations: string[] = [];
+  await page.exposeFunction("violated", (violation: string) => {
+    violations.push(violation);
+  });
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => {
+      Reflect.get(globalThis, "violated")(
+        event.effectiveDirective + " " + event.blockedURI,
+      );
+    });
+  });
+  const route = rowLocation(new URL(url), { address, embed: false });
+  await page.goto(
+    route.href + "#k=" +
+      seed.toBase64({ alphabet: "base64url", omitPadding: true }),
+  );
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const holder = page.locator("cf-iframe iframe");
+  const frame = holder.contentFrame().locator("iframe");
+  const button = frame.contentFrame().locator("button");
+  await button.filter({ hasText: /^0$/ }).waitFor();
+  await page.locator('cf-map .map-pin[title="Park"]').waitFor();
+  for (const element of [holder, frame]) {
+    expect(await element.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(await element.getAttribute("title")).toBe("Board");
+  }
+  expect(await button.getAttribute("data-popup")).toBe("blocked");
+  expect(await button.getAttribute("data-navigation")).toBe("blocked");
+  expect(
+    await button.evaluate(() => [
+      self.origin,
+      location.href,
+      parent.length,
+      parent.parent.length,
+    ]),
+  ).toEqual(["null", "about:srcdoc", 0, 0]);
+  await button.click();
+  await frame.contentFrame().locator("button[data-outcome=committed]")
+    .filter({ hasText: /^2$/ }).waitFor();
+
+  await page.getByRole("link", { name: "Inspector" }).click();
+  await page.getByRole("button", { name: "Show source history" }).waitFor();
+  await page.getByRole("link", { name: "Members" }).click();
+  await page.getByRole("button", { name: "Make single-use link" }).waitFor();
+  await page.getByRole("link", { name: "History" }).click();
+  await page.getByLabel("History position").waitFor();
+
+  await page.goto(route.href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  await page.evaluate(() =>
+    history.replaceState({ ...history.state, cfUpdate: true }, "")
+  );
+  await page.reload();
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(await page.evaluate(() => history.state.cfUpdate)).toBeUndefined();
+
+  await page.goto(rowLocation(new URL(url), { address, embed: true }).href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(violations).toEqual([]);
+}
+
+/** Where the installed pattern is drawn, and which pattern it is. */
+type Surface = "host" | "shell" | "links";
+
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
-async function compiledGuest(page: Page, links = false) {
+async function compiledGuest(page: Page, surface: Surface = "host") {
+  const links = surface === "links";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -670,7 +751,7 @@ addEventListener("message",function listen(event) {
           }
         }
         try {
-          const lock = encode(serializePlanLock(createPlanLock(lineage)));
+          const lock = encode(emptyPlanLock(lineage));
           const preview = await driver.save(
             { entry: "main.tsx", modules, lock },
             "update",
@@ -718,7 +799,7 @@ addEventListener("message",function listen(event) {
         });
         const did = await page.evaluate(() => host.request());
         await page.evaluate(([s, p]) => host.accept(s, p), [
-          delegation(owner, did, 600000n),
+          delegation(owner, did, deployment.identity, 600000n),
           owner.did,
         ]);
         const mount = () =>
@@ -727,6 +808,10 @@ addEventListener("message",function listen(event) {
           "https://tile.openstreetmap.org/**",
           (route) => route.abort(),
         );
+        if (surface === "shell") {
+          await exerciseShell(page, address, url, seed);
+          return;
+        }
         if (links) {
           const client = await RowDriver.connectDirectory(
             url,
@@ -771,7 +856,7 @@ addEventListener("message",function listen(event) {
         await pin.and(page.locator(".selected")).waitFor({ state: "detached" });
         await page.evaluate(
           (statement) => host.renew(statement),
-          delegation(owner, did, 1_200_000n),
+          delegation(owner, did, deployment.identity, 1_200_000n),
         );
         await frame.contentFrame().locator(
           `button[data-viewer]:not([data-viewer="${id}"])`,
@@ -817,8 +902,16 @@ describe("compiled guest", () => {
   it(
     "renders a sandboxed guest across origins and commits its verb before a fresh mount",
     { ignore: noChrome },
-    () => chrome(compiledGuest),
+    () => chrome((page) => compiledGuest(page)),
   );
+
+  it("draws the guest in the shell under its page policy", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, "shell")));
+
+  it("draws the guest in the shell under its page policy in WebKit", {
+    ignore: !playwrightInstalled("webkit"),
+  }, () => webkit((page) => compiledGuest(page, "shell")));
 });
 
 const linkPattern = `
@@ -1050,9 +1143,9 @@ async function exerciseLinks(
 describe("links and title", () => {
   it("T-CLIENT-31 hands requests to an embedder and navigates from the shell", {
     ignore: noChrome,
-  }, () => chrome((page) => compiledGuest(page, true)));
+  }, () => chrome((page) => compiledGuest(page, "links")));
 
   it("T-CLIENT-31 follows released links in WebKit", {
     ignore: !playwrightInstalled("webkit"),
-  }, () => webkit((page) => compiledGuest(page, true)));
+  }, () => webkit((page) => compiledGuest(page, "links")));
 });

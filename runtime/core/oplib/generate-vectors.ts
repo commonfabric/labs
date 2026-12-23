@@ -590,7 +590,7 @@ for (
 }
 
 // Use distinct row identities and existing anchors. Durable admission and
-// duplicate-occurrence behavior are outside the plain-evaluation adapter.
+// duplicate-occurrence behavior are outside the JavaScript reference.
 const initialRows = [{ id: "a", value: 10 }, { id: "b", value: 20 }, {
   id: "c",
   value: 30,
@@ -751,21 +751,65 @@ for (
     ['["\\ud800","𝄞",-0,1e400]', false],
     ['{"n": 1}', false],
     ["[01]", false],
+    [" \t\r\n[ ] ", false],
+    ["\u00a0[]", false],
+    ["\ufeff[]", false],
+    ['["\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\ud834\\udd1e"]', false],
+    ['["\\x41"]', false],
+    ['["\\u00g0"]', false],
+    ['["\n"]', false],
+    ['["\u2028\u007f"]', false],
+    ["['a']", false],
+    ["[0.1,1E+2,1e-7,123456789012345678901234567890]", false],
+    ["[1.]", false],
+    ["[.5]", false],
+    ["[+1]", false],
+    ["[1e]", false],
+    ["[-]", false],
+    ["[NaN]", false],
+    ["[nul]", false],
+    ["[1 2]", false],
+    ["[1,,2]", false],
+    ["[1]]", false],
+    ["[[1]", false],
+    ["[] // end", false],
+    ['{"b":1,"a":2,"10":3,"9":4,"b":5}', true],
+    ['{"":0,"__proto__":1,"constructor":2}', true],
+    ['{"a":1,}', true],
+    ['{"a" 1}', true],
+    ["{a:1}", true],
+    ['{"a":1', true],
+    ["", true],
   ] as const
 ) {
   add("json", "parse typed", [source, recordType], () => {
-    const parse = () => {
+    try {
       const value = JSON.parse(source);
       const matches = recordType
         ? isObjectNotArray(value)
         : Array.isArray(value);
-      if (!matches) throw new SyntaxError();
-      return value;
-    };
-    return source === '{"n": 1}' || source === "[01]"
-      ? fault(parse, "SyntaxError")
-      : parse();
+      return matches ? value : { fault: "SyntaxError" };
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { fault: "SyntaxError" };
+    }
   });
+}
+const inner = { "é": [], c: undefined };
+const outer = { b: inner, 2: {}, 1: "x", a: undefined };
+for (
+  const [input, value] of [
+    ...[
+      '"\\/\b\f\n\r\t\u0000\u001f\u007f\u2028\udfff',
+      [NaN, Infinity, 1e21, 1e-7, undefined, null, true],
+    ].map((value) => [value, value]),
+    [
+      ordered({ ...outer, b: ordered(inner), 2: ordered({}) }),
+      outer,
+    ],
+  ]
+) {
+  add("json", "stringify", [input], () => JSON.stringify(value));
 }
 
 for (

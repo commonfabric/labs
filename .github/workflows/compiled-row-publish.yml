@@ -21,10 +21,11 @@ on:
       - ".github/workflows/compiled-row-publish.yml"
   workflow_dispatch:
 
-# A newer push supersedes a build that has not finished.
+# A started publication finishes, so frequent merges cannot keep Watershed
+# from receiving a build. The newest waiting push replaces older ones.
 concurrency:
   group: compiled-row-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -119,7 +120,8 @@ jobs:
   test:
     needs: build
     if: *release
-    runs-on: ubuntu-24.04
+    # The lanes' runner, so the WebKit this checks is the one they test.
+    runs-on: ubuntu-latest
     steps:
       - *checkout
       - *deno

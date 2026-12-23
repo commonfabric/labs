@@ -148,14 +148,20 @@ DIAGNOSTIC = re.compile(r"^(.+?):(\d+):(\d+)\s+\[([^\]]+)\]\s*(.*)")
 
 
 def parse_diagnostics(text, *, unexpected=None):
+    """Read the errors. A successful build can also print notices."""
     diagnostics = []
+    notice = False
     for line in text.splitlines():
         line = line.removeprefix("commonfabric-compiler: ")
+        continues = line[:1].isspace()
+        notice = line.startswith("notice: ") or notice and continues
         match = DIAGNOSTIC.match(line)
+        if notice:
+            continue
         if match:
             file, row, col, rule, msg = match.groups()
             diagnostics.append(dict(file=file, line=int(row), column=int(col), rule=rule, message=msg))
-        elif diagnostics and line[:1].isspace():
+        elif diagnostics and continues:
             diagnostics[-1]["message"] += "\n" + line
         elif line.strip() and unexpected is not None:
             unexpected.append(line)

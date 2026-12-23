@@ -355,7 +355,7 @@ fn t_space_7_binds_review_to_the_arguments_and_retries_to_the_actor_and_target()
     let dir = Fixture::new();
     let mut s = dir.create(ID, false);
     let grant = Grant(Principal(B), Reader);
-    for verb in [grant, Revoke(Principal(A)), Delete(ID)] {
+    for verb in [grant, Revoke(Principal(A))] {
         refused(call(&mut s, A, 1, verb, None), Evidence);
     }
     let evidence = signed(review(&mut s, A, grant.id(), grant.args_digest()), A);
@@ -402,6 +402,9 @@ fn t_space_7_binds_review_to_the_arguments_and_retries_to_the_actor_and_target()
     assert_eq!(record.evidence_digest, Some(content_hash(&bytes)));
     committed(reviewed(&mut s, A, 8, grant));
     assert_eq!(s.changes(A).unwrap().len(), 2);
+    // B reads the space, so deleting it needs evidence (SPACE-26).
+    refused(call(&mut s, A, 9, Delete(ID), None), Evidence);
+    assert!(s.space(A).is_ok());
 }
 
 #[test]

@@ -5,13 +5,37 @@ import { expect } from "@std/expect";
 import { dirname } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { encodeControl, type EndSession } from "@commonfabric/client/protocol";
+import {
+  decodeClientMessage,
+  decodeServerMessage,
+  encodeControl,
+  type EndSession,
+  spaceVerbs,
+} from "@commonfabric/client/protocol";
+import {
+  didFromDigest,
+  RowDriver,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
+import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, run } from "../../client/integration/browser.ts";
+import {
+  chrome,
+  type Page,
+  run,
+  webkit,
+} from "../../client/integration/browser.ts";
+import { playwrightInstalled } from "../../client/integration/playwright.ts";
 import { assetPath } from "../../client/src/boot/manifest.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/location.ts";
+import { openDirectory } from "../src/row/membership.ts";
 import {
   installBuild,
   invite,
@@ -60,7 +84,260 @@ async function install(dir: string) {
   });
 }
 
+/**
+ * Adds markup to the shell's page as an injection would, and returns the
+ * marks of the scripts that ran and the directives that refused the others.
+ */
+async function inject(page: Page, url: string, keep: boolean) {
+  const foreign = "https://foreign.test";
+  const requests: string[] = [];
+  await page.route(foreign + "/**", (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({
+      contentType: "text/javascript",
+      body: "ran.push('foreign')",
+    });
+  });
+  await page.addInitScript(() => {
+    const ran: string[] = [];
+    const refused: string[] = [];
+    Object.assign(globalThis, { ran, refused });
+    document.addEventListener("securitypolicyviolation", (event) => {
+      refused.push(event.effectiveDirective);
+    });
+  });
+  await page.route(url + "/", async (route) => {
+    const response = await route.fetch();
+    const headers = response.headers();
+    if (!keep) delete headers["content-security-policy"];
+    await route.fulfill({
+      status: response.status(),
+      headers,
+      body: (await response.text()).replace(
+        "<body>",
+        `<body><script>ran.push("inline")</script>
+        <script src="${foreign}/foreign.js"></script>
+        <script src="data:text/javascript,ran.push('data')"></script>
+        <img src="data:," onerror="ran.push('handler')">`,
+      ),
+    });
+  });
+  await page.goto(url + "/");
+  await page.getByLabel("Identity key file").waitFor({ state: "attached" });
+  // The shell's own origin can make these locations at run time.
+  await page.evaluate(async (foreign) => {
+    const locations = [
+      URL.createObjectURL(new Blob(["ran.push('blob')"])),
+      undefined,
+    ];
+    for (const src of locations) {
+      const script = document.createElement("script");
+      const done = new Promise((resolve) => {
+        script.onload = script.onerror = resolve;
+      });
+      if (src) script.src = src;
+      else script.textContent = "ran.push('element')";
+      document.body.append(script);
+      if (src) await done;
+    }
+    const base = document.createElement("base");
+    base.href = foreign + "/";
+    document.head.prepend(base);
+  }, foreign);
+  const result = await page.evaluate(() => ({
+    ran: Reflect.get(globalThis, "ran") as string[],
+    refused: Reflect.get(globalThis, "refused") as string[],
+    base: new URL(document.baseURI).origin,
+  }));
+  return { ...result, requests };
+}
+
+/** Drops the first successful redemption receipt before Home can record the join. */
+async function loseRedemptionReceipt(page: Page, space: string) {
+  const committed = Promise.withResolvers<void>();
+  const calls = { previews: 0, redemptions: 0 };
+  await page.routeWebSocket("**/*", (socket) => {
+    const upstream = socket.connectToServer();
+    let redeem: string | undefined;
+    socket.onMessage((payload) => {
+      if (typeof payload !== "string" && payload[5] === 0) {
+        const read = decodeClientMessage(new Uint8Array(payload));
+        if (
+          read.kind === "subscribe" && read.space === space &&
+          read.view === 5
+        ) calls.previews++;
+      }
+      if (typeof payload !== "string" && payload[5] === 41) {
+        const event = decodeSigned(new Uint8Array(payload));
+        if (
+          event.kind === "event" &&
+          spaceDigest(didFromPublicKey(event.spaceId)) === space &&
+          event.target.handler === spaceVerbs.redeem
+        ) {
+          calls.redemptions++;
+          if (calls.redemptions === 1) redeem = event.clientEventId.toHex();
+        }
+      }
+      upstream.send(payload);
+    });
+    upstream.onMessage((payload) => {
+      if (redeem && typeof payload !== "string" && payload[5] === 5) {
+        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (
+          frame.kind === "frame" &&
+          frame.outcomes.some((outcome) =>
+            outcome.clientEventId === redeem &&
+            outcome.kind === "committed"
+          )
+        ) {
+          committed.resolve();
+          return;
+        }
+      }
+      socket.send(payload);
+    });
+  });
+  return { calls, committed: committed.promise };
+}
+
 describe("Shipped row shell", () => {
+  for (
+    const [name, launch] of Object.entries({ Chrome: chrome, WebKit: webkit })
+  ) {
+    it("T-CLIENT-37 refuses scripts injected into its page in " + name, {
+      ignore: launch === webkit && !playwrightInstalled("webkit"),
+    }, async () => {
+      const owner = new SigningKey();
+      await withDirectory(owner, owner.did, async ({ url }) => {
+        await launch(async (page) => {
+          const { refused, ...injected } = await inject(page, url, true);
+          expect(injected).toEqual({ ran: [], base: url, requests: [] });
+          expect(new Set(refused)).toEqual(
+            new Set(["script-src-elem", "script-src-attr", "base-uri"]),
+          );
+        });
+        // The same markup runs on a page with no policy.
+        await launch(async (page) => {
+          const { ran, base } = await inject(page, url, false);
+          expect(ran.sort()).toEqual([
+            "blob",
+            "data",
+            "element",
+            "foreign",
+            "handler",
+            "inline",
+          ]);
+          expect(base).toBe("https://foreign.test");
+        });
+      }, install);
+    });
+  }
+
+  it("resumes a join without an instance after a single-use redemption commits", async () => {
+    const owner = new SigningKey();
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const guest = new SigningKey(seed);
+    await withDirectory(owner, guest.did, async (server, _, dir) => {
+      const link = await invite(server, owner);
+      link.searchParams.delete("instance");
+      const address = link.searchParams.get("address")!.replace(
+        /~space$/,
+        "~root",
+      );
+      const path = dirname(dir) + "/guest.key";
+      await Deno.writeFile(path, seed, { mode: 0o600 });
+      await chrome(async (page) => {
+        const { calls, committed } = await loseRedemptionReceipt(
+          page,
+          server.space,
+        );
+        const join = page.getByRole("button", { name: "Join", exact: true });
+        await page.goto(link.href);
+        await join.click();
+        await page.getByLabel("Identity key file").setInputFiles(path);
+        await withStuckNet(committed, "First redemption committed");
+        await page.goto("about:blank");
+        const driver = await RowDriver.connectDirectory(
+          server.url,
+          guest,
+          server.identity,
+          spaceDigest(guest.did),
+        );
+        try {
+          const root = await driver.resolve(
+            "cf://" + link.host + "/" + guest.did + "/~root",
+          );
+          if (root.kind !== "found") throw new Error("Missing Home");
+          const home = await openDirectory(driver, guest.did, root.entity);
+          expect(await home.pending()).toMatchObject([{
+            kind: "join",
+            instance: server.instance,
+          }]);
+          expect(await home.spaces()).toEqual([]);
+          await page.goto(link.href);
+          await join.click();
+          const destination = rowLocation(link, { address, embed: false }).href;
+          await page.waitForURL(destination);
+          expect(calls).toEqual({ previews: 1, redemptions: 1 });
+          expect(await home.pending()).toEqual([]);
+          expect(await home.spaces()).toMatchObject([{
+            did: didFromDigest(Uint8Array.fromHex(server.space)),
+            role: "writer",
+          }]);
+        } finally {
+          await driver.close();
+        }
+      });
+    }, installBuild("../shell/src/row/start.ts"));
+  });
+
+  for (const preview of [true, false]) {
+    it(
+      preview
+        ? "previews and joins without an instance in the invitation link"
+        : "joins directly without an instance in the invitation link",
+      async () => {
+        const owner = new SigningKey();
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const guest = new SigningKey(seed);
+        await withDirectory(owner, guest.did, async (server, _, dir) => {
+          const link = await invite(server, owner);
+          link.searchParams.delete("instance");
+          const address = link.searchParams.get("address")!.replace(
+            /~space$/,
+            "~root",
+          );
+          const path = dirname(dir) + "/guest.key";
+          await Deno.writeFile(path, seed, { mode: 0o600 });
+          await chrome(async (page) => {
+            await page.goto(link.href);
+            const join = page.getByRole("button", {
+              name: "Join",
+              exact: true,
+            });
+            const start = preview
+              ? page.getByRole("button", { name: "Preview invitation" })
+              : join;
+            await start.click();
+            expect(page.url()).toBe(server.url + "/join");
+            await page.getByLabel("Identity key file").setInputFiles(path);
+            if (preview) {
+              await page.getByText(/Join as writer|Invitation unavailable/)
+                .waitFor();
+              expect(await page.locator("pre").innerText()).toContain(
+                "Role writer",
+              );
+              await join.click();
+            }
+            await page.waitForURL(
+              rowLocation(link, { address, embed: false }).href,
+            );
+          });
+        }, install);
+      },
+    );
+  }
+
   it("opens the owner's member, source and history panels on a signed space", async () => {
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const owner = new SigningKey(seed);
@@ -182,6 +459,42 @@ describe("Shipped row shell", () => {
           .toHaveLength(1);
       });
     }, install);
+  });
+
+  it("refuses a build whose main module changes after its verification", async () => {
+    const owner = new SigningKey();
+    await withDirectory(
+      owner,
+      owner.did,
+      async (server, _, dir) => {
+        await chrome(async (page) => {
+          await page.goto(server.url);
+          await page.getByLabel("Identity key file").waitFor({
+            state: "attached",
+          });
+          const { files } = await replacement(dir);
+          const main = files.find((file) => file.name === "main.js")!.path;
+          let requests = 0;
+          await page.route(
+            server.url + main,
+            (route) =>
+              ++requests === 1 ? route.continue() : route.fulfill({
+                contentType: "text/javascript",
+                body: 'document.body.textContent = "Altered build running";',
+              }),
+          );
+          await page.evaluate(() =>
+            history.replaceState({ cfUpdate: true }, "")
+          );
+          await page.reload();
+          await page.getByText("Build main module refused").waitFor();
+          expect(requests).toBe(2);
+          expect(await page.getByText("Altered build running").count()).toBe(0);
+        });
+      },
+      install,
+      true,
+    );
   });
 
   for (

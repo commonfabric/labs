@@ -41,19 +41,19 @@ function invitationName(value?: ResultValue) {
 /** Reads terms without requesting a member-only description before redemption. */
 export async function previewInvitation(
   { driver }: DeviceConnection,
-  instance: string,
+  route: string | undefined,
   id: string,
   secret: Bytes,
 ) {
-  const first = await driver.subscribe(1, undefined, {
-    view: 5,
-    instance,
-    once: true,
-    parameters: invitationParameters(Uint8Array.fromHex(id), secret),
-  });
+  const first = await driver.previewInvitation(
+    route,
+    invitationParameters(Uint8Array.fromHex(id), secret),
+  );
   if (first.kind !== "first") throw new Error("Invitation unavailable");
   const ids = new FrameReader(first.identifiers, "payload");
-  if (ids.u32() !== 1 || ids.bytes(32).toHex() !== instance) {
+  if (ids.u32() !== first.subId) throw new Error("Wrong preview");
+  const instance = ids.bytes(32).toHex();
+  if (route !== undefined && route !== instance) {
     throw new Error("Wrong preview");
   }
   // Nonmembers receive only this fixed SHARE-11 projection.
@@ -91,7 +91,7 @@ export async function previewInvitation(
       },
     }],
   };
-  const fields = singleton(decodeRows(first, 1, description));
+  const fields = singleton(decodeRows(first, first.subId, description));
   const note = fields.get(1)?.value,
     role = fields.get(2)?.value,
     expires = fields.get(3)?.value,
@@ -103,6 +103,7 @@ export async function previewInvitation(
     issuer?.kind !== "bytes"
   ) throw new Error("Invalid preview");
   return {
+    instance,
     note: new TextDecoder().decode(note.value),
     role: roles[role.value],
     expires: expires.value,

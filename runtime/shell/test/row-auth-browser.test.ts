@@ -3,7 +3,7 @@
 import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
-import { fromFileUrl, join } from "@std/path";
+import { join } from "@std/path";
 
 // deno-lint-ignore no-external-import -- Decode the displayed words independently of the sign-in helper.
 import { mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
@@ -14,12 +14,12 @@ import {
   DeviceIdentity,
   recoveryPhraseFromSeed,
 } from "@commonfabric/lib-shell/row";
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   chrome,
-  root,
+  cliBinary,
+  packagedAssets,
   run,
   withServer,
 } from "../../client/integration/browser.ts";
@@ -50,30 +50,8 @@ async function withOwner(
 ) {
   const dir = await Deno.makeTempDir();
   try {
-    const assets = join(dir, "assets");
-    const build = await runDenoCommandWithTemporaryLock({
-      root: fromFileUrl(root),
-      args: (
-        lock,
-      ) => [
-        "run",
-        "-A",
-        "--frozen",
-        "--lock",
-        lock,
-        "runtime/shell/scripts/row-assets.ts",
-        "--out",
-        assets,
-      ],
-    });
-    expect(build.success, new TextDecoder().decode(build.stderr)).toBe(true);
-    const target = Deno.env.get("CF_TARGET") ??
-      Deno.env.get("CARGO_TARGET_DIR") ??
-      fromFileUrl(new URL("runtime/core/target", root));
-    const cli = join(
-      Deno.env.get("CF_TEST_BIN_DIR") ?? join(target, "debug"),
-      "cf",
-    );
+    const assets = await packagedAssets(join(dir, "assets"));
+    const cli = await cliBinary();
     const key = join(dir, "owner.key");
     const { did } = JSON.parse(await run(cli, ["keygen", key]));
     const port = Deno.env.get("CF_TEST_PORT") ?? "0";
@@ -166,15 +144,19 @@ describe("row-auth-browser", () => {
     await withOwner(async (page, route, seed, did) => {
       const disk = { getItem: () => null, removeItem: () => {} };
       const start = BigInt(Date.now()) - 60_000n;
+      await page.goto(route.href);
+      await page.getByLabel("Identity key file").waitFor();
+      const { identity } = await (await fetch(
+        new URL("/.well-known/cf-server", route),
+      )).json();
       await DeviceIdentity.link(
         disk,
         () => Promise.resolve(new SigningKey(seed)),
+        identity,
         start + 1_800_000n,
         () => Promise.resolve(),
         () => start,
       );
-      await page.goto(route.href);
-      await page.getByLabel("Identity key file").waitFor();
       const saved = await savedDevice(disk);
       const storage = {
         "cf.row.device.v1": JSON.stringify({

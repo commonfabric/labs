@@ -44,7 +44,7 @@ fn apply_dev_upload_defaults(creation: &mut serde_json::Map<String, Value>) -> b
 }
 
 /// Atomically replaces `path` via a mode-`0600` sibling temporary file so
-/// existing deployment policy files can be updated without weakening
+/// policy and provider files can be updated without weakening
 /// `keys::private`'s create-only guarantee for key material.
 fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
@@ -52,7 +52,7 @@ fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".policy.");
+    builder.prefix(".replace.");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -176,6 +176,20 @@ fn newer(path: &Path, stamp: SystemTime) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether every file the manifest lists is present under both of its names.
+fn complete(build: &Value, assets: &Path) -> bool {
+    build["files"].as_array().is_some_and(|files| {
+        !files.is_empty()
+            && files.iter().all(|file| {
+                let (Some(name), Some(path)) = (file["name"].as_str(), file["path"].as_str())
+                else {
+                    return false;
+                };
+                assets.join(name).is_file() && assets.join(path.trim_start_matches('/')).is_file()
+            })
+    })
+}
+
 fn stale(root: &Path, assets: &Path) -> Result<bool> {
     let manifest = assets.join("build-manifest.json");
     if !manifest.try_exists()? {
@@ -185,19 +199,8 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
     let Ok(build) = serde_json::from_slice::<Value>(&fs::read(manifest)?) else {
         return Ok(true);
     };
-    let Some(files) = build["files"].as_array().filter(|v| v.len() == 4) else {
+    if !complete(&build, assets) {
         return Ok(true);
-    };
-    for file in files {
-        let Some(name) = file["name"].as_str() else {
-            return Ok(true);
-        };
-        let Some(path) = file["path"].as_str() else {
-            return Ok(true);
-        };
-        if !assets.join(name).is_file() || !assets.join(path.trim_start_matches('/')).is_file() {
-            return Ok(true);
-        }
     }
     for input in [
         "runtime/client/src",
@@ -313,6 +316,38 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// When an agent link issued at `issued` ends. `init` caps an acts-for link's
+/// lifetime at one day, counted from when the link becomes valid.
+fn agent_expiry(issued: u64) -> u64 {
+    space::valid_from(issued) + DAY
+}
+
+/// The entry a harness profile lists under `providers` to act on the home's
+/// root as the delegated agent. It holds paths to the key and link, and
+/// neither one's content. It allows only the tools that every target offers.
+fn agent_provider(
+    home: &str,
+    deployment: &str,
+    identity: &Path,
+    link: &Path,
+    local: &Path,
+) -> Value {
+    json!({
+        "name": "fabric",
+        "trust": "mediator",
+        "mediator": "server",
+        "required": true,
+        "tools": ["fabric_describe", "fabric_read", "fabric_call"],
+        "source": { "built_in": { "provider": "fabric", "settings": {
+            "target": format!("{home}/~root"),
+            "deployment": deployment,
+            "identity": identity,
+            "delegation": [link],
+            "journal": local.join("agent-journal"),
+        }}},
+    })
+}
+
 async fn setup(
     cli: &Cli,
     args: &Dev,
@@ -352,7 +387,7 @@ async fn setup(
             home: home.clone(),
             delegate: keys::signer(Some(&agent))?.did().to_string(),
             acts_for: true,
-            expires: Some(now() / 1000 * 1000 + DAY),
+            expires: Some(agent_expiry(now())),
             no_expiry: false,
             grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
             out: out.clone(),
@@ -363,17 +398,10 @@ async fn setup(
             return Err(Failure(result).into());
         }
         fs::rename(out, &link)?;
-        for (name, value) in [
-            ("SPACE", format!("{home}/~root")),
-            ("DEPLOYMENT", ready.identity.clone()),
-            ("IDENTITY", agent.display().to_string()),
-            ("DELEGATION", link.display().to_string()),
-        ] {
-            println!(
-                "export CF_HARNESS_FABRIC_{name}='{}'",
-                value.replace('\'', "'\\''")
-            );
-        }
+        let provider = local.join("agent-provider.json");
+        let entry = agent_provider(&home, &ready.identity, &agent, &link, local);
+        replace_private(&provider, &serde_json::to_vec_pretty(&entry)?)?;
+        println!("Agent provider {}", provider.display());
     }
     println!("Open http://{}/", ready.address);
     println!("Sign in with {}", key.display());
@@ -385,6 +413,7 @@ async fn setup(
 mod tests {
     use super::*;
     use commonfabric_core_server::directory::CreationPolicy;
+    use harness_records::{ProviderEntry, ProviderSource};
 
     fn sample_init(dir: PathBuf) -> Init {
         Init {
@@ -394,6 +423,53 @@ mod tests {
             any_creator_limit: Some(8),
             listen: ([127, 0, 0, 1], 8090).into(),
         }
+    }
+
+    #[test]
+    fn a_build_is_complete_when_every_listed_file_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["core.wasm", "index.html", "main.js", "map.js", "worker.js"];
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        for name in names {
+            fs::write(dir.path().join(name), name).unwrap();
+            fs::write(dir.path().join("assets").join(name), name).unwrap();
+        }
+        let files = names.map(|name| json!({"name":name,"path":format!("/assets/{name}")}));
+        let build = json!({ "files": files });
+        assert!(complete(&build, dir.path()));
+        fs::remove_file(dir.path().join("assets/map.js")).unwrap();
+        assert!(!complete(&build, dir.path()));
+        assert!(!complete(&json!({"files":[]}), dir.path()));
+    }
+
+    #[test]
+    fn an_agent_link_lives_no_longer_than_dev_admits() {
+        let dir = tempfile::tempdir().unwrap();
+        init(&sample_init(dir.path().to_owned()), true).unwrap();
+        let settings: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("server.json")).unwrap()).unwrap();
+        let issued = 1_766_000_123_456;
+        let lifetime = agent_expiry(issued) - space::valid_from(issued);
+        assert!(lifetime <= settings["acts_for_ms"].as_u64().unwrap());
+        assert!(agent_expiry(issued) > issued + DAY - 120_000);
+    }
+
+    #[test]
+    fn the_harness_accepts_the_agent_provider() {
+        let local = Path::new("/home/ada/.cf");
+        let value = agent_provider(
+            "cf://127.0.0.1:8090/did:peer:3zQmHome",
+            "did:peer:3zQmServer",
+            &local.join("agent.key"),
+            &local.join("agent.link"),
+            local,
+        );
+        let entry: ProviderEntry = serde_json::from_value(value).unwrap();
+        let ProviderSource::BuiltIn { provider, settings } = &entry.source else {
+            panic!("Expected a built-in provider");
+        };
+        assert_eq!(provider, "fabric");
+        assert!(harness_fabric::Fabric::new(settings).is_ok());
     }
 
     #[test]

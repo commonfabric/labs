@@ -15,8 +15,10 @@ import {
   citeTopic,
   comment,
   file,
+  forgetMode,
   link,
   mention,
+  openLinked,
   retractComment,
   retractLink,
   revise,
@@ -51,8 +53,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
     shown,
     selectedNumber,
     query,
-    needle,
-    mode,
+    list,
+    listQuery,
     authorName,
     commentDraft,
   } = state;
@@ -209,15 +211,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
           </strong>
           <button
             type="button"
-            aria-pressed={mode === "activity"}
-            onClick={() => switchMode({ mode: "activity" })}
+            aria-pressed={!(query === listQuery
+              ? list === "words"
+              : query.trim() !== "")}
+            onClick={() => switchMode({ list: "activity", query })}
           >
             Activity
           </button>
           <button
             type="button"
-            aria-pressed={mode === "words"}
-            onClick={() => switchMode({ mode: "words" })}
+            aria-pressed={query === listQuery
+              ? list === "words"
+              : query.trim() !== ""}
+            onClick={() => switchMode({ list: "words", query })}
           >
             Words
           </button>
@@ -226,6 +232,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
             placeholder="Search titles and bodies"
             value={query}
             oncf-input={setQuery(state)}
+            onInput={forgetMode(state)}
           />
           <cf-input
             aria-label="Display name"
@@ -281,7 +288,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </button>
             )}
             <ul style="padding:0">
-              {(mode !== "words" || needle === "") && (
+              {(query.trim() === "" ||
+                (query === listQuery && list === "activity")) && (
                 <>
                   {topics.toSorted((a, b) =>
                     b.lastActivityAt - a.lastActivityAt
@@ -300,9 +308,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   ))}
                 </>
               )}
-              {mode === "words" && needle !== "" && (
+              {query.trim() !== "" &&
+                (query !== listQuery || list === "words") && (
                 <>
-                  {searchText(topics, needle, {
+                  {searchText(topics, query, {
                     fields: (row) => [row.title, row.body],
                     weights: [2, 1],
                     prefix: true,
@@ -552,6 +561,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ol>
           </article>
         </div>
+        {/* Last, since its private branch labels everything computed after it. */}
+        <cf-url-param
+          name="topic"
+          value={selectedNumber === 0 ? "" : String(selectedNumber)}
+          oncf-change={openLinked(state)}
+        />
       </section>
     ),
   };

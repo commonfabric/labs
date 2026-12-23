@@ -82,6 +82,8 @@ in [`../README.md`](../README.md).
   to ask why one did or did not run, where the dials are, and what the publisher
   does
 - [Benchmarks](BENCHMARKS.md) — dashboard and native measurements
+- [Watershed benchmarks](watershed-benchmarks.md) — published shell, installed
+  patterns and isolated host diagnostics
 - [Pattern tests](pattern-tests.md) — actor scenarios and refusals
 
 ## Priorities

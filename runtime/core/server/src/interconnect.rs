@@ -10,7 +10,9 @@
 //! stream as one session of that principal acting as itself, confined to
 //! that space, and only while its [`InterconnectGate`] admits the space at
 //! that epoch. The host trusts the header because only a router holding a
-//! certificate from the configured client roots can connect.
+//! certificate from the configured client roots can connect. The streams of
+//! one client session share the identifiers the host has sent it, so a
+//! client can send a space a reference it received from another space.
 //!
 //! After the header each direction is a sequence of frames, a `u32`
 //! little-endian length and then that many bytes. Towards the host a frame
@@ -310,8 +312,9 @@ fn decode_client_kind_extension(bytes: &[u8]) -> Result<ClientKind, WireError> {
 
 /// Structural, cryptographic, and time-validity verification of
 /// [`EXTENSION_DELEGATION`] material against `signer_did` and
-/// `header_principal`. Revocation policy and deployment duration caps are not
-/// checked here; those are enforced during session admission in
+/// `header_principal`. Revocation policy, deployment duration caps, and the
+/// server each delegation names are not checked here; those are enforced
+/// during session admission in
 /// `Deployment::admit_routed` via `chain::verify_delegated`.
 fn verify_delegation_material(
     header_principal: PrincipalId,
@@ -549,8 +552,10 @@ impl std::fmt::Debug for SessionBinding {
 /// does not know, to write it again, and acts on none of it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamOpenHeader {
-    /// The router's client session, for diagnostics. Each stream is a
-    /// session of its own on the host.
+    /// The router's client session. The host admits an identifier on a
+    /// stream if it sent that identifier to the same session, router
+    /// certificate, principal, binding and delegation. A router draws it
+    /// at random for each client session. Zero names none.
     pub session_id: [u8; 16],
     /// The principal the router verified, acting as itself: the digest its
     /// `did:peer:3` carries, which is SHA-256 of its `did:peer:2` key.
@@ -735,6 +740,15 @@ impl StreamOpenHeader {
             }
             Ok(None) => binding.verify_proof(self.principal, proof),
         }
+    }
+
+    /// The server that the client signed its `open` to, where the binding
+    /// proof is an `OPN1` proof. It is the identity the router's `challenge`
+    /// named. The caller has checked the proof, and the router checked that
+    /// the client signed the router's own challenge.
+    pub(crate) fn opened_on(&self) -> Option<MlDsa65Did> {
+        let proof = self.extensions.get(&EXTENSION_BINDING_PROOF)?;
+        parse_open_proof(proof)?.router_did.parse().ok()
     }
 
     /// Verifies the header's binding proof, any [`EXTENSION_DELEGATION`] chain
@@ -1561,24 +1575,29 @@ impl Interconnect {
     }
 }
 
-/// Extracts an audit identity for a connecting router from its verified
-/// peer certificate chain: its leaf Subject Common Name (CN) when present,
-/// otherwise a `sha256:` fingerprint of the leaf certificate DER.
-pub(crate) fn router_identity(connection: &quinn::Connection) -> Option<String> {
+/// A router, as its connection's verified certificate identifies it.
+#[derive(Clone)]
+pub(crate) struct ConnectedRouter {
+    /// Its name in logs: the leaf certificate's Subject Common Name (CN) when
+    /// present, otherwise a `sha256:` fingerprint. Several routers can have
+    /// the same one.
+    pub(crate) name: String,
+    /// The SHA-256 of the leaf certificate, which tells routers apart.
+    pub(crate) certificate: [u8; 32],
+}
+
+/// The router at the other end of `connection`.
+pub(crate) fn connected_router(connection: &quinn::Connection) -> Option<ConnectedRouter> {
     let certs = connection
         .peer_identity()?
         .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
         .ok()?;
     let leaf = certs.first()?;
-    Some(
-        cert_common_name(leaf.as_ref())
-            .map(|cn| sanitize_audit_identity(&cn))
-            .unwrap_or_else(|| {
-                use sha2::{Digest, Sha256};
-                let digest = Sha256::digest(leaf.as_ref());
-                format!("sha256:{}", crate::auth::hex(&digest[..8]))
-            }),
-    )
+    let certificate = commonfabric_core_identity::sha256(leaf.as_ref());
+    let name = cert_common_name(leaf.as_ref())
+        .map(|cn| sanitize_audit_identity(&cn))
+        .unwrap_or_else(|| format!("sha256:{}", crate::auth::hex(&certificate[..8])));
+    Some(ConnectedRouter { name, certificate })
 }
 
 fn sanitize_audit_identity(raw: &str) -> String {
@@ -2047,6 +2066,7 @@ mod authority_tests {
         let rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2058,6 +2078,7 @@ mod authority_tests {
         let reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2125,6 +2146,7 @@ mod authority_tests {
             Delegation::issue(
                 &persona_key,
                 hop1.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2136,6 +2158,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop1,
                 hop2.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2147,6 +2170,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop2,
                 hop3.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2158,6 +2182,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop3,
                 hop4.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2212,6 +2237,7 @@ mod authority_tests {
         let valid_rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2249,6 +2275,7 @@ mod authority_tests {
         let expired_rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(10_000),
@@ -2340,6 +2367,7 @@ mod authority_tests {
         let expired_reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2463,6 +2491,7 @@ mod authority_tests {
         let rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2472,6 +2501,7 @@ mod authority_tests {
         let reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2514,6 +2544,7 @@ mod authority_tests {
                 &engine,
                 "router.example.com",
                 Some("router.test".to_owned()),
+                header.opened_on().as_ref(),
                 true,
             )
             .expect("valid delegated Engine session must be admitted");
@@ -2533,6 +2564,27 @@ mod authority_tests {
         );
         drop(lease);
 
+        // The client opened its session on another server, or on none that the
+        // proof names.
+        for server in [Some(person_key.did()), None] {
+            assert_eq!(
+                deployment
+                    .admit_routed(
+                        header.principal,
+                        header.binding.as_ref(),
+                        true,
+                        Some(&delegation),
+                        &engine,
+                        "router.example.com",
+                        None,
+                        server,
+                        true,
+                    )
+                    .err(),
+                Some(Closing::Authority)
+            );
+        }
+
         // Delegated sessions require a verified binding even when require_binding is false.
         assert_eq!(
             deployment
@@ -2544,6 +2596,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     false,
                 )
                 .err(),
@@ -2559,6 +2612,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     false,
                 )
                 .err(),
@@ -2586,6 +2640,7 @@ mod authority_tests {
                         &unsupported_engine,
                         "router.example.com",
                         None,
+                        header.opened_on().as_ref(),
                         true,
                     )
                     .err(),
@@ -2604,6 +2659,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     true,
                 )
                 .err(),
@@ -2614,6 +2670,7 @@ mod authority_tests {
         let acts_for = Delegation::issue(
             &person_key,
             agent_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2641,6 +2698,7 @@ mod authority_tests {
                 &ClientKind::Row,
                 "router.example.com",
                 None,
+                acts_for_header.opened_on().as_ref(),
                 true,
             )
             .expect("valid ActsFor session must be admitted");
@@ -2653,6 +2711,39 @@ mod authority_tests {
         );
         assert!(acts_verified.acts_for());
         drop(acts_lease);
+
+        // A delegation that names this host is refused where the client's
+        // proof names no server.
+        let here = Delegation::issue(
+            &person_key,
+            agent_key.did().clone(),
+            Some(deployment.key.did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 60_000),
+        )
+        .unwrap();
+        let here = SessionDelegation {
+            chain: vec![here.encode().unwrap()],
+            scope: None,
+            reads_for: None,
+        };
+        let admit = |server| {
+            deployment.admit_routed(
+                acts_for_header.principal,
+                acts_for_header.binding.as_ref(),
+                true,
+                Some(&here),
+                &ClientKind::Row,
+                "router.example.com",
+                None,
+                server,
+                true,
+            )
+        };
+        assert_eq!(admit(None).err(), Some(Closing::Authority));
+        drop(admit(Some(deployment.key.did())).expect("the proof names this host"));
 
         // Revoking the persona -> device delegation rejects admission immediately.
         deployment
@@ -2673,6 +2764,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     true,
                 )
                 .err(),

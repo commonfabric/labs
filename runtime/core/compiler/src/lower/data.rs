@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use commonfabric_core_ir::plan::FunctionType;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -155,7 +156,10 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Principal => "Principal".into(),
             TypeDef::Time => "Time".into(),
             TypeDef::Date => "Date".into(),
-            TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
+            TypeDef::FunctionLocal {
+                ty: FunctionType::Null,
+            } => "null".into(),
+            TypeDef::Opaque => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
             TypeDef::UnavailableReason => "UnavailableReason".into(),
@@ -278,6 +282,9 @@ impl<'a> Lower<'a, '_> {
         if ty == v.ty {
             return Ok(v);
         }
+        if let Some(value) = self.convert_null(f, &v, ty, checked)? {
+            return Ok(value);
+        }
         if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize]
             && !self.variants.contains_key(&ty)
         {
@@ -359,9 +366,86 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
+    /// Converts a tagged union to the cases that a guard left. `checked` is the
+    /// narrower type at the expression. Gives nothing when no guard ran, because
+    /// a value of any case can arrive then. The declared type `target` can be
+    /// optional.
+    pub(super) fn narrowed_union(
+        &mut self,
+        f: &mut Frame,
+        v: &Value,
+        target: TypeId,
+        checked: &Ty,
+    ) -> Result<Option<Value>> {
+        let ty = match self.plan.types[target.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => target,
+        };
+        let (Some(variants), TypeDef::Union { cases }) =
+            (self.variants.get(&v.ty), &self.plan.types[v.ty.0 as usize])
+        else {
+            return Ok(None);
+        };
+        let (kept, union) = match checked {
+            Ty::Union(items) => (items.as_ref().as_slice(), true),
+            one => (std::slice::from_ref(one), false),
+        };
+        let fits = if union {
+            self.variants.get(&ty).is_some_and(|left| left == kept)
+        } else {
+            (0..)
+                .zip(variants)
+                .any(|(tag, case)| case == checked && cases[&tag] == ty)
+        };
+        if !fits || kept.len() == variants.len() {
+            return Ok(None);
+        }
+        let cases = (0..)
+            .zip(variants)
+            .map(|(tag, case)| {
+                let position = kept.iter().position(|left| left == case);
+                (tag, cases[&tag], position)
+            })
+            .collect::<Vec<(u32, _, _)>>();
+        let mut arms = Map::new();
+        let mut allocations = Allocations::empty();
+        for (tag, case, position) in cases {
+            let mut arm = self.branch_frame(f, tag)?;
+            let arm = if let Some(position) = position {
+                let read = Operation::UnionGet { union: v.id, tag };
+                let mut value = arm
+                    .push(case, read, v.trace.clone())
+                    .with_allocations(f.project(&v.allocations, Projection::Variant(tag)));
+                if union {
+                    value = arm.union(ty, position as u32, value);
+                }
+                allocations.merge(&value.allocations);
+                arm.arm(ty, Some(value.id))
+            } else {
+                // The verifier needs the proof at the read.
+                arm.block.exit = Exit::InvalidValue;
+                let mut arm = arm.into_arm();
+                arm.body.result = Some(ty);
+                arm
+            };
+            arms.insert(tag, arm);
+        }
+        let read = Operation::Switch {
+            value: v.id,
+            arms,
+            default: None,
+        };
+        let value = f
+            .push(ty, read, v.trace.clone())
+            .with_allocations(allocations);
+        self.convert_value(f, value, target).map(Some)
+    }
+
     /// The verifier needs a local proof even when an earlier guard returned.
+    /// The value is neither absent nor `null`.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
-        self.present_or(f, v, None)
+        let v = self.present_or(f, v, None)?;
+        self.not_null(f, v)
     }
 
     pub(super) fn present_or(
@@ -613,10 +697,17 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
+        if self.is_row(&value) {
+            self.use_row(f, links[0].object(), links[0].span())?;
+        }
         for link in links {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            // `?.` on a null gives undefined, as in JavaScript.
+            if link.optional() && self.admits_null(value.ty) {
+                value = self.absent_if_null(f, value)?;
+            }
             value = self.map_optional(f, value, |lower, frame, row| {
                 lower.member(frame, row, name, link.span())
             })?;
@@ -746,6 +837,22 @@ impl<'a> Lower<'a, '_> {
         } else {
             ty
         };
+        if let Expression::ConditionalExpression(c) = e {
+            let condition = self.expr(f, &c.test)?;
+            let branches = [&c.consequent, &c.alternate];
+            return self.choose(f, &c.test, condition, branches, c.span, Some(ty));
+        }
+        if let Some(value) = self.nullable_payload(ty)
+            && matches!(
+                e,
+                Expression::ObjectExpression(_)
+                    | Expression::ArrayExpression(_)
+                    | Expression::StringLiteral(_)
+            )
+        {
+            let v = self.expected(f, e, value)?;
+            return self.cast_value(f, v, ty, e.span());
+        }
         if let Expression::StringLiteral(l) = e
             && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {
@@ -868,8 +975,24 @@ impl<'a> Lower<'a, '_> {
                                 this.convert_value(inner, item, element)
                             })?
                         }
-                    } else {
+                    } else if matches!(
+                        spread.argument.get_inner_expression(),
+                        Expression::ArrayExpression(_)
+                    ) {
                         self.expected(f, &spread.argument, ty)?
+                    } else {
+                        let v = self.expr(f, &spread.argument)?;
+                        let item = self
+                            .graph
+                            .checked(&f.file, spread.argument.get_inner_expression().span())?
+                            .item();
+                        if v.ty == ty {
+                            v
+                        } else {
+                            self.map_values(f, v, element, |this, inner, value| {
+                                this.convert_checked_value(inner, value, element, item.as_ref())
+                            })?
+                        }
                     };
                     children.merge(&f.project(&v.allocations, Projection::Element));
                     // Later elements can mutate the source before concatenation.
@@ -915,6 +1038,12 @@ impl<'a> Lower<'a, '_> {
         if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
             let checked = self.graph.checked(&f.file, e.span())?.clone();
             return self.convert_checked_value(f, v, ty, Some(&checked));
+        }
+        if v.ty != payload && self.variants.contains_key(&v.ty) {
+            let checked = self.graph.checked(&f.file, e.span())?.clone();
+            if let Some(narrowed) = self.narrowed_union(f, &v, ty, &checked)? {
+                return Ok(narrowed);
+            }
         }
         self.cast_value(f, v, ty, e.span())
     }
@@ -1019,6 +1148,24 @@ impl<'a> Lower<'a, '_> {
         use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
         let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
+        if self.is_null(v.ty) {
+            return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: false }));
+        }
+        if self.nullable_payload(v.ty).is_some() {
+            return self.match_null(
+                f,
+                v,
+                boolean,
+                |this, arm| {
+                    Ok(Some(this.literal(
+                        arm,
+                        TypeDef::Bool,
+                        Literal::Bool { value: false },
+                    )))
+                },
+                |this, arm, value| this.truthy(arm, value),
+            );
+        }
         match self.plan.types[v.ty.0 as usize] {
             TypeDef::Optional { value } => {
                 let some = f.push(
@@ -1111,6 +1258,9 @@ impl<'a> Lower<'a, '_> {
                 Ok(left)
             };
         }
+        if op == "||" && self.only_null(left.ty) {
+            return self.expr(f, right);
+        }
         let condition = if op == "??" {
             if !matches!(
                 self.plan.types[left.ty.0 as usize],
@@ -1133,9 +1283,13 @@ impl<'a> Lower<'a, '_> {
         }
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
+        let null = self.admits_null(left.ty);
         let other = if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
+        } else if null && op == "??" {
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
         };
@@ -1143,7 +1297,9 @@ impl<'a> Lower<'a, '_> {
         let absent_ref = and
             && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
             if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
-        let ty = if absent_ref {
+        let ty = if (null && op != "||") || self.admits_null(other.ty) {
+            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+        } else if absent_ref {
             self.optional(other.ty)
         } else if and
             && matches!(
@@ -1162,7 +1318,9 @@ impl<'a> Lower<'a, '_> {
             (self.forwarding_arm(f, Some(ty), exit)?, left.allocations)
         } else {
             let mut keep = self.branch_frame(f, u32::from(and))?;
-            let first = if absent_ref {
+            let first = if and && null {
+                self.falsy(&mut keep, left, ty)?
+            } else if absent_ref {
                 keep.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 let value = if op == "??"
@@ -1275,6 +1433,7 @@ impl<'a> Lower<'a, '_> {
             })?;
         let mut arms = Map::new();
         let mut trace = union.trace.clone();
+        let rows = f.rows.clone();
         for (index, case) in sw.cases.iter().enumerate() {
             let Some(Expression::StringLiteral(s)) = &case.test else {
                 return Err(self.plan_error(&f.file, case.span, "use literal cases"));
@@ -1287,6 +1446,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
                 as u32;
             let mut arm = self.branch_frame(f, tag)?;
+            arm.rows = rows.clone();
             arm.branch.extend(union.trace.clone());
             arm.returns = result;
             let terminated = self.case_body(&mut arm, &case.consequent)?;

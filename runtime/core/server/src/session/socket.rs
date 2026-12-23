@@ -6,14 +6,15 @@ mod first_view;
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::interconnect::{
-    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, WritePermit, read_frame,
-    write_frame,
+    ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
+    WritePermit, read_frame, write_frame,
 };
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
+    resolve::RoutedSession,
 };
 use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
@@ -48,12 +49,7 @@ pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<St
 }
 
 fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
-    let deployment = &state.auth.deployment;
-    let expected = deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let expected = state.authority();
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let local = host == expected
         || state.address.ip().is_loopback()
@@ -397,6 +393,15 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn description_suffix_bytes(signed: bool) -> usize {
+    if signed {
+        // Field 16 carries the space key with a tag and a length.
+        1 + size_of::<u32>() + size_of::<commonfabric_core_identity::PublicKey>()
+    } else {
+        0
+    }
+}
+
 fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
     bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
@@ -418,9 +423,10 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     })
 }
 
-struct Routing {
+/// A session's place in the directory, which it leaves when dropped.
+pub(crate) struct Routing {
     state: Arc<HttpState>,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     output: DeliveryQueue,
     /// What an interconnect stream's session may act on, and the gate's
     /// changes since it opened.
@@ -436,6 +442,9 @@ struct SignedLookup {
     verified: crate::lifecycle::interaction::VerifiedEvent,
     recorded: bool,
     ready: bool,
+    /// The delay in milliseconds before a fenced space can answer. Until
+    /// then nothing shows whether the event committed.
+    fenced: Option<u32>,
 }
 
 async fn signed_lookup(
@@ -448,19 +457,36 @@ async fn signed_lookup(
     let options = &verified.options;
     let pool = &state.lookups;
     let actor = peer.session.principal;
+    let space = match &verified.message {
+        Invocation::Save(SourceMessage::SavePattern { space, .. }) => space,
+        Invocation::Save(_) => return Err(End::Protocol),
+        Invocation::Event(event, _) => &event.space,
+    };
+    let space = space.as_slice().try_into().map_err(|_| End::Protocol)?;
+    let fenced = || {
+        let wait = directory.shared.fenced_for_ms(space)?;
+        peer.verified.covers(&space).then_some(wait)
+    };
+    if let Some(wait) = fenced() {
+        return Ok(SignedLookup {
+            verified,
+            recorded: false,
+            ready: false,
+            fenced: Some(wait),
+        });
+    }
     let recorded = match &verified.message {
-        Invocation::Save(SourceMessage::SavePattern { space, .. }) => {
+        Invocation::Save(_) => {
             directory
                 .save_recorded(
                     pool,
                     peer,
                     options.branch,
-                    space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                    space,
                     options.client_event_id.as_deref().ok_or(End::Protocol)?,
                 )
                 .await
         }
-        Invocation::Save(_) => return Err(End::Protocol),
         Invocation::Event(event, _) => match options.branch {
             Some(branch) => directory.branch_recorded(pool, peer, branch, event).await,
             None => {
@@ -483,6 +509,8 @@ async fn signed_lookup(
         verified,
         recorded,
         ready,
+        // The space can also be fenced during these lookups.
+        fenced: fenced().filter(|_| !recorded),
     })
 }
 
@@ -522,6 +550,25 @@ impl Routing {
         Ok(())
     }
 
+    /// Sends a reply to a signed request that did not reach its space.
+    async fn answer(
+        number: u32,
+        seq: &mut u64,
+        outgoing: &mpsc::Sender<Packet>,
+        mut bytes: Vec<u8>,
+    ) -> Result<(), End> {
+        *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
+        bytes[10..18].copy_from_slice(&seq.to_le_bytes());
+        outgoing
+            .send(Packet {
+                number,
+                bytes,
+                end: None,
+            })
+            .await
+            .map_err(|_| Closing::Restart.into())
+    }
+
     /// Check retry identity before spending a sequence number. An unsettled
     /// predecessor or an expired render leaves the sequence available.
     async fn signed_request(
@@ -538,7 +585,27 @@ impl Routing {
             verified,
             recorded,
             ready,
+            fenced,
         } = lookup;
+        if let Some(retry_after_ms) = fenced {
+            let reply = match verified.message {
+                Invocation::Event(event, _) => {
+                    event_reply(&event.client_event_id, Outcome::Busy { retry_after_ms })
+                        .encode()
+                        .ok()
+                }
+                Invocation::Save(_) => SourceMessage::SavePatternResult {
+                    seq: 1,
+                    request_id: verified.request_id,
+                    result: SaveResult::Busy { retry_after_ms },
+                    outcome: None,
+                }
+                .encode(),
+            };
+            let bytes = reply.ok_or(End::Protocol)?;
+            Self::answer(number, seq, outgoing, bytes).await?;
+            return Ok(None);
+        }
         let options = verified.options;
         Ok(match verified.message {
             Invocation::Save(save) => {
@@ -618,19 +685,10 @@ impl Routing {
                     } else {
                         crate::queue::rejected(ReasonClass::Invalid)
                     };
-                    *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
-                    let mut bytes = event_reply(&event.client_event_id, kind)
+                    let bytes = event_reply(&event.client_event_id, kind)
                         .encode()
                         .map_err(|_| End::Protocol)?;
-                    bytes[10..18].copy_from_slice(&seq.to_le_bytes());
-                    outgoing
-                        .send(Packet {
-                            number,
-                            bytes,
-                            end: None,
-                        })
-                        .await
-                        .map_err(|_| Closing::Restart)?;
+                    Self::answer(number, seq, outgoing, bytes).await?;
                     return Ok(None);
                 }
                 if !recorded && !sequences.reserve(verified.ticket, Some(&event.client_event_id), 0)
@@ -711,7 +769,13 @@ impl Routing {
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
             return match directory
-                .enqueue(state, peer, (admission, permit), request, extensions)
+                .enqueue(
+                    &state.lookups,
+                    peer,
+                    (admission, permit),
+                    request,
+                    extensions,
+                )
                 .await
             {
                 Ok(()) => Ok(()),
@@ -922,7 +986,7 @@ struct Packet {
 
 // Publish the authenticated peer before the welcome makes its token
 // usable by the HTTP bootstrap route.
-fn register(
+pub(crate) fn register(
     state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
@@ -931,6 +995,7 @@ fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
     if let Some(welcome) = &lease.interaction.welcome {
@@ -1931,28 +1996,28 @@ async fn multiplex(
     result
 }
 
-/// Serves one interconnect stream as one session: the header's principal
-/// acting as itself, confined to the header's space, while `gate` admits
-/// that space at the header's epoch. A refusal is the stream's last frame.
-/// The router renews and ends the client's session, so a session that ends
-/// here for any other reason ends the stream without a CRAB `closing`.
+/// Serves one interconnect stream under a lease of its own: the header's
+/// principal acting as itself, confined to the header's space, while `gate`
+/// admits that space at the header's epoch. The stream shares the identifiers
+/// sent to its client with the other streams of the same routed session. A
+/// refusal is the stream's last frame. The router renews and ends the
+/// client's session, so a session that ends here for any other reason ends
+/// the stream without a CRAB `closing`.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
     require_session_binding: bool,
-    router_identity: Option<String>,
+    router: Option<ConnectedRouter>,
     header: StreamOpenHeader,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
-    let authority = state
-        .auth
-        .deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let routed_session = router
+        .as_ref()
+        .and_then(|router| RoutedSession::new(router, &header));
+    let router_identity = router.map(|router| router.name);
+    let authority = state.authority();
     let client_kind = match header.client_kind() {
         Ok(kind) => kind,
         Err(reason) => {
@@ -1981,6 +2046,7 @@ pub(super) async fn routed(
             return;
         }
     };
+    let opened_on = header.opened_on();
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -2036,6 +2102,7 @@ pub(super) async fn routed(
             &client_kind,
             &authority,
             router_identity.clone(),
+            opened_on.as_ref(),
             require_session_binding,
         )
         .ok()
@@ -2048,6 +2115,9 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(session) = routed_session {
+                routing.peer.share_ids(state.routed_sessions.join(session));
+            }
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {
@@ -2131,6 +2201,16 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn only_signed_descriptions_need_room_for_the_space_key() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let mut bytes = vec![0; 22];
+        let start = bytes.len();
+        append_field(&mut bytes, 16, key.public_key());
+        assert_eq!(description_suffix_bytes(true), bytes.len() - start);
+        assert_eq!(description_suffix_bytes(false), 0);
+    }
 
     #[test]
     fn resolve_matches_normalized_authorities() {

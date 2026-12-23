@@ -21,10 +21,12 @@ needed and put the first actor scenario in `main.test.tsx`. A file named
 `test.tsx` needs an explicit path in the test command.
 
 Decide what survives a reload, what other people can see and who may act. Choose
-scopes and labels separately. Bind a synchronous handler to a control, return a
-view that shows the change and expose only intended verbs. Check the same
-operation as a second viewer. For reviewed writes, test a refusal without the
-required evidence. Trace a link or title all the way to the host.
+scopes and labels separately. If members may read different rows of one list,
+follow "Show each reader the rows they may read" in
+`docs/common/patterns/compiled.md`. Bind a synchronous handler to a control,
+return a view that shows the change and expose only intended verbs. Check the
+same operation as a second viewer. For reviewed writes, test a refusal without
+the required evidence. Trace a link or title all the way to the host.
 `patterns/examples/counter/main.tsx` shows a small entry and
 `patterns/system/fabrichat/rows.tsx` shows reviewed writes.
 

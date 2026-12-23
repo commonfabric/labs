@@ -551,15 +551,20 @@ test("write-coverage-lcov warns without failing when a dropped source is gone", 
 });
 
 test("write-coverage-lcov succeeds when the file left out is outside the repository", async () => {
-  // A test that copies a fixture project into a temporary directory and runs
-  // Deno there gets its modules compiled under a different Deno configuration
-  // than the conversion runs under, so `deno coverage` cannot find their
-  // transpiled form. Nothing downstream tracks a file outside the repository,
-  // so that is a warning and the conversion succeeds.
+  // A test that copies a fixture project holding a configuration of its own
+  // into a temporary directory and runs Deno there gets its modules compiled
+  // under that configuration, where neither the conversion's configuration
+  // nor none finds their transpiled form. Nothing downstream tracks a file
+  // outside the repository, so that is a warning and the conversion
+  // succeeds.
   const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
   try {
     const project = join(root, "project");
     await Deno.mkdir(project);
+    await Deno.writeTextFile(
+      join(project, "deno.json"),
+      JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "h" } }),
+    );
     await Deno.writeTextFile(
       join(project, "lib.ts"),
       "export const add = (a: number, b: number): number => a + b;\n",
@@ -572,8 +577,6 @@ test("write-coverage-lcov succeeds when the file left out is outside the reposit
         "});\n",
     );
     const rawDir = join(root, "raw");
-    // Collected from inside the project, so its own directory is the config
-    // scope the transpiled form is filed under.
     const generate = await new Deno.Command(Deno.execPath(), {
       args: ["test", "--no-check", "--no-lock", `--coverage=${rawDir}`, "."],
       cwd: project,
@@ -592,6 +595,95 @@ test("write-coverage-lcov succeeds when the file left out is outside the reposit
     assertStringIncludes(result.stderr, "tracks nothing for");
     assertStringIncludes(result.stderr, "lib.ts");
   } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+/**
+ * Runs `module` in a child Deno under `--no-config`, measured into `rawDir`
+ * through DENO_COVERAGE_DIR as a lane measures a test's children.
+ */
+async function runUnconfigured(module: string, rawDir: string): Promise<void> {
+  await Deno.writeTextFile(
+    module,
+    "export const add = (a: number, b: number): number => a + b;\n" +
+      "add(1, 2);\n",
+  );
+  const generate = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "--no-config", "--no-lock", module],
+    env: { DENO_COVERAGE_DIR: rawDir },
+    stdout: "null",
+    stderr: "null",
+  }).output();
+  assert(generate.success, "running the child under coverage failed");
+}
+
+// The conversion runs where these tests do, under the workspace's
+// configuration, whose compiler options are not the defaults a child run
+// under `--no-config` compiles with, so that is not where such a child's
+// transpiled form is cached.
+
+test("write-coverage-lcov converts what a child Deno ran under no configuration", async () => {
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const rawDir = join(root, "raw");
+    await runUnconfigured(join(root, "child.ts"), rawDir);
+    const output = join(root, "out.lcov");
+
+    const result = await convert([rawDir, output], root);
+
+    assertEquals(result.code, 0);
+    assertStringIncludes(await Deno.readTextFile(output), "SF:child.ts\n");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov joins what each configuration converts", async () => {
+  // The usual lane: most of the profiles convert under the workspace's
+  // configuration, and a child's under none.
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const rawDir = await generateSampleProfiles(root);
+    await runUnconfigured(join(root, "child.ts"), rawDir);
+    const output = join(root, "out.lcov");
+
+    const result = await convert([rawDir, output], root);
+
+    assertEquals(result.code, 0);
+    const lcov = await Deno.readTextFile(output);
+    assertStringIncludes(lcov, "SF:sample.ts\n");
+    assertStringIncludes(lcov, "SF:child.ts\n");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov converts under no configuration even below one", async () => {
+  // Deno looks for a configuration upward from where it runs, so a temporary
+  // directory inside a configured tree would put the second conversion under
+  // that tree's options rather than under none.
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  const temporary = Deno.env.get("TMPDIR");
+  try {
+    const configured = join(root, "configured");
+    await Deno.mkdir(join(configured, "tmp"), { recursive: true });
+    await Deno.writeTextFile(
+      join(configured, "deno.json"),
+      JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "h" } }),
+    );
+    const rawDir = join(root, "raw");
+    await runUnconfigured(join(root, "child.ts"), rawDir);
+    const output = join(root, "out.lcov");
+    Deno.env.set("TMPDIR", join(configured, "tmp"));
+
+    const result = await convert([rawDir, output], root);
+
+    assertEquals(result.code, 0);
+    assertStringIncludes(await Deno.readTextFile(output), "SF:child.ts\n");
+  } finally {
+    if (temporary === undefined) Deno.env.delete("TMPDIR");
+    else Deno.env.set("TMPDIR", temporary);
     await Deno.remove(root, { recursive: true });
   }
 });

@@ -1,5 +1,5 @@
 [workspace]
-members = ["ir", "kernel", "oplib", "reference", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
+members = ["ir", "kernel", "oplib", "reference", "testgen", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
 resolver = "3"
 
 [profile.wasm-release]
@@ -9,6 +9,12 @@ lto = true
 opt-level = "z"
 panic = "abort"
 strip = "symbols"
+
+# Full debug information is a large share of a target directory, and each
+# worktree has its own. Line tables keep file and line numbers in backtraces.
+# To inspect variables in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package.fips204]
 opt-level = 2

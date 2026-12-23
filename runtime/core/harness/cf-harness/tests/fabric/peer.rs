@@ -80,6 +80,7 @@ impl Peer {
         let link = Delegation::issue(
             &owner,
             agent.did().clone(),
+            Some(server.did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now() - 1000,
@@ -411,6 +412,9 @@ impl Peer {
                                 (ADMIN, 11),
                             ][calls.len() - 1];
                             assert_eq!((e.target.instance, e.target.handler), (instance, handler));
+                        } else if case == Case::Named {
+                            let handler = [12, 13][calls.len() - 1];
+                            assert_eq!((e.target.instance, e.target.handler), (SHOP, handler));
                         } else if case.approved() || case == Case::Decline {
                             assert_eq!((e.target.instance, e.target.handler), (INBOX, 5));
                         } else {
@@ -577,7 +581,7 @@ impl Peer {
                 assert_eq!(calls.len(), 1)
             }
             Case::Instances => assert_eq!(calls.len(), 6),
-            Case::Replace => assert_eq!(calls.len(), 2),
+            Case::Replace | Case::Named => assert_eq!(calls.len(), 2),
             Case::Disconnect | Case::Expire | Case::Refused => panic!("Expected a disconnect"),
             Case::MissingWelcome | Case::PrivateRead => assert!(calls.is_empty()),
             Case::Save | Case::RecoverSave => {
@@ -722,6 +726,8 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
                 ..verb(3, "confirm", &[])
             },
             query(7, "orders"),
+            verb(12, "addOrder", &["bread"]),
+            verb(13, "finish", &[]),
         ],
         ADMIN => vec![
             query(4, "instances"),
@@ -793,6 +799,7 @@ enum Case {
     Handler(&'static str),
     Child,
     Replace,
+    Named,
     Instances,
     PrivateRead,
     RecoverMissing,
@@ -1053,9 +1060,29 @@ fn t_tool_13_run_13_revoked_on_reconnect_fails_at_the_mediator() {
     assert!(failure.get("detail").is_none());
 }
 
+/// The tool for the shop's verb `finish`, which is also a name of the loop's.
+const FINISH: &str = "fabric_x_finish_42af43e3616eba4a";
+
+#[test]
+fn t_tool_4_a_verb_keeps_its_authors_name_and_a_reserved_name_gets_its_own() {
+    let (peer, profile) = Peer::start(&["addOrder", FINISH]);
+    let worker = thread::spawn(move || peer.run(Case::Named));
+    let (events, body) = run_steps(
+        vec![
+            calls("addOrder", json!({"bread":"rye"})),
+            calls(FINISH, json!({})),
+            says("Done."),
+        ],
+        profile,
+    );
+    worker.join().unwrap();
+    assert_eq!(states(&events), ["ok", "ok"], "{events:#?}");
+    assert!(body.contains("addOrder") && body.contains(FINISH), "{body}");
+}
+
 #[test]
 fn t_run_9_a_new_plan_replaces_the_order_schema() {
-    let (peer, profile) = Peer::start(&["order"]);
+    let (peer, profile) = Peer::start(&["order", FINISH]);
     let worker = thread::spawn(move || peer.run(Case::Replace));
     let steps = vec![
         order(),
@@ -1066,6 +1093,9 @@ fn t_run_9_a_new_plan_replaces_the_order_schema() {
     worker.join().unwrap();
     assert!(events.iter().any(|e| e["kind"] == "tool-described"
         && e["body"]["descriptor"]["input_schema"]["properties"]["loaf"]["type"] == "string"));
+    assert!(events.iter().any(|e| e["kind"] == "tool-described"
+        && e["body"]["descriptor"]["name"] == FINISH
+        && e["body"]["descriptor"]["title"] == "finish"));
     assert_eq!(states(&events), ["failed", "ok"]);
 }
 

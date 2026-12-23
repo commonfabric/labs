@@ -36,6 +36,8 @@ pub struct Registration {
     /// Browser projection slots in document order, populated at publication.
     pub list_windows: Vec<u32>,
     pub constants: PlanTable<ConstantId, Literal>,
+    /// Names of the string literal unions that fill holes, with stored tags.
+    pub cases: Vec<(HoleId, u32, Text)>,
 }
 
 /// A command consumed by the host renderer.
@@ -325,6 +327,14 @@ impl Builder<'_, '_, '_> {
                         .sink = SinkClass::Style;
                 }
             }
+            let mut cases = Vec::new();
+            for (&id, hole) in &definition.holes {
+                if let Some(TypeDef::Enum { cases: names }) = present_type(self.plan, hole.ty) {
+                    for (&tag, name) in names {
+                        cases.push((id, tag, name.clone()));
+                    }
+                }
+            }
             self.targets.insert(id, targets);
             self.registrations.insert(
                 id,
@@ -334,6 +344,7 @@ impl Builder<'_, '_, '_> {
                     definition: registered,
                     list_windows: Vec::new(),
                     constants,
+                    cases,
                 },
             );
         }
@@ -375,7 +386,7 @@ impl Builder<'_, '_, '_> {
                     continue;
                 }
                 let shown = checked
-                    .map(|v| display_value(self.plan, hole, v))
+                    .map(|v| display_value(self.plan, hole, target, v))
                     .transpose()?;
                 if node.holes.get(key) != shown.as_ref() {
                     let bindings = Rc::make_mut(&mut node.holes);
@@ -403,7 +414,9 @@ impl Builder<'_, '_, '_> {
             definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
         });
         for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
-            *datum = display_value(self.plan, &definition.holes[id], datum.clone())?;
+            let target = self.targets[&node.template].get(id).copied();
+            let hole = &definition.holes[id];
+            *datum = display_value(self.plan, hole, target.unwrap_or_default(), datum.clone())?;
         }
         Ok(node)
     }
@@ -489,8 +502,53 @@ impl Builder<'_, '_, '_> {
     }
 }
 
-// Keep the typed row for captures and selectors. Text holes display the case name.
-fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result<Datum, Refusal> {
+/// The type of a value that is present.
+fn present_type(plan: &ExecutablePlan, ty: TypeId) -> Option<&TypeDef> {
+    let mut ty = plan.types.get(ty.0 as usize)?;
+    while let TypeDef::Optional { value } = ty {
+        ty = plan.types.get(value.0 as usize)?;
+    }
+    Some(ty)
+}
+
+/// Replaces a string literal's tag by its name and a scalar union by the value
+/// of its case, which is what a person sees. A union becomes `Some`, so its
+/// label still covers the payload. A union of records keeps its case. Returns
+/// `None` when the value does not have the declared type.
+pub fn displayed(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Option<Datum> {
+    let (ty, inner) = match (present_type(plan, ty)?, &*datum.value) {
+        (TypeDef::Enum { cases }, Value::Enum(tag)) => {
+            let name = Value::Text(cases.get(tag)?.clone());
+            return Some(Datum::new(name, datum.label.clone()));
+        }
+        (_, Value::Some(inner)) => (ty, inner),
+        (TypeDef::Union { cases }, Value::Union { tag, payload })
+            if matches!(
+                present_type(plan, *cases.get(tag)?)?,
+                TypeDef::Bool
+                    | TypeDef::Int
+                    | TypeDef::Number
+                    | TypeDef::String
+                    | TypeDef::Principal
+                    | TypeDef::Enum { .. }
+            ) =>
+        {
+            (*cases.get(tag)?, payload)
+        }
+        _ => return Some(datum.clone()),
+    };
+    let value = Value::Some(displayed(plan, ty, inner)?);
+    Some(Datum::new(value, datum.label.clone()))
+}
+
+// Keep the typed row for captures and selectors. The browser receives the
+// characters that a review of the same hole signs.
+fn display_value(
+    plan: &ExecutablePlan,
+    hole: &Hole,
+    target: Target,
+    mut datum: Datum,
+) -> Result<Datum, Refusal> {
     // A prediction contains ordinary authored strings or references.
     // Only the checked server projection carries a link destination.
     if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
@@ -503,22 +561,16 @@ fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result
         datum = Datum::new(shown, datum.label.clone());
         return Ok(datum);
     }
-    if !matches!(hole.sink, SinkClass::Text | SinkClass::Title) {
-        return Ok(datum);
+    let shown = match hole.sink {
+        SinkClass::Text | SinkClass::Title | SinkClass::Attribute => true,
+        // The client names the cases in a component's property, from the shape
+        // that its attribute carries. A native control's property has no shape.
+        SinkClass::ComponentProperty { .. } => target.native,
+        _ => false,
+    };
+    if shown {
+        datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
-    let mut ty = hole.ty;
-    while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
-        ty = value;
-    }
-    let mut inner = &*datum.value;
-    while let Value::Some(value) = inner {
-        inner = &value.value;
-    }
-    if let (TypeDef::Enum { cases }, Value::Enum(tag)) = (&plan.types[ty.0 as usize], inner) {
-        let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
-        datum = Datum::new(Value::Text(text.clone()), datum.label.clone());
-    }
-
     Ok(datum)
 }
 
@@ -604,6 +656,7 @@ pub(crate) fn event_binding<'a>(
 
 mod composition;
 pub(crate) use composition::MountedRoot;
+pub(crate) use composition::replaced;
 pub use composition::{
     ChildKey, ChildSnapshot, Command, ComposedBatch, Composition, SlotRef, Snapshot,
 };

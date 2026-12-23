@@ -166,6 +166,22 @@ impl InstructionCheck<'_, '_, '_> {
                     s.member_record(*element)?;
                     return Ok(0);
                 }
+                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(LibraryArity(*op));
+                    };
+                    let ty = s.json_constant(*shape)?;
+                    if *op == LibraryOpId::JSON_PARSE {
+                        self.operand(*value, &TypeDef::String)?;
+                        self.exact_result(Some(ty))?;
+                    } else {
+                        // An absent value has no text.
+                        require(!matches!(s.ty(ty)?, TypeDef::Optional { .. }), OperandType)?;
+                        self.typed(*value, ty)?;
+                        self.result(&TypeDef::String)?;
+                    }
+                    return Ok(0);
+                }
                 if *op == LibraryOpId::UNAVAILABLE {
                     let [arg] = arguments.as_slice() else {
                         return Err(OperandType);
@@ -183,6 +199,73 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let contract = s.interface(interface)?;
+                    if kind == LibraryOpId::MEMBER_WINDOW {
+                        let required = contract.outputs.get(&field).ok_or(InvalidBinding)?;
+                        require(
+                            self.body.function.kind == FunctionKind::Pure
+                                && s.plan.interface.requires.contains_key(&interface)
+                                && matches!(s.ty(required.ty.ty)?, TypeDef::Array { .. })
+                                && !required.ty.optional
+                                && required.ty.requires_integrity.is_none(),
+                            InvalidBinding,
+                        )?;
+                        let (&count, predicate) = rest.split_first().ok_or(OperandType)?;
+                        require(
+                            self.ty(count)? == &TypeDef::Int
+                                && matches!(self.value(count)?.tag, Tag::Index(0..=4096)),
+                            OperandType,
+                        )?;
+                        match predicate {
+                            [] => {}
+                            [column, needle] => {
+                                let Tag::Index(id) = self.value(*column)?.tag else {
+                                    return Err(OperandType);
+                                };
+                                let TypeDef::Array { element } = s.ty(required.ty.ty)? else {
+                                    return Err(InvalidBinding);
+                                };
+                                let TypeDef::Record { fields } = s.ty(*element)? else {
+                                    return Err(OperandType);
+                                };
+                                let field = fields.get(&id).ok_or(OperandType)?;
+                                require(
+                                    !field.optional
+                                        && field.requires_integrity.is_none()
+                                        && s.ty(field.ty)? == &TypeDef::String
+                                        && self.ty(*column)? == &TypeDef::Int
+                                        && self.ty(*needle)? == &TypeDef::String,
+                                    OperandType,
+                                )?;
+                            }
+                            _ => return Err(OperandType),
+                        }
+                        self.exact_result(Some(required.ty.ty))?;
+                        return Ok(0);
+                    }
+                    if kind == LibraryOpId::MEMBER_QUERY {
+                        require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                        let contract = s
+                            .plan
+                            .interface
+                            .requires
+                            .get(&interface)
+                            .ok_or(InvalidBinding)?;
+                        let query = contract
+                            .queries
+                            .get(&ExportQueryId(field.0))
+                            .ok_or(InvalidBinding)?;
+                        let ([arg], [parameter]) = (rest, query.parameters.as_slice()) else {
+                            return Err(OperandType);
+                        };
+                        require(
+                            matches!(parameter.source, ParameterSource::Caller)
+                                && !matches!(s.ty(query.row_type)?, TypeDef::Row { .. }),
+                            InvalidBinding,
+                        )?;
+                        self.typed(*arg, parameter.ty)?;
+                        self.exact_result(Some(query.row_type))?;
+                        return Ok(0);
+                    }
                     if matches!(
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
@@ -192,11 +275,7 @@ impl InstructionCheck<'_, '_, '_> {
                                 && if kind == LibraryOpId::MEMBER_UNAVAILABLE {
                                     contract.outputs.contains_key(&field)
                                 } else {
-                                    field.0 == 0
-                                        && contract
-                                            .queries
-                                            .values()
-                                            .any(|q| q.name.current.index_key() == b"[UI]")
+                                    field.0 == 0 && self.presents(contract)?
                                 },
                             InvalidBinding,
                         )?;
@@ -205,12 +284,7 @@ impl InstructionCheck<'_, '_, '_> {
                     }
                     if kind == LibraryOpId::MEMBER_VIEW {
                         require(
-                            rest.is_empty()
-                                && field.0 == 0
-                                && contract
-                                    .queries
-                                    .values()
-                                    .any(|q| q.name.current.index_key() == b"[UI]"),
+                            rest.is_empty() && field.0 == 0 && self.presents(contract)?,
                             InvalidBinding,
                         )?;
                         let TypeDef::Optional { value } = self.outcome()? else {
@@ -257,7 +331,9 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 0
             }
-            Operation::RecordNew { fields } => self.record_fields(self.outcome()?, fields, true)?,
+            Operation::RecordNew { fields } => {
+                self.record_fields(self.result.ok_or(ResultType)?, fields, true)?
+            }
             Operation::RecordGet { record, field } => {
                 let value = self.value(*record)?;
                 let TypeDef::Record { fields } = s.ty(value.ty)? else {
@@ -269,7 +345,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::RecordWith { record, fields } => {
                 let value = self.value(*record)?;
                 self.exact_result(Some(value.ty))?;
-                value.provenance.origins | self.record_fields(s.ty(value.ty)?, fields, false)?
+                value.provenance.origins | self.record_fields(value.ty, fields, false)?
             }
             Operation::OptionalNone => {
                 require(
@@ -673,27 +749,28 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(*scale)
     }
 
-    fn record_fields(&self, ty: &TypeDef, entries: &[RecordEntry], complete: bool) -> Check<u128> {
-        let (count, field, required) = match ty {
-            TypeDef::Record { fields } => (
-                fields.len(),
-                RecordFields::Record(fields),
-                fields.values().filter(|field| !field.optional).count(),
-            ),
-            TypeDef::Row { fields } if complete => (
-                fields.len(),
-                RecordFields::Row(fields),
-                fields.values().filter(|field| !field.optional).count(),
-            ),
+    /// Reports whether an instance of the interface has a default view.
+    fn presents(&self, contract: &MinimumInterface) -> Check<bool> {
+        self.schema().charge_scan(contract.queries.len())?;
+        Ok(contract
+            .queries
+            .values()
+            .any(|q| q.name.current.index_key() == b"[UI]"))
+    }
+
+    fn record_fields(&self, ty: TypeId, entries: &[RecordEntry], complete: bool) -> Check<u128> {
+        let fields = match self.schema().ty(ty)? {
+            TypeDef::Record { fields } => RecordFields::Record(fields),
+            TypeDef::Row { fields } if complete => RecordFields::Row(fields),
             TypeDef::Reference { .. } => return Err(InvalidReferenceOrigin),
             _ => return Err(ResultType),
         };
-        require(entries.len() <= count, OperandType)?;
+        require(entries.len() <= fields.len(), OperandType)?;
         let duplicate = first_duplicate(entries.iter().map(|entry| entry.field));
         let mut supplied = 0;
         let mut origins = 0;
         for (index, entry) in entries.iter().enumerate() {
-            let field = field
+            let field = fields
                 .get(entry.field)
                 .ok_or(UnknownField(FieldId(entry.field)))?;
             require(duplicate != Some(index), OperandType)?;
@@ -701,7 +778,10 @@ impl InstructionCheck<'_, '_, '_> {
             let value = self.field_value(entry.value, field)?;
             origins |= value.provenance.origins;
         }
-        require(!complete || supplied == required, OperandType)?;
+        require(
+            !complete || supplied == self.schema().required_fields(ty),
+            OperandType,
+        )?;
         Ok(origins)
     }
 
@@ -740,19 +820,5 @@ fn numeric(ty: &NumericType) -> TypeDef {
         NumericType::Number => TypeDef::Number,
         NumericType::Int => TypeDef::Int,
         NumericType::Decimal { scale } => TypeDef::Decimal { scale },
-    }
-}
-
-enum RecordFields<'a> {
-    Record(&'a PlanTable<u32, FieldType>),
-    Row(&'a super::super::schema::Fields),
-}
-
-impl RecordFields<'_> {
-    fn get(&self, id: u32) -> Option<&FieldType> {
-        match self {
-            Self::Record(fields) => fields.get(&id),
-            Self::Row(fields) => fields.get(&FieldId(id)),
-        }
     }
 }

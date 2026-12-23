@@ -6,7 +6,7 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::vector;
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
-use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, numeric};
+use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
@@ -158,20 +158,32 @@ impl Machine<'_, '_, '_> {
                 for argument in &arguments {
                     self.inspect(argument, true)?;
                 }
-                let op = self
-                    .environment
-                    .library
-                    .get(op)
-                    .ok_or(RunFault::UnknownLibraryOperation)?;
-                let regex = regex
-                    .map(|id| {
-                        self.plan
-                            .constants
-                            .get(id.0 as usize)
-                            .ok_or(RunFault::InvalidPlan)
-                    })
-                    .transpose()?;
-                op.run(&arguments, regex, &self.operation_label()?, &mut self.fuel)?
+                let label = self.operation_label()?;
+                let value = if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
+                {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(RunFault::InvalidPlan.into());
+                    };
+                    library::json(self.plan, *op, value, *shape, &label, &mut self.fuel)?
+                } else {
+                    let op = self
+                        .environment
+                        .library
+                        .get(op)
+                        .ok_or(RunFault::UnknownLibraryOperation)?;
+                    let regex = regex
+                        .map(|id| {
+                            self.plan
+                                .constants
+                                .get(id.0 as usize)
+                                .ok_or(RunFault::InvalidPlan)
+                        })
+                        .transpose()?;
+                    op.run(&arguments, regex, &label, &mut self.fuel)?
+                };
+                // An array is new, so the function can change it.
+                let mutable = matches!(value, Value::Array(_));
+                return self.result(value, mutable).map(Some);
             }
             RecordNew { fields } => {
                 Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)

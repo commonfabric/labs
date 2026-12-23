@@ -26,7 +26,7 @@ use commonfabric_core_exec::{
     space_instance::{Session, SpaceInstance},
 };
 use commonfabric_core_ir::plan::{
-    FieldId, HandlerId, PlanHash, RelationId, VerbId, ViewId, decode_hashed_executable,
+    FieldId, HandlerId, Number, PlanHash, RelationId, VerbId, ViewId, decode_hashed_executable,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_protocol::{
@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, ServerMessage,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
         SubscribeMessage, ViewWindow,
     },
 };
@@ -104,6 +104,21 @@ async fn expect_subscription_update(
     author: Option<u8>,
     text: &str,
 ) -> FrameMessage {
+    let frame = expect_frame(tab, subscriptions, author).await;
+    let written = frame
+        .deltas
+        .iter()
+        .find(|d| d.sub_id == subscriptions[0])
+        .unwrap();
+    assert!(contains(&written.delta, text), "{frame:?}");
+    frame
+}
+
+async fn expect_frame(
+    tab: &mut socket::Socket,
+    subscriptions: &[u32],
+    author: Option<u8>,
+) -> FrameMessage {
     let message = socket::receive(tab).await;
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
@@ -123,17 +138,12 @@ async fn expect_subscription_update(
     let mut ids = frame.deltas.iter().map(|d| d.sub_id).collect::<Vec<_>>();
     ids.sort_unstable();
     assert_eq!(ids, subscriptions, "{frame:?}");
-    let written = frame
-        .deltas
-        .iter()
-        .find(|d| d.sub_id == subscriptions[0])
-        .unwrap();
-    let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert!(
-        written.delta.windows(expected.len()).any(|w| w == expected),
-        "{frame:?}"
-    );
     frame
+}
+
+fn contains(bytes: &[u8], text: &str) -> bool {
+    let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(encoded.len()).any(|w| w == encoded)
 }
 
 fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
@@ -181,6 +191,36 @@ fn board_export(source: &str, collide: bool) -> Box<commonfabric_core_compiler::
 
 fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
     seed_source(BOARD, collide)
+}
+
+/// Installs a pattern and the patterns it creates for members 1 and 2.
+fn seed_pattern(source: &str) -> (tempfile::TempDir, PlanHash, PlanLock) {
+    let compiled = compile_board(source);
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let path = dir.path().join(format!("{}.plan", socket::hex(hash)));
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut paths = compiled
+        .links
+        .iter()
+        .map(|link| write(&link.plan_hash, &link.plan_bytes))
+        .collect::<Vec<_>>();
+    paths.push(write(&hash.0, &compiled.plan_bytes));
+    installed::seed(
+        dir.path(),
+        7,
+        &plan,
+        PlanAssets::load(&paths).unwrap(),
+        &[1, 2],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&compiled.updated_lock),
+            ..Default::default()
+        },
+    );
+    (dir, hash, compiled.updated_lock)
 }
 
 fn seed_source(source: &str, collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
@@ -518,10 +558,6 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut tab, first) = socket::connect_view(addr, 7, hash, 1, true, view).await;
-    let contains = |bytes: &[u8], text: &str| {
-        let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(encoded.len()).any(|w| w == encoded)
-    };
     assert!(contains(&first.rows, "Initial"));
     assert!(!contains(&first.rows, "Unrelated"));
     let mut update = socket::browser_event(&tab, 7, hash, &[1; 32]);
@@ -686,6 +722,10 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
   [UI]: <span>{s.topic ?? s.title}</span>
 }));
 "#;
+    install_inbox_source(dir, source)
+}
+
+fn install_inbox_source(dir: &std::path::Path, source: &str) -> (PlanHash, PlanLock, [u8; 32]) {
     let compiled = compile_board(source);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
@@ -729,13 +769,177 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
     (hash, lock, *other.as_bytes())
 }
 
-async fn subscribe_view(
-    browser: &mut socket::Socket,
-    other: [u8; 32],
-    view: u32,
-    sub_id: u32,
-    count: u32,
-) -> FirstMessage {
+#[test]
+fn a_browser_seeks_both_private_windows() {
+    if std::env::var_os("CF_INBOX_CHILD").is_some() {
+        open_private_windows();
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("work.jsonl");
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CF_INBOX_CHILD", "1")
+            .env("CF_WORK_LOG", &log)
+            .args([
+                "--exact",
+                "a_browser_seeks_both_private_windows",
+                "--nocapture"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let work = fs::read_to_string(log).unwrap();
+    let mut requests = work
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    let first = requests.find(|r| r["request"] == "subscribe").unwrap();
+    let select = requests.next().unwrap();
+    assert_eq!(select["request"], "event");
+    // The independent load oracle also reads the full snapshot.
+    if std::env::var_os("CF_CHECK_LOADS").is_none() {
+        for record in [first, select] {
+            let rows = record["rows_decoded"].as_u64().unwrap()
+                + record["writer"]["rows_decoded"].as_u64().unwrap();
+            assert!(rows <= 5, "{work}");
+        }
+    }
+}
+
+#[tokio::main]
+async fn open_private_windows() {
+    let source = r#"
+import {handler, pattern, UI, type Default, type PatternState, type Confidential,
+  type CurrentPrincipal, type PerSpace, type PerUser, type RequiresOwner} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal
+}]>;
+interface Row { group:string; rank:number; title:string }
+interface State {
+  heads: PerSpace<Private<Default<Row[], []>>>;
+  messages: PerSpace<Private<Default<Row[], []>>>;
+  filter: PerUser<Private<Default<string, "all">>>;
+  selected: PerUser<Private<Default<string, "">>>;
+}
+const publish = handler<RequiresOwner<{ranks:number[]}>, Pick<State,"heads" | "messages">>(({ranks},s)=>{
+  for (const i of ranks) {
+    if (s.heads.find(h => h.rank === i) === undefined) {
+      s.heads.push({group:i === 64 ? "other" : "all",rank:i,title:"Head " + String(i)});
+      s.messages.push({group:"t",rank:i,title:"Message " + String(i)});
+    }
+  }
+});
+const select = handler<void, Pick<State,"selected">>((_,s)=>{s.selected="t";});
+export const Inbox = pattern((s:PatternState<State>)=>{
+  const {heads,messages,filter,selected} = s;
+  return {
+    publish:publish(s),
+    [UI]:<div>
+      <button onClick={select(s)}>Open</button>
+      {heads.filter(r=>r.group===filter).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=><p>{r.title}</p>)}
+      {messages.filter(r=>r.group===selected).toSorted((a,b)=>a.rank-b.rank).slice(0,2).map(r=><article>{r.title}</article>)}
+    </div>
+  };
+});
+"#;
+    let (dir, ..) = seed_board();
+    let (hash, lock, instance) = install_inbox_source(dir.path(), source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let mut writer = socket::authenticate(addr, 7, 1).await;
+    writer.instance = instance;
+    let mut publish = socket::browser_event(&writer, 7, hash, &[8; 32]);
+    let datum = |v| Datum::new(v, LabelDictionary::new().public());
+    let ranks = (0..65)
+        .map(|n| datum(Value::Number(Number::new(f64::from(n)))))
+        .collect();
+    publish.arguments.insert(0, datum(Value::Array(ranks)));
+    publish.handler = HandlerId(lock.exports.active["verb:entry#Inbox.publish"]);
+    send(&mut writer, &publish).await;
+    let outcome = receipt(&mut writer, &publish).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    drop(writer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Inbox.[UI]"];
+    let reader = socket::authenticate(addr, 7, 1).await;
+    let (mut tab, first) = socket::subscription(
+        reader,
+        installed::id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        view,
+    )
+    .await;
+    let heads = ViewId(lock.views.active["entry#Inbox.[UI]/list/0"]);
+    let messages = ViewId(lock.views.active["entry#Inbox.[UI]/list/1"]);
+    let initial = decode_projection(&first.rows, false).unwrap();
+    assert_titles(&initial, heads, &["Head 63", "Head 62", "Head 61"]);
+    assert_titles(&initial, messages, &[]);
+    let mut select = socket::browser_event(&tab, 7, hash, &[9; 32]);
+    select.handler = HandlerId(lock.handlers.active["entry#select"]);
+    select.arguments.clear();
+    send(&mut tab, &select).await;
+    let frame = expect_frame(&mut tab, &[1], Some(9)).await;
+    let updates = decode_projection(&frame.deltas[0].delta, true).unwrap();
+    assert_titles(&updates, messages, &["Message 0", "Message 1"]);
+    deliver(first, frame);
+    // The other writer's space membership does not release these rows.
+    let mut other = socket::authenticate(addr, 7, 2).await;
+    other
+        .send(subscription(instance, view, 1, 10))
+        .await
+        .unwrap();
+    let reply = socket::receive(&mut other).await;
+    let ServerMessage::Refusal(refusal) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(refusal.request_id, 42);
+    assert_eq!(refusal.reason, Refusal::NotFound);
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Checks the row positions and exact text of a list populated from empty.
+fn assert_titles(changes: &Changes<Field>, list: ViewId, expected: &[&str]) {
+    use commonfabric_core_store::schema::Value as Stored;
+    let mut order = Vec::new();
+    let mut titles = std::collections::BTreeMap::new();
+    for ((view, _), edits) in changes {
+        if *view != list {
+            continue;
+        }
+        for edit in edits {
+            match edit {
+                Edit::Place { id, at } => order.insert(*at as usize, *id),
+                Edit::Update {
+                    id,
+                    fields,
+                    support: None,
+                    ..
+                } => {
+                    for field in fields.values().flatten() {
+                        if let Some(value @ Stored::Text(_)) = &field.value {
+                            assert!(titles.insert(*id, value).is_none());
+                        }
+                    }
+                }
+                Edit::Remove(_) => panic!("Unexpected removal from an empty list"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(order.len(), expected.len());
+    assert_eq!(titles.len(), expected.len());
+    for (id, &title) in order.iter().zip(expected) {
+        assert_eq!(titles[id], &Stored::text(&title.into()));
+    }
+}
+
+fn subscription(other: [u8; 32], view: u32, sub_id: u32, count: u32) -> Message {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
         request_id: 41 + sub_id,
@@ -751,8 +955,18 @@ async fn subscribe_view(
         positions: None,
         include_changes: false,
     });
+    Message::Binary(request.encode().unwrap().into())
+}
+
+async fn subscribe_view(
+    browser: &mut socket::Socket,
+    other: [u8; 32],
+    view: u32,
+    sub_id: u32,
+    count: u32,
+) -> FirstMessage {
     browser
-        .send(Message::Binary(request.encode().unwrap().into()))
+        .send(subscription(other, view, sub_id, count))
         .await
         .unwrap();
     let first = socket::receive(browser).await;
@@ -1064,4 +1278,374 @@ export const Topics = pattern((s:PatternState<Board>)=>({
         rows[0].fields[&lock.fields[&relation].active["title"]],
         Stored::text(&"Closed".into())
     );
+}
+
+/// The page reads three lists, so its session subscribes through the queue.
+const NOTES: &str = r#"
+import {
+  handler, once, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession,
+} from "@commonfabric/pattern-language";
+
+interface Shown {}
+type NoteInput = { title: Default<string, "Note"> };
+export const Note = pattern<NoteInput, Shown>((s: PatternState<NoteInput>) => ({
+  [UI]: <p>{s.title}</p>
+}));
+type Board = {
+  title: Default<string, "">;
+  count: Default<number, 0>;
+  draft: PerSession<Default<string, "">>;
+  topics: Default<{ name: string; piece: InstanceRef<Shown> }[], []>;
+  marks: Default<{ name: string }[], []>;
+};
+const add = handler<void, Pick<Board, "count" | "topics">>((_, s) => {
+  s.count = s.count + 1;
+});
+const bump = handler<void, Pick<Board, "count">>((_, s) => { s.count = s.count + 10; });
+const close = handler<void, Pick<Board, "title">>((_, s) => { s.title = "Closed"; });
+const make = handler<void, Pick<Board, "topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name: "New", piece });
+});
+export const Topics = pattern((s: PatternState<Board>) => ({
+  append: add(s),
+  create: make(s),
+  count: s.count,
+  [UI]: <div>
+    <span>{s.title}</span><span>{s.draft}</span><i>{s.count}</i>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={bump(s)}>Bump</button>
+    <button onClick={close(s)}>Close</button>
+    <button onClick={make(s)}>Make</button>
+    {s.topics.map(topic => <p>{topic.name}</p>)}
+    {s.marks.map(mark => <p>{mark.name}</p>)}
+  </div>
+}));
+"#;
+
+fn click(
+    tab: &socket::Socket,
+    hash: PlanHash,
+    lock: &PlanLock,
+    handler: &str,
+    id: u8,
+) -> client::Event {
+    let mut event = socket::browser_event(tab, 7, hash, &[id; 32]);
+    event.handler = HandlerId(lock.handlers.active[&format!("entry#{handler}")]);
+    event.arguments.clear();
+    event
+}
+
+/// Sends an event and returns its outcome, past any other member's updates.
+async fn settle(tab: &mut socket::Socket, event: &client::Event) -> Outcome {
+    send(tab, event).await;
+    loop {
+        let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+            panic!("Expected an outcome")
+        };
+        if let Some(outcome) = frame
+            .outcomes
+            .into_iter()
+            .find(|o| o.client_event_id == event.id)
+        {
+            return outcome.kind;
+        }
+    }
+}
+
+/// Reads a field of every stored row of the relation that declares it.
+fn stored(
+    dir: &std::path::Path,
+    lock: &PlanLock,
+    name: &str,
+) -> Vec<commonfabric_core_store::schema::Value> {
+    use commonfabric_core_store::schema::RelationKey;
+    let store = Store::open(installed::path(dir, 7)).unwrap();
+    let (relation, field) = lock
+        .fields
+        .iter()
+        .find_map(|(r, fields)| Some((*r, *fields.active.get(name)?)))
+        .unwrap();
+    store
+        .read(|s| {
+            let lineage = s.root_instance()?.unwrap().lineage;
+            let relation = RelationId(relation);
+            Ok(s.scan_relation(RelationKey { lineage, relation })?
+                .into_iter()
+                .filter_map(|row| row.fields.get(&field).cloned())
+                .collect())
+        })
+        .unwrap()
+}
+
+/// Saves the source of the installed pattern and returns its new revision.
+/// Creating an instance needs the saved source of the pattern it links.
+async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        session::ClientKind,
+        source::{LockMode, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let (mut owner, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = SourceMessage::SavePattern {
+        request_id: 1,
+        space: installed::id(7).to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::ExpectedRevision(revision)),
+        client_event_id: Some(vec![revision as u8; 32]),
+        ..Default::default()
+    })
+    .unwrap();
+    owner.send(Message::Binary(save.into())).await.unwrap();
+    let reply = owner.next().await.unwrap().unwrap().into_data();
+    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
+    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+}
+
+/// What the older page's clicks get once the pattern was saved again.
+struct Upgraded {
+    /// The answer to the click that committed before the upgrade.
+    first: Outcome,
+    resent: Outcome,
+    resent_before_mount: Outcome,
+    /// The answers to a new click of the same button, sent twice.
+    stale: [Outcome; 2],
+    dir: tempfile::TempDir,
+    lock: PlanLock,
+}
+
+async fn click_across_an_upgrade(handler: &str, edited: &str) -> Upgraded {
+    assert_ne!(edited, NOTES);
+    let (dir, hash, lock) = seed_pattern(NOTES);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let revision = save(addr, &lock, 1, NOTES).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let event = click(&page, hash, &lock, handler, 1);
+    let first = settle(&mut page, &event).await;
+    assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
+    assert_eq!(settle(&mut page, &event).await, first);
+    drop(page);
+    save(addr, &lock, revision, edited).await;
+
+    let (mut page, token) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let url = format!("{}/api/bootstrap", installed::prefix(7));
+    let (status, _) = socket::get_with_bearer(addr, &url, Some(&socket::hex(&token))).await;
+    assert_eq!(status, 200);
+    page.instance = event.instance.as_slice().try_into().unwrap();
+    let resent_before_mount = settle(&mut page, &event).await;
+    let space = installed::id(7).to_vec();
+    let (mut page, _) =
+        socket::subscription(page, space, event.instance.clone(), false, view).await;
+    let resent = settle(&mut page, &event).await;
+    let next = click(&page, hash, &lock, handler, 2);
+    let stale = [
+        settle(&mut page, &next).await,
+        settle(&mut page, &next).await,
+    ];
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    Upgraded {
+        first,
+        resent,
+        resent_before_mount,
+        stale,
+        dir,
+        lock,
+    }
+}
+
+fn number(n: u32) -> commonfabric_core_store::schema::Value {
+    commonfabric_core_store::schema::Value::Number(f64::from(n).to_bits())
+}
+
+#[tokio::test]
+async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_change() {
+    let edited = NOTES.replace("<span>{s.title}</span>", "<b>{s.title}</b>");
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(2)]
+    );
+}
+
+#[tokio::test]
+async fn a_click_of_an_older_page_never_runs_another_handler_of_the_same_export() {
+    let edited = NOTES.replace("append: add(s)", "append: bump(s)");
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    // Both handlers answer with an equal outcome, so the count tells them apart.
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "count"),
+        [number(1)]
+    );
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    assert_eq!(upgraded.stale, [Outcome::PlanChanged, Outcome::PlanChanged]);
+}
+
+#[tokio::test]
+async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instance() {
+    let edited = NOTES.replace(
+        "s.count = s.count + 1;",
+        r#"s.count = s.count + 1;
+  const piece: InstanceRef<Shown> = Note({ title: "Added" });
+  s.topics.push({ name: "Added", piece });"#,
+    );
+    let upgraded = click_across_an_upgrade("add", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
+    assert_eq!(stored(dir, lock, "count"), [number(2)]);
+    assert_eq!(stored(dir, lock, "piece").len(), 1);
+}
+
+#[tokio::test]
+async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
+    let edited = NOTES.replace("<span>{s.title}</span>", "<b>{s.title}</b>");
+    let upgraded = click_across_an_upgrade("make", &edited).await;
+    assert_eq!(upgraded.resent_before_mount, upgraded.first);
+    assert_eq!(upgraded.resent, upgraded.first);
+    let [stale, again] = &upgraded.stale;
+    assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
+    assert_eq!(again, stale);
+    assert_eq!(
+        stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
+        2
+    );
+}
+
+/// One member's button creates an instance, and both members keep working.
+async fn create_from_a_button(source: &str) {
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    send(&mut author, &make).await;
+    let frame = expect_subscription_update(&mut author, &[1], Some(1), "New").await;
+    let made = frame.outcomes.into_iter().next().unwrap().kind;
+    expect_update(&mut other, None, "New").await;
+    assert_eq!(settle(&mut author, &make).await, made);
+    let close = click(&other, hash, &lock, "close", 2);
+    send(&mut other, &close).await;
+    expect_update(&mut other, Some(2), "Closed").await;
+    expect_update(&mut author, None, "Closed").await;
+    let add = click(&author, hash, &lock, "add", 3);
+    let added = settle(&mut author, &add).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    drop((author, other));
+    // The next page opens a new queue over the stored instance.
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    assert_eq!(settle(&mut author, &make).await, made);
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "piece").len(), 1);
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(1)]);
+}
+
+#[tokio::test]
+async fn a_button_creates_an_instance_on_a_page_with_several_lists() {
+    create_from_a_button(NOTES).await;
+}
+
+#[tokio::test]
+async fn a_button_creates_an_instance_beside_a_per_session_column() {
+    let source = NOTES
+        .replace(
+            "marks: Default<{ name: string }[], []>",
+            "marks: Default<{ name: string; open: PerSession<Default<boolean, false>> }[], []>",
+        )
+        .replace(
+            "<p>{mark.name}</p>",
+            r#"<p>{mark.name}{mark.open ? "open" : "shut"}</p>"#,
+        );
+    assert_ne!(source, NOTES);
+    create_from_a_button(&source).await;
+}
+
+#[tokio::test]
+async fn a_button_starts_an_event_that_a_pattern_sends_once() {
+    let source = NOTES
+        .replace(
+            "export const Topics = pattern((s: PatternState<Board>) => ({",
+            r#"const note = handler<{ by: number }, Pick<Board, "count">>(({ by }, s) => {
+  s.count = s.count + by;
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const send = note(s);
+  const sent = once(send, s.title === "" ? undefined : { by: 100 }, s.title);
+  return {
+  send,
+  pending: sent.pending,"#,
+        )
+        .replace("  </div>\n}));", "  </div>\n};});");
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let close = click(&author, hash, &lock, "close", 1);
+    let closed = settle(&mut author, &close).await;
+    assert!(matches!(closed, Outcome::Committed { .. }), "{closed:?}");
+    expect_frame(&mut author, &[1], None).await;
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
+}
+
+#[tokio::test]
+async fn a_button_whose_request_has_no_destination_is_refused_alone() {
+    let source = NOTES
+        .replace("import {\n", "import {\n  fetch,\n")
+        .replace(
+            "const close = ",
+            r#"const post = handler<void, Pick<Board, "title">>((_, s) => {
+  fetch({ method: "POST", url: "https://example.com/", body: s.title });
+});
+const close = "#,
+        )
+        .replace(
+            "<button onClick={close(s)}>Close</button>",
+            "<button onClick={close(s)}>Close</button><button onClick={post(s)}>Post</button>",
+        );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let post = click(&author, hash, &lock, "post", 1);
+    let posted = settle(&mut author, &post).await;
+    assert!(
+        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{posted:?}"
+    );
+    let close = click(&other, hash, &lock, "close", 2);
+    send(&mut other, &close).await;
+    expect_update(&mut other, Some(2), "Closed").await;
+    expect_update(&mut author, None, "Closed").await;
+    drop((author, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

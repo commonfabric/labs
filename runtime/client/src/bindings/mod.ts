@@ -136,9 +136,13 @@ export function bindTextField(
       if (edit) edit.send(value);
       else if (element instanceof EventTarget) {
         // The renderer suppressed the edits inside the composition. Deliver
-        // the completed text through the template's existing listener.
+        // the completed text through the template's existing listeners, in
+        // the order of an ordinary edit.
         element.dispatchEvent(
           new CustomEvent(eventType, { detail: { value } }),
+        );
+        element.dispatchEvent(
+          new Event("input", { bubbles: true, composed: true }),
         );
       }
     }

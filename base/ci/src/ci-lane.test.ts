@@ -5,6 +5,7 @@ import { basename, fromFileUrl, relative, resolve } from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { shuffleNotice } from "@commonfabric/test-support/shuffle";
 import {
+  isLaneMeasurement,
   parseSkipList,
   type RegisteredLine,
   type ResultLine,
@@ -73,9 +74,10 @@ import {
   rerunFailures,
   runBatch,
   runInvocation,
-  runLane,
+  runLane as runLaneAsked,
   runLanes,
   RUNNER_REPORT_DIR,
+  shapeOf,
   spoolRecords,
   stopOnSignals,
   unitsForRun,
@@ -83,6 +85,7 @@ import {
 } from "./ci-lane.ts";
 import {
   batchMeasurement,
+  type BatchMeasurementKind,
   batchMeasurementName,
   excusedMeasurement,
   hooksMeasurementName,
@@ -99,6 +102,7 @@ import {
   standIn,
 } from "./test-selection/census.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
+import type { CheckoutState } from "./clean-tree.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 import {
   type CommandContext,
@@ -135,6 +139,20 @@ import { shellQuote, type TestResult } from "./test-summary.ts";
  * lockfile from the root of the checkout.
  */
 const REPOSITORY = resolve(fromFileUrl(new URL("../../..", import.meta.url)));
+
+/**
+ * A lane over a root that is no checkout, whose tracked files are as their
+ * commit has them unless `deps` says otherwise.
+ */
+function runLane(
+  options: Parameters<typeof runLaneAsked>[0],
+  deps: Parameters<typeof runLaneAsked>[1],
+): ReturnType<typeof runLaneAsked> {
+  return runLaneAsked(options, {
+    checkout: () => Promise.resolve({ status: "", diff: "" }),
+    ...deps,
+  });
+}
 
 /**
  * How the fixture repository runs a failing unit test again: from the
@@ -502,25 +520,25 @@ describe("reading the lane's command line", () => {
 
 describe("what a pull request's labels ask of its run", () => {
   it("asks for the default where no label says otherwise", () => {
-    expect(requestedRun([])).toEqual({
+    expect(requestedRun([], [])).toEqual({
       ok: true,
       full: false,
       scale: 1,
     });
-    expect(requestedRun(["bug", "dependencies"]))
+    expect(requestedRun(["bug", "dependencies"], []))
       .toEqual({ ok: true, full: false, scale: 1 });
   });
 
   it("asks for everything under `ci: full`", () => {
-    expect(requestedRun(["bug", "ci: full"]))
+    expect(requestedRun(["bug", "ci: full"], []))
       .toEqual({ ok: true, full: true, scale: 1 });
   });
 
   it("asks for everything under the full-run label alone", () => {
-    expect(requestedRun([FULL_RUN_LABEL]))
+    expect(requestedRun([FULL_RUN_LABEL], []))
       .toEqual({ ok: true, full: true, scale: 1 });
 
-    const other = requestedRun(["ci: everything"]);
+    const other = requestedRun(["ci: everything"], []);
     expect(other.ok).toBe(false);
     expect(other.ok ? "" : other.problem).toContain(
       `\`${FULL_RUN_LABEL}\` runs`,
@@ -538,7 +556,7 @@ describe("what a pull request's labels ask of its run", () => {
         ["ci: 1x", 1],
       ] as const
     ) {
-      expect(requestedRun([label])).toEqual({
+      expect(requestedRun([label], [])).toEqual({
         ok: true,
         full: false,
         scale,
@@ -560,10 +578,37 @@ describe("what a pull request's labels ask of its run", () => {
         "ci: fast",
       ]
     ) {
-      expect(requestedRun([label])).toEqual({
+      expect(requestedRun([label], [])).toEqual({
         ok: false,
         problem: expect.stringContaining(`\`${label}\``),
       });
+    }
+  });
+
+  it("passes over the repository's own labels in its namespace", () => {
+    const own = ["ci:red-main-fix"];
+    expect(requestedRun(["ci:red-main-fix", "ci: 2x"], own))
+      .toEqual({ ok: true, full: false, scale: 2 });
+    expect(requestedRun(["ci:red-main-fix"], own))
+      .toEqual({ ok: true, full: false, scale: 1 });
+    // Only the names it gives, exactly: another repository's own label,
+    // or a near miss of its own, is still refused.
+    const refused: [string, string[]][] = [
+      ["ci:red-main-fix", []],
+      ["ci:red-main-fixes", own],
+      ["CI:red-main-fix", own],
+    ];
+    for (const [label, own] of refused) {
+      expect(requestedRun([label], own)).toEqual({
+        ok: false,
+        problem: expect.stringContaining(`\`${label}\``),
+      });
+    }
+  });
+
+  it("throws at an own label outside the namespace or that is a run size", () => {
+    for (const label of ["red-main-fix", "ci: full", "ci: 2x"]) {
+      expect(() => requestedRun([], [label])).toThrow(`\`${label}\``);
     }
   });
 
@@ -577,7 +622,7 @@ describe("what a pull request's labels ask of its run", () => {
       ]
     ) {
       for (const label of labels) {
-        expect(requestedRun(labels)).toEqual({
+        expect(requestedRun(labels, [])).toEqual({
           ok: false,
           problem: expect.stringContaining(`\`${label}\``),
         });
@@ -919,6 +964,25 @@ function unitsPerLane(
       .toSorted()
   );
 }
+
+describe("what the passes a batch made are charged by", () => {
+  const prices = new Map([["a.test.ts", 5], ["b.test.ts", 3]]);
+
+  it("counts each pass whole: its units, their prices, and its longest unit", () => {
+    expect(
+      shapeOf(
+        [{ units: ["a.test.ts", "b.test.ts"] }, { units: ["a.test.ts"] }],
+        prices,
+      ),
+    ).toEqual({ passes: 2, units: 3, tests: 5 + 3 + 5, floor: 5 + 5 });
+  });
+
+  it("throws for a unit the batch has no price for", () => {
+    expect(() => shapeOf([{ units: ["c.test.ts"] }], prices)).toThrow(
+      "c.test.ts has no price",
+    );
+  });
+});
 
 describe("the order a runner is handed its work in", () => {
   const bakery = [
@@ -1304,7 +1368,12 @@ describe("how many lanes a run asks for", () => {
     });
 
     /** What `main` printed and returned, and whether it read the store. */
-    async function counted(...labels: string[]) {
+    function counted(...labels: string[]) {
+      return countedOwning([], ...labels);
+    }
+
+    /** `counted` for a repository with labels of its own. */
+    async function countedOwning(own: string[], ...labels: string[]) {
       const out: string[] = [];
       const err: string[] = [];
       const log = console.log;
@@ -1323,6 +1392,7 @@ describe("how many lanes a run asks for", () => {
           ],
           {
             ...deps,
+            repository: { ...deps.repository, ownLabels: own },
             root: REPOSITORY,
             manifest: () => {
               asked = true;
@@ -1359,6 +1429,18 @@ describe("how many lanes a run asks for", () => {
         "HEAD",
         "--full",
       ]);
+    });
+
+    it("passes over the repository's own labels", async () => {
+      const own = await countedOwning(["ci:own"], "ci:own", "ci: 2x");
+      expect(own.status).toBe(0);
+      expect(JSON.parse(own.out[0]!)[TEST_PLATFORM.id].args)
+        .toContain("2");
+      expect((await counted("ci:own", "ci: 2x")).status).toBe(1);
+    });
+
+    it("throws at a wrong own label even where the run has no labels", async () => {
+      await expect(countedOwning(["ci: full"])).rejects.toThrow("`ci: full`");
     });
 
     it("stops before reading anything at a label it cannot read", async () => {
@@ -3562,7 +3644,7 @@ describe("a lane told to stop", () => {
    * Runs a lane of three suites, in descending order of cost, sending it a
    * signal as the pass numbered `stopAt` begins. `first` runs `repeats` times,
    * and records what `outcome` says. Returns whether it passed, the passes it
-   * began, and what it printed.
+   * began, what it printed, and what it spooled about itself.
    */
   async function lane(
     stopAt: number,
@@ -3572,6 +3654,7 @@ describe("a lane told to stop", () => {
     } = {},
   ) {
     const root = await Deno.makeTempDir({ prefix: "lane-stop-" });
+    const spool = await Deno.makeTempDir({ prefix: "lane-stop-spool-" });
     const passes: string[] = [];
     const stop = new LaneStop();
     const stopping = () => {
@@ -3621,14 +3704,22 @@ describe("a lane told to stop", () => {
             ]),
             objectName: "manifest-fixture.json.gz",
           }),
-        spool: () => undefined,
+        spool: () => spool,
         stop: () => stop,
       });
-      return { ok, passes, printed: lines.join("\n") };
+      const measured = (await Promise.all(
+        (await Array.fromAsync(Deno.readDir(spool)))
+          .filter((entry) => entry.isFile)
+          .map((entry) => Deno.readTextFile(`${spool}/${entry.name}`)),
+      )).join("").split("\n").filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as TestRecord)
+        .filter((record) => isLaneMeasurement(record.test));
+      return { ok, passes, printed: lines.join("\n"), measured };
     } finally {
       console.log = log;
       restore();
       await Deno.remove(root, { recursive: true });
+      await Deno.remove(spool, { recursive: true });
     }
   }
 
@@ -3637,6 +3728,60 @@ describe("a lane told to stop", () => {
     expect(ok).toBe(false);
     expect(printed).toContain("Stopped by SIGINT before finishing its plan.");
     expect(printed).toContain("It was running second, pass 1 of 1.");
+  });
+
+  it("records, for a batch it cut short, how long it had run and the part of its plan it reached", async () => {
+    // A full run measures coverage. `first` was to run twice, at thirty
+    // seconds a run. Its first pass recorded nothing, which leaves it
+    // asking for the second, and the stop came as that one was set up,
+    // before it started a command, so the part it reached is the first
+    // pass.
+    const { measured } = await lane(2, {
+      repeats: 2,
+      outcome: (asked) => asked === 1 ? "nothing" : "pass",
+    });
+    const figure = (kind: BatchMeasurementKind) =>
+      measured.find((record) =>
+        record.test.n === batchMeasurementName("first", true, kind)
+      );
+    // Its own figures describe only what it ran, and pass nothing on; the
+    // floor beside them says they bound the pass it made.
+    expect(
+      (["units", "passes", "priced", "spent", "stoppedFloor"] as const)
+        .map((kind) => [kind, figure(kind)?.outcome]),
+    ).toEqual([
+      ["units", "fail"],
+      ["passes", "fail"],
+      ["priced", "fail"],
+      ["spent", "fail"],
+      ["stoppedFloor", "pass"],
+    ]);
+    expect(
+      (["units", "passes", "priced", "stoppedFloor"] as const)
+        .map((kind) => figure(kind)?.durationMs),
+    ).toEqual([1, 1, 30_000, 30_000]);
+  });
+
+  it("records the bound of a batch it cut short as failed where a pass of it failed", async () => {
+    // A batch that waited out a failing test says nothing of what running
+    // the suite costs, as a measurement of one would not.
+    const { measured } = await lane(2, {
+      repeats: 2,
+      outcome: (asked) => asked === 1 ? "fail" : "pass",
+    });
+    const floor = measured.find((record) =>
+      record.test.n === batchMeasurementName("first", true, "stoppedFloor")
+    );
+    expect(floor?.outcome).toBe("fail");
+  });
+
+  it("records no bound for a batch the stop did not cut short", async () => {
+    const { measured } = await lane(2);
+    expect(
+      measured.some((record) =>
+        record.test.n === batchMeasurementName("first", true, "stoppedFloor")
+      ),
+    ).toBe(false);
   });
 
   it("names the batches it did not start", async () => {
@@ -5041,6 +5186,136 @@ describe("the lane's own housekeeping", () => {
     expect(partial.incomparable).toBeUndefined();
     expect(change.incomparable).toBeUndefined();
     expect(whole.incomparable).toBeUndefined();
+  });
+
+  it("fails when its batches changed a tracked file the checkout held as it began", async () => {
+    // Read before the batches and after them, so that a checkout changed
+    // before the lane began is no failure of the lane's, and a change the
+    // batches made to a file already changed is.
+    const lane = async (states: CheckoutState[]) => {
+      const lines: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => lines.push(line);
+      try {
+        const asked: string[] = [];
+        const ok = await runLane({
+          lane: 1,
+          of: 1,
+          full: false,
+          dryRun: false,
+          laneCount: false,
+          root,
+        }, {
+          repository: {
+            ...BAKERY,
+            topology: () => Promise.resolve([suite({ id: "idle" })]),
+          },
+          manifest: ({ at }) =>
+            Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+          spool: () => undefined,
+          checkout: (at) => {
+            asked.push(at);
+            return Promise.resolve(states[asked.length - 1]!);
+          },
+        });
+        return { ok, asked, printed: lines.join("\n") };
+      } finally {
+        console.log = log;
+      }
+    };
+    const clean = { status: "", diff: "" };
+    const edited = { status: " M deno.lock\0", diff: "-a\n+b\n" };
+    const untouched = await lane([clean, clean]);
+    expect(untouched.ok).toBe(true);
+    expect(untouched.asked).toEqual([root, root]);
+    expect((await lane([edited, edited])).ok).toBe(true);
+    const changed = await lane([clean, edited]);
+    expect(changed.ok).toBe(false);
+    expect(changed.printed).toContain(
+      "The lane changed 1 tracked file(s), which a test run must not: " +
+        "deno.lock.",
+    );
+    const further = await lane([edited, { ...edited, diff: "-a\n+c\n" }]);
+    expect(further.ok).toBe(false);
+    expect(further.printed).toContain("must not: deno.lock.");
+  });
+
+  it("reads a real checkout's tracked files through git, and passes a lane that left them as it found them", async () => {
+    // A tracked file the checkout had changed before the lane began.
+    const checkout = await Deno.makeTempDir({ prefix: "lane-checkout-" });
+    const git = (...args: string[]) =>
+      new Deno.Command("git", { args: ["-C", checkout, ...args] }).output();
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await git("init", "-q");
+      await Deno.writeTextFile(`${checkout}/kept.txt`, "as committed\n");
+      await git("add", "kept.txt");
+      await git(
+        "-c",
+        "user.name=lane",
+        "-c",
+        "user.email=lane@example.com",
+        "commit",
+        "-qm",
+        "kept",
+      );
+      await Deno.writeTextFile(`${checkout}/kept.txt`, "changed before\n");
+      const ok = await runLaneAsked({
+        lane: 1,
+        of: 1,
+        full: false,
+        dryRun: false,
+        laneCount: false,
+        root: checkout,
+      }, {
+        repository: {
+          ...BAKERY,
+          aliases: noAliasesFrom(checkout),
+          topology: () => Promise.resolve([suite({ id: "idle" })]),
+        },
+        manifest: ({ at }) =>
+          Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+        spool: () => undefined,
+      });
+      expect(ok).toBe(true);
+    } finally {
+      console.log = log;
+      await Deno.remove(checkout, { recursive: true });
+    }
+  });
+
+  it("fails, rather than stopping short, when it cannot read the checkout", async () => {
+    // A root that is no checkout, so git refuses to read it.
+    const bare = await Deno.makeTempDir({ prefix: "lane-no-checkout-" });
+    const log = console.log;
+    const lines: string[] = [];
+    console.log = (line: string) => lines.push(line);
+    try {
+      const ok = await runLaneAsked({
+        lane: 1,
+        of: 1,
+        full: false,
+        dryRun: false,
+        laneCount: false,
+        root: bare,
+        at: "2026-09-01T00:00:00Z",
+      }, {
+        repository: {
+          ...BAKERY,
+          aliases: noAliasesFrom(bare),
+          topology: () => Promise.resolve([suite({ id: "idle" })]),
+        },
+        manifest: ({ at }) =>
+          Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+        spool: () => undefined,
+      });
+      expect(ok).toBe(false);
+      expect(lines.join("\n")).toContain("cannot read the checkout's status");
+    } finally {
+      console.log = log;
+      await Deno.remove(bare, { recursive: true });
+    }
   });
 
   /**
@@ -7477,13 +7752,15 @@ describe("what a lane does with the batches it was given", () => {
 
     it("records what its batch was charged beside what it spent", async () => {
       const { measured } = await run(recording(""), { manifest: charging() });
-      const named = (kind: "spent" | "projected") =>
+      const named = (kind: "spent" | "projected" | "priced") =>
         measured.find((record) =>
           record.test.n === batchMeasurementName("workspace-unit", false, kind)
         );
       expect(named("projected")?.durationMs).toBe(16_000);
       expect(named("projected")?.outcome).toBe("pass");
       expect(named("spent")?.outcome).toBe("pass");
+      // Its one unit, run once, holds the identity's own second.
+      expect(named("priced")?.durationMs).toBe(1_000);
     });
 
     it("records its work, its projection and its bound", async () => {

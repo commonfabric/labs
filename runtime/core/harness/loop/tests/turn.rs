@@ -1065,6 +1065,36 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
 }
 
 #[tokio::test]
+async fn t_agent_16_a_cut_result_shows_the_start_of_its_fields() {
+    let mut long = descriptor("long", ToolEffect::Read);
+    long.view_bytes = Some(16);
+    let world = World::new(
+        profile(),
+        vec![tool_with(long, |_| {
+            let mut returned = outcome("rye", Some(Label::default()));
+            returned.view.as_mut().unwrap().fields = Some(json!({"breads": ["spelt", "oat"]}));
+            Ok(returned)
+        })],
+    );
+    world
+        .script
+        .push([calls(&[("long", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let outcome = &world.outcomes(&session)[0];
+    let view = outcome.record.outcome.view.as_ref().unwrap();
+    assert_eq!(
+        view.text,
+        "rye\n\n{\"breads\":[\n[The output was cut: 16 of its 31 bytes are shown.]"
+    );
+    assert_eq!(view.fields, None);
+}
+
+#[tokio::test]
 async fn t_agent_16_a_result_larger_than_its_tools_bound_is_cut_and_says_so() {
     let mut long = descriptor("long", ToolEffect::Read);
     long.view_bytes = Some(10);
@@ -4827,4 +4857,177 @@ async fn an_oversized_view_without_raw_content_is_stored_as_sorted_json() {
     );
     assert!(file.digest.as_str().starts_with("894bd68d"));
     assert_eq!(file.digest, Digest::of(&bytes));
+}
+
+#[tokio::test]
+async fn wall_clock_sleep_jump_does_not_expire_active_elapsed_limit() {
+    use harness_records::Timestamp;
+
+    let mut prof = profile();
+    prof.limits.elapsed_ms = 500;
+    let seen_deadlines = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let clock_slot: Arc<std::sync::Mutex<Option<Arc<TestClock>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let deadlines_ref = Arc::clone(&seen_deadlines);
+    let clock_ref = Arc::clone(&clock_slot);
+    let sleep_tool = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        let mut seen = deadlines_ref.lock().unwrap();
+        seen.push(call.context.deadline);
+        if seen.len() == 1 {
+            // Simulate a 20-minute laptop sleep (far past elapsed_ms = 500)
+            // with only 50 ms of active execution time elapsed.
+            let clock = clock_ref.lock().unwrap().clone().unwrap();
+            clock.advance_wall(1_200_000);
+            clock.advance_active(50);
+        }
+        Ok(outcome("ok", Some(Label::default())))
+    });
+
+    let world = World::new(prof.clone(), vec![sleep_tool]);
+    *clock_slot.lock().unwrap() = Some(Arc::clone(&world.clock));
+    world.script.push([
+        calls(&[("look", json!({}))]),
+        calls(&[("look", json!({}))]),
+        says("awake and finished"),
+    ]);
+    let session = world.open("sleep-survive").await;
+    let report = world.turn(&session, vec![command("continue")]).await;
+    assert!(
+        matches!(report.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report.outcome
+    );
+
+    let deadlines = seen_deadlines.lock().unwrap().clone();
+    assert_eq!(deadlines.len(), 2);
+    // Pre-sleep call received start(1_000) + 500 = 1_500; post-sleep call
+    // received post-sleep wall(1_201_000) + remaining active(450) = 1_201_450.
+    assert_eq!(deadlines[0], Timestamp(1_500));
+    assert_eq!(deadlines[1], Timestamp(1_201_450));
+
+    // Genuine active elapsed time reaching elapsed_ms still stops the run.
+    let expire_clock_slot: Arc<std::sync::Mutex<Option<Arc<TestClock>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let expire_clock_ref = Arc::clone(&expire_clock_slot);
+    let slow_tool = tool_with(descriptor("look", ToolEffect::Read), move |_| {
+        let clock = expire_clock_ref.lock().unwrap().clone().unwrap();
+        clock.advance_active(500);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_expire = World::new(prof, vec![slow_tool]);
+    *expire_clock_slot.lock().unwrap() = Some(Arc::clone(&world_expire.clock));
+    world_expire
+        .script
+        .push([calls(&[("look", json!({}))]), says("too late")]);
+    let session_expire = world_expire.open("active-expire").await;
+    let expired = world_expire
+        .turn(&session_expire, vec![command("run slow")])
+        .await;
+    assert_eq!(
+        failure_of(&expired.outcome).limit,
+        Some(LimitName::ElapsedTime)
+    );
+}
+
+#[tokio::test]
+async fn wall_jump_between_start_and_drive_and_in_process_reload_preserves_active_budget() {
+    use harness_records::Timestamp;
+
+    let mut prof = profile();
+    prof.limits.elapsed_ms = 500;
+
+    // (a) Wall-clock sleep jump between `start` and `drive` must not consume
+    //     active elapsed budget (500 ms budget, 20-min wall jump + 50 ms active -> 450 ms left).
+    let seen_a = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let seen_a_ref = Arc::clone(&seen_a);
+    let tool_a = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        seen_a_ref.lock().unwrap().push(call.context.deadline);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_a = World::new(prof.clone(), vec![tool_a]);
+    world_a.script.push([
+        calls(&[("look", json!({}))]),
+        says("done after delayed drive"),
+    ]);
+    let session_a = world_a.open("delayed-drive").await;
+    world_a
+        .harness
+        .start(
+            &session_a,
+            TurnStart {
+                parts: vec![command("wait before driving")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_a.clock.advance_wall(1_200_000);
+    world_a.clock.advance_active(50);
+    let report_a = world_a.harness.drive(&session_a).await.unwrap();
+    assert!(
+        matches!(report_a.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report_a.outcome
+    );
+    assert_eq!(*seen_a.lock().unwrap(), vec![Timestamp(1_201_450)]);
+
+    // (b) Subsequent in-process reload (`forget` -> `drive`) after a wall-clock
+    //     jump still preserves the active budget recorded at `start`.
+    let seen_b = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let seen_b_ref = Arc::clone(&seen_b);
+    let tool_b = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        seen_b_ref.lock().unwrap().push(call.context.deadline);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_b = World::new(prof.clone(), vec![tool_b]);
+    world_b
+        .script
+        .push([calls(&[("look", json!({}))]), says("done after reload")]);
+    let session_b = world_b.open("in-process-reload").await;
+    world_b
+        .harness
+        .start(
+            &session_b,
+            TurnStart {
+                parts: vec![command("reload before driving")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_b.harness.forget(&session_b).await;
+    world_b.clock.advance_wall(1_200_000);
+    world_b.clock.advance_active(50);
+    world_b.harness.restore(&session_b, None).await.unwrap();
+    let report_b = world_b.harness.drive(&session_b).await.unwrap();
+    assert!(
+        matches!(report_b.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report_b.outcome
+    );
+    assert_eq!(*seen_b.lock().unwrap(), vec![Timestamp(1_201_450)]);
+
+    // (c) Genuine active time between `start` and `drive` exhausting `elapsed_ms`
+    //     still fails cleanly with `LimitName::ElapsedTime`.
+    let world_c = World::new(prof, vec![look()]);
+    world_c.script.push([says("never sent")]);
+    let session_c = world_c.open("active-before-drive").await;
+    world_c
+        .harness
+        .start(
+            &session_c,
+            TurnStart {
+                parts: vec![command("too slow")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_c.clock.advance_active(500);
+    let report_c = world_c.harness.drive(&session_c).await.unwrap();
+    assert_eq!(
+        failure_of(&report_c.outcome).limit,
+        Some(LimitName::ElapsedTime)
+    );
 }

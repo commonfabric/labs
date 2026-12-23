@@ -24,6 +24,7 @@ import {
   FabricEpochDay,
   fabricPrimitiveClassesByName,
 } from "@/fabric-primitives";
+import { FABRIC_PRIMITIVE_EXAMPLE_MAKERS_FOR_TESTING_ONLY } from "@/for-testing-only.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /**
@@ -77,29 +78,37 @@ describe("BaseFabricPrimitive", () => {
   });
 
   describe("constructor()", () => {
-    it("leaves the instance frozen and non-extensible", () => {
-      const day = new FabricEpochDay(1n);
-      expect(Object.isFrozen(day)).toBe(true);
-      expect(Object.isExtensible(day)).toBe(false);
-    });
+    for (
+      const [name, [make]] of Object.entries(
+        FABRIC_PRIMITIVE_EXAMPLE_MAKERS_FOR_TESTING_ONLY,
+      )
+    ) {
+      describe(`for \`${name}\``, () => {
+        it("leaves the instance frozen and non-extensible", () => {
+          const primitive = make();
+          expect(Object.isFrozen(primitive)).toBe(true);
+          expect(Object.isExtensible(primitive)).toBe(false);
+        });
 
-    it("refuses a new property, whichever way it is added", () => {
-      // Every path here is strict-mode, which is what a module is. Sloppy-mode
-      // assignment is the one path that fails silently instead of throwing.
-      const day = new FabricEpochDay(1n) as unknown as Record<string, unknown>;
+        it("refuses a new property, whichever way it is added", () => {
+          // Every path here is strict-mode, which is what a module is.
+          // Sloppy-mode assignment is the one path that fails silently instead
+          // of throwing.
+          const primitive = make() as unknown as Record<string, unknown>;
 
-      expect(() => {
-        day.extra = 42;
-      }).toThrow(TypeError);
-      expect(() => Object.defineProperty(day, "extra", { value: 42 }))
-        .toThrow(TypeError);
-      expect(Reflect.set(day, "extra", 42)).toBe(false);
-    });
+          expect(() => {
+            primitive.extra = 42;
+          }).toThrow(TypeError);
+          expect(() => Object.defineProperty(primitive, "extra", { value: 42 }))
+            .toThrow(TypeError);
+          expect(Reflect.set(primitive, "extra", 42)).toBe(false);
+        });
+      });
+    }
 
     it("freezes without disturbing a subclass's private fields", () => {
-      // The freeze lands before a subclass's own assignments. Private fields
-      // are not properties and so are unaffected, which is what makes freezing
-      // here rather than in each concrete constructor sound.
+      // The concrete constructor freezes the instance after assigning them. An
+      // object that is not extensible refuses a new private field.
       const day = new FabricEpochDay(7n);
       expect(Object.isFrozen(day)).toBe(true);
       expect(day.value).toBe(7n);

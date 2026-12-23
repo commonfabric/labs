@@ -19,6 +19,7 @@
     "jsr:@std/async@^1.5.1": "1.5.1",
     "jsr:@std/bytes@^1.0.2": "1.0.6",
     "jsr:@std/cli@^1.0.32": "1.0.32",
+    "jsr:@std/collections@^1.1.3": "1.3.0",
     "jsr:@std/data-structures@^1.1.3": "1.1.3",
     "jsr:@std/encoding@1": "1.0.11",
     "jsr:@std/encoding@^1.0.11": "1.0.11",
@@ -51,6 +52,7 @@
     "jsr:@std/streams@^1.2.0": "1.2.0",
     "jsr:@std/testing@^1.0.19": "1.0.21",
     "jsr:@std/text@~1.0.7": "1.0.19",
+    "jsr:@std/toml@^1.0.11": "1.0.11",
     "jsr:@std/ulid@1": "1.0.0",
     "jsr:@std/yaml@*": "1.0.12",
     "jsr:@std/yaml@1": "1.0.12",
@@ -59,8 +61,6 @@
     "npm:@babylonjs/core@9.23.0": "9.23.0",
     "npm:@codemirror/state@6.7.1": "6.7.1",
     "npm:@lit/context@^1.1.6": "1.1.6",
-    "npm:@noble/curves@^2.5.0": "2.5.0",
-    "npm:@noble/ed25519@^3.1.0": "3.1.0",
     "npm:@noble/hashes@^2.2.0": "2.5.0",
     "npm:@noble/post-quantum@0.8": "0.8.0",
     "npm:@resvg/resvg-js@2.6.2": "2.6.2",
@@ -71,6 +71,7 @@
     "npm:@viz-js/viz@3.26.0": "3.26.0",
     "npm:@xyflow/react@12.11.5": "12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5_react@19.2.8_react-dom@19.2.8",
     "npm:d3@7.9.0": "7.9.0",
+    "npm:entities@^8.1.0": "8.1.0",
     "npm:esbuild@~0.25.12": "0.25.12",
     "npm:esbuild@~0.25.5": "0.25.12",
     "npm:happy-dom@^20.14.6": "20.14.6",
@@ -81,7 +82,7 @@
     "npm:marked@^18.0.6": "18.0.6",
     "npm:multiformats@^14.0.4": "14.0.4",
     "npm:phaser@4.2.1": "4.2.1",
-    "npm:playwright-core@1.56.1": "1.56.1",
+    "npm:playwright-core@1.66.1": "1.66.1",
     "npm:react-dom@19.2.8": "19.2.8_react@19.2.8",
     "npm:react@19.2.8": "19.2.8",
     "npm:typescript@6.0.3": "6.0.3",
@@ -194,6 +195,9 @@
         "jsr:@std/internal@^1.0.14"
       ]
     },
+    "@std/collections@1.3.0": {
+      "integrity": "eb36b43d784477ea0b476483ac034a14bdd182aff921c812ecf662a1fcef9498"
+    },
     "@std/data-structures@1.1.3": {
       "integrity": "a5ec67199e79ee5b29123474d93fa9a47701ec08a4ef3bd1b623a36476306c5b"
     },
@@ -287,6 +291,12 @@
     },
     "@std/text@1.0.19": {
       "integrity": "003a0e032d360e8c3a4e0410fb792c77a66bd6553fee9d60c6ec1bce30d29223"
+    },
+    "@std/toml@1.0.11": {
+      "integrity": "e084988b872ca4bad6aedfb7350f6eeed0e8ba88e9ee5e1590621c5b5bb8f715",
+      "dependencies": [
+        "jsr:@std/collections"
+      ]
     },
     "@std/ulid@1.0.0": {
       "integrity": "d41c3d27a907714413649fee864b7cde8d42ee68437d22b79d5de4f81d808780"
@@ -461,9 +471,6 @@
       "dependencies": [
         "@noble/hashes@2.5.0"
       ]
-    },
-    "@noble/ed25519@3.1.0": {
-      "integrity": "sha512-pfcObRY3CtvwfaG9Mt5XqZdKmAQppl37tHUeuBhDUbiwJBCVY4/A4lbMvb1xKhMDx96AqAqZpMWuBX1HulhX4g=="
     },
     "@noble/hashes@2.2.0": {
       "integrity": "sha512-IYqDGiTXab6FniAgnSdZwgWbomxpy9FtYvLKs7wCUs2a8RkITG+DFGO1DM9cr+E3/RgADRpFjrKVaJ1z6sjtEg=="
@@ -1033,8 +1040,8 @@
         "eventemitter3"
       ]
     },
-    "playwright-core@1.56.1": {
-      "integrity": "sha512-hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==",
+    "playwright-core@1.66.1": {
+      "integrity": "sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==",
       "bin": true
     },
     "react-dom@19.2.8_react@19.2.8": {
@@ -1150,6 +1157,11 @@
           "npm:typescript@6.0.3"
         ]
       },
+      "base/ci": {
+        "dependencies": [
+          "jsr:@std/toml@^1.0.11"
+        ]
+      },
       "base/felt": {
         "dependencies": [
           "jsr:@deno/esbuild-plugin@^1.2.1",
@@ -1159,11 +1171,8 @@
       },
       "base/identity": {
         "dependencies": [
-          "npm:@noble/curves@^2.5.0",
-          "npm:@noble/ed25519@^3.1.0",
           "npm:@noble/hashes@^2.2.0",
-          "npm:@noble/post-quantum@0.8",
-          "npm:@scure/bip39@^2.2.0"
+          "npm:@noble/post-quantum@0.8"
         ]
       },
       "base/iframe-sandbox": {
@@ -1193,8 +1202,7 @@
       },
       "runtime/client": {
         "dependencies": [
-          "npm:@noble/post-quantum@0.8",
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "runtime/deno-web-test": {
@@ -1204,7 +1212,7 @@
       },
       "runtime/harness-console": {
         "dependencies": [
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "runtime/state-inspector": {
@@ -1226,12 +1234,14 @@
           "npm:@viz-js/viz@3.26.0",
           "npm:htmlparser2@12",
           "npm:marked@^18.0.6",
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "tasks": {
         "dependencies": [
           "jsr:@std/yaml@^1.0.12",
+          "npm:entities@^8.1.0",
+          "npm:marked@^18.0.6",
           "npm:typescript@6.0.3"
         ]
       }

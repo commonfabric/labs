@@ -198,6 +198,7 @@ function declarations(ts: typeof TS) {
     "cf-principal",
     "cf-principal-input",
     "cf-space-act",
+    "cf-url-param",
     "cf-text",
     "cf-heading",
     "cf-separator",

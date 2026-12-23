@@ -31,18 +31,23 @@ import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 
 const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--suite core|stress|topics|all] [--skip-rust-workloads]
-  [--iterations 7] [--rtt-ms 0 | --with-rtt] [--topics-snapshot FILE]
+  [--iterations 7] [--rtt-ms 0 | --with-rtt] [--mbps N]
+  [--topics-snapshot FILE] [--topics-sizes 100,1000,10000]
   [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
-The topics suite runs the snapshot and generated boards.
+The topics suite runs the snapshot and generated boards. --topics-sizes sets
+the topic count of each generated board, with or without --quick. Sizes are
+distinct and at least 100.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
 Allow 15 minutes or more. --rebuild also builds the binaries independently.
 Quick mode uses two demo samples, Gate A smoke and up to 100 local topics.
 An explicit snapshot always uses the entire board. One demo warmup is discarded.
---with-rtt measures both 0 and 50 ms in separate browser contexts.`;
+--with-rtt measures both 0 and 50 ms in separate browser contexts. --mbps
+limits the download rate of the page's socket in megabits a second. Its files
+are not limited. Without it, the size of a message costs almost no time.`;
 
 /** Validates mode, sample counts and the dedicated loopback port before spawning. */
 function options() {
@@ -51,9 +56,11 @@ function options() {
       "suite",
       "iterations",
       "rtt-ms",
+      "mbps",
       "only",
       "port",
       "topics-snapshot",
+      "topics-sizes",
       "history",
     ],
     boolean: [
@@ -76,7 +83,9 @@ function options() {
   }
   const port = Number(flags.port ?? 8360),
     iterations = Number(flags.iterations ?? (flags.quick ? 2 : 7)),
-    rtt = Number(flags["rtt-ms"] ?? 0);
+    rtt = Number(flags["rtt-ms"] ?? 0),
+    mbps = Number(flags.mbps ?? 0),
+    sizes = flags["topics-sizes"]?.split(",").map(Number);
   if (
     !Number.isSafeInteger(port) || port < 8360 || port > 65535 ||
     !["core", "stress", "topics", "all"].includes(flags.suite ?? "all") ||
@@ -85,6 +94,10 @@ function options() {
         flags.suite === "topics")) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
     !Number.isSafeInteger(rtt) || rtt < 0 ||
+    !Number.isSafeInteger(mbps) || mbps < 0 || flags.mbps === "" ||
+    // The page's first window needs 50 discussions with replies.
+    sizes?.some((size) => !Number.isSafeInteger(size) || size < 100) ||
+    new Set(sizes).size !== (sizes?.length ?? 0) ||
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
     (flags["with-rtt"] && flags["rtt-ms"] !== undefined) ||
     (flags["refresh-figures"] && (flags.quick || flags.only === "browser")) ||
@@ -96,6 +109,8 @@ function options() {
     port,
     iterations,
     rtts: flags["with-rtt"] ? [0, 50] : [rtt],
+    mbps,
+    sizes,
     history: resolve(
       flags.history ?? join(core, "workloads/demo-timings.jsonl"),
     ),
@@ -186,6 +201,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.quick,
       config.suite,
       config.rebuild,
+      config.sizes,
     );
     const pattern = relative(resolve(core, "../.."), entries.topics);
     const topicsBoards = Object.fromEntries(
@@ -248,16 +264,23 @@ async function demos(config: ReturnType<typeof options>, release: string) {
         const driver = page.context().browser()!;
         chromeVersion = driver.version();
         for (const rtt of config.rtts) {
-          const net = await calibrate(driver, config.port, rtt);
+          const net = await calibrate(
+            driver,
+            config.port,
+            rtt,
+            config.mbps,
+          );
+          const link = rtt + "ms" +
+            (config.mbps ? "-" + config.mbps + "mbps" : "");
           network.push(net);
           console.error("Chrome", chromeVersion, "RTT", net);
           const metrics = await sample(
-            "browser." + rtt + "ms",
+            "browser." + link,
             rtt === config.rtts.at(-1),
             (demo, url, i) => browserSample(driver, demo, url, net, i),
           );
           for (const [name, metric] of Object.entries(metrics)) {
-            browser[rtt + "ms." + name] = metric;
+            browser[link + "." + name] = metric;
           }
         }
       }, ["--disable-features=AlignWakeUps"]);
@@ -284,6 +307,9 @@ async function demos(config: ReturnType<typeof options>, release: string) {
 /** Collects one record only after all selected layers have completed. */
 async function main() {
   const config = options();
+  console.error(
+    "Diagnostic fixtures use the demo client. For the published shell and installed plans, see docs/development/watershed-benchmarks.md.",
+  );
   for (
     const dir of [
       Deno.env.get("TMPDIR"),
@@ -355,12 +381,14 @@ async function main() {
   );
   const record = {
     schemaVersion: 1,
+    workload: "demo-fixtures",
     timestamp,
     gitSha,
     gitDirty,
     machine,
     build: { mode: "release", wasmBytes, jsBytes, chromeVersion },
     rttMs: config.rtts.length === 1 ? config.rtts[0] : config.rtts,
+    mbps: config.mbps || undefined,
     network,
     iterations: config.iterations,
     warmup: 1,

@@ -58,6 +58,31 @@ fn diagnostic(
     format!("Execution refused phase={phase} step={step} plan={hash} view={view} error={variant}")
 }
 
+/// XSPACE-48. A parameterized method can require a scan even if the
+/// final result is a single record. Report only verified plan metadata.
+pub(crate) fn query_cost(provider: &commonfabric_core_exec::VerifiedPlan<'_>, view: ViewId) {
+    use commonfabric_core_ir::plan::Operator;
+    let id = provider.views[&view].query;
+    let query = &provider.queries[&id];
+    if !query
+        .nodes
+        .iter()
+        .any(|n| matches!(n.operator, Operator::Scan { .. }))
+    {
+        return;
+    }
+    let cost = if commonfabric_core_verify::member_lookup(provider, id).is_some() {
+        "eligible snapshots build a reader index on first use, otherwise expect a scan"
+    } else {
+        "no matching provider index, expect a scan"
+    };
+    let hash = crate::auth::hex(&provider.hash().0[..6]);
+    eprintln!(
+        "Instance query binding plan={hash} view={} cost={cost}",
+        view.0
+    );
+}
+
 pub(super) fn report(
     plan: Option<PlanHash>,
     view: Option<ViewId>,
@@ -77,6 +102,11 @@ pub(crate) fn subscription(
     error: &(dyn Error + 'static),
 ) {
     report(None, Some(ViewId(request.view)), "delivery", step, error);
+}
+
+/// Records why a provider is unavailable. Its reader sees only the refusal.
+pub(crate) fn provider(error: &(dyn Error + 'static)) {
+    report(None, None, "composition", "provider", error);
 }
 
 #[cfg(test)]

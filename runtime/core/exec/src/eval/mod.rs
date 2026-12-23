@@ -15,6 +15,8 @@ pub mod composition;
 mod derivations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod derived;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod member;
 pub use derivations::{DerivationCounters, ResultCounts};
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod indexed;
@@ -62,6 +64,9 @@ pub struct EvalCounters {
     pub(crate) observations: Option<crate::runtime::Observations>,
     /// An unguarded wish that prevented the query from producing a result.
     pub refused_wish: Option<InputId>,
+    /// Every input that stopped the query is pending, is syncing, or is a
+    /// wish without a match.
+    pub(crate) waiting: bool,
     /// The query stopped because the viewer could not observe a label or value.
     pub clearance_denied: bool,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
@@ -111,6 +116,9 @@ pub use commonfabric_core_ir::plan::EventOrigin;
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// Receives the label of what a rule's handler used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub used: Option<&'a crate::firing::Used>,
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
@@ -140,6 +148,8 @@ pub struct Evaluator<'a> {
     pub(crate) slice_view: Option<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mounted: Option<indexed::Mount<'a>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) provider_indexes: Option<member::Lookup<'a>>,
     /// A scoped world excludes global reads even if no index qualifies.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) instance_scoped: bool,
@@ -185,6 +195,8 @@ impl<'a> Evaluator<'a> {
         Self {
             plan,
             trigger: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            used: None,
             origin: EventOrigin::default(),
             world,
             session,
@@ -208,6 +220,8 @@ impl<'a> Evaluator<'a> {
             slice_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             mounted: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            provider_indexes: None,
             #[cfg(not(target_arch = "wasm32"))]
             instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -557,7 +571,7 @@ impl<'a> Evaluator<'a> {
         }
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        execute(
+        let run = execute(
             self,
             &world,
             definition.function,
@@ -565,7 +579,12 @@ impl<'a> Evaluator<'a> {
             ExecutionOrigin::Event(ingress, handler),
             labels,
             budget,
-        )
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(used) = self.used {
+            used.record(&run.0, labels);
+        }
+        Ok(run)
     }
 
     /// Preserves observations of unavailable support without publishing partial writes.
@@ -724,9 +743,7 @@ impl<'a> Evaluator<'a> {
         }
         let row = self.world.rows.get(key)?;
         let public = labels.public();
-        if row.existence != public
-            || cfc::membership(self.world, key.relation, labels).ok()? != public
-        {
+        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
             return None;
         }
         let value = cfc::project_field(
@@ -749,6 +766,7 @@ impl<'a> Evaluator<'a> {
     /// Resolves a declared instance input against the current overlay.
     pub fn input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
+        self.world.withheld.read_input(&id);
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
@@ -760,7 +778,7 @@ impl<'a> Evaluator<'a> {
             return Err(Refusal::Refused);
         }
         let data = self.world.rows.get(row);
-        let mut binding = cfc::membership(self.world, row.relation, labels)?;
+        let mut binding = cfc::row_membership(self.world, row, labels)?;
         if let Some(existence) = data
             .map(|r| &r.existence)
             .or_else(|| self.world.tombstones.get(row))

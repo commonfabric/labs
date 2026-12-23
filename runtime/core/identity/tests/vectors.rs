@@ -1,4 +1,4 @@
-//! Checks the shared hybrid identity corpus under the core's D30 policy.
+//! Checks the shared identity corpus under the core's D30 policy.
 
 use commonfabric_core_identity::{
     IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN,
@@ -26,13 +26,14 @@ fn verify_apart(did: &str, payload: &[u8], proof: &[u8]) -> Result<PublicKey, Id
     Ok(key)
 }
 
+/// The identifier of an Ed25519 key, which names no principal.
+const ED25519_DID: &str = "did:key:z6MkgwKKVdGMXumSZmYtVmW65DwSoTNs8wRyMp87b9KaLskx";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Vectors {
     seeds: [Seed; 2],
-    signatures: [Signature; 16],
-    binding_statements: [Statement; 1],
-    replacement_statements: [Statement; 1],
+    signatures: [Signature; 9],
     ucan_varsig_header: String,
     cf1_proof_kind: String,
 }
@@ -45,7 +46,6 @@ struct Seed {
     public_key: String,
     did_peer2: String,
     mldsa65_did: String,
-    ed25519_did: String,
     child: Child,
     secret: Secret,
 }
@@ -71,13 +71,6 @@ struct Signature {
     signature: String,
 }
 
-#[derive(Deserialize)]
-struct Statement {
-    legacy: String,
-    bytes: String,
-    signature: String,
-}
-
 fn vectors() -> Vectors {
     serde_json::from_slice(FIXTURE).unwrap()
 }
@@ -97,7 +90,7 @@ fn matches_the_typescript_fixture_when_present() {
 }
 
 #[test]
-fn derives_both_keys_identifiers_children_and_secrets() {
+fn derives_keys_identifiers_children_and_secrets() {
     let corpus = vectors();
     let header = hex::decode(corpus.ucan_varsig_header).unwrap();
     for case in corpus.seeds {
@@ -128,8 +121,9 @@ fn derives_both_keys_identifiers_children_and_secrets() {
         );
         assert_eq!(case.mldsa65_did.parse::<MlDsa65Did>().unwrap(), *key.did());
 
-        // Both space and principal inputs use the same canonical parser.
-        for refused in [&case.ed25519_did, &case.did_peer2] {
+        // Both space and principal inputs use the same canonical parser, which
+        // refuses the long form and the identifier of an Ed25519 key (D30).
+        for refused in [ED25519_DID, &case.did_peer2] {
             assert_eq!(parse_mldsa65_did(refused), Err(IdentityError::InvalidDid));
             assert_eq!(
                 refused.parse::<MlDsa65Did>(),
@@ -174,97 +168,64 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
             accepted += 1;
         } else {
             assert!(result.is_err(), "{}", case.comment);
-            // Exercise the length and context checks even when a legacy DID
-            // would already have stopped verification.
-            if case.principal.starts_with("did:key:") {
-                let err = if proof.len() == PRINCIPAL_SIGNATURE_LEN {
-                    IdentityError::InvalidSignature
-                } else {
-                    IdentityError::InvalidLength
-                };
-                assert_eq!(
-                    verify_apart(key.did().as_str(), &payload, &proof),
-                    Err(err),
-                    "{}",
-                    case.comment
-                );
-                if case.proof.as_deref() == Some("bound") {
-                    assert_eq!(proof.len(), 5325);
-                    assert_eq!(&proof[..PUBLIC_KEY_LEN], key.public_key());
-                    assert_eq!(
-                        verify_apart(
-                            key.did().as_str(),
-                            &payload,
-                            &proof[..PRINCIPAL_SIGNATURE_LEN]
-                        ),
-                        Err(IdentityError::InvalidSignature)
-                    );
-                }
-            }
         }
     }
     assert_eq!((accepted, accepted_empty), (1, 1));
 }
 
 #[test]
-fn refuses_binding_and_replacement_statements() {
+fn refuses_the_reserved_identity_namespace() {
     let corpus = vectors();
     let key = signer(&corpus.seeds[0]);
-    for case in corpus
-        .binding_statements
-        .into_iter()
-        .chain(corpus.replacement_statements)
+    let case = corpus
+        .signatures
+        .iter()
+        .find(|case| {
+            case.payload
+                .starts_with(&hex::encode("commonfabric/identity/"))
+        })
+        .unwrap();
+    let payload = hex::decode(&case.payload).unwrap();
+    let proof = hex::decode(&case.signature).unwrap();
+    assert_eq!(
+        verify_hybrid_signature(key.did().as_str(), &payload, &proof),
+        Err(IdentityError::UnsupportedStatement)
+    );
+    assert_eq!(
+        verify_signature(key.public_key(), &payload, &proof[PUBLIC_KEY_LEN..]),
+        Err(IdentityError::UnsupportedStatement)
+    );
+    assert_eq!(
+        key.try_sign_deterministic(&payload),
+        Err(IdentityError::UnsupportedStatement)
+    );
+    assert_eq!(
+        key.try_sign_hybrid_deterministic(&payload),
+        Err(IdentityError::UnsupportedStatement)
+    );
+    // The `Sig_structure` around a statement does not take it out of the
+    // reserved namespace.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     {
-        let payload = hex::decode(case.bytes).unwrap();
-        let proof = hex::decode(case.signature).unwrap();
         assert_eq!(
-            verify_hybrid_signature(&case.legacy, &payload, &proof),
-            Err(IdentityError::InvalidDid)
-        );
-        assert_eq!(
-            verify_hybrid_signature(key.did().as_str(), &payload, &proof),
-            Err(IdentityError::InvalidLength)
-        );
-        assert_eq!(
-            verify_signature(key.public_key(), &payload, &proof),
+            key.try_sign_cose(&payload),
             Err(IdentityError::UnsupportedStatement)
         );
         assert_eq!(
-            key.try_sign_deterministic(&payload),
-            Err(IdentityError::UnsupportedStatement)
-        );
-        assert_eq!(
-            verify_hybrid_signature(key.did().as_str(), &payload, &[0; PRINCIPAL_SIGNATURE_LEN]),
-            Err(IdentityError::UnsupportedStatement)
-        );
-        assert_eq!(
-            verify_signature(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
-            Err(IdentityError::UnsupportedStatement)
-        );
-        // The `Sig_structure` around a statement does not take it out of
-        // the reserved namespace.
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
-        {
-            assert_eq!(
-                key.try_sign_cose(&payload),
-                Err(IdentityError::UnsupportedStatement)
-            );
-            assert_eq!(
-                key.try_sign1(&payload),
-                Err(IdentityError::UnsupportedStatement)
-            );
-        }
-        assert_eq!(
-            verify_cose(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
-            Err(IdentityError::UnsupportedStatement)
-        );
-        assert_eq!(
-            verify_sign1(
-                key.public_key(),
-                &payload,
-                &commonfabric_core_identity::cose::sign1(&[0; SIGNATURE_LEN]),
-            ),
+            key.try_sign1(&payload),
             Err(IdentityError::UnsupportedStatement)
         );
     }
+    assert_eq!(
+        verify_cose(key.public_key(), &payload, &[0; SIGNATURE_LEN]),
+        Err(IdentityError::UnsupportedStatement)
+    );
+    assert_eq!(
+        verify_sign1(
+            key.public_key(),
+            &payload,
+            &commonfabric_core_identity::cose::sign1(&[0; SIGNATURE_LEN]),
+        ),
+        Err(IdentityError::UnsupportedStatement)
+    );
 }

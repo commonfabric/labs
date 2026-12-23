@@ -28,9 +28,11 @@ import type {
   DomSelection,
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
-import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
+import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
+import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
 type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
@@ -137,7 +139,7 @@ interface List {
 }
 
 interface Mounted {
-  readonly shown: Map<HoleId, string>;
+  readonly shown: Map<HoleId, string | number | bigint | boolean>;
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -158,6 +160,12 @@ interface HoleWriter {
   readonly node: DomNode;
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
+
+  /** Names that `write` restores before its component receives the value. */
+  readonly shape?: ValueShape;
+
+  /** Names the declaration a style sink refuses in a value. */
+  readonly refused?: ReturnType<typeof makeWriter>["refused"];
 }
 
 /** One mounted editor's most recent local edit. */
@@ -268,6 +276,9 @@ export interface RendererOptions {
   /** Receives the mounted root's title, including resets. */
   readonly onTitleChange?: (title: string | undefined) => void;
 
+  /** Holds the parameters of the page whose root pattern this draws. */
+  readonly urlParameters?: UrlParameters;
+
   /** Receives only the values written to this control by its template. */
   readonly onSpaceAct?: (
     proposal: Readonly<Record<string, unknown>>,
@@ -302,6 +313,9 @@ export interface RendererOptions {
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** Names of the disclosed string literal unions, by hole and tag. */
+    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
 
     /** A challenge protocol can prepare the binding before activation. */
     onFocus: boolean;
@@ -677,6 +691,37 @@ export class Renderer {
       };
     }
 
+    const urlValues = new Map<DomNode, (value: unknown) => boolean>();
+    for (const { path, name, change } of blueprint.urlParameters) {
+      const element = atPath(fragment, path);
+      const { eventType, handles, payload } = blueprint.events[change];
+      const inputs = (names: readonly string[], value: string) =>
+        Object.fromEntries(names.map((key) => [key, value]));
+      urlValues.set(
+        element,
+        urlParameterWriter(
+          name,
+          () => mounted.owner ? undefined : this.#options.urlParameters,
+          (value) =>
+            // An event cannot be sent while a delivery is being applied.
+            queueMicrotask(() => {
+              if (this.#disposed || !this.#root.contains(element)) return;
+              this.#options.onEvent?.({
+                instance,
+                bindingIndex: change,
+                eventType,
+                handles: inputs(handles, value),
+                payload: inputs(payload, value),
+              });
+            }),
+        ),
+      );
+    }
+    const urlValue = (node: DomNode, name?: string) => {
+      const write = name === "value" ? urlValues.get(node) : undefined;
+      return write && { write, dispose: undefined };
+    };
+
     if (this.#options.bindEditor) {
       for (const [hole, targets] of blueprint.holes) {
         for (const { path, component, name } of targets) {
@@ -702,9 +747,9 @@ export class Renderer {
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
-        targets.map(({ path, name, sink, component }) => {
+        targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } =
+          const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
               ? bindLink(
@@ -723,7 +768,7 @@ export class Renderer {
                 this.#options.files,
                 () => fileLocation(hole),
               )
-              : proposed(node, name) ?? makeWriter(
+              : proposed(node, name) ?? urlValue(node, name) ?? makeWriter(
                 node,
                 name,
                 sink,
@@ -737,7 +782,9 @@ export class Renderer {
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
-            write,
+            shape,
+            write: shape ? namedWriter(shape, write) : write,
+            refused,
           };
         }),
       );
@@ -799,6 +846,7 @@ export class Renderer {
     ) {
       if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
+      if (urlValues.has(element)) continue;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")
@@ -823,11 +871,14 @@ export class Renderer {
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
         const columns = new Map<string, number>();
+        const cases = new Map<string, ReadonlyMap<number, string>>();
         for (const id of review.discloses) {
-          columns.set(String(id), definition.holes.get(id)!.field);
+          const hole = definition.holes.get(id)!;
+          columns.set(String(id), hole.field);
+          if (hole.cases) cases.set(String(id), hole.cases);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
-          disclosed[id] = value;
+          disclosed[id] = String(value);
         }
         return {
           ...review,
@@ -839,6 +890,7 @@ export class Renderer {
           disclosed,
           view,
           columns,
+          cases,
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -909,20 +961,37 @@ export class Renderer {
       });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
-      const { write, dispose } = proposed(atPath(fragment, path), name) ??
-        makeWriter(
-          atPath(fragment, path),
-          name,
-          sink,
-          components,
-          component,
-          styleChanged,
-        );
+      const url = urlValue(atPath(fragment, path), name);
+      if (url && typeof value === "string") {
+        // Whether this template is the page's root is known once it is mounted.
+        queueMicrotask(() => {
+          if (!this.#disposed && this.#root.contains(mounted.first)) {
+            url.write(value);
+          }
+        });
+        continue;
+      }
+      const { write, dispose, refused }: ReturnType<typeof makeWriter> =
+        proposed(atPath(fragment, path), name) ??
+          makeWriter(
+            atPath(fragment, path),
+            name,
+            sink,
+            components,
+            component,
+            styleChanged,
+          );
       if (dispose) cleanups.push(dispose);
-      if (!write(value)) report({ kind: "sink-violation", templateKey });
+      if (!write(value)) {
+        report({
+          kind: "sink-violation",
+          templateKey,
+          ...naming(refused?.(value, true)),
+        });
+      }
     }
-    if (blueprint.rejectedConstants) {
-      report({ kind: "sink-violation", templateKey });
+    for (const declaration of blueprint.rejectedConstants) {
+      report({ kind: "sink-violation", templateKey, ...naming(declaration) });
     }
 
     for (const { path, output, attributes } of blueprint.displays) {
@@ -940,7 +1009,10 @@ export class Renderer {
         (name) => {
           const attr = attributes.get(name);
           if (!attr) return;
-          if (attr.kind === "Hole") return mounted.shown.get(attr.hole);
+          if (attr.kind === "Hole") {
+            const value = mounted.shown.get(attr.hole);
+            return value === undefined ? undefined : String(value);
+          }
           const value = constants.get(attr.value);
           if (
             typeof value === "string" || typeof value === "boolean"
@@ -1067,8 +1139,9 @@ export class Renderer {
     } as const;
     const deferredIssue = { ...issue, changeIndex };
     let accepted = true;
+    let declaration: string | undefined;
     for (const writer of writers) {
-      const { node, editingValue, write } = writer;
+      const { node, editingValue, write, refused } = writer;
       // Other destinations of this hole still need the prediction.
       if (editingValue && edit && edit.editor === this.#editors.get(node)) {
         continue;
@@ -1077,14 +1150,21 @@ export class Renderer {
         this.#deferredWrites.set(writer, { value, issue: deferredIssue });
         continue;
       }
-      if (!write(value)) accepted = false;
+      if (!write(value)) {
+        accepted = false;
+        declaration ??= refused?.(value, false);
+      }
     }
-    if (!accepted) report(issue);
+    if (!accepted) report({ ...issue, ...naming(declaration) });
+    // A review discloses the name that the component received.
+    const shape = writers.find((writer) => writer.shape)?.shape;
+    const shown = accepted && shape ? restoreNames(shape, value) : value;
     if (
       accepted &&
-      ["boolean", "string", "number", "bigint"].includes(typeof value)
+      (typeof shown === "boolean" || typeof shown === "string" ||
+        typeof shown === "number" || typeof shown === "bigint")
     ) {
-      mounted.shown.set(hole, String(value));
+      mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
   }
 
@@ -1477,6 +1557,11 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
       globalThis.reportError(error);
     }
   }
+}
+
+/** The part of an issue that names a refused declaration, when there is one. */
+function naming(declaration: string | undefined) {
+  return declaration === undefined ? {} : { declaration };
 }
 
 /** Reads a declared event argument without consulting other DOM properties. */

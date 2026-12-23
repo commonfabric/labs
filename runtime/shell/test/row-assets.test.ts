@@ -15,12 +15,12 @@ import {
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   chrome,
+  packagedAssets,
   root,
   run,
   withServer,
@@ -150,22 +150,7 @@ async function build(dir: string) {
       release: undefined,
     };
   }
-  const result = await runDenoCommandWithTemporaryLock({
-    root: fromFileUrl(root),
-    args: (
-      lock,
-    ) => [
-      "run",
-      "-A",
-      "--frozen",
-      "--lock",
-      lock,
-      "runtime/shell/scripts/row-assets.ts",
-      "--out",
-      assets,
-    ],
-  });
-  expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
+  await packagedAssets(assets);
   const core = new URL("runtime/core/", root);
   const release = Deno.env.get("CF_RELEASE");
   await run("cargo", [
@@ -225,11 +210,15 @@ interface Deployment {
   open(address: string): Promise<void>;
 }
 
-/** Starts a fresh directory before the owner has a Home or a device. */
+/**
+ * Starts a fresh directory before the owner has a Home or a device, with
+ * Chrome started with `chromeArgs`.
+ */
 async function withPatterns(
   visit: (deployment: Deployment) => Promise<void>,
   enableSenders = false,
   reviewedSources: string[] = [],
+  chromeArgs: string[] = [],
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -505,7 +494,7 @@ async function withPatterns(
               }
             },
           });
-        }),
+        }, chromeArgs),
     );
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -651,7 +640,16 @@ it("previews an output from before the pattern had an interface", () =>
       );
       const { branch } = await cli("branch", address, String(latest.fields[1]));
       await Deno.writeTextFile(file, source("[UI]: <div>Live shelf</div>"));
-      await cli("save", address, file, "--lock", lock, "--update-lock");
+      await cli(
+        "save",
+        address,
+        file,
+        "--lock",
+        lock,
+        "--update-lock",
+        "--revision",
+        "1",
+      );
       await open(instance);
       const live = page.getByText("Live shelf");
       await live.waitFor();
@@ -1067,7 +1065,7 @@ it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
     );
     await writer(room);
     await open(room);
-    const guest = page.frameLocator("cf-iframe iframe");
+    const guest = page.frameLocator("cf-iframe iframe").frameLocator("iframe");
     await guest.getByText("true", { exact: true }).waitFor();
     const press = async (name: string) => {
       await page.getByRole("button", { name, exact: true }).click();
@@ -1835,38 +1833,53 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
   }, true));
 
 it("discards an untouched preview on exit after opening History from a live view", () =>
-  withPatterns(async ({ page, install, open }) => {
-    const room = await install("patterns/examples/counter/main.tsx", "root");
-    const roomDigest = spaceDigest(room.split("/")[3]);
-    const discard = Promise.withResolvers<void>();
-    let exiting = false;
-    page.on("websocket", (socket) => {
-      socket.on("framesent", ({ payload }) => {
-        if (!exiting || typeof payload === "string" || payload[5] !== 41) {
-          return;
-        }
-        const event = decodeSigned(new Uint8Array(payload));
-        if (
-          event.kind === "event" &&
-          event.target.handler === spaceVerbs.discard &&
-          spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
-        ) discard.resolve();
+  withPatterns(
+    async ({ page, install, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      const roomDigest = spaceDigest(room.split("/")[3]);
+      const discard = Promise.withResolvers<void>();
+      let exiting = false;
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (!exiting || typeof payload === "string" || payload[5] !== 41) {
+            return;
+          }
+          const event = decodeSigned(new Uint8Array(payload));
+          if (
+            event.kind === "event" &&
+            event.target.handler === spaceVerbs.discard &&
+            spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
+          ) discard.resolve();
+        });
       });
-    });
-    await open(room);
-    const button = (name: string) =>
-      page.getByRole("button", { name, exact: true });
-    await button("+ Increment").click();
-    await page.getByText("Counter is the 1st number").waitFor();
-    await settled(page);
-    await page.getByRole("link", { name: "History" }).click();
-    await button("Step back").click();
-    await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
-      .waitFor();
-    exiting = true;
-    await page.goto("about:blank");
-    await withStuckNet(discard.promise, "History preview discard on page exit");
-  }));
+      await open(room);
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      await button("+ Increment").click();
+      await page.getByText("Counter is the 1st number").waitFor();
+      await settled(page);
+      await page.getByRole("link", { name: "History" }).click();
+      await button("Step back").click();
+      await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
+        .waitFor();
+      exiting = true;
+      await page.goto("about:blank");
+      await withStuckNet(
+        discard.promise,
+        "History preview discard on page exit",
+      );
+    },
+    false,
+    [],
+    [
+      // Where each document gets a frame host of its own, as Chrome does by
+      // default, neither Playwright nor DevTools reports what the document
+      // being left sends once the navigation commits, though a server still
+      // receives it. This test watches the page's frames, so it keeps the
+      // document in the host it was loaded in.
+      "--disable-features=RenderDocument",
+    ],
+  ));
 
 it("starts the worker before the first screen and waits to run the pattern", () =>
   withPatterns(async ({ page, install, writer, open }) => {
@@ -2235,6 +2248,107 @@ describe("row-assets", () => {
       }).waitFor();
       await open(address + "/~root");
       await page.getByRole("heading", { name: /no root instance/i }).waitFor();
+    }));
+
+  it("searches a large Topics board as the viewer types without including sibling boards", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const { lineage } = await cli(
+        "save",
+        address,
+        "patterns/apps/topics/ui.tsx",
+        "--first",
+      );
+      const { instance: board } = await cli("instantiate", address, lineage);
+      const { instance: sibling } = await cli("instantiate", address, lineage);
+      await cli(
+        "call",
+        sibling + "/file",
+        JSON.stringify({ rows: [{ 0: "Cal", 1: "Salad", 2: [], 3: "Lunch" }] }),
+      );
+      await cli(
+        "call",
+        board + "/file",
+        JSON.stringify({
+          rows: [
+            { 0: "Ada", 1: "Soup", 2: [], 3: "Lunch" },
+            { 0: "Ben", 1: "Salad", 2: [], 3: "Dinner" },
+          ],
+        }),
+      );
+      // Push both matches beyond the activity page and the 4,096-element
+      // array limit. The search must rank the whole collection.
+      const batch = JSON.stringify({
+        rows: Array(512).fill({ 0: "Ada", 1: "", 2: [], 3: "Other" }),
+      });
+      for (let i = 0; i < 8; i++) await cli("call", board + "/file", batch);
+      await open(board);
+      const search = input(page, "Search");
+      const topics = page.locator("aside li button");
+      await topics.nth(49).waitFor();
+      const activity = await topics.allTextContents();
+      await search.pressSequentially("lun");
+      await settled(page);
+      expect(await search.inputValue()).toBe("lun");
+      expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
+      await search.fill("  SAL  ");
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual([
+        "#2 Dinner · 0 comments",
+      ]);
+      await page.getByRole("button", { name: "Activity" }).click();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual(activity);
+      await page.getByRole("button", { name: "Words" }).click();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual([
+        "#2 Dinner · 0 comments",
+      ]);
+      // Entering the text that was left with Activity searches for it again,
+      // whether the viewer types it or composes it with an input method.
+      const composition = (type: string) =>
+        search.evaluate((node, type) => {
+          node.dispatchEvent(
+            new CompositionEvent(type, { bubbles: true, composed: true }),
+          );
+        }, type);
+      const compose = async (text: string) => {
+        await composition("compositionstart");
+        await search.fill(text);
+        await composition("compositionend");
+      };
+      for (
+        const enter of [
+          (text: string) => search.pressSequentially(text),
+          compose,
+        ]
+      ) {
+        await page.getByRole("button", { name: "Activity" }).click();
+        await settled(page);
+        expect(await topics.allTextContents()).toEqual(activity);
+        await search.selectText();
+        await enter("din");
+        await settled(page);
+        await search.selectText();
+        await enter("  SAL  ");
+        await settled(page);
+        expect(await search.inputValue()).toBe("  SAL  ");
+        expect(await topics.allTextContents()).toEqual([
+          "#2 Dinner · 0 comments",
+        ]);
+      }
+      await search.fill("missing");
+      await settled(page);
+      expect(await topics.count()).toBe(0);
+      await search.clear();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual(activity);
+      expect(
+        await page.getByRole("button", {
+          name: "Activity",
+          pressed: true,
+        }).isVisible(),
+      ).toBe(true);
     }));
 
   it("opens the designated root and renders both Battleship boards without renderer issues", () =>

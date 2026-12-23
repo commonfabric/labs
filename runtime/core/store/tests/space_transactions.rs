@@ -394,10 +394,15 @@ fn an_open_invitation_leaves_only_a_digest_in_the_database_and_wal() {
     let store = Outbox::open(admission).unwrap().into_store();
     assert_eq!(
         files(dir.path()),
-        ["space.sqlite", "space.sqlite-shm", "space.sqlite-wal"]
+        [
+            "space.sqlite",
+            "space.sqlite-shm",
+            "space.sqlite-synced",
+            "space.sqlite-wal"
+        ]
     );
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
     let mut store = Store::open(&path).unwrap();
     for (actor, verb, key) in [(OWNER, 5, 1), (USER, 8, 2), (OWNER, 7, 3), (USER, 8, 4)] {
         assert!(matches!(
@@ -651,7 +656,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     assert!(Branch::open(&store, OWNER, 43).is_err());
     assert!(store.write(|w| w.fork_branch(42, 0)).is_err());
     store.park().unwrap();
-    assert_eq!(files(dir.path()), ["space.sqlite"]);
+    assert_eq!(files(dir.path()), ["space.sqlite", "space.sqlite-synced"]);
 }
 
 #[test]
@@ -677,11 +682,11 @@ fn undo_and_reviewed_recovery_share_the_history_batch() {
     assert!(store.review_nonce([21; 32], 100).unwrap().is_none());
     let undo = fresh(&mut store, OWNER, 16, 2);
     let db = fail_batches(&path);
-    assert!(undo_event(&mut store, 1, &event(&undo), |_| Value::Unit.into()).is_err());
+    assert!(undo_event(&mut store, 1, &event(&undo), None, |_| Value::Unit.into()).is_err());
     absent(&store, &undo, 2);
     resume(db);
     assert_eq!(
-        undo_event(&mut store, 1, &event(&undo), |_| Value::Unit.into())
+        undo_event(&mut store, 1, &event(&undo), None, |_| Value::Unit.into())
             .unwrap()
             .batch,
         2
@@ -725,6 +730,7 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         Delegation::issue(
             &key,
             delegate.did().clone(),
+            Some(SigningKey::from_seed(&[91; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             0,

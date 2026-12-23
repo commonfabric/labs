@@ -119,11 +119,11 @@ describe("the test topology", () => {
 
     // A run that read nothing satisfies the check above, and so does one
     // that stopped at the recorder instead of reaching what the recorder
-    // was handed. Every gate whose name begins `check-` runs the task its
-    // first word names, once for each part where it is split into parts,
-    // so the two counts agree only where each of them was reached and read
-    // past the recorder.
-    const gates = ["repo-gates", "repo-history-gates"]
+    // was handed. Every gate whose name begins `check-`, the runtime's
+    // among them, runs the task its first word names, once for each part
+    // where it is split into parts, so the two counts agree only where each
+    // of them was reached and read past the recorder.
+    const gates = ["repo-gates", "repo-history-gates", "cargo-checks"]
       .flatMap((id) => suiteNamed(id).units)
       .filter((unit) => unit.startsWith("check-"))
       .map((unit) => unit.split(" ")[0]!);
@@ -150,7 +150,8 @@ describe("the test topology", () => {
       const whole = new Set(suite.whole);
       for (const unit of suite.units) {
         if (whole.has(unit)) continue;
-        if (!DENO_TEST_FILE.test(unit)) {
+        // The Rust test driver keys a target's skip list on its root file.
+        if (!DENO_TEST_FILE.test(unit) && !unit.endsWith(".rs")) {
           wrong.push(`${suite.id}: ${unit} is not a test file`);
           continue;
         }
@@ -251,7 +252,8 @@ describe("type checking in a test run", () => {
           baseRef: "origin/main",
         })
       ) {
-        if (invocation.command[1] !== "test") continue;
+        const [program, subcommand] = invocation.command;
+        if (program !== Deno.execPath() || subcommand !== "test") continue;
         started++;
         const flags = invocation.command.filter((word) =>
           /^--(no-)?check(=|$)/.test(word)
@@ -297,14 +299,14 @@ describe("reading the topology as a whole", () => {
   it("gives every measured set a member with lines a report can name", async () => {
     // A chosen coverage gate fails where its set's reports name no line of
     // its member, which is sound only where the member has a line a
-    // report could name. An empty report charges every such line, so a
-    // member it charges nothing has none.
+    // report could name. Coverage with no record charges every such line,
+    // so a member it charges nothing has none.
     const members = await LABS.coverage.members(root);
     for (const suite of suites) {
       for (const set of suite.measured ?? []) {
         const { uncoveredLines } = await collectMeasuredSetDebt({
           rootDir: root,
-          lcov: "",
+          coverage: new Map(),
           member: set.member,
           members,
           sources: LABS.coverage.sources,

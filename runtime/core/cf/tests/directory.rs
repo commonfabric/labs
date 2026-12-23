@@ -28,6 +28,8 @@ struct Server {
     dir: TempDir,
     origin: String,
     deployment: String,
+    /// The lines that the server logs, ending when it does.
+    log: std::sync::mpsc::Receiver<String>,
 }
 
 fn did(n: u8) -> String {
@@ -114,7 +116,7 @@ impl Server {
         fs::create_dir(root.join("spaces")).unwrap();
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
-            "creators": { did(1): 4 },
+            "creators": { did(1): 5 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
@@ -179,7 +181,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        while line.starts_with("Damaged space ") {
+        // Recovery logs each space that it cannot open before the server listens.
+        while line.starts_with("Damaged space ")
+            || line.starts_with("Space ") && line.contains(" fenced: ")
+        {
             eprint!("{line}");
             line.clear();
             stderr.read_line(&mut line).unwrap();
@@ -190,10 +195,15 @@ impl Server {
         else {
             return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
         };
+        let (lines, log) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
+            for line in stderr.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = lines.send(line);
+            }
         });
         Ok(Self {
+            log,
             _process: process,
             deployment,
             dir,
@@ -501,6 +511,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
 }
 
 #[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let s = Server::start();
     let (space, first) = release_fixture(&s);
@@ -546,6 +581,86 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let source = s.ok(&["source", &space, next["plan_hash"].as_str().unwrap()]);
     assert_eq!(source["modules"]["main.tsx"], edited);
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+/// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
+/// every declaration, and so the lock, as it is.
+fn edit_handler(server: &Server, copy: &str, body: &str) {
+    let dir = server.dir.path().join(copy);
+    fs::create_dir_all(&dir).unwrap();
+    let source = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "push({title})",
+            &format!("push({{title:title+\"{body}\"}})"),
+        );
+    fs::write(dir.join("main.tsx"), source).unwrap();
+}
+
+#[test]
+fn a_save_is_refused_after_another_working_copy_saved_a_handler_body() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let mine = ["save", space, "mine/main.tsx", "--lock", "mine/lock"];
+    edit_handler(&s, "mine", " by me");
+    assert_eq!(s.ok(&mine)["revision"], 1);
+
+    edit_handler(&s, "theirs", " by them");
+    let lock = fs::read_to_string(s.dir.path().join("mine/lock")).unwrap();
+    fs::write(s.dir.path().join("theirs/lock"), &lock).unwrap();
+    let theirs = ["save", space, "theirs/main.tsx", "--lock", "theirs/lock"];
+    let other = s.ok(&[&theirs[..], &["--revision", "1"]].concat());
+    assert_eq!(other["revision"], 2);
+    assert_eq!(other["lock"], lock);
+
+    edit_handler(&s, "mine", " by me again");
+    let check = [&["check"], &mine[1..]].concat();
+    let watch = [&mine[..], &["--watch"]].concat();
+    for args in [&mine[..], &check, &watch] {
+        let refused = s.run(1, args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], 2);
+    }
+    let source = s.ok(&["source", space, other["plan_hash"].as_str().unwrap()]);
+    assert_eq!(
+        source["modules"]["main.tsx"],
+        fs::read_to_string(s.dir.path().join("theirs/main.tsx")).unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", space]), "3"), 2);
+
+    // Naming the revision read is enough once. Later saves follow from it.
+    assert_eq!(
+        s.ok(&[&mine[..], &["--revision", "2"]].concat())["revision"],
+        3
+    );
+    edit_handler(&s, "mine", " by me at last");
+    assert_eq!(s.ok(&mine)["revision"], 4);
+    assert_eq!(s.run(1, &theirs, 26)["revision"], 4);
+}
+
+#[test]
+fn a_lock_without_a_recorded_revision_saves_only_into_a_space_without_the_lineage() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    for command in ["check", "save"] {
+        let args = [command, &space, "main.tsx", "--lock", "lock"];
+        let (refused, stderr) = s.run_with_stderr(1, &args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], Value::Null);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("--revision"), "{message}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 1);
+    let created = s.ok(&["create"]);
+    let other = created["address"].as_str().unwrap();
+    for revision in [1, 2] {
+        let saved = s.ok(&["save", other, "main.tsx", "--lock", "lock"]);
+        assert_eq!(saved["revision"], revision);
+    }
+    // The other space's record says nothing about this one.
+    s.run(1, &["save", &space, "main.tsx", "--lock", "lock"], 26);
 }
 
 #[test]
@@ -2683,6 +2798,78 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
 }
 
 #[test]
+fn named_batches_round_trip_and_keep_the_numeric_form_for_scripts() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Status = "open" | "closed";
+type Item = {title:string; status:Status};
+type State = {items:Default<Item[],[]>};
+const publish = handler<{rows:Item[]},State>(({rows},s)=>{
+  for(const item of rows) s.items.push({title:item.title,status:item.status});
+});
+export const Store=pattern((s:PatternState<State>)=>{
+    const rows=s.items.map(item=>({status:item.status,title:item.title}));
+    return {publish:publish(s),rows};
+});"#;
+    let (_, app, _) = install_newest(&s, source);
+    let publish = format!("{app}/publish");
+    let rows = format!("{app}/rows");
+    let missing = format!("{app}/missing");
+    for named in [false, true] {
+        let mut invalid = vec!["follow", &rows, "--count", "0"];
+        let mut unknown = vec!["follow", &missing];
+        if named {
+            invalid.push("--named");
+            unknown.push("--named");
+        }
+        s.run(1, &invalid, 2);
+        s.run(1, &unknown, 11);
+    }
+    let batch = json!({"rows":[{"title":"First","status":"open"}]});
+    assert_eq!(call(&s, &publish, batch.clone())["status"], "committed");
+    let fields = |named: bool| {
+        let mut args = vec!["read", &rows];
+        if named {
+            args.push("--named");
+        }
+        let result = s.ok(&args);
+        result["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    let first = fields(true);
+    assert_eq!(first, batch);
+    let numeric = fields(false);
+    assert_eq!(
+        numeric.as_object().unwrap().values().next().unwrap(),
+        &json!([{"0":1,"1":"First"}])
+    );
+    assert_eq!(call(&s, &publish, first)["status"], "committed");
+    assert_eq!(
+        call(&s, &publish, json!({"rows":[{"0":"closed","1":"Second"}]}))["status"],
+        "committed"
+    );
+    for invalid in [
+        json!({"title":"X","status":"open","0":"closed"}),
+        json!({"title":"X","status":"open","other":1}),
+        json!({"title":"X","status":"unknown"}),
+    ] {
+        let args = json!({"rows":[invalid]}).to_string();
+        assert_eq!(s.run(1, &["call", &publish, &args], 2)["status"], "usage");
+    }
+    assert_eq!(
+        fields(true)["rows"],
+        json!([
+            {"title":"First","status":"open"},{"title":"First","status":"open"},{"title":"Second","status":"closed"}
+        ])
+    );
+}
+
+#[test]
 fn special_numbers_survive_a_call_and_read_after_restart() {
     let s = Server::start();
     let source = NEWEST.replace(
@@ -3395,10 +3582,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
+        // The log is written in frames of a page and its 24-byte header, and
+        // each commit writes the 32-byte record of how far the log is synced.
         // The first commit after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
         (
             count("rows_read"),
             count("pages_read"),
@@ -3447,6 +3635,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
 }
 
 fn unified_server() -> Server {
+    let (dir, deployment) = unified_deployment();
+    serve_unified(dir, deployment, &[])
+}
+
+fn unified_deployment() -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_cf");
     let root = dir.path();
@@ -3478,12 +3671,17 @@ fn unified_server() -> Server {
     }
     assert_eq!(init()["status"], "found");
     assert_eq!(fs::read(seed).unwrap(), saved);
+    (dir, deployment)
+}
+
+fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
     let process = Process(
-        Command::new(binary)
+        Command::new(env!("CARGO_BIN_EXE_cf"))
             .arg("serve")
-            .arg(root)
+            .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
             .env("CF_COMPILE_MODE", "isolated")
+            .envs(settings.iter().copied())
             .env_remove("CF_AUTHORITY")
             .env_remove("CF_SIGNING_SEED_FILE")
             .stderr(Stdio::piped())
@@ -3491,6 +3689,49 @@ fn unified_server() -> Server {
             .unwrap(),
     );
     Server::listening(process, dir, deployment)
+}
+
+#[test]
+fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
+    let (dir, deployment) = unified_deployment();
+    // A server that writes a program for its child has nowhere to put it.
+    let missing = dir.path().join("missing");
+    let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+#[test]
+fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    let Server {
+        _process: process,
+        dir,
+        deployment,
+        log,
+        ..
+    } = s;
+    drop(process);
+    let failures: Vec<_> = log
+        .iter()
+        .filter(|line| line.starts_with("Isolated compile failed: "))
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("the child passed its deadline after "),
+        "{failures:?}"
+    );
+    let s = serve_unified(dir, deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "committed");
+    let again = s.ok(&setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
+    drop(s._process);
+    assert!(!s.log.iter().any(|l| l.contains("compile failed")));
 }
 
 #[test]
@@ -3607,6 +3848,10 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
     assert_eq!(third["revision"], 3);
     assert_ne!(second["lock"], lock());
     assert_eq!(third["lock"], lock());
+    drop(process);
+    let address = space["address"].as_str().unwrap();
+    let last = s.ok(&["save", address, "main.tsx", "--lock", "pattern.lock"]);
+    assert_eq!(last["revision"], 4);
 }
 
 #[test]
@@ -3716,7 +3961,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let file = |body: &str, rest: &str| {
         invoke(
             "file",
-            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+            json!({"rows":[{"author":"Ada","body":body,"continuation":[rest],"title":"Lunch"}]}),
         )
     };
     let first = file("Hello", " world");
@@ -3725,6 +3970,15 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let two = second["minted"][0].as_str().unwrap();
     let activity = format!("{app}/activity");
     let page = s.ok(&["read", &activity, "--count", "1"]);
+    let named = s.ok(&["read", &activity, "--count", "1", "--named"]);
+    assert_eq!(named["projection"], page["projection"]);
+    assert!(
+        named["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["fields"]["title"] == "Lunch")
+    );
     let cursor = two.rsplit_once(':').unwrap().1;
     let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
     for (window, expected) in [(page, two), (next, one)] {
@@ -3960,7 +4214,10 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         let text = fs::read_to_string(directory.join(file)).unwrap();
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }
-    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    // The deployment installed the bundled source in its catalog at startup.
+    let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
+    assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
+    let next = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
     assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);
@@ -4290,7 +4547,9 @@ fn regression_corrupt_space_is_isolated_at_restart() {
     let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
     let good = local(healthy["address"].as_str().unwrap());
     s.ok(&["members", &good]);
-    s.run(1, &["members", &local(space)], 11);
+    // The client repeats its request for as long as its retry policy allows.
+    let (result, _) = s.run_with_stderr(1, &["members", &local(space)], 7);
+    assert_eq!(result["status"], "busy");
     s.ok(&["members", &good]);
 }
 
@@ -4468,4 +4727,98 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
         "guard"
     );
     assert_eq!(read()["edits"], before["edits"]);
+}
+
+/// Lists a space in the home, as the shell does after `create`.
+fn list_in_home(s: &Server, home: &str, space: &str) {
+    let instance = s.ok(&["resolve", &format!("{space}/~space")])["address"].clone();
+    let joined = s.ok(&[
+        "call",
+        &format!("{home}/~root/join"),
+        &json!({
+            "did": space.rsplit('/').next().unwrap(),
+            "instance": instance,
+            "invitationId": "",
+            "needsSecret": false,
+        })
+        .to_string(),
+    ]);
+    let entry = field(&s.ok(&["read", &format!("{space}/~space/me")]), "3");
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/recordSpace"),
+        &json!({"membershipId": entry, "role": "owner", "run": joined["minted"][0]}).to_string(),
+    ]);
+}
+
+#[test]
+fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
+    let s = Server::start();
+    let home = s.ok(&["home", "setup"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = || s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let (private, demoted, unlisted) = (create(), create(), create());
+    let (published, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &published, lineage, "--audience", "everyone"]);
+    s.ok(&["grant", &demoted, &did(2), "owner", "--confirm-stdin"]);
+    s.run(
+        2,
+        &["grant", &demoted, &did(1), "reader", "--confirm-stdin"],
+        0,
+    );
+    for space in [&private, &demoted, &published] {
+        list_in_home(&s, &home, space);
+    }
+    // A sender in a home only delivers to its person, so it keeps nothing.
+    s.ok(&["grant", &home, &did(3), "sender", "--confirm-stdin"]);
+    // A profile on another server is named and kept.
+    let instance = s.ok(&["instantiate", &published, lineage])["instance"].clone();
+    let elsewhere = format!(
+        "cf://elsewhere.example/{}",
+        private.rsplit('/').next().unwrap()
+    );
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/addProfile"),
+        &json!({"root": format!("{elsewhere}/~root"), "target": instance}).to_string(),
+    ]);
+
+    s.run(1, &["id", "retire", "--confirm", &did(2)], 2);
+    // A session with a scope would read the spaces outside it as missing.
+    let bounded = json!({"spaces": [home.rsplit('/').next().unwrap()]}).to_string();
+    s.run(
+        1,
+        &["id", "retire", "--confirm", &did(1), "--scope", &bounded],
+        2,
+    );
+    s.ok(&["members", &private]);
+    s.ok(&["members", &home]);
+
+    // Standard input is a pipe, so no person confirms anything.
+    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    assert_eq!(
+        retired,
+        json!({
+            "status": "retired",
+            "deleted": [private, home],
+            "kept": [
+                {"space": demoted, "reason": "not-owner"},
+                {"space": published, "reason": "read-by-others"},
+                {"space": elsewhere, "reason": "elsewhere"},
+            ],
+            "missing": [],
+        })
+    );
+    s.run(1, &["members", &private], 11);
+    s.run(1, &["members", &home], 11);
+    s.run(2, &["members", &demoted], 0);
+    s.ok(&["publications", &published]);
+    s.ok(&["members", &unlisted]);
+    assert_eq!(
+        s.ok(&["id", "retire", "--confirm", &did(1)]),
+        json!({"status": "retired", "deleted": [], "kept": [], "missing": [home]})
+    );
 }

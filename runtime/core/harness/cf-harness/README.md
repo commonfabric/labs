@@ -21,6 +21,7 @@ providers
 | Closed sessions (RUN-20)                                      | `src/service/retention.rs` |
 | The configuration                                             | `src/configuration.rs`     |
 | The harness's home (RUN-21)                                   | `src/home.rs`              |
+| `config init`                                                 | `src/init.rs`              |
 | What is said of a document that cannot be read                | `src/unread.rs`            |
 | Files that only the harness's user may reach                  | `src/private.rs`           |
 | The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
@@ -30,6 +31,63 @@ providers
 | Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
 
 `cf-harness help` prints the commands.
+
+## A first run
+
+`cf-harness config init` writes `configuration.json` and `profiles.json` into a
+home that has neither. The binary has no default address, model or price, so the
+command takes the address and the model as arguments and states no price.
+
+For a gateway that speaks the OpenAI Responses or chat completions format, state
+which one it speaks. The harness adds `/v1/responses` or `/v1/chat/completions`
+to the address, so leave `/v1` out of it.
+
+```sh
+cf-harness config init --adapter openai-compatible --format responses \
+  --address https://gateway.example --model "$model"
+cf-harness auth key main < "$key_file"
+cf-harness run --profile main "Say hello."
+```
+
+`auth key` reads the key from standard input and stores it in
+`model-credentials.json`. To take the key from an environment variable instead,
+pass the variable's name with `--key-variable`. For a gateway that takes no
+credential, pass `--no-key`. Neither needs the `auth` command.
+
+For a ChatGPT subscription, use the adapter `codex` and sign in. These are the
+address and the client identifier that OpenAI's own Codex client uses.
+
+```sh
+cf-harness config init --adapter codex --address https://chatgpt.com \
+  --sign-in-address https://auth.openai.com \
+  --client-id app_EMoamEEZ73f0CkXaXp7hrann --model "$model"
+cf-harness auth login main
+cf-harness run --profile main "Say hello."
+```
+
+The gateway and the profile are both named `main` unless `--gateway` and
+`--profile` name them. A stored credential belongs to the owner `operator`
+unless `--owner` names another. If either file exists, the command writes
+nothing and exits with the status 1. `cf-harness config check` reads both files
+and reports what cannot be used.
+
+The profile starts with these restrictions. Edit `profiles.json` to change them.
+
+| Field         | Starts as                                                                                      |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `enforcement` | `enforce-strict`                                                                               |
+| `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
+| `loop_tools`  | `finish`                                                                                       |
+| `providers`   | None, or the entry of `--fabric`                                                               |
+| `mounts`      | None                                                                                           |
+| `network`     | None                                                                                           |
+
+`--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
+The file holds that one object, as a profile's `providers` lists it. The command
+refuses an entry of any other kind, because the entry of a tool endpoint holds a
+secret. The public ceiling still applies, so a session reads public rows alone
+until you raise both labels.
 
 ## The harness's home
 
@@ -111,12 +169,58 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
-with progress enabled, the worker sends the latest `report_progress` message in
-each interval. A refused progress write leaves the run in flight. The worker
-intersects the profile's read bound with the request's `readCeiling` before
-opening the run and writing to the queue. A structured request supplies the
-schema that `submit_result` must satisfy.
+exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
+request with progress enabled, the worker sends the latest `report_progress`
+message in each interval. A refused progress write leaves the run in flight. The
+worker intersects the profile's read bound with the request's `readCeiling`
+before opening the run and writing to the queue. A structured request supplies
+the schema that `submit_result` must satisfy.
+
+The requester can stop a request with the pattern's `cancel` verb or
+[`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
+worker reads the canceled row, stops the model request, tool calls and child
+runs, and ends the run as `cancelled`. It never claims a canceled request. A
+worker that was stopped with the run in flight and reads the canceled row after
+it restarts sends no model request. It asks each provider to cancel the calls
+that were sent and for their outcomes. If the session cannot be restored, or
+another worker claimed the request since, it asks no provider and the record
+says that the effect of each such call is unknown. A worker that follows Home
+and is stopped at that moment does not see the row again after it restarts,
+because it follows Home's `agentNotices` view, which lists only active requests.
+The stored run then stays in flight and does nothing.
+
+## A Fabric provider
+
+A profile reaches one instance of a deployment through the built-in `fabric`
+provider. `cf dev --agent` writes such an entry for the root of the local home,
+and it goes in the profile's `providers`:
+
+```json
+{
+  "name": "fabric",
+  "trust": "mediator",
+  "mediator": "server",
+  "required": true,
+  "tools": ["fabric_describe", "fabric_read", "fabric_call"],
+  "source": {
+    "built_in": {
+      "provider": "fabric",
+      "settings": {
+        "target": "cf://127.0.0.1:8090/did:peer:3zQmHome/~root",
+        "deployment": "did:peer:3zQmServer",
+        "identity": "/home/ada/.cf/agent.key",
+        "delegation": ["/home/ada/.cf/agent.link"],
+        "journal": "/home/ada/.cf/agent-journal"
+      }
+    }
+  }
+}
+```
+
+`delegation` holds the link files in issuer order. The profile's `ceiling`
+bounds what the session reads. To read the person's own data, its
+confidentiality names that person. The entry can also allow the target's own
+exports by name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
@@ -213,10 +317,11 @@ names the session tries again.
 `cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
-run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait. One that arrives while the
-session is being opened waits for at most ten seconds for the harness to open
-it, and closes it.
+run or starts its next turn. Without a prompt it prints how the resumed run
+ended, however soon that was, and a session with no run in flight is an error.
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it.
 
 | Status | Means                                                                                                  |
 | ------ | ------------------------------------------------------------------------------------------------------ |
@@ -250,10 +355,16 @@ The audit replays the event log and checks the transcript, reports, decisions,
 usage, labels and handles against it. A failure names the clause on standard
 error and exits unsuccessfully. On success the JSON result reports the scope and
 signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
-a child exported alone. Export its parent to verify delegated authority. A
-session export cannot establish deployment-wide or corpus claims, the contents
+a child exported alone. Export its parent to verify delegated authority.
+`unreferenced_outputs` counts the files under `outputs/` that no event and no
+handle names, which a process that ended while it stored one can leave.
+
+A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The
-paired-world tests compare requests recorded at the gateway.
+paired-world tests compare requests recorded at the gateway. RUN-19 in
+[module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)
+lists what each `AUD` clause checks, and the reason for each number the audit
+does not check.
 
 Closed sessions stay in the store unless `configuration.json` sets `retention`.
 This example keeps them for a day and archives them before removal.

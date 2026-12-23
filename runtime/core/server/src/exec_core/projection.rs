@@ -522,15 +522,53 @@ impl Read<'_> {
             let restrict_index = !plan.interface.field_scopes.is_empty() || selection.scoped();
             let mut counters = EvalCounters::default();
             let walk = self.store.read_accounted(|snapshot| {
+                // Input singletons can have synthetic defaults or reference
+                // values that supersede the stored columns in this projection.
+                let stored_collection = |relation| {
+                    !projection.expired.contains(&relation)
+                        && !self.policy.inputs.values().any(|f| f.relation == relation)
+                };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
-                let ready = self
-                    .sites
-                    .get(&lineage)
-                    .filter(|_| !historical && !restrict_index)
-                    .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
-                    .transpose()?;
+                let ready = if historical {
+                    None
+                } else if !restrict_index {
+                    self.sites
+                        .get(&lineage)
+                        .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
+                        .transpose()?
+                } else if let Some(directory) = &selection.directory
+                    && !has_text
+                    && !self.host.has_instances(self.policy.instance)
+                {
+                    // The root index spans sibling instances. A complete local
+                    // collection can use its own directory partition instead.
+                    let mut sites = BTreeMap::new();
+                    for view in &demand.mounted {
+                        let id = plan.views[view].query;
+                        let Some(site) =
+                            ExecSpaceCore::directory_site(snapshot, plan, request.plan, id)?
+                        else {
+                            continue;
+                        };
+                        let relation = site.relation;
+                        let source = &plan.relations[&relation];
+                        if matches!(source.source, RelationSource::Stored)
+                            && !source.allow_skip
+                            && stored_collection(relation)
+                            && cursor::local_fields(plan, relation)
+                            && !directory.borrowed.contains_key(&relation)
+                            && (projection.loaded.contains(&relation)
+                                || projection.activated.contains(&relation))
+                        {
+                            sites.insert(id, site.for_owners([directory.instance].into()));
+                        }
+                    }
+                    Some(std::borrow::Cow::Owned(sites))
+                } else {
+                    None
+                };
                 let postings = ready.as_deref().map(|sites| {
                     commonfabric_core_exec::eval::postings::Postings {
                         expired: &projection.expired,
@@ -631,16 +669,10 @@ impl Read<'_> {
                                     |r| {
                                         // Hydration checks reference types against all
                                         // visible headers, including expired targets.
-                                        // Singletons can have synthetic default rows.
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && !projection.expired.contains(&r)
-                                            && !self
-                                                .policy
-                                                .inputs
-                                                .values()
-                                                .any(|f| f.relation == r))
+                                            && stored_collection(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
@@ -805,15 +837,6 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
-            if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
-                && self.host.has_instances(self.policy.instance)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
-            {
-                return Err(Box::new(UnavailableProjection));
-            }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters
@@ -821,6 +844,31 @@ impl Read<'_> {
                     .is_some_and(|id| demand.wishes.contains(&id))
             {
                 return Err(Box::new(roots::WishRefused));
+            }
+            if matches!(
+                walk,
+                Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
+            ) && self.host.has_instances(self.policy.instance)
+                && world
+                    .member_unavailable
+                    .values()
+                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+            {
+                // Withdraw the view even if the failure has another cause. A
+                // failed update keeps the rows it sent before, and they can
+                // hold the member's old value. A withheld member refuses the
+                // read, so only another kind of failure is worth a report.
+                if let Err(error @ (Refusal::InvalidInput | Refusal::Missing)) = walk {
+                    let failure = Failure::new(step, error).at("projection", view_id);
+                    diagnostics::report(
+                        Some(verified.hash()),
+                        Some(view_id),
+                        "projection",
+                        step,
+                        &failure,
+                    );
+                }
+                return Err(Box::new(UnavailableProjection));
             }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(

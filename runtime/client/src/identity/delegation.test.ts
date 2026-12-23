@@ -10,16 +10,21 @@ import vectors from "../../../core/identity/tests/vectors/delegations.json" with
 import extra from "../../../core/identity/tests/vectors/reads-for.json" with {
   type: "json",
 };
+import bound from "../../../core/identity/tests/vectors/server-delegations.json" with {
+  type: "json",
+};
 import {
   createProfile,
   decodeDelegation,
   decodeRevocation,
   decodeScope,
+  decodeStatement,
   delegationBytes,
   encodeDelegation,
   encodeRevocation,
   encodeScope,
   fullScope,
+  holdsOn,
   issueDelegation,
   PUBLIC_KEY_LENGTH,
   revokes,
@@ -33,6 +38,7 @@ import {
   verifyDelegation,
   verifyReadsFor,
   verifyRevocation,
+  verifyStatement,
 } from "./mod.ts";
 import {
   COSE_KEY_ITEM_LENGTH,
@@ -40,7 +46,7 @@ import {
   coseSign1WithLength,
   coseToBeSigned,
   readCoseRecord,
-} from "../protocol/cose.ts";
+} from "@commonfabric/identity/cose";
 
 // A proof that stands in for a record's signature and key holds both.
 const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
@@ -212,12 +218,79 @@ describe("delegation", () => {
     }
   });
 
+  describe("the server a delegation names (T-IDENT-18)", () => {
+    const named = (name: string) =>
+      decodeDelegation(
+        Uint8Array.fromHex((bound.links as Record<string, string>)[name]),
+      );
+
+    for (const test of bound.cases) {
+      it(`returns \`${test.accepted}\` from \`holdsOn()\` for ${test.name}`, () => {
+        const chain = test.chain.map(named);
+
+        // The chain itself verifies for any reader.
+        verifyChain(
+          chain,
+          chain.at(-1)!.delegate,
+          undefined,
+          200n,
+          () => false,
+        );
+        expect(chain.every((link) => holdsOn(link, bound.keys[test.server])))
+          .toBe(test.accepted);
+      });
+    }
+
+    it("reproduces each link from the issuer's seed", () => {
+      for (const [name, hex] of Object.entries(bound.links)) {
+        const link = named(name);
+        const key = new SigningKey(
+          new Uint8Array(32).fill(bound.keys.indexOf(link.issuer) + 1),
+        );
+
+        expect(encodeDelegation(link).toHex()).toBe(hex);
+        expect(key.sign(coseToBeSigned(delegationBytes(link)), true))
+          .toEqual(link.signature);
+      }
+    });
+
+    it("throws given a statement that names a server and no expiry", () => {
+      expect(() => decodeDelegation(Uint8Array.fromHex(bound.refused)))
+        .toThrow(TypeError);
+    });
+
+    it("throws given an expiring delegation to issue without a server", () => {
+      expect(() =>
+        issueDelegation(new SigningKey(), {
+          delegate: bound.keys[0],
+          kind: "represents",
+          scope: fullScope,
+          notBefore: 0n,
+          expires: 100n,
+        })
+      ).toThrow(TypeError);
+    });
+
+    it("verifies a release statement a delegate signed, whatever server its delegation names", () => {
+      for (const hex of Object.values(bound.releases)) {
+        const signed = decodeStatement(Uint8Array.fromHex(hex));
+
+        expect(verifyStatement(signed, undefined, bound.keys[0], 200n))
+          .toBe(true);
+        // The delegation had expired at the time the source recorded.
+        expect(() => verifyStatement(signed, undefined, bound.keys[0], 500n))
+          .toThrow(TypeError);
+      }
+    });
+  });
+
   it("requires a reader scope and expiry for `reads-for`", () => {
     const key = new SigningKey();
     const profile = vectors.keys[0];
     const issue = (role: Role, expires?: bigint) =>
       issueDelegation(key, {
         delegate: profile,
+        server: vectors.keys[1],
         kind: "reads-for",
         scope: { ...fullScope, role },
         notBefore: 0n,
@@ -233,8 +306,9 @@ describe("delegation", () => {
     expect(read.readsForPrincipal).toBe(key.did);
 
     const wire = encodeDelegation(grant);
-    const kind = payloadSpan(wire).start + "cf-row/delegation-v2\0".length +
-      grant.id.length + grant.issuer.length + grant.delegate.length;
+    const kind = payloadSpan(wire).start + "cf-row/delegation-v3\0".length +
+      grant.id.length + grant.issuer.length + grant.delegate.length +
+      vectors.keys[1].length;
     expect(wire[kind]).toBe(2);
     wire[kind] = 3;
     expect(() => decodeDelegation(wire)).toThrow();
@@ -253,6 +327,7 @@ describe("delegation", () => {
     const issue = () =>
       issueDelegation(key, {
         delegate: device.did,
+        server: vectors.keys[1],
         kind: "represents",
         scope: fullScope,
         notBefore: 0n,

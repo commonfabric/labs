@@ -6,12 +6,16 @@
 use commonfabric_core_compiler::{
     emit::{EmitError, emit, new_plan},
     isolated::{Failure, read_frame},
-    lock::{Declarations, Edits, LockError},
+    lock::{Declarations, Diff, Edits, LockError},
     *,
 };
 use commonfabric_core_ir::bundle as ir_bundle;
 use commonfabric_core_ir::plan::{LineageId, TypeDef, decode_executable, executable_hash};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn request(source: &str) -> CompileRequest {
     CompileRequest {
@@ -186,9 +190,32 @@ fn child_failure_is_separate_from_a_source_diagnostic() {
             Duration::from_secs(10),
             256 << 20
         ),
-        Err(Failure::Crashed)
+        Err(Failure::Crashed(status)) if status.code() == Some(1)
     ));
+    let missing = SubprocessCompiler::new("/missing/compiler")
+        .compile_isolated(&req, Duration::from_secs(10), 256 << 20)
+        .unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .starts_with("the child could not be run: "),
+        "{missing}"
+    );
     success(&req);
+}
+
+#[test]
+fn a_worker_refuses_an_argument_it_does_not_know() {
+    let output = Command::new(env!("CARGO_BIN_EXE_commonfabric-compiler"))
+        .args(["268435456", "--cpu-second=10"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "commonfabric-compiler: Unknown worker argument --cpu-second=10\n"
+    );
 }
 
 #[test]
@@ -639,6 +666,272 @@ fn explicit_retirement_probes_past_a_reservation_in_another_namespace() {
     assert_eq!(lock.handlers.active["h"], candidate + 1);
     assert_eq!(lock.handlers.retired, [42]);
     assert_eq!(lock.exports.retired, [candidate]);
+}
+
+fn order_declarations() -> Declarations {
+    Declarations {
+        relations: vec![
+            ("orders".into(), vec!["quantity".into(), "amount".into()]),
+            ("customers".into(), vec!["amount".into()]),
+        ],
+        derived_sites: vec!["orders/summaries/group".into(), "orders/row/create".into()],
+        handlers: vec!["save".into()],
+        views: vec!["visible".into()],
+        templates: vec!["list".into()],
+        exports: vec!["show".into()],
+        policies: vec!["private".into()],
+    }
+}
+
+fn reconciled(
+    mode: LockMode,
+    previous: Option<&PlanLock>,
+    declarations: &Declarations,
+    edits: &[(String, Edits)],
+) -> Result<(PlanLock, Diff), LockError> {
+    let lineage = "21".repeat(32);
+    mode.reconcile(
+        previous,
+        &lineage,
+        declarations,
+        &edits.iter().cloned().collect(),
+    )
+}
+
+fn initial(declarations: &Declarations) -> PlanLock {
+    reconciled(LockMode::Init, None, declarations, &[])
+        .unwrap()
+        .0
+}
+
+#[test]
+fn an_empty_lock_has_the_committed_bytes() {
+    // The TypeScript test helper `emptyPlanLock` writes the same file.
+    let lock = PlanLock::new("0123456789abcdef".repeat(4)).unwrap();
+    let json = include_str!("../../../../base/pattern-language/test/plan/empty.plan.lock");
+    assert_eq!(lock.to_json().unwrap(), json);
+    assert_eq!(PlanLock::parse(json).unwrap(), lock);
+}
+
+#[test]
+fn declaration_order_leaves_lock_bytes_and_ids_alone() {
+    let mut decl = order_declarations();
+    let lock = initial(&decl);
+    decl.relations.reverse();
+    decl.derived_sites.reverse();
+    decl.relations[1].1.reverse();
+    let (checked, diff) = reconciled(LockMode::Check, Some(&lock), &decl, &[]).unwrap();
+    assert_eq!(diff, Diff::default());
+    assert_eq!(checked.to_json().unwrap(), lock.to_json().unwrap());
+    assert_eq!(initial(&decl).to_json().unwrap(), lock.to_json().unwrap());
+    let amount = |relation: &str| lock.fields[&lock.relations.active[relation]].active["amount"];
+    assert_ne!(amount("orders"), amount("customers"));
+}
+
+#[test]
+fn a_fresh_id_depends_on_its_lineage_namespace_and_path_only() {
+    let fresh = |lineage: &str, handlers: &[&str]| {
+        let decl = Declarations {
+            handlers: handlers.iter().map(|&name| name.into()).collect(),
+            views: vec!["orders/save".into()],
+            ..Default::default()
+        };
+        LockMode::Init
+            .reconcile(None, lineage, &decl, &BTreeMap::new())
+            .unwrap()
+            .0
+    };
+    let lineage = "21".repeat(32);
+    let first = fresh(&lineage, &["orders/save"]);
+    let id = first.handlers.active["orders/save"];
+    assert_ne!(id, 0);
+    assert_ne!(id, first.views.active["orders/save"]);
+    let other_path = fresh(&lineage, &["orders/submit"]);
+    assert_ne!(id, other_path.handlers.active["orders/submit"]);
+    let other_lineage = fresh(&"22".repeat(32), &["orders/save"]);
+    assert_ne!(id, other_lineage.handlers.active["orders/save"]);
+    let with_sibling = fresh(&lineage, &["a/remove", "orders/save"]);
+    assert_eq!(id, with_sibling.handlers.active["orders/save"]);
+}
+
+#[test]
+fn a_check_reports_each_rename_and_addition_with_its_id() {
+    let decl = order_declarations();
+    let lock = initial(&decl);
+    let before = lock.clone();
+    let id = lock.relations.active["orders"];
+    let field = lock.fields[&id].active["amount"];
+    let mut changed = order_declarations();
+    changed.relations[0] = ("purchases".into(), vec!["total".into(), "quantity".into()]);
+    let rename = |from: &str, to: &str| Edits {
+        renames: vec![(from.into(), to.into())],
+        ..Default::default()
+    };
+    let fields = format!("fields/{id}");
+    let edits = [
+        ("relations".into(), rename("orders", "purchases")),
+        (fields.clone(), rename("amount", "total")),
+    ];
+    let expected = Diff {
+        renamed: vec![
+            ("relations".into(), "orders".into(), "purchases".into(), id),
+            (fields, "amount".into(), "total".into(), field),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        reconciled(LockMode::Check, Some(&lock), &changed, &edits),
+        Err(LockError::Changes(expected))
+    );
+    assert_eq!(lock, before);
+    let (renamed, _) = reconciled(LockMode::Update, Some(&lock), &changed, &edits).unwrap();
+    assert_eq!(renamed.relations.active["purchases"], id);
+    assert_eq!(renamed.fields[&id].active["total"], field);
+    assert!(renamed.fields[&id].retired.is_empty());
+
+    let mut missing = lock.clone();
+    let handler = missing.handlers.active.remove("save").unwrap();
+    assert_eq!(
+        reconciled(LockMode::Check, Some(&missing), &decl, &[]),
+        Err(LockError::Changes(Diff {
+            added: vec![("handlers".into(), "save".into(), handler)],
+            ..Default::default()
+        }))
+    );
+}
+
+#[test]
+fn a_replaced_field_needs_a_rename_or_a_retirement() {
+    let items = |field: &str| Declarations {
+        relations: vec![("items".into(), vec![field.into()])],
+        ..Default::default()
+    };
+    let lock = initial(&items("price"));
+    let relation = lock.relations.active["items"];
+    let id = lock.fields[&relation].active["price"];
+    let section = format!("fields/{relation}");
+    assert_eq!(
+        reconciled(LockMode::Update, Some(&lock), &items("cost"), &[]),
+        Err(LockError::Ambiguous {
+            section: section.clone(),
+            missing: vec!["price".into()],
+            added: vec!["cost".into()],
+        })
+    );
+    let retire = Edits {
+        retire: vec!["price".into()],
+        ..Default::default()
+    };
+    let (replaced, diff) = reconciled(
+        LockMode::Update,
+        Some(&lock),
+        &items("cost"),
+        &[(section.clone(), retire)],
+    )
+    .unwrap();
+    assert_ne!(replaced.fields[&relation].active["cost"], id);
+    assert_eq!(replaced.fields[&relation].retired, [id]);
+    assert_eq!(diff.retired, [(section, "price".into(), id)]);
+}
+
+#[test]
+fn site_ids_require_an_active_and_unique_path() {
+    let lock = initial(&order_declarations());
+    let site = lock.site_id("orders/row/create").unwrap();
+    assert_ne!(site, lock.site_id("orders/summaries/group").unwrap());
+    assert!(matches!(
+        lock.site_id("orders/row/insert"),
+        Err(LockError::Invalid(_))
+    ));
+    let mut repeated = order_declarations();
+    repeated.derived_sites = vec!["same/path".into(), "same/path".into()];
+    assert!(matches!(
+        reconciled(LockMode::Update, Some(&lock), &repeated, &[]),
+        Err(LockError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_fresh_id_probes_past_active_and_retired_ids_and_wraps_to_one() {
+    let handler = Declarations {
+        handlers: vec!["save".into()],
+        ..Default::default()
+    };
+    let candidate = initial(&handler).handlers.active["save"];
+    let next = |id: u32| id.wrapping_add(1).max(1);
+    let decl = Declarations {
+        views: vec!["view".into()],
+        ..handler
+    };
+    let mut occupied = PlanLock::new("21".repeat(32)).unwrap();
+    occupied.policies.retired.push(candidate);
+    occupied.views.active.insert("view".into(), next(candidate));
+    let (lock, _) = reconciled(LockMode::Update, Some(&occupied), &decl, &[]).unwrap();
+    assert_eq!(lock.handlers.active["save"], next(next(candidate)));
+
+    // A lock that reserves one ID in two namespaces does not parse.
+    for active in [true, false] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&occupied.to_json().unwrap()).unwrap();
+        value["handlers"] = if active {
+            serde_json::json!({"active": {"save": candidate}, "retired": []})
+        } else {
+            serde_json::json!({"active": {}, "retired": [candidate]})
+        };
+        assert!(matches!(
+            PlanLock::parse(&value.to_string()),
+            Err(LockError::Invalid(_))
+        ));
+    }
+
+    // This name's first candidate is close to the maximum ID, so the lock can
+    // reserve every ID from there on.
+    let name = "h139940";
+    let decl = Declarations {
+        handlers: vec![name.into()],
+        ..Default::default()
+    };
+    let start = initial(&decl).handlers.active[name];
+    assert!(start > u32::MAX - 16_384);
+    let mut full = PlanLock::new("21".repeat(32)).unwrap();
+    full.exports.retired = (start..=u32::MAX).collect();
+    let (lock, _) = reconciled(LockMode::Update, Some(&full), &decl, &[]).unwrap();
+    assert_eq!(lock.handlers.active[name], 1);
+}
+
+#[test]
+fn javascript_object_property_names_are_ordinary_lock_names() {
+    let decl = Declarations {
+        relations: vec![("__proto__".into(), vec!["constructor".into()])],
+        ..Default::default()
+    };
+    let lock = initial(&decl);
+    let id = lock.relations.active["__proto__"];
+    let parsed = PlanLock::parse(&lock.to_json().unwrap()).unwrap();
+    assert_eq!(parsed, lock);
+    assert_ne!(parsed.fields[&id].active["constructor"], 0);
+}
+
+#[test]
+fn lock_parser_rejects_duplicate_members_at_each_level() {
+    let json = initial(&order_declarations()).to_json().unwrap();
+    for (member, duplicate) in [
+        ("\"save\":", "\"save\": 9, \"save\":"),
+        ("\"save\":", "\"s\\u0061ve\": 9, \"save\":"),
+        ("\"version\":", "\"version\": 1, \"version\":"),
+        ("\"version\":", "\"v\\u0065rsion\": 1, \"version\":"),
+        (
+            "\"handlers\":",
+            "\"handlers\": {\"active\": {}, \"retired\": []}, \"handlers\":",
+        ),
+    ] {
+        assert!(json.contains(member));
+        let changed = json.replacen(member, duplicate, 1);
+        assert!(
+            matches!(PlanLock::parse(&changed), Err(LockError::Invalid(_))),
+            "{duplicate}"
+        );
+    }
 }
 
 #[test]

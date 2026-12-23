@@ -2,7 +2,7 @@
   "name": "@commonfabric/harness-console",
   "exports": "./generated/protocol.ts",
   "imports": {
-    "playwright-core": "npm:playwright-core@1.56.1"
+    "playwright-core": "npm:playwright-core@1.66.1"
   },
   "tasks": {
     "build": "deno run --allow-read --allow-run --allow-write=generated build.ts",
