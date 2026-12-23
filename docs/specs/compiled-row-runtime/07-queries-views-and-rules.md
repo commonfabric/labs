@@ -653,10 +653,11 @@ computation never receives an unavailable value as if it were data.
   error, with the label of the fault (CORE-58), and so has each variable
   and collection it could have changed. The other expressions keep their
   values. A statement that gives no value and changes nothing, such as a
-  call that only checks its argument, is part of no expression: its
-  failure makes the view unavailable. So does a fault that no value of
-  the view decides alone, such as exhausted fuel. A handler, an effect,
-  and a rule fail as a whole.
+  call that only checks its argument, is part of no expression. In a
+  function that computes one row of a list, its failure makes each field
+  of that row unavailable, and elsewhere the view. A fault that no value
+  of the view decides alone, such as exhausted fuel, makes the view
+  unavailable. A handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
@@ -993,7 +994,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   pending. A pending result writes nothing to the store. A reason whose
   label the viewer may not read arrives as refused with no message. In a
   view, a value whose computation throws shows nothing, a guard on it sees
-  the error, and the other values, including those of other rows, are shown.
+  the error, and the other values, including those of other rows, are shown,
+  also where the failed computation gives no value to its row.
   A list that the failed computation only read keeps its value, and one that
   it could have changed is unavailable, also where it was reached through a
   record. A child one of whose inputs failed is not shown, and a parent shows

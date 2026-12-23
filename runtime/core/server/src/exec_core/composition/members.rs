@@ -75,14 +75,8 @@ impl Declaration<'_> {
             else {
                 continue;
             };
-            let slot = (id, interface, Some(export));
-            if let Some(value) = world.member_values.get(&slot) {
+            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
                 arguments.insert(InputId(argument), value.clone());
-            } else if let Some(status) = world.member_unavailable.get(&slot)
-                && *status.value == Value::Bool(true)
-            {
-                let reason = Value::Reason(UnavailableReason::Refused);
-                arguments.insert(InputId(argument), Datum::new(reason, status.label.clone()));
             } else {
                 missing.insert(InputId(argument));
             }

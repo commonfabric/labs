@@ -55,7 +55,8 @@ is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
 row's value is missing. An array that holds a failed element, such as
 `orders.map(price)`, is unavailable as a whole. A list whose filter, order or
 number of rows cannot be computed makes the whole view unavailable. So does a
-statement that only checks something, such as `check(state.total)`.
+statement that only checks something, such as `check(state.total)`. Inside the
+function of a row, such a statement makes only that row's values unavailable.
 
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either

@@ -646,6 +646,44 @@ export const stages = test("stages", (t) => { const a = t.owner("Ada"); const p 
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A check for one row gives no value, so no field of that row has one.
+#[test]
+fn a_failed_check_of_one_row_leaves_the_other_rows() {
+    let report = list_test(
+        r#"import { type Default, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const check = (loaves: number): void => {
+  if (loaves < 0) throw new Error("negative");
+};
+export default pattern((s: PatternState<{ orders: Default<Order[], []> }>) => {
+  const shown = s.orders.map((o) => { check(o.loaves); return { name: o.name, twice: o.loaves * 2 }; });
+  return {
+    shown,
+    [UI]: <main>
+      <p role="status" aria-label="Count">{s.orders.length}</p>
+      <ul>{s.orders.map((o) => { check(o.loaves); return <li>
+        <b role="status" aria-label="Name">{o.name}</b>
+        <b role="status" aria-label={`Twice ${o.name}`}>{o.loaves * 2}</b>
+      </li>; })}</ul>
+      <ol>{shown.map((o) => <li><b role="status" aria-label={`Shown ${o.name}`}>{isUnavailable(o.twice) ? "?" : `${o.twice}`}</b></li>)}</ol>
+    </main>,
+  };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const local = test("a row", (t) => {
+  const a = t.owner("Ada");
+  const p = App({ orders: [{ name: "Rye", loaves: 2 }, { name: "Oat", loaves: -1 }, { name: "Bun", loaves: 3 }] });
+  return [
+    a.sees(control("status", "Count").textContent, "3"),
+    a.sees(control("status", "Twice Rye").textContent, "4"), a.sees(control("status", "Twice Bun").textContent, "6"),
+    a.sees(control("status", "Shown Rye").textContent, "4"), a.sees(control("status", "Shown Bun").textContent, "6"),
+  ];
+});"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn a_failed_check_refuses_the_view() {
     let report = failures(

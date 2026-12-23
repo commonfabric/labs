@@ -1827,15 +1827,19 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
+    compile_modules(&[("main.tsx", pattern), ("main.test.ts", test)])
+}
+
+#[cfg(test)]
+fn compile_modules(modules: &[(&str, &str)]) -> TestPlan {
     use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 
     compile_test_bundle(&CompileRequest {
         entry: "main.test.ts".into(),
-        modules: [
-            ("main.tsx".into(), pattern.into()),
-            ("main.test.ts".into(), test.into()),
-        ]
-        .into(),
+        modules: modules
+            .iter()
+            .map(|&(path, source)| (path.into(), source.into()))
+            .collect(),
         lock: None,
         lock_mode: LockMode::Init,
         edits: Default::default(),
@@ -2061,6 +2065,74 @@ export const check = test("read a code", t => {
     };
     assert_eq!(shown(&failed.label), shown(&fine.label));
     assert!(!shown(&failed.label).is_empty());
+}
+
+#[test]
+fn a_guard_on_a_child_that_failed_as_a_whole_has_the_label_of_the_child() {
+    let plan = compile_modules(&[
+        (
+            "door.tsx",
+            r#"import { type Confidential, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const check = (code: string): void => {
+  if (code === "") throw new Error("empty");
+};
+export const Door = pattern((s: PatternState<State>) => {
+  check(s.code);
+  return { ok: true };
+});"#,
+        ),
+        (
+            "main.tsx",
+            r#"import { type InstanceRef, isUnavailable, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type Door = { ok: boolean };
+export default pattern((s: PatternState<{ door: InstanceRef<Door> }>) => ({
+  state: isUnavailable(s.door.ok) ? "failed" : "fine",
+}));"#,
+        ),
+        (
+            "main.test.ts",
+            r#"import { test } from "@commonfabric/pattern-language/test";
+import { Door } from "./door.tsx";
+import App from "./main.tsx";
+export const check = test("ask about a door", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const shut = Door({ staff: [sam], code: "" });
+  const open = Door({ staff: [sam], code: "ab" });
+  const failed = App({ door: shut });
+  const fine = App({ door: open });
+  return [sam.sees(failed.state, "failed"), sam.sees(fine.state, "fine")];
+});"#,
+        ),
+    ]);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let mut label = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("state").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("state"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        let label = output.rows[0].field(field).unwrap().label.clone();
+        let label = runner.labels.resolve(&label).unwrap();
+        label.confidentiality().to_vec()
+    };
+    let [failed, fine] = [label(2), label(3)];
+    assert_eq!(failed, fine);
+    assert!(!failed.is_empty());
 }
 
 #[test]

@@ -177,18 +177,7 @@ pub(super) fn evaluate(
         row_bytes: 0,
         unavailable: Vec::new(),
     };
-    let mut result = read.query(query, arguments);
-    // A record that failed as a whole has no fields to deliver.
-    if let Ok((rows, _)) = &result
-        && let Some(definition) = evaluator.plan.queries.get(&query)
-        && matches!(
-            evaluator.plan.types[definition.output.row_type.0 as usize],
-            TypeDef::Row { .. } | TypeDef::Record { .. }
-        )
-        && let Err(refusal) = rows.iter().try_for_each(|row| read.known(&row.record))
-    {
-        result = Err(refusal);
-    }
+    let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
     // after the final projection, whose cost depends on the returned rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -226,7 +215,18 @@ pub(super) fn evaluate(
     }
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
     let (mut rows, cursors) = result?;
+    let row_type = evaluator.plan.queries[&query].output.row_type;
     for row in &mut rows {
+        // A failure outside the fields of a row belongs to all of them, and
+        // not to another row (CORE-58).
+        if evaluator.isolated
+            && let Value::Reason(_) = *row.record.value
+            && let TypeDef::Row { fields } = &evaluator.plan.types[row_type.0 as usize]
+        {
+            let failed = &row.record;
+            let fields = crate::map_vec(fields.keys(), |id| (id.0, failed.clone()));
+            row.record = Datum::new(Value::Record(crate::table(fields)), failed.label.clone());
+        }
         row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
     }
     read.counts.rows_returned += rows.len() as u64;
@@ -2343,7 +2343,6 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
-        inputs.isolated = self.evaluator.isolated;
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {

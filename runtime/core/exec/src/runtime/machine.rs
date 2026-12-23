@@ -326,7 +326,6 @@ struct Machine<'p, 'e, 'k> {
 pub(crate) struct QueryInputs {
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
-    pub isolated: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -418,7 +417,7 @@ pub(crate) fn execute(
         #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
         legacy_reasons,
-        isolated: query.isolated,
+        isolated: evaluator.isolated && handler.is_none(),
         row: false,
     };
     #[cfg(not(target_arch = "wasm32"))]
