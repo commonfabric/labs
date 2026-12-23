@@ -3337,7 +3337,7 @@ impl Evaluator<'_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if value.is_none()
                     && let ParameterSource::Input { input } = parameter.source
-                    && crate::outbox::native::reads_response(self.plan, input)
+                    && crate::outbox::native::is_response_input(self.plan, input)
                 {
                     return self.input(input, labels).map(Some);
                 }

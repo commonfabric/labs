@@ -501,7 +501,7 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
         if bound {
             for input in plan.queries[&page].parameters.iter() {
                 if let ParameterSource::Input { input } = input.source
-                    && !native::reads_response(&plan, input)
+                    && !native::is_response_input(&plan, input)
                 {
                     world.inputs.insert(input, (key.clone(), path));
                 }

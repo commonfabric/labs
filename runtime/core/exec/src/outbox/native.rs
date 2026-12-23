@@ -113,11 +113,11 @@ pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
         })
 }
 
-/// Whether an installed plan reads the response to a request through `input`.
-/// The compiler now makes an [`Operation::Request`] instead, and the host gives
-/// such an input no value. It has the default of the plan until the pattern is
-/// compiled again. A dialog has an input too, which the host does bind.
-pub fn reads_response(plan: &ExecutablePlan, input: InputId) -> bool {
+/// Whether a view of `plan` reads the response to a request through `input`.
+/// The compiler makes an [`Operation::Request`] for each request, so only a plan
+/// that has not been compiled again has such an input. The host gives it no
+/// value, and a page shows its default. The input of a dialog is another case.
+pub fn is_response_input(plan: &ExecutablePlan, input: InputId) -> bool {
     plan.rules.iter().any(|(&id, rule)| {
         matches!(rule.trigger, RuleTrigger::Demand { .. }) && self::input(plan, id) == Some(input)
     })
