@@ -88,9 +88,7 @@ impl QueryDef {
         self.walk_dependencies(plan, |_, _| {})
     }
 
-    /// Calls `visit` with this query and each one that it reads, also through
-    /// a function. `visit` can name further queries to walk.
-    pub fn walk_dependencies(
+    fn walk_dependencies(
         &self,
         plan: &ExecutablePlan,
         mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
