@@ -106,6 +106,31 @@ pub(super) fn json(
             .map(Value::Text)
             .map_err(library_fault);
     }
+    if op == LibraryOpId::JSON_DECODE {
+        let Value::Opaque(item) = &*value.value else {
+            return Err(RunFault::InvalidValue);
+        };
+        let datum = |value| Datum::new(value, label.clone());
+        // The fields of a record are in the order of their names.
+        let (tag, fields) = match plan.decode_json(shape, item, fuel) {
+            Ok(value) => (
+                0,
+                [
+                    Value::Text("fulfilled".into()),
+                    Value::literal(&value, label),
+                ],
+            ),
+            Err(JsonError::Refused(reason)) => {
+                (1, [Value::Text(reason), Value::Text("rejected".into())])
+            }
+            Err(JsonError::Operation(error)) => return Err(library_fault(error)),
+        };
+        let record = Value::Record((0..).zip(fields.map(datum)).collect());
+        return Ok(Value::Union {
+            tag,
+            payload: datum(record),
+        });
+    }
     let Value::Text(text) = &*value.value else {
         return Err(RunFault::InvalidValue);
     };

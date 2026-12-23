@@ -606,7 +606,11 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
                 let slot = &self.state[&source];
                 let relation = slot.relation;

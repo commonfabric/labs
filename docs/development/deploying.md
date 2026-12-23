@@ -40,7 +40,8 @@ Neither build changes the Estuary deployment or replica service.
 
 One publication runs at a time and finishes even when newer commits land. The
 newest waiting commit is published next, so commits in between may have no
-publication of their own.
+publication of their own. A job or step that reaches its time limit ends the
+publication, and Watershed does not get that build.
 
 Pin the full commit in `SHA` and the selected artifact's `binary_sha256` from
 the run summary in `BINARY_SHA256`. Set `RUN_ID` to the pinned run ID or let
