@@ -329,10 +329,14 @@ fn old_requests(
     let mut old = BTreeSet::new();
     let mut bytes = 0;
     // The length of a record is known without reading the record.
-    let mut query = log.prepare("SELECT id,length(record) FROM dispatch ORDER BY rowid")?;
+    let mut size = log.prepare("SELECT sum(length(record)) FROM dispatch WHERE id=?")?;
+    let mut query = log.prepare("SELECT id FROM dispatch ORDER BY rowid")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         let id: Vec<u8> = row.get(0)?;
+        if old.contains(&id) {
+            continue;
+        }
         let Some([made, expires]) = outbox::ended(store, rmp_serde::from_slice(&id)?)? else {
             continue;
         };
@@ -346,7 +350,8 @@ fn old_requests(
             if old.len() == SWEPT_REQUESTS || bytes >= SWEPT_BYTES {
                 return Ok((old, true));
             }
-            bytes += row.get::<_, u64>(1)?;
+            // Later attempts of the request can lie past the end of this batch.
+            bytes += size.query_row([&id], |r| r.get::<_, u64>(0))?;
             old.insert(id);
         }
     }

@@ -1366,7 +1366,7 @@ fn the_journal_keeps_one_row_per_attempt_and_no_answer_in_the_checkpoint() {
     assert!((BODY as u64..BODY as u64 + 1000).contains(&size), "{size}");
 }
 
-/// How many requests a sweep left, and whether it stopped at its limit.
+/// How many rows a sweep left, and whether it stopped at its limit.
 fn swept(dir: &Path, d: &OutboxDispatcher, before: i64) -> (u64, bool) {
     let more = d.sweep_journal(before).unwrap();
     (journaled(dir).0[0], more)
@@ -1555,10 +1555,11 @@ fn a_sweep_stops_at_a_hundred_requests_or_4_mebibytes() {
     let d = open(dir.path(), spec(true));
     assert_eq!(swept(dir.path(), &d, DEADLINE), (21, true));
     let log = rusqlite::Connection::open(dir.path().join(JOURNAL[1])).unwrap();
-    let large = "UPDATE dispatch SET record=zeroblob(3<<20)
-        WHERE rowid IN (SELECT rowid FROM dispatch ORDER BY rowid LIMIT 3)";
+    // The second attempts lie after every first one.
+    let large = "INSERT INTO dispatch
+        SELECT id,2,1,zeroblob(3<<20) FROM dispatch ORDER BY rowid LIMIT 3";
     assert_eq!(log.execute(large, []).unwrap(), 3);
     drop(log);
-    assert_eq!(swept(dir.path(), &d, DEADLINE), (19, true));
+    assert_eq!(swept(dir.path(), &d, DEADLINE), (20, true));
     assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
 }
