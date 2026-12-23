@@ -15,7 +15,7 @@ import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/p
 type State = {turns:Default<number,0>};
 const turn = handler<void,State>((_,s)=>{s.turns=s.turns+1;});
 export const Page = pattern((s:PatternState<State>)=>({
-    turns:s.turns, turn:turn(s), [UI]:<p>{"NAME " + s.turns}</p>
+    turns:s.turns, turn:turn(s), [UI]:<p>NAME {s.turns}</p>
 }));
 "#;
 
@@ -24,7 +24,7 @@ import {pattern,handler,UI,type PatternState,type InstanceRef,type Verb} from "@
 type State = {part:InstanceRef<{turns:number; turn:Verb<void>}>};
 const press = handler<void,State>((_,s)=>{s.part.turn();});
 export const Page = pattern((s:PatternState<State>)=>({
-    press:press(s), [UI]:<p>{"remote " + s.part.turns}</p>
+    press:press(s), [UI]:<p>remote {s.part.turns}</p>
 }));
 "#;
 
@@ -222,7 +222,7 @@ async fn an_event_under_a_page_of_nine_patterns_loads_no_plan_once_all_have_run(
         )
         .replace("s.part.turn()", "s.part4.turn()")
         .replace(
-            r#"<p>{"remote " + s.part.turns}</p>"#,
+            "<p>remote {s.part.turns}</p>",
             &format!("<div>{}</div>", each(&|name| format!("{{s.{name}}}"))),
         );
     let machine = pattern(&mut socket, space, &source, 30).await;
