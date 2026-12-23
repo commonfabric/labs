@@ -1300,42 +1300,41 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   is a compile error. The outer pattern makes the request and passes the
   answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
-  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
-  an expression over the pattern's values. This is how something that is true
-  of the data, and not a person's gesture, causes a change: the change is the
-  verb's handler's (D14), and the derived value still writes nothing
-  (LANG-46). The event is sent once for each instance and call site, for each
-  row where the call is inside a `map` over a collection, for each user where
-  the call is in the user scope, and for each value of `key` where a third
-  argument gives one, as `once(verb, event, key)`. A key is a scalar, a
-  reference, or a record of those. A call has a scope, as a field has
-  (LANG-12). It is in the space scope unless a scope type wraps its result
-  type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
-  whose event reads a field of the user scope is a compile error that offers
-  `PerUser`. In the space scope the event is sent after the commit that first
-  makes `event` a value other than `undefined` for a key under which none was
-  sent. Nobody has to be reading: what sends it is the data and not demand. In
-  the user scope it is sent for a user by that user's own act: a commit of
-  theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. No person's event is sent because another
-  person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
-  holds a send back by making the event `undefined`, and asks for another by
-  changing the key. A later change of `event` under the same key sends
-  nothing. In the space scope the event runs as the creator of the instance,
-  whoever's change made it due, and it reads what the creator may read. An
-  author who wants the event to run as a person puts the call into the user
-  scope, where it runs as that user
+  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is an
+  expression over the pattern's values. This is how something that is true of
+  the data, and not a person's gesture, causes a change: the change is the
+  verb's handler's (D14), and the derived value still writes nothing (LANG-46).
+  The event is sent once for each instance and call site, for each row where
+  the call is inside a `map` over a collection, for each user where the call is
+  in the user scope, and for each value of `key` where a third argument gives
+  one, as `once(verb, event, key)`. A key is a scalar, a reference, or a record
+  of those. A call has a scope, as a field has (LANG-12). It is in the space
+  scope unless a scope type wraps its result type argument, as
+  `once<PerUser<Result>>(verb, event)`. A space-scope call whose event reads a
+  field of the user scope is a compile error that offers `PerUser`. What an
+  instance shows has the scope of the field that holds the instance. In the
+  space scope the event is sent after the commit that first makes `event` a
+  value other than `undefined` for a key under which none was sent. Nobody has
+  to be reading: what sends it is the data and not demand. In the user scope it
+  is sent for a user by that user's own act: a commit of theirs after which the
+  event has a value for them, or their first read of the call's value while it
+  has one. No person's event is sent because another person wrote or looked
+  ([EFFECT-61](10-effects-and-agents.md)). An author holds a send back by
+  making the event `undefined`, and asks for another by changing the key. A
+  later change of `event` under the same key sends nothing. In the space scope
+  the event runs as the creator of the instance, whoever's change made it due,
+  and it reads what the creator may read. An author who wants the event to run
+  as a person puts the call into the user scope, where it runs as that user
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
-  an effect's does (LANG-65): pending, then the verb's result, or an error
-  that holds a refusal's reason, and a refused event is not sent again. The
-  error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A row of a list that cannot
-  be evaluated does not hold back the events of the other rows where each
-  callback reads only its own row
-  ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
-  session-scope or a presence field is a compile error (CLIENT-56). So is
-  `once` in a handler, which sends a verb an event by calling it (LANG-41).
-  The spelling is a placeholder.
+  an effect's does (LANG-65): pending, then the verb's result, or an error that
+  holds a refusal's reason, and a refused event is not sent again. The error
+  carries the label of what the refusal depends on (LABEL-32), as the result
+  carries that of what the verb returned. A row of a list that cannot be
+  evaluated does not hold back the events of the other rows where each callback
+  reads only its own row ([VIEW-110](07-queries-views-and-rules.md#rules)). An
+  event that reads a session-scope or a presence field is a compile error
+  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
+  calling it (LANG-41). The spelling is a placeholder.
 - **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A

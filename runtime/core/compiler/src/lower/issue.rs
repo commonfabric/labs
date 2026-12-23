@@ -15,6 +15,15 @@ impl<'a> Lower<'a, '_> {
                     i.scope = Some(self.plan.relations[&slot.relation].scope);
                 }
             }
+            // What an instance in a field shows has the scope of the field.
+            for ((name, _), input) in &self.projections {
+                let Some(slot) = self.state.get(name) else {
+                    continue;
+                };
+                if let Some(i) = self.plan.inputs.get_mut(input) {
+                    i.scope = Some(self.plan.relations[&slot.relation].scope);
+                }
+            }
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {

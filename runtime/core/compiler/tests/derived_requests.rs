@@ -485,6 +485,29 @@ fn issue_checks_field_overrides_and_nested_bindings() {
     assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
 }
 
+/// What an instance shows has the scope of the field that holds the instance.
+#[test]
+fn a_call_reads_an_instance_in_a_field() {
+    let source = |field: &str, call: &str| {
+        format!(
+            r#"import {{pattern,handler,once,type InstanceRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
+interface Shelf {{items:{{text:string}}[]}}
+interface State {{shelf:{field};saved:string[]}}
+const save=handler<{{text:string}},State,boolean>(({{text}},s)=>{{s.saved.push(text);return true;}});
+export const Reader=pattern((s:PatternState<State>)=>{{
+ const send=save(s);
+ return {{send,rows:s.shelf.items.map(item=>({{pending:{call}(send,{{text:item.text}}).pending}}))}};
+}});"#
+        )
+    };
+    let shared = "InstanceRef<Shelf>";
+    let own = "PerUser<InstanceRef<Shelf>>";
+    accepted(&source(shared, "once"));
+    accepted(&source(own, "once<PerUser<boolean>>"));
+    let refused = format!("{:?}", compile(&source(own, "once")));
+    assert!(refused.contains("LANG-136"), "{refused}");
+}
+
 #[test]
 fn issue_requires_exported_target() {
     let mut p = tasks_plan();
