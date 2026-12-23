@@ -3043,6 +3043,7 @@ impl Evaluator<'_> {
                 .session
                 .parameter(&parameter.source, labels)
                 .or_else(|| {
+                    self.world.withheld.read_parameter(&(id, parameter.id));
                     self.world
                         .query_parameters
                         .get(&(id, parameter.id))
