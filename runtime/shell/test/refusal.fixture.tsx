@@ -6,6 +6,7 @@ import {
   handler,
   pattern,
   type PatternState,
+  type RequiresOwner,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -13,10 +14,13 @@ interface State {
   sold: Default<number, 0>;
 }
 
-const sell = handler<{ loaves: number }, State>(({ loaves }, s) => {
-  if (loaves > 1) throw new Error("Only one loaf is left.");
-  s.sold += loaves;
-});
+/** The server decides each sale, because only an owner may make one. */
+const sell = handler<RequiresOwner<{ loaves: number }>, State>(
+  ({ loaves }, s) => {
+    if (loaves > 1) throw new Error("Only one loaf is left.");
+    s.sold += loaves;
+  },
+);
 
 /** A page taller than the window, with its buttons at the end. */
 export default pattern((s: PatternState<State>) => {

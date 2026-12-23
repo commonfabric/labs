@@ -2406,7 +2406,7 @@ describe("row-assets", () => {
         const alert = page.getByRole("alert");
         expect(await alert.isVisible()).toBe(true);
         expect(await alert.innerText()).toBe(
-          "Set a display name in Home to join.",
+          "The pattern says: Set a display name in Home to join.",
         );
         expect(await joinPoll.isVisible()).toBe(true);
         await open(home.instance);
