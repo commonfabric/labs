@@ -128,7 +128,8 @@ named features.
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
   client still keeps and catches up what CONN-22 lists. The optional
   `stopped` feature covers the reason `stopped` in `refused` and in
-  `closing` (CONN-27).
+  `closing` (CONN-27). [Use and limits](31-use-and-limits.md) defines the
+  optional features `limit-cause`, `decide` and `own-use`.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -495,27 +496,19 @@ told and what it does. They are not built.
   revocation or row.
 - **CONN-28.** A client that receives `stopped` does not connect again by
   itself. It connects again only when the person asks it to, and each
-  request makes one attempt. It says that the people who run the service
-  have stopped accepting its requests, and lists the unsettled events in two
-  groups:
+  request makes one attempt. Its library returns the unsettled events to the
+  program in two groups ([LIMIT-11](31-use-and-limits.md#what-a-client-library-returns)):
 
-  | The event | What the client says |
+  | The event | What is known |
   | --- | --- |
   | Never sent on any session | It was not saved |
   | Sent on any session with no outcome received, whether sent, waiting or uncertain ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) | It may have been saved |
 
   A client keeps both groups as it keeps any unsettled event (CONN-22). When
   a later session opens, it treats them as after any other `closing`
-  (CONN-15, CONN-17). A client with no person present ends its work with an
-  error that names the reason and the two groups. The other sessions of the
-  connection (CONN-24) are not affected.
-
-Two further meanings are reserved. No message carries either, and each needs
-a feature of its own (CONN-5):
-
-- a request by which a client reads its own use of the service;
-- a response that says a person has to decide something before the request
-  can continue, such as who pays for it.
+  (CONN-15, CONN-17). What a program shows of this is
+  [LIMIT-13](31-use-and-limits.md#what-the-programs-show). The other sessions
+  of the connection (CONN-24) are not affected.
 
 ### A reason the client does not know
 
@@ -526,9 +519,11 @@ a feature of its own (CONN-5):
   each attempt, and starts again from its shortest only after a session has
   opened. If the message states no time, the client does not connect again
   by itself. It connects again only when the person asks it to, and each
-  request makes one attempt. It says that the service ended the connection
-  for a reason that this version does not know, and that a newer version may
-  know it. It lists its unsettled events, and keeps them (CONN-22). A client
+  request makes one attempt. Its library returns that the service ended the
+  connection for a reason that this version does not know, with the
+  unsettled events in the two groups of CONN-28, and keeps them (CONN-22).
+  What a program shows of this is
+  [LIMIT-13](31-use-and-limits.md#what-the-programs-show). A client
   with no person present ends its work with an error that says the same. A
   `closing` with an unknown reason ends only the session it names. This rule
   is not built.
@@ -600,7 +595,7 @@ a feature of its own (CONN-5):
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
-| A client that an operator stopped connects again in a loop, or its person is not told which changes were not saved | CONN-27, CONN-28 | T-CONN-18 | |
+| A client that an operator stopped connects again in a loop, or its program cannot tell which changes were not saved | CONN-27, CONN-28 | T-CONN-18 | |
 | A server gives a reason that an older client does not know, and the client connects again for ever | CONN-6, CONN-29 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
@@ -758,8 +753,8 @@ a feature of its own (CONN-5):
   sent and one that it sent with no outcome received. An operator stops its
   signing key. Its session receives `closing` with `stopped`, and it makes
   no new connection, counted at the server over a time longer than its
-  longest wait between attempts. It reports the first event as not saved
-  and the second as possibly saved. When the person asks, it connects once
+  longest wait between attempts. Its library returns the first event as not
+  saved and the second as possibly saved. When the person asks, it connects once
   and is refused with `stopped`. A client that did not list the feature
   receives `authority` and then `authentication`, and also makes no
   connection by itself. A client with another key for the same person is
@@ -784,6 +779,8 @@ a feature of its own (CONN-5):
   chain and the scope `open` carries.
 - [Client replica](30-client-replica.md) specifies the store in which an
   engine client keeps what CONN-22 lists.
+- [Use and limits](31-use-and-limits.md) says what a client is told at a
+  limit, and what its library returns when it is stopped.
 
 ## Open questions
 

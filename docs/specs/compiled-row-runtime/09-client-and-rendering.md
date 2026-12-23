@@ -360,12 +360,11 @@ states what a committed outcome and a refusal carry:
   when a space is over its memory budget. The client keeps what it shows,
   marks the view as loading, and asks again after the stated time.
 
-  Two parts of the behavior after `busy` can change later without a change
-  to the messages above. A client shows no notice for a long wait, and a
-  person who opens a space that is `busy` sees an error and has to open it
-  again. `busy` also gives no cause. An optional field, under a feature of
-  its own (CONN-5), could say whose limit was reached, so that a client can
-  show it.
+  A `busy` can state its cause, which the client's library returns to the
+  program ([LIMIT-3](31-use-and-limits.md#the-cause)). The shell shows neither
+  a cause nor a notice for a long wait, and a person who opens a space that
+  is `busy` sees an error and has to open it again
+  ([LIMIT-13](31-use-and-limits.md#what-the-programs-show)).
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
