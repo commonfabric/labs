@@ -1168,11 +1168,11 @@ impl<'a> Writer<'a> {
 
     fn end_cell(&mut self) {
         self.end_code();
-        let Some(table) = self.tables.last() else {
+        let Some(at) = self.tables.len().checked_sub(1) else {
             self.flush();
             return;
         };
-        if table.grid != Some(true) {
+        if self.tables[at].grid != Some(true) {
             self.boundary();
             return;
         }
@@ -1181,9 +1181,7 @@ impl<'a> Writer<'a> {
         self.breaks = 0;
         self.bare = false;
         let line = std::mem::take(&mut self.line);
-        let Some(table) = self.tables.last_mut() else {
-            return;
-        };
+        let table = &mut self.tables[at];
         table.filled |= !line.is_empty();
         table.cover();
         if table.columns.is_none() {
@@ -1670,7 +1668,7 @@ mod tests {
     #[test]
     fn the_limit_holds_while_a_block_is_written() {
         let html = format!(
-            "{}<blockquote><pre>{}x",
+            "{}<b></b><blockquote><pre>{}x",
             "<ol start=999999999><li>".repeat(15),
             "\n".repeat(100_000)
         );
@@ -1747,11 +1745,7 @@ mod tests {
         ] {
             let html = piece.repeat(20_000 / piece.len() + 1);
             let markdown = converted(&html, usize::MAX).unwrap();
-            assert!(
-                markdown.len() <= html.len() * 40,
-                "{piece}: {}",
-                markdown.len()
-            );
+            assert!(markdown.len() <= html.len() * 40, "{piece}");
         }
         // A link is written once, whatever it holds.
         let html = format!("{long}{}", "<p>x".repeat(1000));

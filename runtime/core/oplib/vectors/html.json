@@ -848,6 +848,13 @@
         "<p>a<select><option>b<template></select>c</template></select>d"
       ],
       "output": "ad"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "a<!-- b -->c<wbr>d"
+      ],
+      "output": "acd"
     }
   ]
 }
