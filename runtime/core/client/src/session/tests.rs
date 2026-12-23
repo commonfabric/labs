@@ -964,6 +964,7 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         request_id: request.request_id,
         lineage,
         plan_hash: plan,
+        system: false,
         exports: vec![query, verb],
         existence: None,
         indexes: vec![],
