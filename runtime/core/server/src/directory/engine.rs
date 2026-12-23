@@ -474,8 +474,8 @@ impl LinkReads {
         Some(turn)
     }
 
-    fn absence(&self, target: &ExternalInstance) -> UnavailableReason {
-        self.remote.absence(target, &self.busy)
+    fn absence(&self, directory: &Shared, target: &ExternalInstance) -> UnavailableReason {
+        self.remote.absence(directory, target, &self.busy)
     }
 }
 
@@ -802,7 +802,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let super::remote::RemoteLookup::Ready(image) =
                 reads.remote.read(directory.remote.as_ref(), &key)
             else {
-                return Ok(Err(reads.absence(&target)));
+                return Ok(Err(reads.absence(&directory, &target)));
             };
             // XSPACE-59. The provider followed these edges without knowing
             // the edge that leads to it from here.
@@ -830,7 +830,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(Err(reads.absence(&target)));
+            return Ok(Err(reads.absence(&directory, &target)));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
             return refused;
@@ -907,7 +907,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // Another source on the path is busy or shows a different cut.
             _ if !ready => Ok(Err(UnavailableReason::Syncing)),
-            _ => Ok(Err(reads.absence(&target))),
+            _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
 }

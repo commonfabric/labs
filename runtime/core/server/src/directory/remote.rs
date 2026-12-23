@@ -30,7 +30,7 @@ use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
     exec_core::composition::{Frame, ReferenceSite, Unreadable},
-    interconnect::GateRefusal,
+    interconnect::{GateRefusal, SpaceLocation},
 };
 
 /// The position of a remote space that one image shows. A later cut orders
@@ -393,11 +393,12 @@ impl Pass {
     /// nothing more. `busy` holds the local spaces that gave no turn.
     pub fn absence(
         &self,
+        directory: &Shared,
         target: &ExternalInstance,
         busy: &BTreeSet<SpaceId>,
     ) -> UnavailableReason {
         let awaited = self.awaited.contains(&(target.space, target.instance));
-        if awaited || busy.contains(&target.space) {
+        if awaited || busy.contains(&target.space) && !directory.unlocated(target.space) {
             UnavailableReason::Syncing
         } else {
             UnavailableReason::Refused
@@ -504,12 +505,26 @@ impl Pass {
     pub fn absorb(&mut self, other: Self) {
         self.reads.extend(other.reads);
         self.cuts.extend(other.cuts);
+        self.awaited.extend(other.awaited);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
     }
 }
 
 impl Shared {
+    /// Whether nothing shows that `id` exists. A space that never existed
+    /// reads as one that refuses the viewer (XSPACE-56).
+    fn unlocated(&self, id: SpaceId) -> bool {
+        let gate = self.gate.as_ref();
+        gate.is_some_and(|gate| {
+            matches!(
+                gate.check(&did(&id), 0),
+                Err(GateRefusal::GateClosed { current: None })
+            )
+        }) && self.space_location(id) == SpaceLocation::Unknown
+            && !self.has_departed(id)
+    }
+
     /// Whether `id` can only be read through the remote view. A space this
     /// host has sealed is still its own.
     pub(super) fn elsewhere(&self, id: SpaceId) -> bool {

@@ -1550,10 +1550,13 @@ impl Live {
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
+        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
+        else {
+            return UnavailableReason::Refused;
+        };
         let busy = self.application.busy_sources.borrow();
-        external.map_or(UnavailableReason::Refused, |target| {
-            self.application.remote.borrow().absence(&target, &busy)
-        })
+        let remote = self.application.remote.borrow();
+        remote.absence(&directory, &target, &busy)
     }
 
     pub(super) fn compose_projection(

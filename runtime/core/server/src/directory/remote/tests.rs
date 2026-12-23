@@ -3,7 +3,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -189,6 +192,8 @@ struct Peers {
     answer: Mutex<RemoteLookup>,
     requests: UnboundedSender<ImageKey>,
     arrivals: OnceLock<Arrivals>,
+    /// Whether this server can reach no other.
+    alone: AtomicBool,
 }
 
 impl Peers {
@@ -217,6 +222,10 @@ impl RemoteView for Peers {
 
     fn attach(&self, arrivals: Arrivals) {
         assert!(self.arrivals.set(arrivals).is_ok());
+    }
+
+    fn connected(&self) -> bool {
+        !self.alone.load(Ordering::Relaxed)
     }
 }
 
@@ -316,6 +325,7 @@ impl Host {
             answer: Mutex::new(answer),
             requests: sender,
             arrivals: Default::default(),
+            alone: Default::default(),
         });
         let policy = CreationPolicy {
             default: Some(1),
@@ -993,6 +1003,24 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
         let shown = host.show(&mut browser, page).await?;
         assert!(shown.contains(&expected.to_owned()), "{shown:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_tells_a_moving_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    let add = host.remote("addProfile", 1);
+    committed(host.settle(&mut client, add).await?);
+    host.peers.alone.store(true, Ordering::Relaxed);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
+
+    let space = did(&ELSEWHERE);
+    host.gate.open(&space, 1);
+    host.gate.seal(&space);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
     Ok(())
 }
 
