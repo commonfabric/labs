@@ -1332,7 +1332,11 @@ impl<'a> Checker<'a, '_> {
             T::Map(_, v) => Some((**v).clone()),
             _ => obj.item(),
         };
-        if let Some(T::Temporal(kind)) = item.as_ref().map(T::present)
+        let mut compared = item.as_ref();
+        while let Some(T::Array(ty, _) | T::Optional(ty) | T::Nullable(ty)) = compared {
+            compared = Some(ty);
+        }
+        if let Some(T::Temporal(kind)) = compared
             && matches!(obj, T::Array(..))
             && (matches!(n, "includes" | "indexOf" | "lastIndexOf" | "join")
                 || matches!(n, "sort" | "toSorted") && args.is_empty())
@@ -1385,6 +1389,12 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
+                        if obj.owner() == "JSON"
+                            && n == "stringify"
+                            && let T::Temporal(kind) = t.present()
+                        {
+                            return Err(self.error(s, &kind.text()));
+                        }
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,

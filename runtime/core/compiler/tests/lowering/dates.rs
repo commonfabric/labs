@@ -97,6 +97,10 @@ fn a_value_of_temporal_is_accepted_where_the_standard_gives_the_same() {
         "s.text = new Temporal.PlainDate(2026, 12, days).toString();",
         "s.n = day.year === 2020 ? day.year : day.month;",
         "for (const task of s.tasks) if (task.day !== undefined) s.n += task.day.until(day).days;",
+        "const by = { hours: days }; s.next = at.subtract(by);",
+        "const by = days > 1 ? { days: 1 } : { days: 2 }; s.next = zoned.add(by).toInstant();",
+        "const by: { days: number; hours?: number } = { days }; s.next = zoned.add(by).toInstant();",
+        "const Temporal = { year: 2026 }; s.n = Temporal.year;",
     ] {
         accepted(&event(body));
     }
@@ -108,10 +112,16 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
     for (body, message) in [
         (
             "s.is = at < at;",
-            "`<` cannot compare two values of Temporal.Instant",
+            "`<` cannot use two values of Temporal.Instant. Use `Temporal.Instant.compare`",
         ),
-        ("s.is = at === at;", "Use `Temporal.Instant.compare`"),
-        ("s.is = day !== day;", "Use `Temporal.PlainDate.compare`"),
+        ("s.is = at === at;", "Use `equals`"),
+        ("s.is = day !== day;", "Use `equals`"),
+        (
+            "s.is = zoned === zoned;",
+            "Use `Temporal.ZonedDateTime.compare`",
+        ),
+        ("s.n = at - at;", "Subtract their `epochMilliseconds`"),
+        ("s.n = day - day;", "Use `until` or `since`"),
         (
             "if (s.next) s.n = 1;",
             "Compare one that can be absent with `undefined`",
@@ -128,11 +138,16 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
             "Use `map` with `toString()` first",
         ),
         (
+            "s.text = [[day]].join();",
+            "Use `map` with `toString()` first",
+        ),
+        (
             "s.n = [day].toSorted().length;",
             "Use `toSorted((a, b) => Temporal.PlainDate.compare(a, b))`",
         ),
         ("s.text = `${day}`;", "`toString()`"),
-        ("s.text = JSON.stringify(day);", "plain data"),
+        ("s.text = JSON.stringify(day);", "`toString()`"),
+        ("s.text = JSON.stringify({ day });", "plain data"),
         ("s.text = String(day);", "invalid scalar conversion"),
         ("s.n = at + 1;", "invalid operands"),
         ("s.n = at;", "Instant is not assignable to Number"),
@@ -154,14 +169,19 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
         ),
         ("s.next = at.add({ days: 1 });", "unexpected field days"),
         ("s.next = at.add();", "wrong number of arguments"),
+        ("s.next = at.add({});", "This duration is empty"),
+        (
+            "const by = { hours: 1, days: 1 }; s.next = at.add(by);",
+            "`days` has no effect here",
+        ),
         ("s.n = day.until(day, 1).days;", "wrong number of arguments"),
         (
             "const x: Temporal.Duration = { days: 1 }; s.n = x.days;",
             "Write a duration as a record",
         ),
         (
-            "s.next = decode<{ at: Temporal.Instant }>(s.text).value.at;",
-            "",
+            "const page: { items: unknown[] } = JSON.parse(s.text); for (const item of page.items) decode<{ at: Temporal.Instant }>(item);",
+            "decode reads booleans, numbers, strings",
         ),
     ] {
         match parity(&event(body)) {
@@ -172,4 +192,60 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_view_shows_the_text_of_a_date_and_not_its_number() {
+    let view = |child: &str| {
+        request(&format!(
+            r#"import {{pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ title: string; due: Temporal.Instant }}
+export default pattern((s: PatternState<{{ tasks: Default<Task[], []>; day?: Temporal.PlainDate; days: Temporal.PlainDate[] }}>) => ({{
+  [UI]: <p>{{{child}}}</p>,
+}}));"#
+        ))
+    };
+    for shown in [
+        "s.day === undefined ? \"\" : s.day.toString()",
+        "s.tasks.map((task) => <i>{task.due.toString()}</i>)",
+        "s.days.map((day) => day.toString())",
+    ] {
+        accepted(&view(shown));
+    }
+    for refused in [
+        "s.day",
+        "s.days",
+        "s.tasks.map((task) => task.due)",
+        "s.tasks.map((task) => <i>{task.due}</i>)",
+    ] {
+        let CompileResponse::Rejected(errors) = parity(&view(refused)) else {
+            panic!("accepted {refused}");
+        };
+        let message = &errors[0].message;
+        assert!(
+            message.contains("with `toString()`"),
+            "{refused}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_date_can_be_presence() {
+    accepted(&request(
+        r#"import {handler, pattern, type Default, type PatternState, type Presence} from "@commonfabric/pattern-language";
+type State = { reads: Presence<Temporal.PlainDate>; at: Presence<Temporal.ZonedDateTime>; n: Default<number, 0> };
+const look = handler<{ day: Temporal.PlainDate }, State>(({ day }, s) => { s.reads = day; });
+export default pattern((s: PatternState<State>) => ({ look: look(s), n: s.n }));"#,
+    ));
+}
+
+/// The functions that read a text are large, and an importer reads several.
+#[test]
+fn every_use_of_a_date_function_calls_the_same_function() {
+    let functions = |uses: usize| {
+        let read = "s.n += decode<Temporal.Instant>(s.text).status.length;";
+        let (_, plan) = accepted(&event(&read.repeat(uses)));
+        plan.functions.len()
+    };
+    assert_eq!(functions(1), functions(40));
 }

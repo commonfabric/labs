@@ -239,14 +239,17 @@ impl<'a> Checker<'a, '_> {
         for (x, ty) in args.iter().zip(&parameters) {
             let found = self.checked(x, ty)?;
             // `Temporal` reads every unit of a duration, so none can be lost.
-            if let (Some(units), Some(found)) = (ty.fields(), found.fields())
-                && let Some(unit) = found.keys().find(|unit| !units.contains_key(*unit))
-            {
+            if let (Some(units), Some(found)) = (ty.fields(), found.fields()) {
+                let wrong = match found.keys().find(|unit| !units.contains_key(*unit)) {
+                    Some(unit) => format!("`{unit}` has no effect here"),
+                    None if found.is_empty() => "This duration is empty".into(),
+                    None => continue,
+                };
                 let units: Vec<_> = units.keys().map(String::as_str).collect();
                 return Err(self.error(
                     x.span(),
                     &format!(
-                        "`{unit}` has no effect here. A duration for Temporal.{} has {}",
+                        "{wrong}. A duration for Temporal.{} has {}",
                         kind.name(),
                         units.join(", ")
                     ),
@@ -296,6 +299,29 @@ impl Temporal {
         format!(
             "a value of Temporal.{} is always true. Compare one that can be absent with \
              `undefined`",
+            self.name()
+        )
+    }
+
+    /// Why an operator cannot take two values.
+    pub(super) fn operator(self, op: &str) -> String {
+        let name = self.name();
+        let instead = match (op, self) {
+            ("-", Instant | ZonedDateTime) => "Subtract their `epochMilliseconds`".into(),
+            ("-", PlainDate) => "Use `until` or `since`".into(),
+            ("===" | "!==", Instant | PlainDate | PlainDateTime) => {
+                format!("Use `equals` or `Temporal.{name}.compare`")
+            }
+            _ => format!("Use `Temporal.{name}.compare` to order them"),
+        };
+        format!("`{op}` cannot use two values of Temporal.{name}. {instead}")
+    }
+
+    /// Why a view, a template or JSON cannot take a value as it is.
+    pub(super) fn text(self) -> String {
+        format!(
+            "Write the text of a value of Temporal.{} with `toString()`, or put one together \
+             from its parts",
             self.name()
         )
     }

@@ -1812,8 +1812,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
 
   - A duration is a record of `years`, `months`, `weeks`, `days`, `hours`,
     `minutes`, `seconds` and `milliseconds`, all optional. A part that would have
-    no effect, such as `days` for an instant, is a compile error. `until` and
-    `since` give `{ days }`.
+    no effect, such as `days` for an instant, is a compile error, and so is a
+    duration without parts. `until` and `since` give `{ days }`.
   - `from` takes a string, and a text that it cannot read ends the event as a
     `throw` does. There are no options: a day that a month does not have becomes
     its last day, and a local time that a zone skips or repeats is resolved as
@@ -1828,11 +1828,18 @@ declarations. Compiling a pattern requires no TypeScript type check.
   a pattern sends and receives these values.
   - A field that held milliseconds can become a `Temporal.Instant` in the next
     version of a pattern without a change to its rows.
+  - The plan does not record which of the four types a number stands for. When
+    the next version changes a plain date to a plain date and time or to an
+    instant, or back, the stored numbers stay and mean another date. The
+    compiler cannot see this. Such a change needs a new field.
+  - A number from outside can stand for no date, such as 0.5 or one beyond the
+    years that the standard covers. Reading its text, its date or its zone ends
+    the event as a `throw` does.
   - The compiler refuses each use in which the plain value would act unlike the
     object of the standard: arithmetic, `===` and `<` between two values, a value
     as a condition, `includes`, `indexOf`, `join`, `sort` without a comparator,
-    `String`, a template literal, `JSON.stringify`, and a key of a `Map` or
-    `Set`.
+    `String`, a template literal, `JSON.stringify`, a child of an element in a
+    view, and a key of a `Map` or `Set`.
   - A sort whose comparator returns `Temporal.Instant.compare(a.at, b.at)`, or
     the same for a plain date or a plain date and time, reads an index as
     `a.at - b.at` does.
@@ -1842,11 +1849,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
     one for the ISO calendar.
   - For `Temporal.Instant` it also reads the dates of mail (RFC 5322), in the
     current and the obsolete forms: without a weekday or seconds, with a day of
-    one digit, a year of two or three digits, a comment, folded white space, and
+    one digit, a year of two or three digits, comments, folded white space, and
     `GMT`, `UT` or one of the North American zones by its letters. The RFC lets
     a reader treat any other letters as `-0000`, a time in UTC whose zone is not
     known, and so they are read here.
-  - No other form is read.
+  - No other form is read, and no text of more than 200 characters.
   - There are three reasons: the text is no date of the type, it names an
     unknown time zone, or the zone does not have the offset of the text at that
     time. A reason does not repeat the text. It carries the text's label.
@@ -1856,7 +1863,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   any case, or by an offset, such as `+05:30`. `timeZoneId` gives the name as
   the database writes it. An unknown name ends the event as a `throw` does, or
   gives the second reason of LANG-167. The snapshot follows the rules of each
-  zone for all later years.
+  zone for all later years. It adds about 16 KB to the compressed browser build
+  (CORE-82), for clocks in the zone of a reader or of a sender.
 
 ### The standard library
 

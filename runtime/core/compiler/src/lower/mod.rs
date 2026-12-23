@@ -61,6 +61,8 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
@@ -390,6 +392,7 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),

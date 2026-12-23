@@ -327,9 +327,13 @@ texts that you wrote yourself.
 - Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
   `if (date)` are compile errors. Test a date that can be absent with
   `date !== undefined`.
+- Write `date.toString()`, or a text of its parts, to show a date in a view.
 - Instants keep milliseconds.
 - A caller outside a pattern, such as the command line, sends and gets an instant
   as its milliseconds since 1970, and a plain date as its days since 1970.
+- When a new version of a pattern needs a date and time where it had a day, add a
+  field. A field that changes between these types keeps its stored numbers, which
+  then mean another date.
 
 LANG-165 lists the members that a pattern has.
 

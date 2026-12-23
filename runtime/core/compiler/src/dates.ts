@@ -46,10 +46,23 @@ const NO_OFFSET =
 const DAY = 86400000;
 /** The instants of `Date` and `Temporal` lie this near to the start of 1970. */
 const LIMIT = 8640000000000000;
+/** The days of `Temporal.PlainDate` lie this near to the start of 1970. */
+const DAYS = 100000001;
+
+/**
+ * Refuses a number that stands for no date. The functions here make none, but
+ * an event or a program outside can send one.
+ */
+function valid(value: number, most: number): number {
+  if (!(Number.isInteger(value) && Math.abs(value) <= most)) {
+    throw new Error("Invalid date or time");
+  }
+  return value;
+}
 
 /** The date of a day. */
 function civil(days: number): { year: number; month: number; day: number } {
-  const z = days + 719468;
+  const z = valid(days, DAYS) + 719468;
   const era = Math.floor(z / 146097);
   const d = z - era * 146097;
   const y = Math.floor(
@@ -111,7 +124,8 @@ function dateText(days: number): string {
 }
 
 /** The date and time to the second. */
-function localText(local: number): string {
+function localText(value: number): string {
+  const local = valid(value, LIMIT + DAY);
   const days = Math.floor(local / DAY);
   const second = Math.floor((local - days * DAY) / 1000);
   return dateText(days) + "T" + digits(Math.floor(second / 3600), 2) + ":" +
@@ -133,46 +147,17 @@ export function toISOString(value: number): string {
 }
 
 /**
- * Parses the forms of ISO 8601 that ECMAScript defines, with RFC 3339's space
- * between date and time and offsets without a colon, and the dates of mail
- * (RFC 5322). Returns not-a-number for any other text, for a day that the month
- * does not have, and for a time without an offset, which has no meaning here.
+ * No text that is a date is longer than this. Regular expressions cost their
+ * length times that of the text, so the parsers take a text apart first and
+ * use expressions for short pieces only.
  */
-export function parse(text: string): number {
-  const iso = text.replace(
-    /^([0-9]{4}|[+-][0-9]{6})(?:-([0-9]{2})(?:-([0-9]{2}))?)?(?:[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?([Zz]|[+-][0-9]{2}:?[0-9]{2}))?$/,
-    "|$1|$2|$3|$4|$5|$6|$7|$8",
-  );
-  if (iso === text) return mail(text, 0 / 0);
-  const parts = iso.split("|");
-  const year = part(parts, 1, "");
-  if (year === "-000000") return 0 / 0;
-  const hour = Number(part(parts, 4, "0"));
-  const time = clock(
-    hour === 24 ? 0 : hour,
-    Number(part(parts, 5, "0")),
-    Number(part(parts, 6, "0")),
-    Number((part(parts, 7, "") + "000").slice(0, 3)),
-  );
-  if (hour === 24 && time !== 0) return 0 / 0;
-  const day = dayOf(
-    Number(year),
-    Number(part(parts, 2, "1")),
-    Number(part(parts, 3, "1")),
-  );
-  return near(
-    (hour === 24 ? day + 1 : day) * DAY + time -
-      offsetOf(part(parts, 8, "Z")) * 1000,
-  );
-}
+const LONGEST = 200;
 
-/**
- * One part of a text that a pattern took apart. An expression replaces such a
- * text with its groups, each after a bar, and leaves any other text as it is.
- */
-function part(parts: string[], index: number, absent: string): string {
-  const text = parts.at(index) ?? "";
-  return text === "" ? absent : text;
+/** The number that `least` to `most` digits write, or not-a-number. */
+function count(text: string, least: number, most: number): number {
+  return text.length >= least && text.length <= most && /^\d+$/.test(text)
+    ? Number(text)
+    : 0 / 0;
 }
 
 /** Not-a-number for an instant that `Date` and `Temporal` do not have. */
@@ -180,44 +165,191 @@ function near(instant: number): number {
   return Math.abs(instant) <= LIMIT ? instant : 0 / 0;
 }
 
+/** The day at the start of a text, with dashes or without, and what follows. */
+function dated(text: string): { days: number; dashed: boolean; rest: string } {
+  const minus = text.startsWith("-");
+  const signed = minus || text.startsWith("+");
+  const digits = signed
+    ? count(text.slice(1, 7), 6, 6)
+    : count(text.slice(0, 4), 4, 4);
+  const after = text.slice(signed ? 7 : 4);
+  const dashed = after.startsWith("-") && after.slice(3, 4) === "-";
+  // There is no year -000000.
+  const days = minus && digits === 0 ? 0 / 0 : dayOf(
+    minus ? -digits : digits,
+    count(dashed ? after.slice(1, 3) : after.slice(0, 2), 2, 2),
+    count(dashed ? after.slice(4, 6) : after.slice(2, 4), 2, 2),
+  );
+  return { days, dashed, rest: after.slice(dashed ? 6 : 4) };
+}
+
+/**
+ * The seconds since midnight that two digits each for the hours, minutes and
+ * seconds give, with colons or without. The last ones can be absent.
+ */
+function secondsOf(text: string, leap: boolean): number {
+  const colons = text.includes(":");
+  const placed = text.slice(2, 3) === ":" &&
+    (text.length === 5 || text.length === 8 && text.slice(5, 6) === ":");
+  if (colons && !placed) return 0 / 0;
+  const plain = colons ? text.split(":").join("") : text;
+  if (plain.length % 2 !== 0 || Number.isNaN(count(plain, 2, 6))) return 0 / 0;
+  const all = plain.padEnd(6, "0");
+  const second = Number(all.slice(4));
+  return clock(
+    Number(all.slice(0, 2)),
+    Number(all.slice(2, 4)),
+    // A clock shows a leap second. No instant is one.
+    leap && second === 60 ? 59 : second,
+    0,
+  ) / 1000;
+}
+
+/** The seconds ahead of UTC of an offset, such as `+01`, `-0330` or `Z`. */
+function offsetOf(text: string): number {
+  if (text === "" || text === "Z" || text === "z") return 0;
+  const seconds = secondsOf(text.slice(1), false);
+  return text.startsWith("-") ? -seconds : seconds;
+}
+
+/**
+ * The time after a date in ISO 8601, in milliseconds since midnight, and the
+ * offset after it as written. Both can be absent.
+ */
+function timed(
+  rest: string,
+  digits: number,
+): { time: number; offset: string } {
+  if (rest === "") return { time: 0, offset: "" };
+  const zulu = rest.endsWith("Z") || rest.endsWith("z");
+  const sign = Math.max(rest.indexOf("+"), rest.indexOf("-"));
+  const end = zulu ? rest.length - 1 : sign < 0 ? rest.length : sign;
+  const point = Math.max(rest.indexOf("."), rest.indexOf(","));
+  const whole = rest.slice(1, point < 0 ? end : point);
+  const fraction = point < 0 ? "0" : rest.slice(point + 1, end);
+  const lead = rest.slice(0, 1);
+  const known = (lead === "T" || lead === "t" || lead === " ") &&
+    (point < 0 || whole.length >= 6) &&
+    !Number.isNaN(count(fraction, 1, digits));
+  return {
+    time: known
+      ? secondsOf(whole, true) * 1000 + Number((fraction + "00").slice(0, 3))
+      : 0 / 0,
+    offset: rest.slice(end),
+  };
+}
+
+/**
+ * Parses the forms of ISO 8601 that ECMAScript defines, with RFC 3339's space
+ * between date and time and offsets without a colon, and the dates of mail
+ * (RFC 5322). Returns not-a-number for any other text, for a day that the month
+ * does not have, and for a time without an offset, which has no meaning here.
+ */
+export function parse(text: string): number {
+  if (text.length > LONGEST) return 0 / 0;
+  // A year or a month alone stands for its first day.
+  const time = Math.max(
+    text.indexOf("T"),
+    text.indexOf("t"),
+    text.indexOf(" "),
+  );
+  const day = time < 0 ? text : text.slice(0, time);
+  const dashes = day.slice(1).split("-").length - 1;
+  const date = dated(
+    day + (dashes === 0 ? "-01-01" : dashes === 1 ? "-01" : "") +
+      (time < 0 ? "" : text.slice(time)),
+  );
+  if (Number.isNaN(date.days)) return mail(text, 0 / 0);
+  if (!date.dashed) return 0 / 0;
+  if (date.rest === "") return near(date.days * DAY);
+  const rest = date.rest;
+  const midnight = rest.slice(1, 3) === "24";
+  const at = timed(
+    midnight ? rest.slice(0, 1) + "00" + rest.slice(3) : rest,
+    LONGEST,
+  );
+  if (
+    rest.slice(3, 4) !== ":" || rest.slice(6, 9) === ":60" ||
+    rest.includes(",") || at.offset === "" || midnight && at.time !== 0 ||
+    at.offset.length > 1 && at.offset.replace(/:/g, "").length !== 5
+  ) return 0 / 0;
+  return near(
+    (midnight ? date.days + 1 : date.days) * DAY + at.time -
+      offsetOf(at.offset) * 1000,
+  );
+}
+
 /**
  * Reads the date of a mail message with the obsolete forms of RFC 5322.
  * `unknown` is the offset for a zone whose letters it does not define.
  */
 function mail(text: string, unknown: number): number {
-  const plain = text.replace(/\([^()]*\)/g, " ");
-  const read = plain.replace(
-    /^\s*(?:[a-z]{3,9}\s*,?\s*)?([0-9]{1,2})\s+([a-z]{3})\s+([0-9]{2,6})\s+([0-9]{1,2})\s*:\s*([0-9]{2})(?:\s*:\s*([0-9]{2}))?\s+([+-][0-9]{4}|[a-z]{1,5})\s*$/i,
-    "|$1|$2|$3|$4|$5|$6|$7",
-  );
-  if (read === plain) return 0 / 0;
-  const parts = read.split("|");
-  const month = "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(
-    part(parts, 2, "").toLowerCase(),
-  );
-  if (month % 3 !== 0) return 0 / 0;
-  const digits = part(parts, 3, "");
-  const year = Number(digits) +
+  if (text.length > LONGEST) return 0 / 0;
+  let plain = text;
+  // Comments can hold comments. Mail programs write the name of the zone.
+  for (const _depth of [1, 2, 3]) {
+    if (plain.includes("(")) plain = plain.replace(/\([^()]*\)/g, " ");
+  }
+  const comma = plain.indexOf(",");
+  let line = plain.slice(comma + 1).replace(/\s+/g, " ").trim();
+  if (line.includes(" :") || line.includes(": ")) {
+    line = line.split(":").map((part) => part.trim()).join(":");
+  }
+  const words = line.split(" ");
+  // The day of the week, with its comma or without, is not checked.
+  const start = words.length - 5;
+  if (start !== 0 && (start !== 1 || comma >= 0)) return 0 / 0;
+  const weekday = comma >= 0
+    ? plain.slice(0, comma).trim()
+    : start === 1
+    ? words.at(0) ?? ""
+    : "Mon";
+  const month = named(words.at(start + 1) ?? "", MONTHS);
+  if (
+    named(weekday.slice(0, 3), WEEKDAYS) < 0 || weekday.length > 9 || month < 0
+  ) return 0 / 0;
+  const digits = words.at(start + 2) ?? "";
+  const year = count(digits, 2, 6) +
     (digits.length === 2 && Number(digits) < 50
       ? 2000
       : digits.length < 4
       ? 1900
       : 0);
-  const second = Number(part(parts, 6, "0"));
+  const times = (words.at(start + 3) ?? "").split(":");
+  if (times.length > 3) return 0 / 0;
+  const second = count(times.at(2) ?? "00", 2, 2);
   const time = clock(
-    Number(part(parts, 4, "")),
-    Number(part(parts, 5, "")),
+    count(times.at(0) ?? "", 1, 2),
+    count(times.at(1) ?? "", 2, 2),
     second === 60 ? 59 : second,
     0,
   );
-  const zone = part(parts, 7, "");
-  const known = zone.startsWith("+") || zone.startsWith("-")
-    ? offsetOf(zone)
-    : letters(zone.toUpperCase());
   return near(
-    dayOf(year, month / 3 + 1, Number(part(parts, 1, ""))) * DAY + time -
-      (known ?? unknown) * 1000,
+    dayOf(year, month + 1, count(words.at(start) ?? "", 1, 2)) * DAY + time -
+      zoneSeconds(words.at(start + 4) ?? "", unknown) * 1000,
   );
+}
+
+const MONTHS = "janfebmaraprmayjunjulaugsepoctnovdec";
+const WEEKDAYS = "montuewedthufrisatsun";
+
+/** The place of a name among names of three letters, or a negative number. */
+function named(text: string, names: string): number {
+  const at = text.length === 3 ? names.indexOf(text.toLowerCase()) : -1;
+  return at % 3 === 0 ? at / 3 : -1;
+}
+
+/** The seconds ahead of UTC of the zone in the date of a mail. */
+function zoneSeconds(zone: string, unknown: number): number {
+  if (zone.startsWith("+") || zone.startsWith("-")) {
+    return zone.length === 5 && !zone.includes(":") ? offsetOf(zone) : 0 / 0;
+  }
+  const name = zone.toUpperCase();
+  // `AM` and `PM` belong to a clock of twelve hours, which mail does not use.
+  if (name === "AM" || name === "PM" || !/^[A-Z]{1,5}$/.test(name)) {
+    return 0 / 0;
+  }
+  return letters(name) ?? unknown;
 }
 
 /** The seconds ahead of UTC of a zone that RFC 5322 names by its letters. */
@@ -231,19 +363,6 @@ function letters(zone: string): number | undefined {
   return summer >= 0 ? (-4 - summer) * 3600 : undefined;
 }
 
-/** The seconds ahead of UTC of an offset, such as `+01`, `-0330` or `Z`. */
-function offsetOf(text: string): number {
-  if (text === "Z" || text === "z") return 0;
-  const digits = text.slice(1).replace(/:/g, "").padEnd(6, "0");
-  const seconds = clock(
-    Number(digits.slice(0, 2)),
-    Number(digits.slice(2, 4)),
-    Number(digits.slice(4)),
-    0,
-  ) / 1000;
-  return text.startsWith("-") ? -seconds : seconds;
-}
-
 /** What an ISO 8601 text with the annotations of RFC 9557 says. */
 type Written = {
   local: number;
@@ -254,38 +373,15 @@ type Written = {
 };
 
 function written(text: string): Written | undefined {
+  if (text.length > LONGEST) return undefined;
   const start = text.indexOf("[");
   const zone = start < 0 ? "" : zoneOf(text.slice(start));
-  const time = start < 0 ? text : text.slice(0, start);
-  const read = time.replace(
-    /^(?:(\d{4}|[+-]\d{6})-(\d\d)-(\d\d)|(\d{4}|[+-]\d{6})(\d\d)(\d\d))(?:[Tt ](\d\d)(?::(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?|(\d\d)(?:(\d\d)(?:[.,](\d{1,9}))?)?)?([Zz]|[+-]\d\d(?::\d\d(?::\d\d)?|\d\d(?:\d\d)?)?)?)?$/,
-    "|$1$4|$2$5|$3$6|$7|$8$11|$9$12|$10$13|$14",
-  );
-  if (read === time) return undefined;
-  const parts = read.split("|");
-  const year = part(parts, 1, "");
-  const second = Number(part(parts, 6, "0"));
-  const local = dayOf(
-        Number(year),
-        Number(part(parts, 2, "")),
-        Number(part(parts, 3, "")),
-      ) * DAY + clock(
-      Number(part(parts, 4, "0")),
-      Number(part(parts, 5, "0")),
-      second === 60 ? 59 : second,
-      Number(
-        (part(parts, 7, "") + "000").slice(0, 3),
-      ),
-    );
-  if (year === "-000000" || Number.isNaN(local) || zone === undefined) {
-    return undefined;
-  }
-  return {
-    local,
-    timed: part(parts, 4, "") !== "",
-    offset: part(parts, 8, ""),
-    zone,
-  };
+  const date = dated(start < 0 ? text : text.slice(0, start));
+  const at = timed(date.rest, 9);
+  const local = date.days * DAY + at.time;
+  return Number.isNaN(local + offsetOf(at.offset)) || zone === undefined
+    ? undefined
+    : { local, timed: date.rest !== "", offset: at.offset, zone };
 }
 
 /**
@@ -326,7 +422,7 @@ function found(value: number): number {
 }
 
 function day(days: number): number {
-  return days >= -100000001 && days <= 100000000 ? days : 0 / 0;
+  return days >= -DAYS && days < DAYS ? days : 0 / 0;
 }
 
 function local(value: number): number {
@@ -341,8 +437,7 @@ function instantIn(text: string): number {
 
 function localIn(text: string): number {
   const at = written(text);
-  if (!at || at.offset.toUpperCase() === "Z") return 0 / 0;
-  return Number.isNaN(offsetOf(at.offset)) ? 0 / 0 : local(at.local);
+  return !at || at.offset.toUpperCase() === "Z" ? 0 / 0 : at.local;
 }
 
 function dayIn(text: string): number {
@@ -366,12 +461,12 @@ export function PlainDate_decode(text: string): Read<number> {
 }
 
 export function PlainDateTime_decode(text: string): Read<number> {
-  return read(localIn(text));
+  return read(local(localIn(text)));
 }
 
 export function ZonedDateTime_decode(text: string): Read<Zoned> {
   const at = written(text);
-  if (!at || at.zone === "" || Number.isNaN(offsetOf(at.offset))) {
+  if (!at || at.zone === "") {
     return { status: "rejected", reason: NOT_A_DATE };
   }
   const zone = TimeZone.name(at.zone);
@@ -528,7 +623,8 @@ export function PlainDate_day(days: number): number {
 
 /** From 1 for Monday to 7 for Sunday. */
 export function PlainDate_dayOfWeek(days: number): number {
-  return days + 3 - Math.floor((days + 3) / 7) * 7 + 1;
+  const since = valid(days, DAYS) + 3;
+  return since - Math.floor(since / 7) * 7 + 1;
 }
 
 export function PlainDate_daysInMonth(days: number): number {
@@ -574,7 +670,7 @@ export function PlainDate_toZonedDateTime(days: number, zone: string): Zoned {
 }
 
 export function PlainDateTime_from(text: string): number {
-  return found(localIn(text));
+  return found(local(localIn(text)));
 }
 
 export function PlainDateTime_new(
@@ -667,7 +763,7 @@ export function PlainDateTime_toZonedDateTime(
 
 /** The seconds ahead of UTC. A stored zone can be one that no table has. */
 function ahead(at: Zoned): number {
-  const offset = TimeZone.offset(at.zone, at.instant);
+  const offset = TimeZone.offset(at.zone, valid(at.instant, LIMIT));
   if (offset === undefined) throw new Error("Unknown time zone");
   return offset;
 }

@@ -21,6 +21,9 @@ impl<'a> Checker<'a, '_> {
                     if *inner == T::Opaque {
                         return Err(self.error(x.span(), UNKNOWN));
                     }
+                    if let T::Temporal(kind) = inner {
+                        return Err(self.error(x.span(), &kind.text()));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }

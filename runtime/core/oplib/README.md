@@ -88,8 +88,9 @@ version, follow
   belong to the surrounding runtime. Local Map and Set keys use scalar identity.
   Literal and regexp replacement each take a template or a pure callback.
   Grapheme segmentation requires further specification.
-- `time_zone` finds the canonical name of a time zone, its offset at an instant,
-  and the instant of a local time. `generate-time-zones.py` builds
-  `time-zones.bin` from release 2026f of the IANA database, which is in the
-  public domain. It covers every name and the whole recorded history, and needs
-  `zic` on the path. The compiler's `utc.ts` holds the arithmetic of dates.
+- `time_zone` finds a time zone in any case and gives its name as the database
+  writes it, its offset at an instant, and the instant of a local time.
+  `generate-time-zones.py` builds `time-zones.bin` from release 2026f of the
+  IANA database, which is in the public domain. It covers every name and the
+  whole recorded history, and needs `zic` on the path. The compiler's `dates.ts`
+  holds the arithmetic of dates.

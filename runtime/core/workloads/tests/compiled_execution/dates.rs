@@ -12,11 +12,12 @@ fn plain(text: &Text) -> String {
 fn pattern(source: &str) -> Survey {
     Survey::compile(CompileRequest {
         entry: "entry.tsx".into(),
-        modules: [
-            ("entry.tsx".into(), source.into()),
-            ("uses.ts".into(), USES.into()),
-        ]
-        .into(),
+        // The compiler refuses a module that nothing imports.
+        modules: [("entry.tsx", source), ("uses.ts", USES)]
+            .into_iter()
+            .filter(|(name, _)| *name == "entry.tsx" || source.contains(name))
+            .map(|(name, source)| (name.into(), source.into()))
+            .collect(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -146,6 +147,11 @@ fn decode_reads_the_dates_of_mail_as_instants() {
         ("Wed, 31 Feb 2026 10:00:00 +0100", NO_DATE),
         ("Wed, 23 Dez 2026 10:00:00 +0100", NO_DATE),
         ("Wed, 23 Dec 2026 10:00:00", NO_DATE),
+        ("Wed, 23 Dec 2026 10:00:00 AM", NO_DATE),
+        (
+            "Wed, 23 Dec 2026 10:00:00 +0100 (Zurich (winter))",
+            "2026-12-23T09:00:00Z",
+        ),
         ("Dec 23, 2026 10:00", NO_DATE),
         ("23/12/2026", NO_DATE),
     ] {
@@ -154,4 +160,66 @@ fn decode_reads_the_dates_of_mail_as_instants() {
         // Only an instant has a mail form.
         assert_eq!(app.output("PlainDate"), text(NO_DATE), "{written}");
     }
+}
+
+/// Mail can carry any text in place of a date, of any length.
+#[test]
+fn decode_refuses_a_long_text_and_keeps_the_event() {
+    let mut app = pattern(DECODE);
+    for long in [
+        "1".repeat(100_000),
+        " ".repeat(100_000),
+        "(".repeat(100_000),
+        format!("2026-12-23T10:00Z{}", "[a=b]".repeat(20_000)),
+    ] {
+        app.set_input("text", text(&long));
+        for kind in ["Instant", "PlainDate", "PlainDateTime", "ZonedDateTime"] {
+            assert_eq!(app.output(kind), text(NO_DATE), "{kind}");
+        }
+    }
+}
+
+const IMPORT: &str = r#"import {decode, handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+    type State = { last?: Temporal.Instant; reason: Default<string, ""> };
+    const read = handler<{ texts: string[] }, State>(({ texts }, s) => {
+        for (const text of texts) {
+            const at = decode<Temporal.Instant>(text);
+            if (at.status === "fulfilled") s.last = at.value; else s.reason = at.reason;
+        }
+    });
+    export default pattern((s: PatternState<State>) => ({ read: read(s), last: s.last === undefined ? "" : s.last.toString(), reason: s.reason }));"#;
+
+#[test]
+fn one_event_reads_the_dates_of_a_hundred_mails() {
+    let mut app = pattern(IMPORT);
+    let mail = "Wed, 23 Dec 2026 10:00:00 +0100 (CET)";
+    let texts = (0..100).map(|_| app.value(text(mail))).collect();
+    app.send("read", vec![Value::Array(texts)]);
+    assert_eq!(app.output("last"), text("2026-12-23T09:00:00Z"));
+}
+
+/// Both the date and the reason tell something about the text.
+#[test]
+fn what_decode_gives_is_as_private_as_the_text() {
+    let mut app = pattern(IMPORT);
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Label::default()
+        })
+        .unwrap();
+    for written in ["2026-12-23T10:00Z", "tomorrow"] {
+        let mail = Datum::new(text(written), private.clone());
+        let mails = app.value(Value::Array(vec![mail]));
+        let event = Value::Record([(0, mails)].into());
+        assert!(matches!(
+            app.invoke("read", event, app.labels.public()),
+            Err(RunFault::WriteRefused(_))
+        ));
+        let mail = app.value(text(written));
+        app.send("read", vec![Value::Array(vec![mail])]);
+    }
+    assert_eq!(app.output("last"), text("2026-12-23T10:00:00Z"));
+    assert_eq!(app.output("reason"), text(NO_DATE));
 }

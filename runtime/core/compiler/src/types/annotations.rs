@@ -576,6 +576,7 @@ impl<'a> Checker<'a, '_> {
                         | T::Literal(_)
                         | T::Numeric(_)
                         | T::Boolean(_)
+                        | T::Temporal(_)
                         | T::Undefined => {}
                         _ => {
                             return Err(Diagnostic::at(

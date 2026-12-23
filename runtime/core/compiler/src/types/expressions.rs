@@ -949,13 +949,7 @@ impl<'a> Checker<'a, '_> {
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
         if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
-            return Err(self.error(
-                s,
-                &format!(
-                    "`{op}` cannot compare two values of Temporal.{}. Use `Temporal.{0}.compare`",
-                    kind.name()
-                ),
-            ));
+            return Err(self.error(s, &kind.operator(op)));
         }
         match op {
             "===" | "!=="
@@ -1070,14 +1064,14 @@ impl<'a> Checker<'a, '_> {
                 for x in &l.expressions {
                     let ty = c.expr(x, None)?;
                     if !ty.printable() {
-                        let message = if ty.present() == T::Opaque {
-                            UNKNOWN
-                        } else if let T::Temporal(_) = ty.present() {
-                            "write the text of a value of Temporal with `toString()`"
-                        } else {
-                            "expected printable scalar. Use cf-principal to display a principal"
-                        };
-                        return Err(c.error(x.span(), message));
+                        return Err(match ty.present() {
+                            T::Opaque => c.error(x.span(), UNKNOWN),
+                            T::Temporal(kind) => c.error(x.span(), &kind.text()),
+                            _ => c.error(
+                                x.span(),
+                                "expected printable scalar. Use cf-principal to display a principal",
+                            ),
+                        });
                     }
                 }
                 T::String
