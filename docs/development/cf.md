@@ -809,7 +809,8 @@ the server that the link names. A profile control statement names none, so
 revoke it at the profile's home on every server that has one. Release
 statements that the delegate signed before the revocation stay valid.
 
-If the home space refuses to record the link, the command removes the file.
+The command signs no link if the home space does not exist. If the home space
+refuses to record the link, the command removes the file.
 After a refusal for policy, the message states the link's lifetime and the
 server setting that limits it. If the command ends without an answer, for
 example because the connection closed, the file stays. It can still authorize

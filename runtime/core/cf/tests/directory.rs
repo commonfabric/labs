@@ -918,11 +918,11 @@ fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
 }
 
 #[test]
-fn a_delegation_beyond_the_limit_of_the_server_leaves_no_file() {
+fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
     let s = Server::start();
-    let created = s.ok(&["create", "--home"]);
-    let home = created["address"].as_str().unwrap();
     let agent = did(2);
+    let authority = s.origin.strip_prefix("ws://").unwrap();
+    let home = &format!("cf://{authority}/{}", did(1));
     let issue = [
         "delegation",
         "issue",
@@ -932,6 +932,10 @@ fn a_delegation_beyond_the_limit_of_the_server_leaves_no_file() {
         "--out",
         "agent.link",
     ];
+    // The home does not exist yet.
+    s.run(1, &issue, 11);
+    assert!(!s.dir.path().join("agent.link").exists());
+    assert_eq!(s.ok(&["create", "--home"])["address"], **home);
     let end = (now() + 40 * 86_400_000).to_string();
     let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
     let message = refused["message"].as_str().unwrap();

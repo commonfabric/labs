@@ -117,6 +117,9 @@ pub(crate) async fn delegate(
             if expires.is_some_and(|end| end <= issued) {
                 return Err(usage("Expected a future expiry").into());
             }
+            // A home that does not exist records nothing, so no link is
+            // signed for it.
+            client.resolve(&address(home)?).await?;
             let link = Link::issue(
                 &root,
                 delegate,
