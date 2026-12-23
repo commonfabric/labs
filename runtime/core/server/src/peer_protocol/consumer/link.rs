@@ -291,10 +291,15 @@ async fn write(mut writer: Writer, mut requests: mpsc::UnboundedReceiver<Request
         let Ok(frame) = Framed::from(request).encode() else {
             return End::Failed;
         };
-        // If this fails, the source may have said why before it stopped
-        // reading. Otherwise its silence ends the session.
-        if write_frame(&mut writer, &frame).await.is_ok() {
-            let _ = writer.flush().await;
+        let sent = async {
+            write_frame(&mut writer, &frame).await?;
+            writer.flush().await
+        };
+        // Part of a frame may have gone out, so nothing can follow it. The
+        // source may have said why before it stopped reading, and otherwise
+        // its silence ends the session.
+        if sent.await.is_err() {
+            break;
         }
     }
     std::future::pending().await

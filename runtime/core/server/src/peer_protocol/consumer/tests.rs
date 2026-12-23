@@ -43,6 +43,8 @@ struct Cluster {
     asleep: watch::Receiver<bool>,
     /// Whether connections and wakes take until this changes.
     slow: watch::Receiver<bool>,
+    /// Whether the source stops reading each stream before its first request.
+    deaf: watch::Receiver<bool>,
 }
 
 impl PeerConnector for Cluster {
@@ -69,7 +71,10 @@ impl PeerConnector for Cluster {
         }
         let (near, far) = duplex(1 << 20);
         self.streams.send((server, far)).unwrap();
-        let (reader, writer) = split(near);
+        let (reader, mut writer) = split(near);
+        if *self.deaf.borrow() {
+            writer = split(duplex(1).0).1;
+        }
         let mut slow = self.slow.clone();
         async move {
             let _ = slow.wait_for(|slow| !slow).await;
@@ -99,6 +104,7 @@ struct Consumer {
     down: watch::Sender<bool>,
     asleep: watch::Sender<bool>,
     slow: watch::Sender<bool>,
+    deaf: watch::Sender<bool>,
     streams: mpsc::UnboundedReceiver<(String, DuplexStream)>,
     wakes: mpsc::UnboundedReceiver<SpaceId>,
     session: Arc<ForwardedSession>,
@@ -128,6 +134,7 @@ impl Consumer {
         let (down, refusing) = watch::channel(false);
         let (asleep, sleeping) = watch::channel(false);
         let (slow, slowed) = watch::channel(false);
+        let (deaf, deafened) = watch::channel(false);
         let (streams, opened) = mpsc::unbounded_channel();
         let (wakes, woken) = mpsc::unbounded_channel();
         let connector = Arc::new(Cluster {
@@ -137,6 +144,7 @@ impl Consumer {
             wakes,
             asleep: sleeping,
             slow: slowed,
+            deaf: deafened,
         });
         let view = RemoteExports::new(connector, Limits::default());
         let session = Arc::new(ForwardedSession {
@@ -158,6 +166,7 @@ impl Consumer {
             down,
             asleep,
             slow,
+            deaf,
             streams: opened,
             wakes: woken,
             session,
@@ -581,6 +590,27 @@ async fn a_connection_that_never_opens_is_given_up() {
     assert!(start.elapsed() >= LEASE);
     consumer.route.send_replace(Some(serving("three", 3)));
     assert_eq!(consumer.streams.recv().await.unwrap().0, "three");
+}
+
+/// The source can refuse a stream without reading it.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_stops_reading_is_still_heard() {
+    let mut consumer = Consumer::serving();
+    consumer.deaf.send_replace(true);
+    consumer.view.need(key(1));
+    let (_, mut stream) = consumer.streams.recv().await.unwrap();
+    assert!(consumer.pending(1).await);
+    let refused = Framed::from(Reply::Refused { watch_id: None });
+    let refused = refused.encode().unwrap();
+    write_frame(&mut stream, &refused).await.unwrap();
+    assert!(consumer.refused(1).await);
+
+    // One that says nothing either is given up.
+    consumer.view.need(key(2));
+    consumer.streams.recv().await.unwrap();
+    let start = Instant::now();
+    consumer.streams.recv().await.unwrap();
+    assert!(start.elapsed() <= LEASE + Duration::from_secs(1));
 }
 
 /// XSPACE-24. A plan that comes after the lease cannot bring its image back.
