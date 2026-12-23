@@ -78,7 +78,7 @@ impl Rules {
     }
 }
 
-/// An event that a rule sends for the member whose act caused it.
+/// An event that a rule sends, as the principal of its call.
 pub(super) struct Firing {
     pub(super) rule: RuleId,
     event: Event,
@@ -394,7 +394,11 @@ impl Runner<'_> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
         let runner = self.runner(cause, index, principal);
-        let actor = runner.unwrap_or(cause);
+        // A sender's act refuses nothing. A writer's later one does.
+        let writes = || self.role(cause).is_some_and(space::Role::can_write);
+        let Some(actor) = runner.or_else(|| writes().then_some(cause)) else {
+            return Ok(());
+        };
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let definition = &plan.rules[&rule];

@@ -1102,15 +1102,19 @@ pub(super) struct IssueWriter {
     proof: Option<commonfabric_core_store::space::Provenance>,
     #[serde(default)]
     pub depth: u32,
+    /// Whether the event runs as the creator of its instance, whoever caused it.
+    #[serde(default)]
+    creator: bool,
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32) -> Self {
+    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
             proof: writer.proof.clone(),
             depth,
+            creator,
         }
     }
 
@@ -1132,19 +1136,57 @@ pub(super) fn pinned_issues(database: &Path, batch: u64) -> HostResult<Vec<Vec<u
         .collect::<Result<_, _>>()?)
 }
 
+/// What holds an event until it is sent.
+pub(super) enum Holder {
+    /// The scan of a batch in one instance.
+    Batch(u64, [u8; 32]),
+    /// A change in another space.
+    Cause(i64),
+}
+
+/// Gives up the events that `holder` has not sent and that run as the creator.
+/// The next evaluation sends them, whoever causes it. An event that runs as a
+/// person stays with the act that caused it.
+pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    let (table, column, id) = match holder {
+        Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
+        Holder::Cause(cause) => ("queued_issues", "cause", cause),
+    };
+    let held = tx
+        .prepare(&format!(
+            "SELECT target,writer FROM {table} JOIN issue_writers USING(target) WHERE {column}=?"
+        ))?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
+    for (target, writer) in held {
+        if matches!(holder, Holder::Batch(_, instance) if !target.starts_with(&instance))
+            || !rmp_serde::from_slice::<IssueWriter>(&writer)?.creator
+        {
+            continue;
+        }
+        for table in [table, "issue_writers"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
 /// observe the same key but cannot substitute their own authority.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
-    (writer, depth): (&super::routing::RuleWriter, u32),
+    (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
     targets: impl Iterator<Item = EventTarget>,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
-    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth))?;
+    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth, creator))?;
     for target in targets {
         let key = target.encode();
         if tx.execute(
@@ -1878,7 +1920,7 @@ mod tests {
                 &path,
                 Some(batch),
                 None,
-                (&writer, batch as u32),
+                (&writer, batch as u32, false),
                 markers.into_iter().map(target),
             )?;
             assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));

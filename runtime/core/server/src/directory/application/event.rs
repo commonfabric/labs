@@ -2383,10 +2383,12 @@ impl Execution<'_> {
         }) {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
-        if let Input::Issue(Some(peer), ..) = input
-            && !peer.detached
-        {
-            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+        if let Input::Issue(Some(peer), ..) = input {
+            if peer.detached {
+                caller.clear_session_key();
+            } else {
+                caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            }
         }
         let mut claim = None;
         if let Input::Verb(peer, message, _, origin) = input {
@@ -3058,9 +3060,12 @@ impl Execution<'_> {
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            frame
-                .session
-                .bind_session_key(peer.verified.signer().as_str().into());
+            if peer.detached {
+                frame.session.clear_session_key();
+            } else {
+                let signer = peer.verified.signer();
+                frame.session.bind_session_key(signer.as_str().into());
+            }
             frame.origin = EventOrigin::Engine;
             labels = recipient.labels;
             external_fields = recipient.external_fields;
@@ -3881,19 +3886,36 @@ fn installation(
     actor: PrincipalId,
     hash: PlanHash,
 ) -> HostResult<Option<InstancePlan>> {
+    match reads_instance(reader, id, actor)? {
+        true => installed_plan(reader, id, hash),
+        false => Ok(None),
+    }
+}
+
+/// Whether the label of the instance itself admits `actor`.
+fn reads_instance(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    actor: PrincipalId,
+) -> HostResult<bool> {
+    let Some(class) = reader.read(|s| s.instance_label(id))? else {
+        return Ok(true);
+    };
+    let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
+    let shape = classes.class_shape(class).ok_or("Missing instance label")?;
+    Ok(shape.exchange_units().is_empty()
+        && crate::describe::clearance(actor, &classes).allows(shape))
+}
+
+/// The plan of an instance, where it still is the one that `hash` names.
+fn installed_plan(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    hash: PlanHash,
+) -> HostResult<Option<InstancePlan>> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(None);
     };
-    if let Some(class) = reader.read(|s| s.instance_label(id))? {
-        let classes =
-            reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
-        let shape = classes.class_shape(class).ok_or("Missing instance label")?;
-        if !shape.exchange_units().is_empty()
-            || !crate::describe::clearance(actor, &classes).allows(shape)
-        {
-            return Ok(None);
-        }
-    }
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
