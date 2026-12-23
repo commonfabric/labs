@@ -278,19 +278,27 @@ impl<'a> Checker<'a, '_> {
                     self.require(expected, &ty, param.span)?
                 }
                 ty
+            } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
+                self.expr(e, None)?.wide()
             } else {
                 context
                     .get(i)
                     .cloned()
                     .ok_or_else(|| self.bad(param.span, "write a parameter type"))?
             };
-            if let Some(e) = &param.initializer {
-                self.checked(e, &t)?;
-            }
             if param.optional {
                 t = t.optional()
             }
-            self.bind(&param.pattern, t.clone())?;
+            // A default stands for `undefined`, so the body never finds that,
+            // and a caller can leave the argument out.
+            if let Some(e) = &param.initializer {
+                let inner = t.without_absence();
+                self.checked(e, &inner)?;
+                self.bind(&param.pattern, inner)?;
+                t = t.optional();
+            } else {
+                self.bind(&param.pattern, t.clone())?;
+            }
             types.push(t);
         }
         Ok(types)

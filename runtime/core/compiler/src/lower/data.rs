@@ -970,7 +970,7 @@ impl<'a> Lower<'a, '_> {
 
     /// The value `v`, or that of `other` where `v` is absent. Both have the
     /// type `ty`, and `checked` is the type that the checker gave to `v`.
-    fn value_or(
+    pub(super) fn value_or(
         &mut self,
         f: &mut Frame,
         v: Value,

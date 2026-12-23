@@ -363,7 +363,11 @@ impl<'a> Checker<'a, '_> {
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
-            (T::Function(ps, r, effect), _) if ps.len() == args.len() => {
+            (T::Function(ps, r, effect), _)
+                if ps
+                    .get(args.len()..)
+                    .is_some_and(|rest| rest.iter().all(|p| matches!(p, T::Optional(_)))) =>
+            {
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
@@ -412,7 +416,22 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Instance(output))
             }
             (T::Method(obj, n), _) => self.method(&obj, &n, call, args, s, expected),
-            _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
+            (T::Function(ps, ..), _) => {
+                let needed = ps
+                    .iter()
+                    .rposition(|p| !matches!(p, T::Optional(_)))
+                    .map_or(0, |last| last + 1);
+                let takes = match ps.len() {
+                    all if all == needed => format!("{all}"),
+                    all => format!("{needed} to {all}"),
+                };
+                let given = args.len();
+                Err(self.error(
+                    s,
+                    &format!("wrong number of arguments: the function takes {takes}, not {given}"),
+                ))
+            }
+            _ => Err(self.error(s, "the target of the call is not callable")),
         }
     }
     fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {

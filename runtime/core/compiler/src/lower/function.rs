@@ -2796,7 +2796,7 @@ impl<'a> Lower<'a, '_> {
             inner.event = Some(capture(&mut inner, v));
             inner.events = f.events.clone();
         }
-        if body.params.items.len() != values.len() {
+        if body.params.items.len() < values.len() {
             return Err(f.fail("helper argument count"));
         }
         // Destructuring emits field reads. Reserve every parameter slot first.
@@ -2816,15 +2816,44 @@ impl<'a> Lower<'a, '_> {
                 .charge(&f.file, f.rows.work() * (1 + links.len()))?;
             inner.rows.enter(&f.rows, &links);
         }
-        for (p, b) in body.params.items.iter().zip(values) {
-            if p.initializer.is_some() {
-                return Err(f.fail("use fixed helper parameters"));
-            }
-            if let Binding::Local(v) = b {
-                self.bind_value(&mut inner, &p.pattern, Rc::unwrap_or_clone(v))?;
-            } else {
-                inner.bind(&p.pattern, b)?;
-            }
+        let mut values = values.into_iter();
+        for (index, p) in body.params.items.iter().enumerate() {
+            // The checker allows a call to leave out the last arguments if they
+            // can be absent.
+            let binding = values.next();
+            let declared = match signature {
+                Ty::Function(params, ..) => params.get(index),
+                _ => None,
+            };
+            let value = match (binding, declared) {
+                (Some(Binding::Local(v)), _) => Some(Rc::unwrap_or_clone(v)),
+                (Some(binding), _) => {
+                    inner.bind(&p.pattern, binding)?;
+                    continue;
+                }
+                (None, Some(declared)) if p.initializer.is_none() => {
+                    let ty = self.scalar(declared)?;
+                    Some(inner.push(ty, Operation::OptionalNone, Trace::new()))
+                }
+                (None, _) => None,
+            };
+            let value = match (&p.initializer, value) {
+                (None, Some(value)) => value,
+                (Some(default), value) => {
+                    let declared = declared.ok_or_else(|| f.fail("helper argument count"))?;
+                    let ty = self.scalar(&declared.without_absence())?;
+                    match value {
+                        None => self.expected(&mut inner, default, ty)?,
+                        Some(value) => {
+                            self.value_or(&mut inner, value, (ty, None), p.span, |this, inner| {
+                                this.expected(inner, default, ty)
+                            })?
+                        }
+                    }
+                }
+                (None, None) => return Err(f.fail("helper argument count")),
+            };
+            self.bind_value(&mut inner, &p.pattern, value)?;
         }
         self.graph.budget.charge(
             &f.file,

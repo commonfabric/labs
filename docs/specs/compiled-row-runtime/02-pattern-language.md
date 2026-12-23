@@ -544,7 +544,12 @@ ends.
   function with a result is a `return`, or a `switch` whose every case returns
   a value. Before the last statement of a helper function, `return` with a
   value can stand in an `if` and in a loop, but not in a `switch`. A handler
-  returns a value only in its last statement.
+  returns a value only in its last statement. A parameter of a helper can be
+  optional, as in `note?: string`, or have a default value, as in `width = 3`.
+  A call can leave out the last arguments whose types admit `undefined`. A
+  default value stands for `undefined` and not for `null`. Each call that needs
+  it computes it, from the parameters before it. The parameters of a handler
+  and of a callback have no default value.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would

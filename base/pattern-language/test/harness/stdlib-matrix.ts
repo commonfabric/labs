@@ -733,6 +733,45 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     '({ int: Number.parseInt("12px", 10), float: Number.parseFloat("2.5em"), hex: (255).toString(16) })',
     { int: 12, float: 2.5, hex: "ff" },
   ),
+  "a call without the last arguments": admitted(
+    `type Note = { text: string; at?: number };
+    function pad(text: string, width = 3, fill?: string): string { return text + (fill ?? "-").repeat(width); }
+    const cut = (text: string, end: number = text.length, last: string | null = "!") => text.slice(0, end) + (last ?? "?");
+    function note(text: string, { at = 7 }: Note = { text: "", at: 8 }, kind: "a" | "b" = "a"): string { return text + String(at) + kind; }
+    function first(list: string[], other = list[0] ?? "none", twice = other + other): string { return twice; }
+    export function probe() {
+      const width: number | undefined = [4, undefined].find((n) => n === undefined);
+      return [
+        pad("a"), pad("b", 1), pad("c", undefined, "."), pad("d", 2, undefined), pad("e", width), pad(pad("f", 1), 1),
+        cut("text"), cut("text", 2), cut("text", undefined, null), cut("text", 1, "."),
+        note("n"), note("n", { text: "t" }), note("n", { text: "t", at: 1 }, "b"), note("n", undefined, "b"),
+        first([]), first(["x"]), first(["x"], "y"), first(["x"], undefined, "z"),
+      ];
+    }`,
+    [
+      "a---",
+      "b-",
+      "c...",
+      "d--",
+      "e---",
+      "f--",
+      "text!",
+      "te!",
+      "text?",
+      "t.",
+      "n8a",
+      "n7a",
+      "n1b",
+      "n8b",
+      "nonenone",
+      "xx",
+      "yy",
+      "z",
+    ],
+  ),
+  "a call without a needed argument": rejected(
+    "function pad(text: string, width = 3): string { return text.repeat(width); } export function probe() { return pad(); }",
+  ),
   "nested calls of one helper": admitted(
     `function twice(n: number) { return n * 2; }
     export function probe() { return twice(twice(twice(1)) + twice(1)); }`,
