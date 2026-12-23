@@ -6250,6 +6250,59 @@ fn a_field_with_two_writers_requires_the_authorship_claim_it_declares() {
 }
 
 #[test]
+fn a_write_policy_names_one_owner_and_only_handlers() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,type WritePolicyAnyOf} from '@commonfabric/pattern-language';
+    const other="set";
+    const set=handler<{text:string},{text:string}>(({text},s)=>{s.text=text;});
+    type State={text:POLICY};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));
+    "#;
+    // An owner can be one fixed principal, whoever is acting.
+    let owned = r#"Cfc<WriteAuthorizedBy<string,typeof set>,{ownerPrincipal:"did:key:alice"}>"#;
+    let (_, plan) = accepted(&request(&src.replace("POLICY", owned)));
+    let owner = plan
+        .policies
+        .values()
+        .find_map(|p| p.condition(atom_kind::OWNER_PRINCIPAL))
+        .unwrap();
+    assert_eq!(
+        owner.parameters,
+        [AtomParameter::Principal {
+            value: "did:key:alice".into()
+        }]
+    );
+    for (policy, message) in [
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,string]>",
+            "expected a declared handler",
+        ),
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,typeof other]>",
+            "expected a declared handler",
+        ),
+        (
+            "WritePolicyAnyOf<string,[]>",
+            "expected at least one write policy",
+        ),
+        (
+            "WritePolicyAnyOf<string,WriteAuthorizedBy<unknown,typeof set>>",
+            "expected a tuple of write policies",
+        ),
+        (
+            "WritePolicyAnyOf<string,[WriteAuthorizedBy<string,typeof set>]>",
+            "expected a single writer policy over unknown",
+        ),
+    ] {
+        let CompileResponse::Rejected(ds) = parity(&request(&src.replace("POLICY", policy))) else {
+            panic!("{policy} was accepted")
+        };
+        assert!(ds[0].message.contains(message), "{policy}: {ds:?}");
+    }
+}
+
+#[test]
 fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
     use commonfabric_core_ir::plan::*;
     let source = r#"import {pattern, handler, UI, type PatternState, type TrustedActionWrite} from "@commonfabric/pattern-language";
