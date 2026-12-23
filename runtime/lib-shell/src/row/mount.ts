@@ -497,8 +497,8 @@ export interface Mount {
  * address again and draws it from the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
- * conclusive miss. Any other end of a session ends the
- * mount, and `ended` says why, also when the server refused the first session.
+ * conclusive miss. Any other end of a session ends the mount, and `ended`
+ * says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to

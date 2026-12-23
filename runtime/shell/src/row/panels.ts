@@ -300,23 +300,28 @@ function watchInlineSpaces(
   };
 }
 
-/**
- * What `displayPanels` drew, for as long as it is on the page. A page that
- * holds no pattern has no `interrupted` and `reconnected`. It is drawn again
- * on the next connection.
- */
-export interface Panels {
+/** Keeps the page of a pattern across a lost connection. */
+export interface PatternFrame {
   /** Says on the page that the connection is gone, and keeps the rest. */
-  interrupted?(): void;
+  interrupted(): void;
 
   /**
    * Reads everything around the pattern again after its views have moved to
    * `connection`.
    */
-  reconnected?(
+  reconnected(
     connection: DeviceConnection,
     recording: ReturnType<typeof registrationStatus>,
   ): Promise<void>;
+}
+
+/** What `displayPanels` drew, for as long as it is on the page. */
+export interface Panels {
+  /**
+   * Set when the page holds a pattern. Any other page is drawn again on the
+   * next connection.
+   */
+  frame?: PatternFrame;
 
   /** Releases the views while the connection can still carry their requests. */
   close(): Promise<void>;
@@ -679,20 +684,22 @@ export async function displayPanels(
       );
       interruption.setAttribute("role", "status");
       return {
-        interrupted() {
-          page.append(interruption);
-        },
-        async reconnected(connection, registration) {
-          interruption.remove();
-          ({ driver } = connection);
-          recording = registration;
-          inline?.retry();
-          titles.disconnect();
-          currentLink = undefined;
-          list.replaceChildren();
-          notices.replaceChildren();
-          await showProposals(connection);
-          if (await registrationReady()) await populateSidebar(true);
+        frame: {
+          interrupted() {
+            page.append(interruption);
+          },
+          async reconnected(connection, registration) {
+            interruption.remove();
+            ({ driver } = connection);
+            recording = registration;
+            inline?.retry();
+            titles.disconnect();
+            currentLink = undefined;
+            list.replaceChildren();
+            notices.replaceChildren();
+            await showProposals(connection);
+            if (await registrationReady()) await populateSidebar(true);
+          },
         },
         async close() {
           // Start both teardowns during pagehide, while the socket is open.

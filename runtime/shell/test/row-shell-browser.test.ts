@@ -367,7 +367,9 @@ describe("directory instances", { ignore: unavailable }, () => {
       new URL("./optional-draft.fixture.tsx", import.meta.url),
       async (page) => {
         const sockets: WebSocketRoute[] = [];
-        await page.routeWebSocket(/\/ws$/, (route) => {
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
           route.connectToServer();
           sockets.push(route);
         });
@@ -387,19 +389,36 @@ describe("directory instances", { ignore: unavailable }, () => {
         };
 
         // The page answers a press at once and sends it when it is back.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
         expect(await drop()).toBe(1);
+        await interruption.waitFor();
         expect(await kept.textContent()).toBe("Milk");
         expect(await draft.inputValue()).toBe("Milk");
         await save.click();
-        await page.locator('p:text-is("Milk")').waitFor();
+        await kept.and(page.locator('span:text-is("")')).waitFor({
+          state: "attached",
+        });
+        back.resolve();
         await interruption.waitFor({ state: "detached" });
+        // Once the server has answered, this is no prediction.
+        await page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+        expect(await page.locator('p:text-is("Milk")').count()).toBe(1);
         expect(await kept.textContent()).toBe("");
 
         // The same view follows the next connection too, and the panels
         // around it read from the new connection.
         await draft.pressSequentially("Bread");
         await page.locator('span:text-is("Bread")').waitFor();
+        const again = Promise.withResolvers<void>();
+        online = again.promise;
         expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        again.resolve();
         await interruption.waitFor({ state: "detached" });
         expect(await kept.textContent()).toBe("Bread");
         await save.click();

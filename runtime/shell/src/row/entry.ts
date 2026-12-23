@@ -219,6 +219,7 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
+  // An unavailable server is no end while the page tries again.
   let recovering = false;
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
@@ -445,7 +446,7 @@ async function browserRuntime(
     socket.addEventListener("close", () => {
       if (ending || stopped || !current || primary.socket !== socket) return;
       const kept = movable();
-      if (kept) kept.interrupted!();
+      if (kept) kept.interrupted();
       else {
         release();
         document.body.replaceChildren(
@@ -457,13 +458,11 @@ async function browserRuntime(
   }
 
   /**
-   * Returns the panels when their views can move to another connection. A
-   * preview of an earlier version ends with the connection that opened it.
+   * Returns the pattern's frame when its views can move to another connection.
+   * A preview of an earlier version ends with the connection that opened it.
    */
   function movable() {
-    return pattern && pattern.branch === undefined && panels?.reconnected
-      ? panels
-      : undefined;
+    return pattern && pattern.branch === undefined ? panels?.frame : undefined;
   }
 
   /**
@@ -496,7 +495,7 @@ async function browserRuntime(
       }
       return true;
     }
-    drawn.reconnected!(next, registerPending()).catch(report);
+    drawn.reconnected(next, registerPending()).catch(report);
     return true;
   }
 
