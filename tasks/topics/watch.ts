@@ -720,8 +720,9 @@ function bodyChange(before: string, after: string, width: number): Row[] {
     }
     return from.split("\n").filter((line) => {
       const left = kept.get(line) ?? 0;
+      if (left === 0) return line.trim() !== "";
       kept.set(line, left - 1);
-      return left === 0 && line.trim() !== "";
+      return false;
     }).map((line): Row => [
       span(`${mark} `, { fg, bg, bold: true }),
       span(clip(line, width - 2), { fg: C.fg, bg }),

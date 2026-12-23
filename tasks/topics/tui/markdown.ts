@@ -463,6 +463,8 @@ function renderHtmlBlock(
   const rawTag = rawHtmlBlockTag(block);
   if (rawTag) {
     const visibleLines = stripRawHtmlContainer(block, rawTag).split("\n");
+    // The indent before the opening tag is the block's, not what it holds.
+    visibleLines[0] = visibleLines[0].replace(/^ {0,3}/, "");
     return source.map((sourceLine, index) => {
       const visible = visibleLines[index] ?? "";
       const styled = singleStyledLine(
@@ -472,7 +474,7 @@ function renderHtmlBlock(
       // What a pre element holds keeps its spacing, as a code block does,
       // apart from the lines that held only its tags.
       const line = rawTag === "pre" &&
-          (visible !== "" || sourceLine.trim() === "")
+          (visible.trim() !== "" || sourceLine.trim() === "")
         ? preformatted(styled)
         : styled;
       return visible !== sourceLine

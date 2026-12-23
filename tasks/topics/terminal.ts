@@ -71,6 +71,9 @@ export async function show(
     }
   }
   let previous: string[] = [];
+  // Frames are drawn only once the terminal is taken, and until it is given
+  // back.
+  let taken = false;
   let given = false;
   // Once the terminal hangs up, nothing written to it arrives.
   let hungUp = false;
@@ -86,7 +89,7 @@ export async function show(
   };
   const draw = () => {
     clearTimeout(timer);
-    if (given || hungUp || failure !== undefined) return;
+    if (!taken || given || hungUp || failure !== undefined) return;
     // A frame is drawn on a timer, a resize, or the view's asking as well
     // as on input, so a frame that cannot be drawn ends the view here,
     // where the terminal is still given back.
@@ -128,6 +131,7 @@ export async function show(
       term.enterAltScreen + term.hideCursor + `${CSI}?7l` +
         (view.modes?.take ?? ""),
     );
+    taken = true;
     view.start();
     draw();
     // What is typed is read until the input ends, while the view finishes

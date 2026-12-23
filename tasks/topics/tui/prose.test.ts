@@ -116,6 +116,9 @@ describe("prose", () => {
     it("keeps the spacing and blank lines of what a pre element holds, but not the lines of its tags", () => {
       expect(plain("Before.\n\n<pre>\n  a   b\n\n  c\n</pre>\n\nAfter."))
         .toEqual(["Before.", "", "  a   b", "", "  c", "", "After."]);
+      expect(plain("Before.\n\n  <pre>\n  a   b\n  </pre>\n\nAfter."))
+        .toEqual(["Before.", "", "  a   b", "", "After."]);
+      expect(plain("   <pre>a   b\n</pre>")).toEqual(["a   b"]);
     });
 
     it("cuts a code block's long line into rows rather than reflowing it", () => {
