@@ -288,6 +288,14 @@ pub fn batch_header(snapshot: &Snapshot<'_>, batch: u64) -> Result<Header> {
     read_batch_header(snapshot.db(), batch)
 }
 
+/// Returns the time of the last batch, or zero for a log without one.
+pub fn last_time(snapshot: &Snapshot<'_>) -> Result<i64> {
+    match snapshot.image_positions()?.batch {
+        0 => Ok(0),
+        batch => batch_time(snapshot, batch),
+    }
+}
+
 /// Reads only a batch header, without decoding its changes or inputs.
 pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     let header = db.run(|connection| {

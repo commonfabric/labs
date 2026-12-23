@@ -56,6 +56,18 @@ specification first
 ([the procedure](../../development/cfc-spec-correspondence.md)). That review is
 where a relaxation is argued. It does not happen again in each space.
 
+The recompiled plan keeps the write access and the endorsements of the plan it
+replaces, because the source is the same. A looser label also applies to rows
+that are already stored. Suppose the source says that members may read a note,
+and a compiler wrongly made that "only the author". A later build corrects it,
+and members can then read the old notes too. A note that was computed from the
+author's private data keeps the label it got from that data.
+
+This needs a server that compiled the source itself. The plan of a followed
+release comes from the publisher. Until our server has compiled that source with
+the same result, an update of a followed pattern relaxes nothing, and
+endorsements do not carry over.
+
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
 Refusing every relaxation is not the way to do it.
@@ -108,12 +120,13 @@ So a runtime update never prompts. The space records what changed, and an owner
 or their agent can read it there.
 
 **The exception is a setting for the most sensitive data.** A pattern, or an
-owner for an instance, may state that a runtime update must never relax its
-labels. An update that would is then held back until an owner decides. All
-instances of a pattern in a space run one plan, so this holds back all of them.
-If the runtime drops the old form in the meantime, the pattern stops there.
-That is the cost of the setting, and why it is off by default and why no
-interface should suggest it for ordinary data.
+owner for an instance, may state that a runtime update must never relax
+anything: a label, who may write, a required confirmation. An update that would
+is then held back until an owner decides. All instances of a pattern in a space
+run one plan, so this holds back all of them. If the runtime drops the old form
+in the meantime, the pattern stops there. That is the cost of the setting, and
+why it is off by default and why no interface should suggest it for ordinary
+data.
 
 ## Finding regressions
 
@@ -133,7 +146,8 @@ releases. The equivalents here are:
    difference, the compiler's error code, the kinds of language construct
    involved, and coarse counts. It never reports a name, a literal, source
    text, an identifier of a space or a lineage, or a hash, since a hash
-   confirms a guess about which pattern a space runs.
+   confirms a guess about which pattern a space runs. Whoever runs the server
+   turns this report on and names who receives it. Otherwise none is made.
 4. **Reproduce it from the report.** The generator builds patterns from the
    reported constructs until one shows the same difference.
 5. **Enlist the publishers' agents.** A publisher can read their own source, so
@@ -156,7 +170,7 @@ Find the first row that describes the change.
 | Data the core is built with: Unicode tables, time zones, SQLite, mathematical functions | Untouched. They run with the new data | Rebuild what was computed from the old data |
 | A faster executor, or a fix to an operation that was wrong | Untouched | The same |
 | A new operation, or a new part of the plan format | Untouched. Only newly compiled plans use it | Untouched |
-| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label or a type changed |
+| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label became tighter or a type changed |
 | A change after which stored source no longer compiles or no longer means the same | See [When a change would break patterns](#when-a-change-would-break-patterns) | Depends on the change |
 
 ### Changing Unicode or time zone data
@@ -187,8 +201,9 @@ a browser gets the new build when it reloads.
 | Part | State |
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
-| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to later code is not settled |
-| Recompiling an installed pattern on the server's own decision | Not built. An operation exists, and no command or message calls it |
+| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
+| Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
+| Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
 | Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
@@ -201,16 +216,13 @@ they exist:
   say which ones and who will do it.
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. No automatic check does this yet.
+- Add a line to the list in `runtime/core/compiler/src/version.rs` in every
+  change after which the compiler can give another plan for the same source.
+  No automatic check does this yet either.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:
 
-- **Labels and authority.** The Contextual Flow Control specification treats a
-  recompiled plan as new code, and lets only an owner or a follow authorize new
-  code to write a protected field (§8.15.12). It has to say that the same
-  source, compiled again by the server, keeps the authority and endorsements of
-  the plan it replaces, that a runtime update may relax a label, and whether a
-  relaxation reaches rows already stored.
 - **Plans with no source.** A space can hold a plan without its bundle, and a
   publisher can offer a release without one. The server cannot compile those
   again.

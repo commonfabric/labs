@@ -176,6 +176,14 @@ impl<'a> Checker<'a, '_> {
                     expr.span(),
                 )?;
             }
+            // The view computes what such a function sends with the event.
+            if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
+                return Err(c.error(
+                    expr.span(),
+                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
+                     the server. Send the HTML, and convert it in the handler.",
+                ));
+            }
             if !matches!(
                 ty.present(),
                 T::Function(..) | T::Verb(_) | T::Writable(_) | T::Undefined
