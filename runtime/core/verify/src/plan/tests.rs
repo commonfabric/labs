@@ -4735,6 +4735,8 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     );
 }
 
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
     let input = InputId(3);
