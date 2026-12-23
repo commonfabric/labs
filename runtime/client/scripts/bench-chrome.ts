@@ -728,10 +728,12 @@ export async function browserSample(
           tab.locator(selector).filter({
             hasText: new RegExp("^#" + number + " "),
           });
-        const recent = (await page.locator(sidebar).allTextContents()).map(
-          (label) => Number(label.trim().match(/^#(\d+) /)?.[1]),
+        const [first, second] = switches(
+          demo.topics,
+          (await page.locator(sidebar).allTextContents()).map((label) =>
+            Number(label.trim().match(/^#(\d+) /)?.[1])
+          ),
         );
-        const [first, second] = switches(demo.topics, recent);
         const read = (topic: typeof first) => ({
           selector: "article h2",
           expected: "#" + topic.numericId + " ",
@@ -775,11 +777,6 @@ export async function browserSample(
           { selector: sidebar, listing: demo.matches },
           () => input(page, "Search").fill(demo.term),
           "beforeinput",
-        );
-        await go(
-          page,
-          { selector: sidebar, listing: recent },
-          () => input(page, "Search").fill(""),
         );
         await mode(page, "Activity");
 
