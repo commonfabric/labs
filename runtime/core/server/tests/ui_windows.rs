@@ -320,9 +320,20 @@ async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
 }
 
 async fn page_refusal(tab: &mut socket::Socket, view: u32, cursor: Vec<u8>) -> Refusal {
-    use commonfabric_core_server::protocol::{
-        ClientMessage, ServerMessage, SubscribeMessage, ViewWindow,
+    use commonfabric_core_server::protocol::ServerMessage;
+    let ServerMessage::Refusal(reply) = subscribe(tab, view, cursor).await else {
+        panic!("expected a refusal");
     };
+    assert_eq!(reply.request_id, 43);
+    reply.reason
+}
+
+async fn subscribe(
+    tab: &mut socket::Socket,
+    view: u32,
+    cursor: Vec<u8>,
+) -> commonfabric_core_server::protocol::ServerMessage {
+    use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -341,11 +352,7 @@ async fn page_refusal(tab: &mut socket::Socket, view: u32, cursor: Vec<u8>) -> R
     tab.send(Message::Binary(request.encode().unwrap().into()))
         .await
         .unwrap();
-    let ServerMessage::Refusal(reply) = socket::receive(tab).await else {
-        panic!("expected a refusal");
-    };
-    assert_eq!(reply.request_id, 43);
-    reply.reason
+    socket::receive(tab).await
 }
 
 fn projection(bytes: &[u8], rank: Option<u64>) -> (Vec<u64>, std::collections::BTreeSet<[u8; 32]>) {
@@ -504,4 +511,142 @@ async fn internal_links_use_each_subscribers_authority() {
     drop((author, other));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// Each viewer's page holds their own reviews. A count on that page reads every
+/// review, so the page is refused to a viewer who may not see all of them.
+#[tokio::test]
+async fn a_listing_leaves_out_the_rows_its_viewer_may_not_see() {
+    use commonfabric_core_exec::{
+        Datum, Value,
+        space_instance::{PrincipalId, Session, SpaceInstance},
+    };
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_server::protocol::{Outcome, ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const REVIEWS: &str = r#"
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Review { text:string }
+interface State { reviews:AllowListingSkip<Confidential<Default<Review[], []>,Own>> }
+const add=handler<{text:Confidential<string,Own>},State>(({text},s)=>{s.reviews.push({text});});
+export const Inbox=pattern((s:PatternState<State>)=>({
+  add:add(s),
+  [UI]:<ul>{listWithSkip(s.reviews).map(r=><li>{r.text}</li>)}</ul>
+}));
+"#;
+    let reviews = [(1, "Too sweet"), (2, "Perfect glaze")];
+    // The server reads the root of a space and its other instances separately.
+    for (is_root, counted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("root {is_root}, counted {counted}");
+        let source = if counted {
+            REVIEWS.replace("</ul>", "<li>{s.reviews.length}</li></ul>")
+        } else {
+            REVIEWS.into()
+        };
+        let compiled = compile(&source);
+        let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let instance = if is_root {
+            let path = dir.join(format!("{}.plan", hex(&hash.0)));
+            fs::write(&path, &compiled.plan_bytes).unwrap();
+            let assets = PlanAssets::with_libraries(&[path], &[]).unwrap();
+            installed::seed(dir, 7, &plan, assets, &[1, 2], Default::default());
+            Store::open(installed::path(dir, 7))
+                .unwrap()
+                .configured_instance(plan.header.lineage)
+                .unwrap()
+        } else {
+            installed::synthetic(dir, 7, &fixture::fixture());
+            installed::writer(dir, 7, 2);
+            let mut store = Store::open(installed::path(dir, 7)).unwrap();
+            store.install_plan(&plan).unwrap();
+            let owner = PrincipalId(installed::id(1));
+            let session = Session {
+                principal: owner,
+                session_signing_key: owner.0,
+                acts_for: false,
+            };
+            SpaceInstance::open(store, false)
+                .unwrap()
+                .instantiate(session, plan.header.lineage, &Default::default(), false, 8)
+                .unwrap()
+                .instance_id
+        };
+        let (addr, stop, task) = installed::serve(dir).await;
+        let page = compiled.updated_lock.views.active["entry#Inbox.[UI]"];
+        let handler = HandlerId(compiled.updated_lock.handlers.active["entry#add"]);
+        let TypeDef::Row { fields } =
+            &plan.types[plan.handlers[&handler].argument_row_type.0 as usize]
+        else {
+            panic!("expected an event row")
+        };
+        let text = fields.keys().next().unwrap().0;
+        // A page with a count closes to the second author at the first review.
+        let written = &reviews[..if counted { 1 } else { 2 }];
+        let mut tabs = vec![];
+        for &(viewer, _) in written {
+            let mut tab = socket::authenticate(addr, 7, viewer).await;
+            tab.instance = *instance.as_bytes();
+            let first = subscribe(&mut tab, page, vec![]).await;
+            assert!(
+                matches!(first, ServerMessage::First(_)),
+                "{case}: {first:?}"
+            );
+            tabs.push(tab);
+        }
+        for (&(author, review), tab) in written.iter().zip(&mut tabs) {
+            let mut event = socket::browser_event(tab, 7, hash, &[author; 32]);
+            event.handler = handler;
+            event.arguments = [(
+                text,
+                Datum::new(Value::Text(review.into()), LabelDictionary::new().public()),
+            )]
+            .into();
+            tab.send(Message::Binary(
+                commonfabric_core_abi::Core::encode_event(&event)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let outcome = loop {
+                if let ServerMessage::Frame(frame) = socket::receive(tab).await
+                    && let Some(outcome) = frame.outcomes.into_iter().next()
+                {
+                    break outcome.kind;
+                }
+            };
+            assert!(
+                matches!(outcome, Outcome::Committed { .. }),
+                "{outcome:?}\n{case}"
+            );
+        }
+        for (viewer, _) in reviews {
+            let sees_all = written.iter().all(|&(author, _)| author == viewer);
+            let mut tab = socket::authenticate(addr, 7, viewer).await;
+            tab.instance = *instance.as_bytes();
+            let first = match subscribe(&mut tab, page, vec![]).await {
+                ServerMessage::First(first) if sees_all || !counted => first,
+                ServerMessage::Refusal(reply) if counted && !sees_all => {
+                    assert_eq!(reply.reason, Refusal::Refused, "{case}");
+                    continue;
+                }
+                reply => panic!("viewer {viewer} received {reply:?}\n{case}"),
+            };
+            for &(author, review) in written {
+                let text: Vec<u8> = review.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                assert_eq!(
+                    first.rows.windows(text.len()).any(|bytes| bytes == text),
+                    author == viewer,
+                    "viewer {viewer}, {review}\n{case}"
+                );
+            }
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
 }

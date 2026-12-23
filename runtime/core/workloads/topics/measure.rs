@@ -28,6 +28,10 @@ use serde_json::{Value as Json, json};
 mod fixture;
 use fixture::*;
 
+#[path = "statistics.rs"]
+mod statistics;
+use statistics::timing_statistics;
+
 const SAMPLES: usize = 300;
 const SIZES: [usize; 3] = [100, 1000, 10000];
 const READS: [&str; 4] = [
@@ -54,9 +58,7 @@ impl Series {
     fn output(&self, label: Json) {
         assert_eq!(self.time.len(), SAMPLES);
         let mut result = label.as_object().unwrap().clone();
-        let mut times = self.time.clone();
-        times.sort_by(f64::total_cmp);
-        let percentile = |percent: usize| times[(SAMPLES * percent).div_ceil(100) - 1];
+        result.extend(timing_statistics(&self.time).as_object().unwrap().clone());
         let median = |field: fn(&Work) -> u64| {
             let mut values = self.work.iter().map(field).collect::<Vec<_>>();
             values.sort_unstable();
@@ -65,14 +67,6 @@ impl Series {
         result.extend(
             json!({
                 "kind": "figure",
-                "samples": times.len(),
-                "min_ms": times[0],
-                "mean_ms": times.iter().sum::<f64>() / SAMPLES as f64,
-                "median_ms": (times[SAMPLES / 2 - 1] + times[SAMPLES / 2]) / 2.0,
-                "p75_ms": percentile(75),
-                "p95_ms": percentile(95),
-                "p99_ms": percentile(99),
-                "max_ms": times[SAMPLES - 1],
                 "rows_read": median(|w| w.rows_read),
                 "pages_read": median(|w| w.pages_read),
                 "bytes_read": median(|w| w.bytes_read),

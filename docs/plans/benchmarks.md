@@ -117,11 +117,13 @@ After a failed comparison, the workflow does these steps:
 
 1. It repeats the comparison once for the actions that failed. If they pass, the
    run passes and its summary says that it was repeated.
-2. It finds the cause. It compares published programs from between the last
-   passing night and tonight, and halves the range each time. Not every commit has
-   a published program, so the result is one commit or a short range. When it
-   cannot narrow the range, for example because the programs have expired, the
-   Topic gives the whole range and says that the cause was not found.
+2. It finds the cause. It builds and times versions from between the last
+   passing night and tonight, and halves the range each time, until one commit is
+   left. A page timing runs a server, a compiler, a browser module and a loader
+   for its data, all built from the version that it times. Only `cf` is published,
+   and not for every commit. When it cannot narrow the range further,
+   for example because the time for the search has run out, the Topic says
+   that the cause was not found, and why, and gives the range that remains.
 3. It files a Topic on the team board. The Topic names the action, the timings
    before and after, the commits with their authors, and the run.
 

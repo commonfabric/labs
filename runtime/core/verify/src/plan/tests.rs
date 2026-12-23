@@ -2,6 +2,8 @@ use std::{cell::RefCell, collections::BTreeSet};
 
 use super::{reasons::*, *};
 
+mod charges;
+
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
 const INT: TypeId = TypeId(2);
@@ -2028,6 +2030,11 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
     };
     mutation(&plan, EventPrediction, indirect);
+    // A declared query counts, even if the function does not run it.
+    mutation(&plan, EventPrediction, |plan| {
+        let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+        handler.effects.reads.queries.insert(PRESENT);
+    });
     let id = VerbId(1);
     let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
     handler.exported_verb = Some(id);
@@ -4073,7 +4080,7 @@ fn collection_field_read_requires_both_relations() {
         target: RELATION,
     };
     let budget = schema::Budget::default();
-    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    let schema = Schema::new(&plan, vec![], &budget, false).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {
@@ -4746,7 +4753,7 @@ fn only_control_bindings_can_establish_person_input() {
     events.insert("input".into(), event.clone());
     let direct = |plan: &ExecutablePlan| {
         let budget = schema::Budget::default();
-        let inputs = Schema::new(plan, vec![], &budget)
+        let inputs = Schema::new(plan, vec![], &budget, false)
             .unwrap()
             .display_columns()
             .unwrap();
@@ -4844,7 +4851,7 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
         let function = FunctionId(3);
         let check = |plan: &ExecutablePlan| {
             let budget = schema::Budget::default();
-            Schema::new(plan, vec![], &budget)
+            Schema::new(plan, vec![], &budget, false)
                 .unwrap()
                 .display_columns()
         };
@@ -6001,6 +6008,34 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
     }
+    for (name, ty, value, valid) in [
+        ("role", STRING, "img".into(), true),
+        ("role", STRING, "presentation".into(), true),
+        ("role", STRING, "button".into(), false),
+        ("aria-label", STRING, "Full moon".into(), true),
+        ("aria-hidden", STRING, "true".into(), true),
+        ("aria-hidden", STRING, "yes".into(), false),
+        ("aria-expanded", STRING, "true".into(), false),
+    ]
+    .map(|(name, ty, value, valid): (_, _, Text, _)| (name, ty, Literal::String { value }, valid))
+    .into_iter()
+    .chain([
+        ("aria-hidden", BOOL, Literal::Bool { value: true }, true),
+        ("fill", BOOL, Literal::Bool { value: true }, false),
+    ]) {
+        plan.constants.truncate(constant.0 as usize);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: value.clone(),
+        });
+        let mut svg = element("svg", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut svg else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {value:?}");
+    }
 }
 
 #[test]
@@ -6023,6 +6058,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("a", "href", "https://example.org", false),
         ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
+        ("p", "aria-describedby", "hint", true),
+        ("p", "aria-owns", "x", false),
+        ("p", "ARIA-FlowTo", "x", false),
+        ("p", "aria-activedescendant", "x", false),
+        ("div", "aria-modal", "true", false),
     ] {
         let mut plan = query_fixture();
         let id = ConstantId(plan.constants.len() as u32);

@@ -2,6 +2,8 @@
 
 import type { Browser, Page } from "playwright-core";
 
+import { minOf } from "@commonfabric/collections/math";
+
 import { bindFixture } from "../integration/browser.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
@@ -139,15 +141,21 @@ export async function calibrate(
             };
             socket.onerror = () => reject(new Error("Echo failed"));
           }), bytes);
-      const nativeMs = await echo();
+      // One slow exchange must not pass for latency that Chrome adds.
+      const fastest = async (bytes = 0) => {
+        const times = [];
+        for (let i = 0; i < 5; i++) times.push(await echo(bytes));
+        return minOf(times);
+      };
+      const nativeMs = await fastest();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
       await page.evaluate(transport, { rtt: delay, mbps });
-      const measuredMs = await echo();
+      const measuredMs = await fastest();
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
       const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
-      const transferMs = mbps && await echo(size) - measuredMs;
+      const transferMs = mbps && await fastest(size) - measuredMs;
       if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
         throw new Error(
           `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
@@ -779,11 +787,13 @@ export async function browserSample(
           "beforeinput",
         );
         await mode(page, "Activity");
-        await input(page, "Search").fill("");
 
-        stage = "comment setup";
+        // The first opening includes the server's first read of the board. By
+        // now the server holds it, as a long-running server does.
+        stage = "second viewer navigation";
         bob = await open(1);
-        await bob.open();
+        samples[prefix + "openWarm"] = await bob.open();
+        stage = "comment setup";
         const peer = bob.page;
         const from = first.numericId;
         await go(peer, read(first), () => link(peer, sidebar, from).click());
