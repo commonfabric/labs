@@ -658,6 +658,7 @@ mod tests {
     };
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+    use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
     use commonfabric_core_verify::MemberColumn;
 
     #[test]
