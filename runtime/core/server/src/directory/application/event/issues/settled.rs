@@ -97,7 +97,10 @@ fn logged(query: &QueryDef) -> bool {
 fn computes(op: &Operation) -> bool {
     use Operation::*;
     match op {
-        Library { op, .. } => op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
+        Library { op, .. } => match *op {
+            LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY => true,
+            op => op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
+        },
         Constant { .. }
         | Not { .. }
         | BoolEq { .. }

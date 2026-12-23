@@ -29,16 +29,15 @@ the same pull request.
 
 ## Rules and time
 
-1. [ ] **Record a rule whose query fails.** When the query behind `once` or
-   `agent` runs out of fuel or exceeds a limit, the server marks the event as
-   delivered, and nothing records that the rule stopped. No rule of the
-   specification covers this case, so add one beside
-   [VIEW-69](../specs/compiled-row-runtime/07-queries-views-and-rules.md).
-   Record the failure and the name of the limit for the operator. Show it to the
-   person who installed the pattern only where
+1. [ ] **Record a rule whose query fails.** The operator's log names a rule of
+   `once` or `agent` whose query failed, with the cause
+   ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)), and
+   a commit that changes nothing the query reads does not evaluate the rule. A
+   person who may not read the log learns of the failure only where
    [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md) allows,
    because whether a query reaches a limit can depend on rows that person may
-   not read. Anything more waits for the ruling in step 10. Then evaluate such a
+   not read. Anything more waits for the ruling in step 10. A write to a
+   collection still evaluates the rules over it for every row. Evaluate such a
    rule from the rows a commit changed instead of reading the whole collection.
    _Done when_ a test drives a rule past its limit and reads the record as the
    operator, an unrelated write loads no rows for the rule, and a write to one

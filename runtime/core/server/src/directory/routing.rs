@@ -13091,7 +13091,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let shared = &directory.shared;
         let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
         let path = super::super::sharded_path(&dir.path().join("data"), space.id);
-        let mut store = Store::open(&path.join("space.sqlite"))?;
+        let mut store = Store::open(path.join("space.sqlite"))?;
         let member = Subject::Principal(second.session.principal);
         store.set_member(member, Some(Role::Writer))?;
         store.park()?;
