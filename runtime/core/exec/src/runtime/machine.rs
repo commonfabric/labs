@@ -946,7 +946,7 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Carries the parent's selection across one edge of a shared value.
     fn child(&mut self, parent: &Datum, child: &Datum) -> Step<Datum> {
-        self.inherit_selection(parent.selected, child.clone())
+        Ok(parent.project(child, self.labels)?)
     }
 
     fn inherit_selection(&mut self, selected: bool, value: Datum) -> Step<Datum> {

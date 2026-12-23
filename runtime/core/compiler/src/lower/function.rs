@@ -624,8 +624,8 @@ impl<'a> Lower<'a, '_> {
     /// implicit reference to an initialized state column, or a member of a
     /// referenced instance, can be omitted. An event is refused when one of its
     /// handler's inputs is unavailable, so a handler that does not use a member
-    /// must not take it (XSPACE-56). A handler that asks `isUnavailable` about a
-    /// member needs access to it.
+    /// must not take it (XSPACE-56). A handler that asks `isUnavailable` or
+    /// `isSyncing` about a member needs access to it.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
         let mut candidates = Set::new();
         for (name, value) in &f.slots {
