@@ -76,3 +76,8 @@ T-CORE-20
 # LIFE-93), which are not built.
 T-LIFE-26
 T-LIFE-27
+
+# Lifecycle and migration: the source of a release (LIFE-97). Run by
+# server/src/follow/compare/tests.rs and
+# exec/src/space_instance/following/cutover.rs.
+T-LIFE-28

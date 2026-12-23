@@ -132,6 +132,33 @@ export const Work = pattern((s: PatternState<State>) => {{
     }
 }
 
+// The view computes an optional field that has a value as `Some`. The event
+// holds the value itself, as an event from a page does.
+#[test]
+fn a_computed_event_holds_the_value_of_an_optional_field() {
+    let mut tasks = Tasks::new(
+        r#"
+import {handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface State { tasks: {text: string; done?: string}[]; last: string }
+const store = handler<{done?: string}, State>(({done}, s) => { s.last = done ?? "none"; });
+export const Work = pattern((s: PatternState<State>) => {
+  const save = store(s);
+  return {
+    save,
+    runs: s.tasks.map((task) => once(save, {done: task.done}, task.text).pending),
+  };
+});
+"#,
+    );
+    let public = tasks.labels.public();
+    tasks.insert(1, &public, &[("text", "a")]);
+    tasks.insert(2, &public, &[("text", "b"), ("done", "yes")]);
+    let mut events = tasks.events();
+    events.sort_by_key(|event| event.owner);
+    let values: Vec<_> = events.iter().map(first_text).collect();
+    assert_eq!(values, [&Value::Undefined, &Value::Text("yes".into())]);
+}
+
 #[derive(Default)]
 struct Requests(RefCell<Vec<Asked>>);
 
