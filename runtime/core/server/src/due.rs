@@ -38,11 +38,11 @@ pub fn step(now: i64, at: Option<i64>, digest: [u8; 32], recorded: Option<&DueEv
 /// would have returned an event that is still there. A query leaves out the
 /// rows that its reader may not see, and in the user scope it returns the
 /// events of one person.
-pub fn withdrawn<'a>(
-    recorded: &'a [DueEvent],
+pub fn withdrawn(
+    recorded: &[DueEvent],
     returned: impl Fn(&DueEvent) -> bool,
     visible: impl Fn(&DueEvent) -> bool,
-) -> impl Iterator<Item = &'a DueEvent> {
+) -> impl Iterator<Item = &DueEvent> {
     recorded
         .iter()
         .filter(move |due| !returned(due) && visible(due))
