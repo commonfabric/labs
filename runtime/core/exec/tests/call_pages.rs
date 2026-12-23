@@ -12,10 +12,10 @@ const DECLARATIONS: &str = r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default,
     type PerSession,UI} from "@commonfabric/pattern-language";
 type Room = InstanceRef<{n:number;join:Verb<{by:number}>}>;
-type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:Room[];
+type Board = InstanceRef<{n:number;title:string;items:{id:number}[];rooms:{room:Room}[];
     page:(q:{at:number})=>{size:number};add:Verb<{by:number}>;post:Verb<{text:string}>}>;
 type State = {
-    board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
+    main:Board; board?:Board; other?:Board; saved:Default<number,3>; open:Default<boolean,false>;
     note:Default<string,"">; items:Default<number[],[]>; boards:Default<{board:Board}[],[]>;
     draft:PerSession<Default<string,"">>; tab:PerSession<Default<string,"a">>;
 };
@@ -30,10 +30,16 @@ struct View {
 impl View {
     /// Compiles a view with the given handlers and markup.
     fn new(declarations: &str, markup: &str) -> Self {
+        Self::with(declarations, "", markup)
+    }
+
+    /// Compiles a view that also has the statements in `body`.
+    fn with(declarations: &str, body: &str, markup: &str) -> Self {
         let source = format!(
             "{DECLARATIONS}{declarations}
 export const View = pattern((s:PatternState<State>)=>{{
-    const {{board,other}}=s;
+    const {{board,other,main}}=s;
+    {body}
     return {{[UI]:<div>{markup}</div>}};
 }});"
         );
@@ -173,6 +179,8 @@ fn a_button_sends_constants_and_exports_of_the_called_instance() {
         "post({text:board.title})",
         "add({by:board.page({at:1}).size})",
         "add({by:board.items.length})",
+        "add({by:board.items.filter(i=>i.id>1).length})",
+        "add({by:board.items.find(i=>i.id===1)?.id ?? 0})",
     ] {
         assert!(!button(argument), "{argument}");
     }
@@ -212,18 +220,40 @@ fn an_export_of_another_instance_counts_as_stored_data() {
 
 #[test]
 fn a_button_beside_each_row_of_the_called_instance_sends_its_exports() {
-    let list = |list: &str, call: &str| {
-        let markup = format!(
-            "{{board!==undefined && {list}.map(i=><button onClick={{()=>{call}}}>Go</button>)}}"
-        );
+    let list = |rows: &str, call: &str, shown: &str| {
+        let markup = format!("{{{rows}.map(i=><button onClick={{()=>{call}}}>{shown}</button>)}}");
         argument("", &markup)
     };
-    assert!(!list("board.items", "board.add({by:i.id})"));
-    assert!(!list("board.items", "board.add({by:1})"));
-    assert!(list("board.items", "board.add({by:i.id+s.saved})"));
-    assert!(list("s.items", "board.add({by:i})"));
-    assert!(!list("board.rooms", "i.join({by:i.n})"));
-    assert!(list("board.rooms", "i.join({by:s.saved})"));
+    for (rows, call, stored) in [
+        ("main.items", "main.add({by:i.id})", false),
+        ("main.items", "main.add({by:1})", false),
+        ("main.items.filter(i=>i.id>1)", "main.add({by:i.id})", false),
+        ("main.items.slice(0,3)", "main.add({by:i.id})", false),
+        ("main.rooms", "i.room.join({by:1})", false),
+        ("main.items", "main.add({by:i.id+s.saved})", true),
+        ("main.items", "main.add({by:s.saved})", true),
+        // Which rows have a button depends on stored data.
+        (
+            "main.items.filter(i=>i.id===s.saved)",
+            "main.add({by:i.id})",
+            true,
+        ),
+        ("s.items", "main.add({by:i})", true),
+        ("s.items.filter(n=>main.n>0)", "main.add({by:i})", true),
+        ("main.rooms", "i.room.join({by:s.saved})", true),
+    ] {
+        assert_eq!(list(rows, call, "Go"), stored, "{rows} {call}");
+    }
+    let shown = |shown: &str| list("main.items", "main.add({by:i.id})", shown);
+    assert!(!shown("{s.note}"), "the button only shows the note");
+}
+
+/// The rows of one query come from a chain of functions.
+#[test]
+fn a_condition_holds_only_in_the_function_that_it_is_in() {
+    let markup = "{main.items.map(i=>({v:s.open?i.id:s.saved})).map(r=>
+        s.open && <button onClick={()=>main.add({by:r.v})}>Go</button>)}";
+    assert!(argument("", markup));
 }
 
 #[test]
@@ -268,11 +298,20 @@ fn buttons_can_send_different_instances_their_own_exports() {
     assert!(!argument("", markup));
 }
 
+/// An event names the instance that its handler calls.
 #[test]
-fn a_button_that_calls_one_of_two_instances_cannot_send_the_exports_of_one() {
-    let markup = "{board!==undefined && other!==undefined &&
-        <button onClick={()=>(s.open?board:other).add({by:other.n})}>Go</button>}";
-    assert!(argument("", markup));
+fn an_event_that_names_one_of_two_instances_cannot_send_the_exports_of_one() {
+    let go = "const go = handler<{to:Board;by:number},State>(({to,by},_)=>{to.add({by});});";
+    let press = |event: &str| {
+        let markup = format!(
+            "{{board!==undefined && other!==undefined &&
+            <button onClick={{()=>go(s)({event})}}>Go</button>}}"
+        );
+        argument(go, &markup)
+    };
+    assert!(!press("{to:other,by:other.n}"));
+    assert!(press("{to:other,by:board.n}"));
+    assert!(press("{to:s.open?board:other,by:other.n}"));
 }
 
 #[test]
@@ -288,18 +327,31 @@ fn an_event_shows_which_references_are_stored() {
 /// Twelve steps make a value with thousands of parts.
 #[test]
 fn a_value_with_many_parts_counts_as_a_whole() {
-    let mut steps = "const a0={l:s.saved,r:1};".to_owned();
-    for step in 0..12 {
-        steps += &format!("const a{}={{l:a{step},r:a{step}}};", step + 1);
-    }
-    let press = |by: &str| {
-        let pass = PASS.replace("const pass", "const call");
-        let markup = format!(
-            "{{(()=>{{{steps} return <button onClick={{()=>call(s)({{by:{by}}})}}>Go</button>;}})()}}"
-        );
-        argument(&pass, &markup)
+    let press = |steps: usize, by: &str| {
+        let mut body = "const a0={l:s.saved,r:1};".to_owned();
+        for step in 0..steps {
+            body += &format!("const a{}={{l:a{step},r:a{step}}};", step + 1);
+        }
+        let markup = format!("<button onClick={{()=>pass(s)({{by:{by}}})}}>Go</button>");
+        View::with(PASS, &body, &markup).page().argument
     };
-    assert!(press("a12.l.r.l.r.l.r.l.r.l.r.l.r.l"));
+    assert!(!press(1, "a1.l.r"));
+    assert!(press(1, "a1.r.l"));
+    assert!(press(12, "a12.l.r.l.r.l.r.l.r.l.r.l.r.r"));
+}
+
+#[test]
+fn a_collection_holds_what_a_loop_puts_into_it() {
+    let press = |items: &str| {
+        let body = format!(
+            "const m=new Map<string,number>();
+            for (const i of {items}) m.set(\"all\",i);"
+        );
+        let markup = r#"<button onClick={()=>pass(s)({by:m.get("all")??0})}>Go</button>"#;
+        View::with(PASS, &body, markup).page().argument
+    };
+    assert!(press("s.items"));
+    assert!(!press("[1,2]"));
 }
 
 #[test]

@@ -1167,7 +1167,8 @@ const note = handler<{n:number},State>(({n},s)=>{s.seen=n;});
 export const Watcher = pattern((s:PatternState<State>)=>{
     const {board}=s;
     const send = note(s);
-    const sent = once(send, board!==undefined && board.n>0 ? {n:board.n} : undefined);
+    const event = board!==undefined && board.n>0 ? {n:board.n} : undefined;
+    const sent = once(send, event, board!==undefined ? board.n : 0);
     return {connect:connect(s),send,seen:s.seen,pending:sent.pending,[UI]:<p>{s.seen}</p>};
 });
 "#;
