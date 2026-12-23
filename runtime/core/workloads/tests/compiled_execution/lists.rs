@@ -113,22 +113,39 @@ fn a_list_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
 }
 
 #[test]
-fn a_filtered_list_beside_a_value_reads_more_rows_than_one_array_holds() {
-    let mut app = board(
-        "const other=s.tags.length;",
-        "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
-    );
-    let first = app.item(1, "one", 1., "a");
-    let group = app.field(first.relation, "group");
-    let mut other = app.world.rows[&first].clone();
-    other.fields.insert(group, app.value(text("b")));
-    for n in 0..5_000u32 {
-        let mut id = [2; 32];
-        id[..4].copy_from_slice(&n.to_le_bytes());
-        let id = Id::from_bytes(id);
-        app.world.rows.insert(RowKey { id, ..first }, other.clone());
+fn a_list_reads_more_rows_than_one_array_holds() {
+    const ROWS: u32 = 5_000;
+    for statement in ["", "const other=s.tags.length;"] {
+        for (list, rows, last) in [
+            ("s.items.map(i=>i.text)", ROWS as usize, text("one")),
+            (
+                "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
+                ROWS as usize,
+                text("one"),
+            ),
+            ("s.items.filter(i=>i.at>0).length", 1, number(5_000.)),
+            ("s.items.filter(({at})=>at>0).length", 1, number(5_000.)),
+            ("s.items.some(i=>i.at>0)", 1, Value::Bool(true)),
+            ("s.items.every(i=>i.at<0)", 1, Value::Bool(false)),
+        ] {
+            let mut app = board(statement, list);
+            let first = app.item(1, "one", 1., "a");
+            let other = app.world.rows[&first].clone();
+            for n in 1..ROWS {
+                let mut id = [2; 32];
+                id[..4].copy_from_slice(&n.to_le_bytes());
+                let id = Id::from_bytes(id);
+                app.world.rows.insert(RowKey { id, ..first }, other.clone());
+            }
+            let mut counts = EvalCounters::default();
+            let output = app.query_with_budget(app.list(), &mut counts, 100_000_000);
+            let limit = counts.limit;
+            let output = output.unwrap_or_else(|e| panic!("{statement} {list} {e:?} {limit:?}"));
+            assert_eq!(output.rows.len(), rows, "{statement} {list}");
+            let (value, _) = app.resolved(&output.rows[rows - 1].record).pop().unwrap();
+            assert_eq!(value, Some(last), "{statement} {list}");
+        }
     }
-    assert_eq!(app.outputs("list"), [text("one")]);
 }
 
 #[test]

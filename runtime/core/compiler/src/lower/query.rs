@@ -331,7 +331,17 @@ impl<'a> Lower<'a, '_> {
         }
         let mut slices = slices.into_iter();
         let rel = &self.plan.relations[&relation];
-        let row_type = rel.row_type;
+        let (existence, dynamic) = (
+            rel.policies.existence,
+            rel.policies.declared_floor != rel.policies.write_ceiling,
+        );
+        // A count takes references, because an array holds fewer rows by value.
+        let row_type = match rel.row_type {
+            row_type if reduction => self.ty(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            }),
+            row_type => row_type,
+        };
         let query = QueryId(id);
         let mut nodes = vec![QueryNode {
             row_type,
@@ -341,13 +351,8 @@ impl<'a> Lower<'a, '_> {
             node: NodeId(0),
             row_type,
         };
-        let mut membership = Trace::from([self.influence(
-            &frame,
-            &collection,
-            source.span(),
-            rel.policies.existence,
-            rel.policies.declared_floor != rel.policies.write_ceiling,
-        )]);
+        let mut membership =
+            Trace::from([self.influence(&frame, &collection, source.span(), existence, dynamic)]);
         membership.extend(bounded.trace);
         let mut fields = Map::new();
         let file = frame.file.clone();
@@ -383,7 +388,11 @@ impl<'a> Lower<'a, '_> {
             let mut stage = Frame::empty(&module, id_for_stage, true);
             for p in &body.params.items {
                 let row = stage.param(row_type);
-                stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
+                if reduction {
+                    self.bind_value(&mut stage, &p.pattern, row)?;
+                } else {
+                    stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
+                }
             }
             let result = body
                 .returned()

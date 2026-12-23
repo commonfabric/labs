@@ -7,7 +7,7 @@ use commonfabric_core_ir::plan::{
 };
 
 /// Each expression over `s.items`.
-const LISTS: [&str; 45] = [
+const LISTS: [&str; 50] = [
     "s.items.map(i=>i.text)",
     "s.items.map(i=>({text:i.text,at:i.at}))",
     "s.items.map(({text,at})=>({text,at}))",
@@ -22,6 +22,11 @@ const LISTS: [&str; 45] = [
     "s.items.filter(i=>i.done).map(i=>i.text)",
     "s.items.filter(i=>i.done).filter(i=>i.at>2).map(i=>i.text)",
     "s.items.filter(i=>i.done).length",
+    "s.items.filter(({done})=>done).length",
+    "s.items.filter(i=>i.note!==undefined&&i.note.length>2).length",
+    "s.items.filter(i=>i.labels.includes(i.group)).length",
+    "s.items.filter(i=>s.tags.some(t=>t.group===i.group)).length",
+    "s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).length",
     "s.items.some(i=>i.done)",
     "s.items.every(i=>i.done)",
     "s.items.toReversed().map(i=>i.text)",
