@@ -3,6 +3,8 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
 mod list;
@@ -10,6 +12,7 @@ mod presence;
 mod selection;
 mod shared;
 mod style;
+pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =
     "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
@@ -61,6 +64,7 @@ struct Projection {
     disclosures: Vec<Vec<ValueId>>,
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
+    private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
 }
 
@@ -89,6 +93,7 @@ impl Projection {
             disclosures: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
+            private_texts: vec![],
             deferred: Map::new(),
         }
     }
@@ -183,12 +188,16 @@ impl<'a> Lower<'a, '_> {
                 let trace = [self.influence(&inner, "event", m.span, None, true)].into();
                 values.insert(
                     field,
-                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                    inner.push(
+                        self.read_type(&def),
+                        Operation::RowGet { row: row.id, field },
+                        trace,
+                    ),
                 );
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();
@@ -230,8 +239,57 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        let mut pending = vec![function];
+        let mut seen = Set::new();
+        let mut found = false;
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = &self.plan.functions[id.0 as usize];
+                pending.extend(&function.calls);
+                function.body.operations(&mut |op| {
+                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                });
+            }
+        }
+        found
+    }
+
+    /// Reports whether a handler changes state of the session. Only the
+    /// browser applies such a change (CLIENT-54).
+    pub(super) fn changes_session(&self, h: &HandlerDef) -> bool {
+        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        // The type names the row also where a child pattern writes a field of
+        // its parent, which is no slot of the child's own state.
+        let refers = |input: &InputId| {
+            let input = &self.plan.inputs[input];
+            let TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::Collection { row_type }
+                    | RefKind::Output { row_type },
+            } = &self.plan.types[input.ty.0 as usize]
+            else {
+                return false;
+            };
+            let mut relations = self.plan.relations.values();
+            input.scope == Some(Scope::PerSession)
+                || relations.any(|r| r.row_type == *row_type && r.scope == Scope::PerSession)
+        };
+        let effects = &h.effects;
+        let mut written = effects.writes_through_parameters.keys();
+        effects.creates.iter().chain(&effects.removes).any(session)
+            || effects.writes.iter().any(|field| session(&field.relation))
+            || written.any(|param| h.state.get(param).is_some_and(refers))
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
         if self.reviewable(id)
+            || self.server_only(h.function)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -563,7 +621,8 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown event field"))?
                             as u32,
                     );
-                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    let want = self.read_type(&fields[&id]);
+                    let value = self.expected(f, &prop.value, want)?;
                     arguments.insert(
                         id,
                         EventArgument::Column {
@@ -806,6 +865,11 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.prediction_holes(&mut root, &p.affected);
+        self.private_texts.extend(
+            std::mem::take(&mut p.private_texts)
+                .into_iter()
+                .map(|(hole, text)| (id, hole, text)),
+        );
         if !p.editors.is_empty() {
             self.plan
                 .interface
@@ -968,7 +1032,11 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && (self.is_instance(value)
                 || self.plan.types[value.0 as usize] == TypeDef::Blob
-                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
+                || deferred
+                    && matches!(
+                        self.plan.types[value.0 as usize],
+                        TypeDef::Principal | TypeDef::Union { .. }
+                    ))
         {
             FieldType {
                 optional: true,
@@ -1260,7 +1328,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),
@@ -1373,6 +1444,65 @@ impl<'a> Lower<'a, '_> {
         Ok(node)
     }
 
+    /// The private field that a text control shows, directly or with a literal
+    /// for an empty one. Other values can hold public text, so they pass.
+    fn private_text(
+        &self,
+        f: &Frame,
+        tag: &str,
+        e: &Expression,
+        value: &Value,
+    ) -> Option<PrivateText> {
+        if !matches!(tag, "cf-input" | "cf-textarea") {
+            return None;
+        }
+        let mut shown = e.get_inner_expression();
+        while let Expression::LogicalExpression(choice) = shown
+            && matches!(choice.operator.as_str(), "??" | "||")
+            && match choice.right.get_inner_expression() {
+                Expression::StringLiteral(_) => true,
+                Expression::TemplateLiteral(text) => text.expressions.is_empty(),
+                _ => false,
+            }
+        {
+            shown = choice.left.get_inner_expression();
+        }
+        let Binding::Field(name) = self.binding(f, shown)? else {
+            return None;
+        };
+        let slot = self.state.get(&name)?;
+        let relation = &self.plan.relations[&slot.relation];
+        value.trace.iter().find(|read| {
+            let policy = read
+                .policy
+                .and_then(|id| self.plan.policies.get(&PolicyId(id)));
+            read.read == name && policy.is_some_and(flow::restricts_readers)
+        })?;
+        let personal = matches!(relation.scope, Scope::PerUser | Scope::PerSession);
+        let mut ty = &self.plan.types[value.ty.0 as usize];
+        while let TypeDef::Optional { value } = ty {
+            ty = &self.plan.types[value.0 as usize];
+        }
+        let advice = if personal && *ty == TypeDef::String {
+            format!(
+                "Give the control one edit handler that writes its text to `{name}` and does \
+                 nothing else, and derive other values in the view"
+            )
+        } else {
+            format!(
+                "Edit a private text in a `PerUser` or `PerSession` field, and write `{name}` \
+                 in another handler"
+            )
+        };
+        let message = format!("`{tag}` would stay blank, because `{name}` is private. {advice}");
+        Some(PrivateText {
+            row_type: relation.row_type,
+            field: slot.field?,
+            personal,
+            error: self.graph.error(&f.file, e.span(), "CLIENT-62", message),
+        })
+    }
+
     fn event_tree(
         &mut self,
         f: &mut Frame,
@@ -1405,6 +1535,7 @@ impl<'a> Lower<'a, '_> {
         p.affected.clone_from(&shared.affected);
         // Shared children keep their editor and disclosure bindings in each arm.
         p.editors.clone_from(&shared.editors);
+        p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1521,19 +1652,35 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
+                        if vector {
+                            return Err(self.graph.error(
+                                &f.file,
+                                a.span,
+                                "PLAN-7",
+                                format!(
+                                    "A drawing handles no events. Put `{key}` on an element \
+                                     around it."
+                                ),
+                            ));
+                        }
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
@@ -1555,16 +1702,14 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
-                    if key == "style" {
+                    if key == "style" && !vector {
                         self.style(f, p, e)?
-                    } else if vector
-                        && matches!(key, "aria-label" | "aria-hidden" | "role")
-                        && let Expression::StringLiteral(s) = e.get_inner_expression()
-                    {
-                        let ty = self.ty(TypeDef::String);
-                        let value = crate::frontend::literal(s);
+                    } else if vector {
+                        let (ty, value) = drawn(e)
+                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                        let ty = self.ty(ty);
                         Attribute::Constant {
-                            value: self.constant(ty, Literal::String { value }),
+                            value: self.constant(ty, value),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -1583,9 +1728,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1626,7 +1769,12 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        let private = match key {
+                            "value" => self.private_text(f, tag, e, &value),
+                            _ => None,
+                        };
                         let hole = p.hole(value, sink);
+                        p.private_texts.extend(private.map(|text| (hole, text)));
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
@@ -1677,6 +1825,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported attribute value")),
             };
+            if vector
+                && let Attribute::Constant { value } = value
+                && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
+                && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
+            {
+                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+            }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
@@ -3437,7 +3592,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3680,7 +3835,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }
@@ -3740,6 +3894,18 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a literal attribute of a drawing. The template holds a number as text.
+fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let value = match (e.get_inner_expression(), scalar(e)) {
+        (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (_, Some((_, Literal::Number { value }))) => {
+            to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
+        }
+        (_, literal) => return literal,
+    };
+    Some((TypeDef::String, Literal::String { value }))
 }
 
 /// Reads a number or a boolean written directly as a component property.

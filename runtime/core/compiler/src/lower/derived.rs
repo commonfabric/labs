@@ -303,7 +303,7 @@ impl Lower<'_, '_> {
             payload.trace.clone(),
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         flow.name = format!("request to {sink}");
         flow.dynamic = true;
         flow.destination.insert(destination);

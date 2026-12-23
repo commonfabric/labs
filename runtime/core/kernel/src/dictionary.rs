@@ -22,6 +22,14 @@ pub struct LabelId {
     index: u32,
 }
 
+/// The claim whose subject `principalOf` reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrincipalClaim {
+    AuthoredBy,
+    AuthoredFor,
+    Represents,
+}
+
 /// The canonical class shape. Use `resolve` on the dictionary for decisions.
 #[derive(Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
@@ -235,6 +243,11 @@ impl LabelDictionary {
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
     }
 
+    /// Returns who may read a class: its label without the integrity.
+    pub fn readers(&self, id: LabelId) -> Result<FactoredLabel, KernelFault> {
+        Ok(self.get(id)?.0.without_integrity())
+    }
+
     /// RULING-PENDING(LABEL-104) Reads one distinct visible subject across
     /// the projected fields. The observation includes link and control labels.
     pub fn principal_of<'a>(
@@ -242,7 +255,7 @@ impl LabelDictionary {
         clearance: &Clearance,
         fields: impl IntoIterator<Item = &'a TimedLabel>,
         observation: &TimedLabel,
-        represents: bool,
+        claim: PrincipalClaim,
     ) -> Result<(Option<String>, TimedLabel), KernelFault> {
         use crate::IntegrityAtom;
         let mut subject: Option<String> = None;
@@ -254,9 +267,19 @@ impl LabelDictionary {
                 continue;
             }
             for atom in self.resolve(field)?.integrity() {
-                let name = match atom {
-                    IntegrityAtom::AuthoredBy { sender, .. } if !represents => sender,
-                    IntegrityAtom::RepresentsPrincipal { subject } if represents => subject,
+                let name = match (claim, atom) {
+                    // Direct authorship also answers the weaker question.
+                    (
+                        PrincipalClaim::AuthoredBy | PrincipalClaim::AuthoredFor,
+                        IntegrityAtom::AuthoredBy { sender, .. },
+                    ) => sender,
+                    (PrincipalClaim::AuthoredFor, IntegrityAtom::AuthoredFor { principal, .. }) => {
+                        principal
+                    }
+                    (
+                        PrincipalClaim::Represents,
+                        IntegrityAtom::RepresentsPrincipal { subject },
+                    ) => subject,
                     _ => continue,
                 };
                 if let Some(previous) = &subject {
@@ -273,9 +296,11 @@ impl LabelDictionary {
     /// Removes value-bound authorship when control flow selects a component.
     pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(label)?;
-        let authored =
-            |atom: &crate::IntegrityAtom| matches!(atom, crate::IntegrityAtom::AuthoredBy { .. });
-        if !original.integrity().iter().any(authored) {
+        if !original
+            .integrity()
+            .iter()
+            .any(crate::IntegrityAtom::is_authorship)
+        {
             return Ok(label.clone());
         }
         self.intern(FactoredLabel::new(
@@ -284,7 +309,7 @@ impl LabelDictionary {
                 integrity: original
                     .integrity()
                     .iter()
-                    .filter(|atom| !authored(atom))
+                    .filter(|atom| !atom.is_authorship())
                     .cloned()
                     .collect(),
             },
@@ -552,7 +577,9 @@ mod tests {
         let missing = field("", true);
         let public = labels.public();
         let mut get = |fields: Vec<&TimedLabel>, link| {
-            labels.principal_of(&clearance, fields, link, true).unwrap()
+            labels
+                .principal_of(&clearance, fields, link, PrincipalClaim::Represents)
+                .unwrap()
         };
         let redacted = get(vec![&private], &public);
         assert_eq!(redacted, get(vec![&other], &public));

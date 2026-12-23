@@ -31,6 +31,10 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
+/// What to write instead of an operation that does not take `unknown`.
+pub(crate) const UNKNOWN: &str =
+    "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -96,6 +100,8 @@ pub(crate) enum Ty {
     View,
     Regex,
     Record(Rc<Fields>),
+    /// The requested headers of a response, under the names of the request.
+    Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
     Tuple(Rc<Vec<Ty>>),
@@ -128,7 +134,7 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -136,6 +142,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {
@@ -220,9 +228,26 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
+            _ => self.clone(),
+        }
+    }
+    /// Reports whether `null` is one of the type's values.
+    pub(crate) fn admits_null(&self) -> bool {
+        match self {
+            Self::Null | Self::Nullable(_) => true,
+            Self::Optional(x) => x.admits_null(),
+            _ => false,
+        }
+    }
+    /// The type of `value` in `value ?? fallback` where the fallback is not
+    /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
+    /// replaces both.
+    fn without_absence(&self) -> Self {
+        match self {
+            Self::Optional(x) => (**x).clone(),
             _ => self.clone(),
         }
     }
@@ -251,11 +276,12 @@ impl Ty {
         let (Self::Map(key, _) | Self::Set(key)) = self else {
             return Ok(());
         };
-        let key = match key.as_ref() {
-            Self::Optional(inner) => inner.as_ref(),
-            key => key,
-        };
+        let mut key = key.as_ref();
+        while let Self::Optional(inner) | Self::Nullable(inner) = key {
+            key = inner;
+        }
         match key {
+            Self::Null => true,
             Self::Row(id, _) | Self::Ref(id) => linked(id),
             Self::Principal | Self::Blob | Self::Instance(_) => true,
             _ => key.printable(),
@@ -320,7 +346,7 @@ impl Ty {
     fn shape_in_union(&self, tagged: bool) -> String {
         let kind = self.plan();
         match self {
-            T::Record(fs) | T::Row(_, fs) => {
+            T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                 let fields = fs
                     .iter()
                     .map(|(name, field)| {
@@ -373,7 +399,7 @@ impl Ty {
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
-            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
@@ -855,7 +881,7 @@ impl<'a> Checker<'a, '_> {
     fn charge_type(&mut self, t: &Ty) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Record(fs) | T::Row(_, fs) => {
+                T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                     for (k, f) in fs.iter() {
                         c.budget.charge(&c.file, k.len())?;
                         c.charge_type(&f.ty)?;
@@ -927,6 +953,32 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.present() == T::Opaque {
+                message = if b.present() == T::Opaque {
+                    "This value of type `unknown` can be absent. Compare it with `undefined` first."
+                } else {
+                    UNKNOWN
+                }
+                .into();
+            } else if b.present() == T::Opaque {
+                message = "Only a value from parsed JSON can have the type `unknown`, as in \
+                           `const page: { items: unknown[] } = JSON.parse(text)`. Write the type \
+                           of this value."
+                    .into();
+            } else if a.admits_null() && !b.admits_null() {
+                message = match (a, b) {
+                    (T::Null, T::Optional(_)) => {
+                        "This type allows an absent value and not `null`. Write `undefined`, or \
+                         leave the field out."
+                    }
+                    (T::Null, _) => "This type does not allow `null`.",
+                    _ => {
+                        "The value can be `null`, and this type does not allow it. Check the \
+                         value with `=== null` first. `??` replaces an absent value and keeps \
+                         `null`."
+                    }
+                }
+                .into();
             }
             Err(self.error(s, &message))
         }
@@ -934,8 +986,7 @@ impl<'a> Checker<'a, '_> {
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
             Ok(match (a, b) {
-                (_, T::Opaque)
-                | (T::Undefined, T::Void | T::Optional(_))
+                (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)

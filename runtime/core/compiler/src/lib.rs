@@ -59,6 +59,7 @@ pub mod table {
     }
 }
 mod types;
+mod version;
 
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
@@ -68,6 +69,7 @@ pub use frontend::{
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
+pub use version::{VERSION, is_older, recorded_version};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.
@@ -187,7 +189,8 @@ pub enum CompileResponse {
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
         /// Notices for the whole bundle, each once. A type-only check has the
-        /// flow notices, and a build adds those about cost and prediction.
+        /// flow notices, and a build adds those about cost, prediction and
+        /// lookups that no index serves.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<Diagnostic>,
     },

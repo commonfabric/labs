@@ -2070,6 +2070,12 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     }
+    // Only a proof that names the server its session opened on is evidence
+    // that another server accepts.
+    let evidence = opened_on
+        .as_ref()
+        .filter(|_| binding_proof_verified)
+        .and_then(|_| header.forwarded(&authority));
     let scope = Arc::new(Scope {
         space: header.space,
         epoch: header.target_epoch,
@@ -2115,6 +2121,10 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(evidence) = evidence {
+                let remote = state.directory.shared.remote.as_ref();
+                routing.peer.lend(remote, evidence);
+            }
             if let Some(session) = routed_session {
                 routing.peer.share_ids(state.routed_sessions.join(session));
             }

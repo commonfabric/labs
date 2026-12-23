@@ -13,6 +13,66 @@ pub(super) struct Application {
     pub has_view: bool,
 }
 
+impl<'a> Graph<'a, '_> {
+    /// Declaration and emission must agree on which maps expand in place.
+    pub(super) fn static_length(
+        &self,
+        file: &str,
+        source: &'a Expression<'a>,
+    ) -> Result<Option<usize>> {
+        let mut literal = source.get_inner_expression();
+        for _ in 0..64 {
+            literal = match literal {
+                Expression::Identifier(id) => {
+                    let Some(init) = self.symbol(file, id).and_then(|key| self.initializer(&key))
+                    else {
+                        break;
+                    };
+                    init.get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| self.error(file, call.span, "PLAN-4", "expected an array"))?
+                        .get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
+                    call.callee
+                        .as_member_expression()
+                        .ok_or_else(|| {
+                            self.error(file, call.span, "PLAN-4", "expected array method")
+                        })?
+                        .object()
+                        .get_inner_expression()
+                }
+                _ => break,
+            };
+        }
+        if let Expression::ArrayExpression(a) = literal
+            && !a
+                .elements
+                .iter()
+                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
+        {
+            return Ok(Some(a.elements.len()));
+        }
+        Ok(None)
+    }
+}
+
+// Preserve an existing single child's lock ID. The other positions depend
+// only on their enclosing indices, even if a nested list grows.
+pub(super) fn positioned_site(site: &str, positions: &[usize]) -> String {
+    if positions.iter().all(|&i| i == 0) {
+        return site.to_owned();
+    }
+    let mut key = format!("{site}/item");
+    for i in positions {
+        key.push_str(&format!("/{i}"));
+    }
+    key
+}
+
 type Handler<'a> = ((String, u32), String, Body<'a>, Vec<Ty>);
 
 impl Field {
@@ -485,6 +545,7 @@ pub(super) fn declarations<'a>(
             // Different named projections of one relation own distinct slots.
             // Moving one list must leave the other application's identity alone.
             let mut owner = String::new();
+            let mut dimensions = vec![];
             for ((module, begin, end), (call, _, _)) in graph
                 .facts
                 .calls
@@ -494,6 +555,11 @@ pub(super) fn declarations<'a>(
                     && lists.contains_key(&(module.clone(), *begin))
                     && let Some(member) = call.callee.as_member_expression()
                 {
+                    if *start >= member.object().span().end
+                        && let Some(count) = graph.static_length(module, member.object())?
+                    {
+                        dimensions.push(count);
+                    }
                     let name = match member.object().get_inner_expression() {
                         Expression::Identifier(id) => Some(id.name.as_str()),
                         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
@@ -526,6 +592,27 @@ pub(super) fn declarations<'a>(
                     "PLAN-12",
                     "indistinguishable applications, use separate declarations",
                 ));
+            }
+            if dimensions.contains(&0) {
+                continue;
+            }
+            let count = dimensions.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+            if count > 1 {
+                graph.budget.charge(
+                    &body_file,
+                    count.saturating_mul(64 + site.len() + dimensions.len() * 12),
+                )?;
+                let mut positions = vec![0; dimensions.len()];
+                for _ in 1..count {
+                    for (index, length) in positions.iter_mut().zip(&dimensions).rev() {
+                        *index += 1;
+                        if *index < *length {
+                            break;
+                        }
+                        *index = 0;
+                    }
+                    decl.derived_sites.push(positioned_site(&site, &positions));
+                }
             }
             decl.derived_sites.push(site.clone());
             applications.insert(
@@ -871,7 +958,7 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
-    facts: &crate::types::Facts,
+    graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
@@ -880,9 +967,12 @@ pub(super) fn storage(
         let needs_owner = pattern
             .applications
             .keys()
-            .any(|key| facts.instance_args.contains_key(key));
+            .any(|key| graph.facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
+            .map_err(|message| {
+                let (file, start) = &pattern.origin;
+                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+            })?;
         for app in pattern.applications.values() {
             owners
                 .entry(app.target.clone())
@@ -995,19 +1085,25 @@ impl<'a> Lower<'a, '_> {
         if values.len() != app.inputs.len() {
             return Err(f.fail("provide each library input"));
         }
+        let positioned = positioned_site(&app.site, &self.positions);
+        let path = if title && self.lock.derived_sites.active.contains_key(&positioned) {
+            positioned
+        } else {
+            app.site
+        };
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing library site"))?;
-        self.pending.insert(
-            SubPlanUseId(self.lock.derived_sites.active[&app.site]),
-            PendingUse {
-                site,
-                mode: SubPlanMode::Once,
-                target: app.target,
-                bindings: captures,
-            },
-        );
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
+        // A title is a projection of the same child. Its captures must not
+        // replace the bindings of an already mounted application.
+        self.pending.entry(sub_plan).or_insert(PendingUse {
+            site,
+            mode: SubPlanMode::Once,
+            target: app.target,
+            bindings: captures,
+        });
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
         let prior = std::mem::replace(&mut f.file, file);
@@ -1188,7 +1284,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             return Ok(f.push(
                 ty,
@@ -1207,6 +1303,9 @@ impl<'a> Lower<'a, '_> {
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        if let Ty::Pattern(inputs, _) = &contract {
+            self.portable_inputs(f, &app.target, inputs, c.span)?;
+        }
         let ty = self.scalar(&contract)?;
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
         let site = self
@@ -1246,10 +1345,9 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                f.slots
-                    .get(&source)
-                    .ok_or_else(|| f.fail("pass a collection reference"))?
-                    .clone()
+                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+            } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
+                value
             } else {
                 let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?
@@ -1286,7 +1384,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             Ok(f.push(ty, Operation::InstanceCreate { sub_plan, bindings }, trace))
         }

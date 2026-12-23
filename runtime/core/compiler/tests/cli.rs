@@ -113,6 +113,32 @@ export const App=pattern((s:PatternState<State>)=>({copy:copy(s)}));"#).unwrap()
 }
 
 #[test]
+fn a_lookup_that_reads_every_row_is_printed_once_and_is_no_flow_notice() {
+    let dir = Temp::new("lookup");
+    let out = dir.0.join("compiled");
+    let entry = dir.0.join("lookup.tsx");
+    fs::write(
+        &entry,
+        r#"import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item={name:string;done:boolean};
+type State={items:Default<Item[],[]>;seen:Default<boolean,false>};
+const open=(s:State)=>s.items.some((r)=>!r.done);
+const look=handler<void,State>((_,s)=>{s.seen=open(s);});
+const flip=handler<void,State>((_,s)=>{s.seen=!open(s);});
+export const App=pattern((s:PatternState<State>)=>({look:look(s),flip:flip(s)}));"#,
+    )
+    .unwrap();
+    let result = compile(&entry, &out, &[]);
+    let printed = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(printed.matches("notice: ").count(), 1, "{printed}");
+    assert!(
+        printed.contains("notice: lookup.tsx:4:") && printed.contains("[LANG-126]"),
+        "{printed}"
+    );
+    assert!(manifest(&out, result).get("flowNotices").is_none());
+}
+
+#[test]
 fn an_event_without_a_prediction_is_not_counted_as_a_flow_notice() {
     let dir = Temp::new("confirmed");
     let out = dir.0.join("compiled");
@@ -163,6 +189,10 @@ fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     };
     let summary = manifest(&out, compile(&entry, &out, &[]));
     assert_eq!(summary["entry"], "main.tsx");
+    assert_eq!(
+        summary["compilerVersion"],
+        commonfabric_core_compiler::VERSION
+    );
     assert_eq!(summary["links"], serde_json::json!([]));
     let root = &summary["root"];
     assert_eq!(root["root"], plan.root);

@@ -2540,48 +2540,15 @@ impl<'a> Lower<'a, '_> {
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
-        let mut literal = source.get_inner_expression();
-        for _ in 0..64 {
-            literal = match literal {
-                Expression::Identifier(id) => {
-                    let Some(init) = self
-                        .graph
-                        .symbol(&f.file, id)
-                        .and_then(|key| self.graph.initializer(&key))
-                    else {
-                        break;
-                    };
-                    init.get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
-                    call.arguments[0]
-                        .as_expression()
-                        .ok_or_else(|| f.fail("expected an array"))?
-                        .get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
-                    call.callee
-                        .as_member_expression()
-                        .ok_or_else(|| f.fail("expected array method"))?
-                        .object()
-                        .get_inner_expression()
-                }
-                _ => break,
-            };
-        }
-        if let Expression::ArrayExpression(a) = literal
-            && !a
-                .elements
-                .iter()
-                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
-        {
+        if let Some(count) = self.graph.static_length(&f.file, source)? {
             let body = self.graph.callback(&f.file, c)?;
             let values = self.expr(f, source)?;
             let TypeDef::Array { element } = self.plan.types[values.ty.0 as usize] else {
                 return Err(f.fail("expected an array"));
             };
             let mut children = vec![];
-            for i in 0..a.elements.len() {
+            for i in 0..count {
+                self.positions.push(i);
                 let index = self.literal(f, TypeDef::Int, Literal::Int { value: i as i64 });
                 let v = f.push(
                     element,
@@ -2598,6 +2565,7 @@ impl<'a> Lower<'a, '_> {
                     self.statement(f, st)?
                 }
                 children.push(self.template_root(f, p, body.returned())?);
+                self.positions.pop();
             }
             return Ok(TemplateNode::Fragment { children });
         }

@@ -6,7 +6,7 @@ impl<'a> Checker<'a, '_> {
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, e: &Expression) -> Option<Path> {
+    pub(super) fn path(&self, e: &Expression) -> Option<Path> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
@@ -31,10 +31,10 @@ impl<'a> Checker<'a, '_> {
     /// the call can change every field. A function that changes a variable of
     /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::PURE {
+        self.change(effect, span);
+        if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
-        self.change(effect, span);
         self.forget_fields(span);
         if effect.has(Effect::LOCAL) {
             self.changes.insert((self.file.clone(), span.start), true);
@@ -253,14 +253,22 @@ impl<'a> Checker<'a, '_> {
             let Some(known) = self.flow.facts.remove(&path) else {
                 continue;
             };
-            ty = match self.expr(e, None) {
-                Ok(ty) => ty,
-                // Only what is known about the record shows that it has the field.
-                Err(_) => {
-                    self.flow.facts.insert(path, known);
-                    self.expr(e, None)?
-                }
-            };
+            if let Ok(found) = self.expr(e, None) {
+                ty = found;
+                continue;
+            }
+            // The declared record can be absent, or have no such field.
+            let record = (length..fields.len())
+                .fold(e, |e, _| e.as_member_expression().map_or(e, |m| m.object()));
+            let declared = self.expr(record, None)?.present();
+            self.flow.facts.insert(path.clone(), declared);
+            if let Ok(found) = self.expr(e, None) {
+                ty = found;
+                continue;
+            }
+            // What is known about the records around it does not change `ty`.
+            self.flow.facts.insert(path, known);
+            break;
         }
         Ok(ty)
     }
@@ -285,6 +293,11 @@ impl<'a> Checker<'a, '_> {
                     (**t).clone()
                 }
             }
+            (T::Optional(t), T::Null) if t.admits_null() => match &**t {
+                _ if equal => T::Null,
+                T::Null => T::Undefined,
+                t => t.present().optional(),
+            },
             (T::Union(parts), T::Literal(_)) => {
                 let keep: Vec<_> = parts
                     .iter()
@@ -477,6 +490,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -539,7 +555,7 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.
@@ -795,7 +811,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,
@@ -896,6 +914,14 @@ impl<'a> Checker<'a, '_> {
     /// Requires that two values can be equal. A loop checks its body several
     /// times, so an error in one counts only once the loop is known.
     pub(super) fn comparable(&mut self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        if [l, r].iter().any(|t| t.present() == T::Opaque)
+            && !matches!(
+                (l, r),
+                (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+            )
+        {
+            return Err(self.error(s, UNKNOWN));
+        }
         if self.equality_overlap(l, r)? {
             return Ok(());
         }
@@ -1011,11 +1037,14 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = if ty.present() == T::Opaque {
+                            UNKNOWN
+                        } else {
+                            "expected printable scalar. Use cf-principal to display a principal"
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String
@@ -1106,19 +1135,35 @@ impl<'a> Checker<'a, '_> {
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
-                if op != "&&" && matches!(a, T::Undefined | T::Null) {
-                    b
+                if op == "??" {
+                    match a {
+                        T::Undefined => b,
+                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        // The fallback is never used.
+                        value => value,
+                    }
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
                 } else if op == "&&" && matches!(a.present(), T::Row(..) | T::Ref(_)) {
-                    if matches!(a, T::Optional(_)) {
-                        b.optional()
-                    } else {
-                        b
+                    let mut parts = vec![b];
+                    if let T::Optional(_) = a {
+                        parts.push(T::Undefined)
                     }
-                } else if op == "??" || op == "||" {
-                    c.join(a.present(), b, s)?
+                    if let T::Nullable(_) = a.without_absence() {
+                        parts.push(T::Null)
+                    }
+                    if parts.len() == 1 {
+                        parts.remove(0)
+                    } else {
+                        c.union(parts, s)?
+                    }
+                } else if op == "||" {
+                    match a.present() {
+                        // The left side is never truthy.
+                        T::Undefined | T::Null => b,
+                        value => c.join(value, b, s)?,
+                    }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
                 }
@@ -1159,7 +1204,16 @@ impl<'a> Checker<'a, '_> {
                 {
                     return Ok(a);
                 }
-                c.join(a, b, s)?
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                match (c.join(a.clone(), b.clone(), s), expected) {
+                    (Err(_), Some(declared))
+                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
+                    {
+                        declared.clone()
+                    }
+                    (joined, _) => joined?,
+                }
             }
             AssignmentExpression(a) => {
                 let left = a

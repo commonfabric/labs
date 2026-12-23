@@ -6,6 +6,8 @@ pub mod identity;
 
 pub mod function;
 
+pub mod http;
+
 pub mod partition;
 
 pub mod plan;

@@ -204,16 +204,15 @@ impl Walk<'_> {
 /// Source module, start byte, byte length and resolved input field.
 type StateRead<'a> = (&'a str, u32, u32, &'a str);
 
-#[derive(Clone, Copy)]
+/// The visits to one write of a handler or of one helper invocation.
 pub(crate) struct CheckedWrite<'a> {
     report: &'a Report,
-    id: usize,
+    visits: Vec<usize>,
 }
 
 impl Report {
-    /// Each helper invocation has its own lowered body. Repeated visits
-    /// with the same source coordinates cannot identify a unique witness,
-    /// nor can a visit that stands for several passes of a loop.
+    /// Each helper invocation has its own lowered body. The passes of a loop
+    /// visit one write several times.
     pub(crate) fn assignment(
         &self,
         file: &str,
@@ -221,7 +220,7 @@ impl Report {
         budget: &mut Budget,
     ) -> Result<Option<CheckedWrite<'_>>, Diagnostic> {
         budget.charge(file, self.writes.len() * (1 + site.calls.len()))?;
-        let mut sites = self.writes.iter().enumerate().filter(|(_, w)| {
+        let sites = self.writes.iter().enumerate().filter(|(_, w)| {
             !w.indirect
                 && w.field == site.field
                 && w.at.file == file
@@ -231,54 +230,58 @@ impl Report {
                     .map(|&i| &self.calls[i].at)
                     .eq(site.calls.iter().map(Rc::as_ref))
         });
-        let Some((id, write)) = sites.next() else {
-            return Ok(None);
-        };
-        let unique = sites.next().is_none() && !write.repeated;
-        Ok(unique.then_some(CheckedWrite { report: self, id }))
+        let visits: Vec<_> = sites.map(|(id, _)| id).collect();
+        let report = self;
+        Ok((!visits.is_empty()).then_some(CheckedWrite { report, visits }))
     }
 }
 
 impl<'a> CheckedWrite<'a> {
-    pub(crate) fn admitted(self) -> bool {
+    /// Whether each normal completion admits the write. Several visits, or one
+    /// that stands for several passes of a loop, do not show that.
+    pub(crate) fn admitted(&self) -> Option<bool> {
+        let [id] = self.visits[..] else {
+            return None;
+        };
+        let write = &self.report.writes[id];
+        if write.repeated {
+            return None;
+        }
         let mut normal = false;
-        for path in &self.report.writes[self.id].paths {
+        for path in &write.paths {
             for &i in &path.completions {
-                if let Some(decision) = self.report.completions[i].admission.get(&self.id) {
+                if let Some(decision) = self.report.completions[i].admission.get(&id) {
                     normal = true;
                     if *decision != Decision::Allowed {
-                        return false;
+                        return Some(false);
                     }
                 }
             }
         }
-        normal
+        Some(normal)
     }
 
     /// A live argument can prevent a static allowance without forcing a
     /// refusal. Keep every unresolved read and every origin observed on
     /// the selected path, including aliases at the same helper span.
     pub(crate) fn skipped_reads(
-        self,
+        &self,
         budget: &mut Budget,
     ) -> Result<Option<Set<StateRead<'a>>>, Diagnostic> {
-        let w = &self.report.writes[self.id];
-        if w.runtime_ceiling {
+        let writes = || self.visits.iter().map(|&id| &self.report.writes[id]);
+        if writes().any(|w| w.runtime_ceiling) {
             return Ok(None);
         }
-        let Some(path) = w
-            .paths
-            .iter()
-            .find(|p| p.decision == Decision::Allowed)
-            .or_else(|| {
-                w.paths
-                    .iter()
-                    .find(|p| p.decision == Decision::DecidedAtRunTime)
-            })
+        let path = |decision| {
+            let mut paths = writes().flat_map(|w| &w.paths);
+            paths.find(|p| p.decision == decision)
+        };
+        let Some(path) = path(Decision::Allowed).or_else(|| path(Decision::DecidedAtRunTime))
         else {
             return Ok(None);
         };
-        budget.charge(&w.at.file, 64 * self.report.reads.len())?;
+        let file = &self.report.writes[self.visits[0]].at.file;
+        budget.charge(file, 64 * self.report.reads.len())?;
         let state = |i: usize| {
             let read = &self.report.reads[i];
             let Input::State(name) = &read.input else {

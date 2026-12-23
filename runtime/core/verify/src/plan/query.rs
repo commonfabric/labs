@@ -289,7 +289,48 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Checks the order of a window.
     pub fn order(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| self.ordered(ty))
+    }
+
+    /// Checks the key of a declared index. A lookup compares its fields for
+    /// equality, so it also accepts values that have no order, and `null`.
+    pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| {
+            let ty = self.beside_null(ty)?;
+            let row = matches!(
+                self.ty(ty)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    /// Returns the type `T` of a value of type `T | null`, which is a union of
+    /// `null` and `T`. Returns any other type unchanged.
+    fn beside_null(&self, ty: TypeId) -> Check<TypeId> {
+        let TypeDef::Union { cases } = self.ty(ty)? else {
+            return Ok(ty);
+        };
+        let (Some(&null), Some(&value), 2) = (cases.get(&0), cases.get(&1), cases.len()) else {
+            return Ok(ty);
+        };
+        Ok(if *self.ty(null)? == TypeDef::Null {
+            value
+        } else {
+            ty
+        })
+    }
+
+    fn key_columns(
+        &self,
+        row: TypeId,
+        keys: &[OrderKey],
+        accepts: &dyn Fn(TypeId) -> Check<bool>,
+    ) -> Check {
         require(
             matches!(
                 keys.last().map(|key| &key.column),
@@ -300,7 +341,7 @@ impl Schema<'_> {
         for key in &keys[..keys.len() - 1] {
             match key.column {
                 OrderColumn::Field { field } => {
-                    require(self.ordered(self.row_field(row, field)?.ty)?, QueryOrder)?
+                    require(accepts(self.row_field(row, field)?.ty)?, QueryOrder)?
                 }
                 OrderColumn::InputOrder => {}
                 OrderColumn::RowIdentity => return Err(QueryOrder),
@@ -324,6 +365,24 @@ impl Schema<'_> {
 
     fn ordered(&self, ty: TypeId) -> Check<bool> {
         Ok(kind::accepts(self.ty(ty)?, kind::ORDERED))
+    }
+
+    /// Whether rows can be grouped by this type. A field that is absent is a
+    /// key of its own. `null` and other unions are not keys.
+    pub(super) fn groups(&self, ty: TypeId) -> Check<bool> {
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            self.charge(1)?;
+            match self.ty(ty)? {
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } => {}
+                _ if self.ordered(ty)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1145,17 +1204,7 @@ impl QueryCheck<'_, '_> {
             } => {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
-                require(
-                    s.ordered(key)?
-                        || matches!(
-                            s.ty(key)?,
-                            TypeDef::Record { .. }
-                                | TypeDef::Reference {
-                                    kind: RefKind::RowRef { .. }
-                                }
-                        ),
-                    QueryOperatorType,
-                )?;
+                require(s.groups(key)?, QueryOperatorType)?;
                 let columns = s.row(out)?;
                 require(columns.len() == aggregates.len() + 1, QueryOperatorType)?;
                 for (&field, ty) in columns {

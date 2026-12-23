@@ -358,6 +358,105 @@ fn t_store_24_class_led_indexes_skip_withheld_entries_after_restart() {
 }
 
 #[test]
+fn an_index_keeps_absent_null_and_a_value_apart_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut plan = plan();
+    let null = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Null);
+    let mut nullable = |value| {
+        plan.types.push(TypeDef::Union {
+            cases: [(0, null), (1, TypeId(value))].into(),
+        });
+        plan.types.len() as u32 - 1
+    };
+    // `number | null` and `string | null`.
+    let columns = [(80, nullable(0)), (81, nullable(4))];
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    for (id, ty) in columns {
+        let def = field(ty, StorageClass::Column);
+        relation.fields.insert(FieldId(id), def);
+        let keys = vec![OrderKey {
+            column: OrderColumn::Field { field: FieldId(id) },
+            direction: Direction::Ascending,
+        }];
+        let index = IndexDef::Ordered { keys };
+        relation.indexes.insert(SearchIndexId(id), index);
+    }
+    let null = Value::Union(0, Some(Box::new(Value::Unit)));
+    let some = |value| Some(Value::Union(1, Some(Box::new(value))));
+    let number = |n| some(Value::number(n));
+    let text = |text: &str| some(Value::text(&text.into()));
+    let long = "x".repeat(600);
+    let values = [
+        (None, None),
+        (Some(null.clone()), Some(null.clone())),
+        (number(0.0), text("")),
+        (number(-0.0), text("null")),
+        (number(1.0), text(&long)),
+    ];
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan).unwrap();
+    store
+        .write(|write| {
+            for number in 0..500 {
+                let mut row = row(number, GRANTED);
+                // One row in a hundred holds each of the values. The others are 7.
+                let (first, second) = match values.get(number as usize % 100) {
+                    Some(values) => values.clone(),
+                    None => (some(Value::number(7.0)), text("7")),
+                };
+                for ((id, _), value) in columns.into_iter().zip([first, second]) {
+                    row.fields.extend(value.map(|value| (id, value)));
+                    row.visibility.insert(Index::Declared(id), GRANTED);
+                }
+                write.upsert(RELATION, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let check = |store: &Store| {
+        for (index, key, places) in [
+            (80, None, &[0][..]),
+            (80, Some(null.clone()), &[1]),
+            (80, number(0.0), &[2, 3]),
+            (80, number(-0.0), &[2, 3]),
+            (80, number(1.0), &[4]),
+            (80, number(2.0), &[]),
+            (81, None, &[0]),
+            (81, Some(null.clone()), &[1]),
+            (81, text(""), &[2]),
+            (81, text("null"), &[3]),
+            (81, text(&long), &[4]),
+            (81, text("0"), &[]),
+        ] {
+            let mut reader = store.reader().unwrap();
+            reader.read(|_| Ok(())).unwrap();
+            reader.take_work();
+            let prefix = [key.clone()];
+            let window = Window {
+                prefix: &prefix,
+                ..window(Index::Declared(index))
+            };
+            let rows = reader.read(|s| s.window(RELATION, window)).unwrap();
+            let mut found: Vec<_> = rows.iter().map(|row| row.id).collect();
+            found.sort_unstable();
+            let hundreds = (0..5).map(|n| n * 100);
+            let expected = hundreds.flat_map(|n| places.iter().map(move |place| id(n + place)));
+            let mut expected: Vec<_> = expected.collect();
+            expected.sort_unstable();
+            assert_eq!(found, expected, "index {index}, {key:?}");
+            let work = reader.take_work();
+            assert!(work.rows_read <= found.len() as u64 + 1, "{work:?}");
+            assert_eq!(work.read_sorts, 0, "{work:?}");
+        }
+    };
+    check(&store);
+    store.park().unwrap();
+    check(&Store::open(&path).unwrap());
+}
+
+#[test]
 fn t_store_9_windows_seek_past_repeated_external_keys() {
     let dir = tempfile::tempdir().unwrap();
     let mut plan = plan();

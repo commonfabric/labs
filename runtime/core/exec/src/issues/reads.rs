@@ -86,7 +86,7 @@ pub fn markers(
 }
 
 /// `functions` with every function that they call, also through a query.
-fn reachable(
+pub(super) fn reachable(
     plan: &ExecutablePlan,
     functions: impl IntoIterator<Item = FunctionId>,
 ) -> Option<BTreeSet<FunctionId>> {
@@ -143,13 +143,12 @@ fn logged(query: &QueryDef) -> bool {
 /// Whether `op` computes with its operands, or reads only rows that its query
 /// declares. Others read a role, the members, an index, an outcome, or an
 /// export of the instance that a row refers to.
-fn computes(op: &Operation) -> bool {
+pub(super) fn computes(op: &Operation) -> bool {
     use Operation::*;
     match op {
-        Library { op, .. } => match *op {
-            LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY => true,
-            op => op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none(),
-        },
+        Library { op, .. } => {
+            op.is_json() || op.0 < LibraryOpId::TEXT_VERSION.0 && op.member_parts().is_none()
+        }
         Constant { .. }
         | Not { .. }
         | BoolEq { .. }
@@ -236,7 +235,7 @@ mod tests {
     fn once(before: &str, event: &str) -> (ExecutablePlan, Option<Reads>) {
         let source = format!(
             r#"
-import {{agent,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
+import {{agent,decode,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
 type Card={{title:string;items:{{name:string}}[];detail:(q:{{prefix:string}})=>string}};
 type Task={{text:string;card?:InstanceRef<Card>}};
 interface State {{pinned:InstanceRef<Card>; tasks:Default<Task[],[]>; names:Default<{{name:string}}[],[]>; saved:Default<{{note:string}}[],[]>; offer:Wish<string,"space","label">}}
@@ -278,10 +277,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
     #[test]
     fn rows_and_markers_decide_the_events_of_a_rule() {
         let json = "const parsed:{name:string}=JSON.parse(task.text);";
+        let item =
+            "const item:unknown=JSON.parse(task.text); const read=decode<{name:string}>(item);";
         let run = "const run=agent<{answer:string}>({prompt:[task.text]});";
         for (before, event, agents) in [
             ("", r#"task.text==="fire"?{text:task.text}:undefined"#, 0),
             (json, "{text:parsed.name}", 0),
+            (
+                item,
+                r#"read.status==="fulfilled"?{text:read.value.name}:undefined"#,
+                0,
+            ),
             (run, "run.result?{text:run.result.answer}:undefined", 1),
         ] {
             let (plan, reads) = once(before, event);

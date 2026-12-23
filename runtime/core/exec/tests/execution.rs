@@ -144,6 +144,7 @@ fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() 
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1020,6 +1021,7 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1842,6 +1844,7 @@ fn only_value_producing_instructions_extend_the_block_slots() {
     .unwrap();
     assert_eq!(*run.result.unwrap().value, Value::Int(7));
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
@@ -1931,6 +1934,7 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     let writers = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let mut env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &reference,
         clearance: viewer.clearance(),
@@ -3383,6 +3387,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3474,6 +3479,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),
@@ -4706,6 +4712,13 @@ fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
     function
 }
 
+fn oracle_key(key: &RowKey) -> oracle::RowKey {
+    oracle::RowKey {
+        relation: key.relation,
+        id: key.id,
+    }
+}
+
 fn oracle_value(datum: &Datum) -> oracle::Datum {
     let value = match &*datum.value {
         Value::Undefined => oracle::Value::Undefined,
@@ -4732,25 +4745,26 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
             })
         }
         Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
-            oracle::Value::Reference(oracle::Reference::Row(oracle::RowKey {
-                relation: row.relation,
-                id: row.id,
-            }))
+            oracle::Value::Reference(oracle::Reference::Row(oracle_key(row)))
         }
         Value::Reference(commonfabric_core_exec::Reference::Field {
             row,
             field,
             writable,
         }) => oracle::Value::Reference(oracle::Reference::Field {
-            row: oracle::RowKey {
-                relation: row.relation,
-                id: row.id,
-            },
+            row: oracle_key(row),
             field: *field,
             writable: *writable,
         }),
+        Value::Principal(value) => oracle::Value::Principal(value.clone()),
+        Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Null => oracle::Value::Null,
+        Value::Union { tag, payload } => oracle::Value::Union {
+            tag: *tag,
+            payload: oracle_value(payload),
+        },
         Value::Vector { origin, components } => oracle::Value::Vector {
             origin: origin.clone(),
             components: components.clone(),
@@ -4760,16 +4774,18 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
-/// The library operations that the compared queries call.
+/// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
-        (StringLength, LibraryOp::String("length")),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()
@@ -4787,6 +4803,7 @@ fn oracle_query(
         args.iter().map(oracle_value).collect(),
         &Environment {
             origin: Default::default(),
+            delegate: None,
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
@@ -4811,11 +4828,12 @@ fn oracle_run(
         function,
         args.iter().map(oracle_value).collect(),
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -6434,6 +6452,18 @@ mod statements;
 #[path = "execution/lookup.rs"]
 mod lookup;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/lookups.rs"]
+mod lookups;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
+
 #[path = "execution/authorship.rs"]
 mod authorship;
 
@@ -7837,6 +7867,7 @@ fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
             labels.public(),
         ))],
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(&small),
             clearance: viewer.clearance(),
@@ -7935,6 +7966,7 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             HANDLER,
             vec![oracle_value(&arg)],
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&w),
                 clearance: viewer.clearance(),
@@ -8186,6 +8218,12 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failures.rs"]
+mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_events.rs"]
+mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
