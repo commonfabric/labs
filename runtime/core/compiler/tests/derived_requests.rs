@@ -212,7 +212,7 @@ const stamp=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=stamp(s);
  return {send, tasks:s.tasks.map(task=>{
- const saved=once(send,task.ready?{text:task.text}:undefined,task.version);
+ const saved=once(send,task.ready?{text:task.text}:undefined,{key:task.version});
  const run=agent<{answer:string}>({prompt:[task.text,"Please summarize"],inputs:{task:task,tasks:s.tasks},key:task.version,progress:true});
  return {saved:saved.pending, pending:run.pending,answer:run.result?.answer};
  })};
@@ -244,12 +244,14 @@ fn t_lang_30() {
     assert_eq!(plan.effects.len(), 1);
     assert!(!plan.effects.values().next().unwrap().repeatable);
     for bad in [
-        "once(send,{text:task.text},s.tasks)",
+        "once(send,{text:task.text},{key:s.tasks})",
+        "once(send,{text:task.text},{at:task.text})",
+        "once(send,{text:task.text},{after:task.version})",
         "once(task.text,{text:task.text})",
         "once(send,{text:s.stamp})",
     ] {
         let source = TASKS.replace(
-            "once(send,task.ready?{text:task.text}:undefined,task.version)",
+            "once(send,task.ready?{text:task.text}:undefined,{key:task.version})",
             bad,
         );
         assert!(
@@ -262,6 +264,17 @@ fn t_lang_30() {
             ),
             "{bad}"
         );
+    }
+    let timed = |options: &str| TASKS.replace("{key:task.version})", options);
+    for options in [
+        "{at:task.version})",
+        "{at:task.ready?task.version:undefined,key:task.version})",
+    ] {
+        let timed = decode_executable(&accepted(&timed(options)).plan_bytes).unwrap();
+        assert!(timed.functions.iter().any(|f| {
+            f.body
+                .contains_op(|op| matches!(op, Operation::Issue { at: Some(_), .. }))
+        }));
     }
     // The verifier checks the link even if the plan did not come from
     // this compiler. A writer rule cannot be redirected to another sink.
@@ -285,7 +298,7 @@ fn t_lang_30() {
         }
     )));
     let scoped = TASKS.replace(
-        "once(send,task.ready?{text:task.text}:undefined,task.version)",
+        "once(send,task.ready?{text:task.text}:undefined,{key:task.version})",
         "once<PerUser<boolean>>(send,{text:s.stamp})",
     );
     accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));

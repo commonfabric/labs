@@ -19,6 +19,8 @@ pub struct Event {
     pub marker: Id,
     /// The row that the call site belongs to, where it is inside a `map`.
     pub owner: Option<Id>,
+    /// The time before which the event is not sent, where the call states one.
+    pub at: Option<i64>,
     /// The argument. Its label covers everything the query observed (VIEW-68).
     pub value: Datum,
 }
@@ -119,13 +121,15 @@ pub fn trigger(
     world.issues = None;
     let existence = result?.existence;
     let events = candidates.events.take();
-    let events = events.into_iter().map(|(marker, (owner, mut value))| {
+    let events = events.into_iter().map(|(marker, candidate)| {
+        let mut value = candidate.event;
         value.label = crate::outbox::native::disclosure(&value, labels)
             .and_then(|label| labels.join_ids(&existence, &label).ok())
             .ok_or(Failure::Refused(Refusal::Refused))?;
         Ok(Event {
             marker,
-            owner,
+            owner: candidate.owner,
+            at: candidate.at,
             value,
         })
     });

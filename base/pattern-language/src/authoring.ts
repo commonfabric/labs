@@ -626,21 +626,38 @@ interface DemandResult<T> {
 type IssuePart = string | number | boolean | Principal | RowRef;
 type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 
+/** When an event of `once` is sent, and what counts as another event. */
+interface IssueOptions {
+  /** The call sends one event for each value. */
+  key?: IssueKey;
+
+  /**
+   * The earliest time at which the event is sent, in milliseconds since the
+   * start of 1970 in UTC. Nothing is sent while a call that states it has no
+   * time. What is sent is the event as it is at that time, and a later time
+   * replaces one that has not passed.
+   */
+  at?: number | undefined;
+}
+
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
  * runs as the person whose act caused it, but it is not their own writing: an
  * `AuthoredByCurrentUser` field keeps the author that a value already has when
  * the handler stores the value unchanged, and otherwise has none.
+ *
+ * With `at`, the event runs as the person who last changed the event or its
+ * time. A change of a row that the event only refers to is neither.
  */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },
   event: NoInfer<Event> | undefined,
-  key?: IssueKey,
+  options?: IssueOptions,
 ): DemandResult<boolean>;
 export declare function once<Result = never>(
   target: ((event: never) => void) & { readonly [verb]: true },
   event: [Result] extends [never] ? never : NonNullValue,
-  key?: IssueKey,
+  options?: IssueOptions,
 ): DemandResult<Result>;
 
 /** A scoped harness request. Inputs remain references until the run reads them. */

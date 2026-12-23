@@ -12,13 +12,21 @@ mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, trigger};
 
-/// Each marker key selects one owning row and one event argument.
-type Events = PlanTable<Id, (Option<Id>, Datum)>;
+pub(crate) struct Candidate {
+    /// The row that the call site belongs to.
+    pub owner: Option<Id>,
+    /// The time before which the event is not sent, where the call states one.
+    pub at: Option<i64>,
+    pub event: Datum,
+}
+
+/// The candidates by the key of their marker.
+type Events = PlanTable<Id, Candidate>;
 
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
-    pub events: Rc<RefCell<Events>>,
+    pub(crate) events: Rc<RefCell<Events>>,
 }
 
 impl Candidates {
@@ -27,6 +35,20 @@ impl Candidates {
             rule,
             events: Default::default(),
         }
+    }
+}
+
+/// The whole millisecond from which an event may be sent, or none where the
+/// value is not a time.
+pub(crate) fn time(value: &Value) -> Option<i64> {
+    match value {
+        Value::Some(value) => time(&value.value),
+        Value::Int(at) => Some(*at),
+        Value::Number(at) => {
+            let at = f64::from_bits(at.bits());
+            at.is_finite().then(|| at.ceil() as i64)
+        }
+        _ => None,
     }
 }
 

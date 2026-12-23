@@ -3458,12 +3458,16 @@ fn block_operands(
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
         Issue {
-            event, key, owner, ..
+            event,
+            key,
+            owner,
+            at,
+            ..
         } => {
             visit(event);
             visit(key);
-            if let Some(owner) = owner {
-                visit(owner);
+            for value in owner.iter_mut().chain(at) {
+                visit(value);
             }
         }
         MyRole { viewer, reference } => {

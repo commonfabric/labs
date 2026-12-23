@@ -219,7 +219,11 @@ impl<'a> Lower<'a, '_> {
         } else {
             &mut *f
         };
-        let mut key_expr = args.get(2).copied();
+        let options = match args.get(2) {
+            Some(options) => search::options(frame, options)?,
+            None => Map::new(),
+        };
+        let mut key_expr = options.get("key").copied();
         let event = if agent {
             let opts = search::options(frame, expr)?;
             key_expr = opts.get("key").copied();
@@ -299,6 +303,10 @@ impl<'a> Lower<'a, '_> {
         if !self.plan.issue_key(key.ty) {
             return Err(frame.fail("LANG-136 requires a scalar, reference or record key"));
         }
+        let at = match options.get("at") {
+            Some(at) => Some(self.expr(frame, at)?),
+            None => None,
+        };
         let rule = RuleId(id);
         if !self.plan.rules.contains_key(&rule) {
             let bytes = self.ty(TypeDef::Bytes);
@@ -341,8 +349,14 @@ impl<'a> Lower<'a, '_> {
                 event: event.id,
                 key: key.id,
                 owner,
+                at: at.as_ref().map(|at| at.id),
             },
-            event.trace.into_iter().chain(key.trace).collect(),
+            event
+                .trace
+                .into_iter()
+                .chain(key.trace)
+                .chain(at.into_iter().flat_map(|at| at.trace))
+                .collect(),
         );
         if let Some((cond, yes)) = guard {
             let active = frame

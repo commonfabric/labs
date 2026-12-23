@@ -769,8 +769,15 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(s, "LANG-136 requires a verb reference"));
                 };
                 self.checked(event, &(*input).clone().optional())?;
-                if let Some(key) = args.get(2) {
-                    self.expr(key, None)?;
+                if let Some(options) = args.get(2) {
+                    let ty = self.expr(options, None)?;
+                    for (name, field) in ty.fields().into_iter().flatten() {
+                        match name.as_str() {
+                            "key" => (),
+                            "at" => self.require(&field.ty, &T::Number.optional(), s)?,
+                            _ => return Err(self.error(s, "once takes the options key and at")),
+                        }
+                    }
                 }
                 T::record([
                     ("error", T::String.optional()),

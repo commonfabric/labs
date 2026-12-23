@@ -123,6 +123,7 @@ impl InstructionCheck<'_, '_, '_> {
                 event,
                 key,
                 owner,
+                at,
             } => {
                 require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
                 let rule = s.plan.rules.get(rule).ok_or(InvalidRule)?;
@@ -147,6 +148,14 @@ impl InstructionCheck<'_, '_, '_> {
                         ),
                         OperandType,
                     )?;
+                }
+                if let Some(at) = at {
+                    let time = |ty: &TypeDef| matches!(ty, TypeDef::Number | TypeDef::Int);
+                    let is_time = match self.ty(*at)? {
+                        TypeDef::Optional { value } => time(s.ty(*value)?),
+                        ty => time(ty),
+                    };
+                    require(is_time, OperandType)?;
                 }
                 0
             }
