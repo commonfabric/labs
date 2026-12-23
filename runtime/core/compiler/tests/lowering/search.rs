@@ -58,7 +58,8 @@ fn definition<'a>(plan: &'a ExecutablePlan, source: &IndexedSearchSource) -> &'a
 
 #[test]
 fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
-    // (rows, fields, indexed only where a term is true, parts, projected)
+    // (rows, fields, whether a test comes before the first comparison, parts,
+    // projected)
     for (rows, fields, filter, parts, project) in [
         (
             "s.items.map(r=>({text:r.title+r.body}))",
@@ -86,7 +87,7 @@ fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
             "s.items.filter(r=>!r.done&&r.room===s.room&&r.rank>2)",
             "r=>[r.title]",
             true,
-            1,
+            2,
             false,
         ),
         (
@@ -143,8 +144,16 @@ fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
         (
             "s.items.filter(r=>r.room===s.room&&!r.hidden)",
             "r=>[r.title]",
-            true,
-            1,
+            false,
+            2,
+            false,
+        ),
+        // The index holds that the test of a row failed.
+        (
+            "s.items.filter(r=>r.room===s.room&&\"x\".repeat(r.rank)!==\"\")",
+            "r=>[r.title]",
+            false,
+            2,
             false,
         ),
         ("s.items", "r=>[r.title,r.topic??\"\"]", false, 0, false),
@@ -223,11 +232,6 @@ fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
             "r=>[r.title]",
             "row alone",
         ),
-        (
-            "s.items.filter(r=>r.room===s.room&&\"x\".repeat(r.rank)!==\"\")",
-            "r=>[r.title]",
-            "can fail",
-        ),
         ("s.items", "r=>r.rank>1?[r.title]:[r.body]", "array literal"),
         (
             "s.items.toSorted((a,b)=>a.rank-b.rank)",
@@ -259,12 +263,13 @@ fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
 }
 
 /// What an index holds does not depend on who reads it or when. A search can
-/// compare a value of the row with the viewer or the day when it runs.
+/// compare a value of the row with the viewer when it runs.
 #[test]
 fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
     for (filter, compared) in [
         ("r.by===viewer", true),
-        ("r.day===utcDay", true),
+        ("viewer===r.by", true),
+        ("r.day===utcDay", false),
         ("r.by!==viewer", false),
         ("r.day<utcDay", false),
         ("r.by===viewer&&r.day+7>utcDay", false),

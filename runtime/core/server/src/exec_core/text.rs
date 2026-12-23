@@ -1396,8 +1396,13 @@ pub(crate) mod tests {
             install(&mut self.store, &assets, &mut roots, None).unwrap();
             let demand = Some((hash, &queries));
             install(&mut self.store, &assets, &mut roots, demand).unwrap();
-            let mut directory =
-                ExecSpaceCore::ensure_directory_text(&mut self.store, plan, hash).unwrap();
+            let mut directory = ExecSpaceCore::ensure_directory_text(
+                &mut self.store,
+                plan,
+                hash,
+                &mut Checked::default(),
+            )
+            .unwrap();
             [
                 roots.remove(&lineage).unwrap(),
                 directory.sites.remove(&lineage).unwrap(),

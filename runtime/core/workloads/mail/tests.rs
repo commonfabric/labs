@@ -568,7 +568,7 @@ export default pattern((s:PatternState<State>)=>({
             let source = Postings {
                 snapshot,
                 sites: &[(id, site)].into(),
-                classes: &Default::default(),
+                classes: &std::collections::BTreeMap::new(),
                 expired: &Default::default(),
             };
             for (label, expected) in [

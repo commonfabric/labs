@@ -16,9 +16,9 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::schema::Value as Stored;
 
 const PATTERN: &str = r#"
-import {pattern,searchText,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
+import {pattern,searchText,type PatternState,type Default,type PerSession,type Principal} from '@commonfabric/pattern-language';
 type Kind = "plan"|"log";
-type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string};
+type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string; by:Principal};
 type State = {
     notes:Default<Note[],[]>;
     query:PerSession<Default<string,"">>;
@@ -32,7 +32,7 @@ const named = (title:string):string => {
     return title;
 };
 const topicOf = (n:Note):string|undefined => named(n.title)==="beta"?undefined:n.topic;
-export default pattern((s:PatternState<State>)=>({
+export default pattern((s:PatternState<State>,{viewer})=>({
 SEARCHES
 }));
 "#;
@@ -40,7 +40,7 @@ SEARCHES
 /// Each search by its name: the rows, the options and what it does with the
 /// hits. The compiler gives a slice of the rows no index, so the pattern has
 /// each search a second time as the search that the index has to match.
-const SEARCHES: [[&str; 4]; 9] = [
+const SEARCHES: [[&str; 4]; 10] = [
     [
         "named",
         "s.notes.filter(n=>n.room===s.room).map(n=>({text:named(n.title)}))",
@@ -72,7 +72,7 @@ const SEARCHES: [[&str; 4]; 9] = [
         ".slice(0,3).map(h=>({score:h.score,title:h.row.title}))",
     ],
     [
-        "topics",
+        "labeled",
         "s.notes.filter(n=>n.topic===s.room).map(n=>({note:n,text:n.topic??''}))",
         "{fields:r=>[r.text,r.note.body]}",
         ".map(h=>({score:h.score,title:h.row.note.title}))",
@@ -87,6 +87,12 @@ const SEARCHES: [[&str; 4]; 9] = [
         "optional",
         "s.notes.filter(n=>n.rank===s.least&&topicOf(n)===s.room)",
         "{fields:n=>[n.body]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "own",
+        "s.notes.filter(n=>n.by===viewer&&!n.done)",
+        "{fields:n=>[n.title]}",
         ".map(h=>({score:h.score,title:h.row.title}))",
     ],
     [
@@ -238,6 +244,8 @@ impl Fixture {
         set("done", Stored::Bool(draw.below(3) == 0));
         set("rank", Stored::Number(RANKS[draw.below(4)].to_bits()));
         set("kind", Stored::Enum(draw.below(2) as u32));
+        let by = Text::from(["Ada", "Bo"][id as usize % 2]);
+        set("by", Stored::Opaque(by.index_key().to_vec()));
         if draw.below(2) == 0 {
             set("topic", Stored::text(&ROOMS[draw.below(4)].into()));
         }

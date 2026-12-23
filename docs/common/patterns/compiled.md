@@ -796,10 +796,10 @@ reads only the rows that hold them. This works for a stored collection and for
 any chain of `filter` and `map` over one, under these conditions:
 
 - **The callbacks read only the row they are given.** They do not follow a
-  reference, read another collection, or read who is viewing the page.
+  reference or read another collection.
 - **Other values are compared with `===`.** In a `filter`, a term such as
-  `o.shop === s.shop` compares a value of the row with a value that is the same
-  for every row. Join such terms with `&&`.
+  `o.shop === s.shop` or `o.baker === viewer` compares a value of the row with
+  an input of the pattern or with the viewer. Join such terms with `&&`.
 
 A search is refused when the filter reads a value that the viewer may not
 read, even in a row that the filter leaves out. The terms run from left to

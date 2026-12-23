@@ -470,20 +470,20 @@ export default pattern((state: PatternState<Input>) => {
   and there is one element per row, so the statistics are those of the
   collection mapped. The result's elements are the mapped ones.
 - **SEARCH-39.** A search over a `filter` of a collection reads the
-  collection's index, divided into parts, when the predicate is a
-  conjunction by `&&` of terms of two kinds: a term computed from the row
-  alone, and a comparison by `===` of a value computed from the row alone
-  with a parameter. A _parameter_ is a value that is the same for every row
-  the filter tests, such as an input, a session-scope field, or a field of
-  one row the query looked up. A row is indexed only where its terms of the
-  first kind are true, and its part is its contribution class with the
-  values its comparisons compute. The class also joins the labels of the
-  values the predicate reads, as the filtered row's existence label does
-  (VIEW-4). A search for one viewer reads the parts whose values equal the
-  parameters' (SEARCH-19). The statistics are sums over those parts, so
-  each score equals the score over the filtered collection, and the work is
-  that of SEARCH-20 and SEARCH-26 over those parts. A filter and a map
-  compose in either order, with SEARCH-38.
+  collection's index, divided into parts, when the predicate is a conjunction
+  by `&&` of terms of two kinds: a term computed from the row alone, and a
+  comparison by `===` of a value computed from the row alone with a parameter.
+  A _parameter_ is a value that is the same for every row the filter tests,
+  such as an input, a session-scope field, the viewer, or a field of one row
+  the query looked up. A row is indexed only where its terms of the first kind
+  are true, and its part is its contribution class with the values its
+  comparisons compute. The class also joins the labels of the values the
+  predicate reads, as the filtered row's existence label does (VIEW-4). A
+  search for one viewer reads the parts whose values equal the parameters'
+  (SEARCH-19). The statistics are sums over those parts, so each score equals
+  the score over the filtered collection, and the work is that of SEARCH-20 and
+  SEARCH-26 over those parts. A filter and a map compose in either order, with
+  SEARCH-38.
   The predicate reads every row of the collection, so a strict search is
   refused where the viewer may not read a value that decided about a row
   outside the filter (SEARCH-13, LABEL-39). The store keeps the label classes

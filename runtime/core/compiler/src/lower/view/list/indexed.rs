@@ -20,8 +20,8 @@ const UNION: Reason = "its input joins several collections";
 const FLAT: Reason = "its input can have several elements for one row";
 const STAGES: Reason = "its input has more than 32 filters and maps";
 const FILTER: Reason = "a filter of its input is not made of tests of the row alone and \
-                        comparisons by `===` of a value of the row with an input of the \
-                        same type, joined by `&&`";
+                        comparisons by `===` of a value of the row with the viewer or \
+                        with an input of the same type, joined by `&&`";
 const MAP: Reason = "a `map` of its input reads more than its own row";
 const FIELDS: Reason = "`fields` does not return an array literal computed from the row alone";
 const TARGET: Reason = "its query is not an input or a literal";
@@ -563,14 +563,30 @@ impl<'a> Lower<'a, '_> {
         }
         for (value, parameter) in [(&test.left, &test.right), (&test.right, &test.left)] {
             let mut attempt = pipe.clone();
-            if let Ok(QueryArgument::Parameter { id }) = self.list_argument(&mut attempt, parameter)
-            {
+            let argument = match self.viewer_argument(&mut attempt, parameter) {
+                Some(viewer) => Ok(viewer),
+                None => self.list_argument(&mut attempt, parameter),
+            };
+            if let Ok(QueryArgument::Parameter { id }) = argument {
                 *pipe = attempt;
                 let ty = pipe.parameters.iter().find(|p| p.id == id)?.ty;
                 return Some((value, QueryArgument::Parameter { id }, ty));
             }
         }
         None
+    }
+
+    /// The viewer as a parameter of the query, where an expression names it.
+    fn viewer_argument(&self, pipe: &mut Pipeline, e: &'a Expression<'a>) -> Option<QueryArgument> {
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref()?;
+        let Some(Binding::Local(value)) = self.binding(base, e) else {
+            return None;
+        };
+        let viewer = params.get(value.id.0 as usize)?;
+        (viewer.source == ParameterSource::Viewer).then(|| {
+            pipe.inputs.insert(ViewInput::Viewer);
+            pipe.parameter(viewer)
+        })
     }
 
     /// Lowers a function of the stored row, and refuses one that reads more.
