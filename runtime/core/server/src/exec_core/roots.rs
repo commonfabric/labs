@@ -689,7 +689,7 @@ impl Snapshot {
     }
 
     #[cfg(test)]
-    pub(crate) fn plan(&self) -> &Arc<crate::plans::verified::PlanAsset> {
+    pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
         &self.assets.entries[&self.hash]
     }
 
