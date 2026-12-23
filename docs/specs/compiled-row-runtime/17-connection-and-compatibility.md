@@ -481,15 +481,24 @@ struct Welcome {
   each attempt, and starts again from its shortest only after a session has
   opened. If the message states no time, the client does not connect again
   by itself. It connects again only when the person asks it to, and each
-  request makes one attempt. It says that the service ended the connection
-  for a reason that this version does not know, and that a newer version may
-  know it. It lists its unsettled events, and keeps them (CONN-22). A client
-  with no person present ends its work with an error that says the same. A
-  `closing` with an unknown reason ends only the session it names. This rule
-  is not built.
+  request makes one attempt. Its library returns to the program that the
+  reason is unknown, with the unsettled events, and keeps them (CONN-22). The
+  program decides what it shows. A `closing` with an unknown reason ends only
+  the session it names.
+- **CONN-30.** The same holds for one request. A client that receives an
+  answer, a reason or a cause that it does not know treats it as the general
+  one of its group. An unknown reason in a `refusal`, or an unknown class in a
+  refused or `rejected` event ([CALL-14](20-invocation-and-outcomes.md#what-an-outcome-holds)),
+  is a refusal with no detail. The library returns it as refused, with
+  `unknown` as the reason. The session and its other requests go on, and the
+  client does not ask again by itself.
 
-  The server therefore chooses what a client that is already in use does
-  with a reason that is added later.
+  A server sends a new answer only to a session that listed its feature
+  (CONN-6), and gives any other session the general one. If a later version
+  asks a person to pay before a request is served, an older client gets
+  `refused` for that request. The rest of its session works as before.
+
+CONN-29 and CONN-30 are not built.
 
 ### Builds and assets
 
@@ -555,7 +564,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
-| A server gives a reason that an older client does not know, and the client connects again for ever | CONN-6, CONN-29 | T-CONN-17 | |
+| A server gives a reason that an older client does not know, and the client connects again for ever, or loses its whole session over one request | CONN-6, CONN-29, CONN-30 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
@@ -705,9 +714,12 @@ struct Welcome {
   attempt, the waits between attempts grow to the client's longest wait, and
   do not start again before a session opens. With no time, the client makes
   no connection by itself, counted over a time longer than its longest wait,
-  makes one attempt when the person asks, and reports its unsettled events.
-  Another session on the same connection continues. The browser shell, an
-  embedded shell and the native client each pass.
+  makes one attempt when the person asks, and returns its unsettled events.
+  Another session on the same connection continues. A `refusal` and a
+  `rejected` with a reason that no version defines each end their own request
+  as refused. The request is not sent again, and a second request on the same
+  session is served. The browser shell, an embedded shell and the native
+  client each pass.
 
 ## Interfaces to other modules
 
