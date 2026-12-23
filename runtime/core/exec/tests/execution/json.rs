@@ -6,6 +6,7 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_oplib::Fuel;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
 use commonfabric_core_verify::InstalledPlan;
 
@@ -488,7 +489,7 @@ fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
         };
         const copy = (text: string): string => {
             const page: { items: unknown[]; next?: unknown } = JSON.parse(text);
-            return JSON.stringify(page) + page.items.length + (page.next === undefined);
+            return `${JSON.stringify(page)}${page.items.length}${page.next === undefined}`;
         };
         const load = handler<{text: string}, State>(({text}, s) => {
             const read = order(text);
@@ -536,10 +537,40 @@ fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
     }
 }
 
+/// `JSON.parse` writes the text of such a value, so its bytes are UTF-8.
 #[test]
-fn a_handler_decodes_a_page_of_the_most_items() {
+fn a_value_of_other_bytes_than_utf_8_is_no_json() {
+    let app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const read = decode<string>(JSON.parse(text) as unknown);
+            s.out = read.status;
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+        "#,
+    );
+    let plan = app.installed.verified().executable();
+    let text = |ty: &TypeId| plan.types[ty.0 as usize] == TypeDef::String;
+    let shape = |c: &Constant| matches!(c, Constant::Json { ty, .. } if text(ty));
+    let shape = ConstantId(plan.constants.iter().position(shape).unwrap() as u32);
+    let decode = |bytes: &[u8]| {
+        let item = commonfabric_core_ir::plan::Bytes(bytes.to_vec());
+        plan.decode_json(shape, &item, &mut Fuel::new(10_000))
+    };
+    assert_eq!(
+        decode(br#""a""#).unwrap(),
+        Literal::String { value: "a".into() }
+    );
+    let refused = decode(b"\"\xff\"").unwrap_err();
+    assert!(matches!(refused, JsonError::Operation(_)), "{refused:?}");
+}
+
+#[test]
+fn a_handler_decodes_a_page_of_two_thousand_items() {
     let item = |id| format!(r#"{{"id":"order-{id:04}","loaves":2,"note":"by noon today"}}"#);
-    let items: Vec<_> = (0..4096).map(item).collect();
+    let items: Vec<_> = (0..2000).map(item).collect();
     let source = format!(r#"{{"items":[{}]}}"#, items.join(","));
     let mut app = App::new(
         r#"
@@ -561,8 +592,8 @@ fn a_handler_decodes_a_page_of_the_most_items() {
     let run = app.load(&source);
     let used = run.fuel_used - 2 * source.len() as u64;
     assert!(run.result.is_ok(), "{used}: {:?}", run.result);
-    assert_eq!(app.written(&run, "out"), text("8192"));
-    assert!(used < 900_000, "{used} for {}", source.len());
+    assert_eq!(app.written(&run, "out"), text("4000"));
+    assert!(used < 100, "{used} for {}", source.len());
 }
 
 #[test]
@@ -696,6 +727,11 @@ fn a_handler_changes_the_array_that_json_parse_or_split_returns() {
             "const xs: string[][] = JSON.parse(text); xs.push(['c']); s.out = JSON.stringify(xs.map((x) => x.length));",
             r#"[["a","b"]]"#,
             "[2,1]",
+        ),
+        (
+            "const read = decode<number[]>(JSON.parse(text) as unknown); if (read.status === 'rejected') return; const xs = read.value.slice(); xs.push(3); s.out = JSON.stringify([xs, read.value]);",
+            "[1,2]",
+            "[[1,2,3],[1,2]]",
         ),
         (
             "const xs = text.split(','); xs.push('c'); s.out = xs.join('');",

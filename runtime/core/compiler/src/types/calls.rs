@@ -259,6 +259,7 @@ impl<'a> Checker<'a, '_> {
             (T::Builtin(n), [x]) => {
                 let t = self.expr(x, None)?;
                 match n.as_str() {
+                    _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
                     "Boolean" => Ok(T::Bool),
                     "Number" | "BigInt" | "String"
                         if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
@@ -273,7 +274,6 @@ impl<'a> Checker<'a, '_> {
                     "String" if matches!(t, T::Principal) => {
                         Err(self.error(s, "use cf-principal to display a principal"))
                     }
-                    _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }

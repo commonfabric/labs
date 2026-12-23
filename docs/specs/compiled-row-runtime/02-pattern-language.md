@@ -1730,6 +1730,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     starts at the item.
   - Both the value and the reason carry the label of the item. A branch on
     `status` depends on the item too.
+  - An array inside a value that `decode` or `JSON.parse` returns cannot be
+    changed. `value.slice()` gives a copy that `push` can change.
   - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
     write for it. A record's fields are in the order of their names, and `-0`
     is `0`. `decode` and `JSON.stringify` are the operations that read it. It

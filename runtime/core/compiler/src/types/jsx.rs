@@ -15,9 +15,11 @@ impl<'a> Checker<'a, '_> {
                     };
                     let shown = self.expr(x, None)?;
                     let value = shown.present();
-                    if matches!(&value, T::Array(item, _) if item.present() == T::Opaque)
-                        || value == T::Opaque
-                    {
+                    let mut inner = &value;
+                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+                        inner = item;
+                    }
+                    if *inner == T::Opaque {
                         return Err(self.error(x.span(), UNKNOWN));
                     }
                     if matches!(value, T::Principal) {

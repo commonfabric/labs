@@ -49,7 +49,7 @@ impl ExecutablePlan {
 
     /// Reads a value of type `unknown`, which holds its JSON text.
     pub fn decode_json(&self, shape: ConstantId, item: &Bytes, fuel: &mut Fuel) -> Result<Literal> {
-        self.read_json("decode", shape, &units(item), fuel)
+        self.read_json("decode", shape, &units(item)?, fuel)
     }
 
     /// Reads JSON for the function `name`, which the message of a refusal names.
@@ -193,7 +193,7 @@ impl ExecutablePlan {
             }
             (JsonShape::Scalar, Literal::Null) if is_null(ty) => Data::Null,
             (JsonShape::Scalar, Literal::Opaque { value }) if *ty == TypeDef::Opaque => {
-                collections::read_json(&units(&value), fuel).map_err(|(error, _)| match error {
+                collections::read_json(&units(&value)?, fuel).map_err(|(error, _)| match error {
                     // Only a value that no JSON text gave is not JSON.
                     Error::Fault(Fault::Syntax) => Error::InvalidOperands,
                     error => error,
@@ -669,9 +669,11 @@ impl Message {
     }
 }
 
-/// Returns the text of a value of type `unknown`.
-fn units(item: &Bytes) -> Vec<u16> {
-    String::from_utf8_lossy(&item.0).encode_utf16().collect()
+/// Returns the text of a value of type `unknown`. Only a value that
+/// `JSON.parse` did not make can hold other bytes than UTF-8.
+fn units(item: &Bytes) -> Result<Vec<u16>, Error> {
+    let text = std::str::from_utf8(&item.0).map_err(|_| Error::InvalidOperands)?;
+    Ok(text.encode_utf16().collect())
 }
 
 fn is_null(ty: &TypeDef) -> bool {
