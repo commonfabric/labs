@@ -709,7 +709,10 @@ export const List=pattern((s:PatternState<State>)=>({[UI]:<ul>
     };
     listed.queries.insert(list, query);
     let error = commonfabric_core_verify::verify_plan(&listed).unwrap_err();
-    assert_eq!(error, commonfabric_core_verify::PlanRejection::QueryRowSetMode);
+    assert_eq!(
+        error,
+        commonfabric_core_verify::PlanRejection::QueryRowSetMode
+    );
     for (&id, relation) in plan.relations.iter_mut() {
         if id != response {
             relation.allow_skip = false;

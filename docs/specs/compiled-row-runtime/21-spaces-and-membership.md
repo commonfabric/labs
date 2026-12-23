@@ -331,8 +331,13 @@ struct MembershipChange {
   entry with the `owner` role and its argument equals the space's
   identifier. It commits a last batch that marks the space deleted. The
   server then closes every subscription to the space, records the
-  identifier as deleted in the directory, and removes the file and its
-  backups within the deployment's retention time.
+  identifier as deleted in the directory, removes the file and what its
+  restore journal holds, and removes its backups within the deployment's
+  retention time. The revocations that the space issued stay, because
+  other spaces and hosts still ask for them. A server that stops on the way
+  completes the removal when it starts. If neither the file nor the journal
+  can be read for those revocations, the journal stays until it can, and the
+  server reports it at each start.
 - **SPACE-23.** A deleted space's identifier is never used again. A
   `create` with its genesis is refused, on this server and on any server
   the deployment later moves the directory to. Every other message that

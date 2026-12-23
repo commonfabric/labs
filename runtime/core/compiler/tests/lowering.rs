@@ -9,6 +9,9 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
+#[path = "lowering/lists.rs"]
+mod lists;
+
 const COUNTER: &str = r#"
 import {handler,pattern,type PatternState,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
 interface State { count:PerSpace<Default<number,0>>; step:PerUser<Default<number,1>>; seen:PerSession<Default<boolean,false>> }
@@ -3159,7 +3162,7 @@ fn for_each_does_not_authorize_state_writes_in_a_projection() {
 }
 
 #[test]
-fn indexed_query_results_require_an_explicit_snapshot() {
+fn a_callback_with_an_index_reads_the_whole_collection() {
     let source = r#"
         import {pattern,type PatternState} from '@commonfabric/pattern-language';
         interface Item {n:number}
@@ -3167,11 +3170,18 @@ fn indexed_query_results_require_an_explicit_snapshot() {
             result:s.items.slice(1).map((x,i)=>i+x.n)
         }));
     "#;
-    let diagnostic = refused(&request(source), "PLAN-61");
-    assert!(diagnostic.message.contains("Array.from"));
-    accepted(&request(
-        &source.replace("s.items.slice", "Array.from(s.items).slice"),
-    ));
+    let operators = |source: &str| {
+        let (analyzed, plan) = accepted(&request(source));
+        assert!(analyzed.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        nodes
+            .map(|node| std::mem::discriminant(&node.operator))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        operators(source),
+        operators(&source.replace("s.items.slice", "Array.from(s.items).slice"))
+    );
 }
 
 #[test]
@@ -5915,6 +5925,30 @@ export default pattern((s: PatternState<State>) => ({
     sources[0].sink = SinkClass::Url;
     assert!(verify_plan(&plan).is_err());
 
+    let guarded = source
+        .replace("other: BlobRef", "other?: BlobRef")
+        .replace("equal:s.file===s.other,", "")
+        .replace(
+            "<cf-file src={s.file}/>",
+            "{s.other !== undefined && <img src={s.other} alt=\"\"/>}",
+        );
+    let (_, mut plan) = accepted(&request(&guarded));
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| hole.sink == SinkClass::BlobSource)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    let optional = sources
+        .iter_mut()
+        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
+        .unwrap();
+    // An installed plan can present an optional file as an address. Its space
+    // still opens, and the display check refuses the file.
+    optional.sink = SinkClass::Url;
+    verify_plan(&plan).unwrap();
+
     for replacement in [
         "s.file.hash",
         "s.file.bytes",
@@ -7721,6 +7755,25 @@ fn guest_request() -> CompileRequest {
 }
 
 #[test]
+fn a_guest_input_can_be_an_optional_file() {
+    let mut req = guest_request();
+    let source = GUEST
+        .replace("type Default }", "type BlobRef,type Default }")
+        .replace(
+            "{ count:Default<number,0> }",
+            "{ count:Default<number,0>; icon?:BlobRef }",
+        )
+        .replace("count={s.count}", "count={s.count} icon={s.icon}");
+    req.modules.insert(req.entry.clone(), source);
+    let contract = format!(
+        "import type {{ BlobRef }} from \"@commonfabric/pattern-language\";\n{}",
+        req.modules["contract.ts"].replace("count:number", "count:number;icon?:BlobRef")
+    );
+    req.modules.insert("contract.ts".into(), contract);
+    accepted(&req);
+}
+
+#[test]
 fn guest_contract_and_files_are_verified() {
     use commonfabric_core_ir::plan::TemplateNode;
     let mut req = guest_request();
@@ -8436,7 +8489,7 @@ fn assert_separate_equality_index(plan: &ExecutablePlan) {
 
 #[test]
 fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
-    use commonfabric_core_ir::plan::TypeDef;
+    use commonfabric_core_ir::plan::{Operator, Text};
 
     let (_, plan) = accepted(&request(
         r#"import {pattern,type PatternState,type Default,type PerSpace,type Principal,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
@@ -8451,20 +8504,19 @@ fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
             };
         });"#,
     ));
-    let view = plan
-        .views
-        .values()
-        .find(|view| {
-            matches!(
-                &plan.types[view.row_type.0 as usize],
-                TypeDef::Row { fields } if fields.values().any(|f| matches!(&plan.types[f.ty.0 as usize], TypeDef::Array { .. }))
-            )
-        })
-        .expect("expected spaceActReceipts singleton array export");
-    let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
-        panic!("expected row type");
-    };
-    assert_eq!(fields.len(), 1);
+    let (view, _) = plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, output)| output.name.current == Text::from("spaceActReceipts"))
+        .unwrap();
+    let query = &plan.queries[&plan.views[view].query];
+    assert!(
+        query
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::Scan { .. }))
+    );
     assert!(plan.interface.index_reads.is_empty());
 }
 

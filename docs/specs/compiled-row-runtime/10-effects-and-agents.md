@@ -126,8 +126,9 @@ firings with no session-event ancestor).
   its reservation and its egress record are also in the restore journal
   ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)), so
   a file restored from a backup does not forget an attempt made after the
-  backup. A dispatcher that starts over the same database continues from
-  what the database and the journal say:
+  backup. The egress record holds the response, because a restored file whose
+  outbox row is not cleared delivers it. A dispatcher that starts over the
+  same database continues from what the database and the journal say:
 
   | Found at start | Action |
   | --- | --- |

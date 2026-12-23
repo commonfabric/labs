@@ -1394,8 +1394,11 @@ impl<'a> Lower<'a, '_> {
         // A query reads the bindings its callbacks capture as parameters. A
         // count has no row to export.
         let captures = !count
-            && f.block.instructions.is_empty()
-            && (self.contains_request(f, e) || self.output_captures(f, e)?);
+            && match self.output_captures(f, e)? {
+                Captures::Nothing => self.contains_request(f, e),
+                Captures::Inputs => true,
+                Captures::Computed => false,
+            };
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1455,17 +1458,8 @@ impl<'a> Lower<'a, '_> {
         if !count && tail.is_none() {
             for &(relation, row) in pipe.scans.keys() {
                 if edge.row_type == hit || edge.row_type == row {
-                    let rel = &self.plan.relations[&relation];
-                    for (name, id) in &self.lock.fields[&relation.0].active {
-                        let column = &rel.fields[&FieldId(*id)];
-                        pipe.trace.insert(self.influence(
-                            f,
-                            name,
-                            e.span(),
-                            column.floor,
-                            column.write_ceiling.is_some(),
-                        ));
-                    }
+                    pipe.trace
+                        .extend(self.row_influences(f, relation, e.span()));
                 }
             }
         }
