@@ -70,6 +70,8 @@ struct Lower<'a, 'b> {
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
+    /// Text controls with a value that only an editor of its field may show.
+    restricted: Vec<(TemplateId, HoleId, Error)>,
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
@@ -361,6 +363,7 @@ pub(crate) fn build(
             member_handlers: Map::new(),
             sinks: vec![],
             guest_writes: vec![],
+            restricted: vec![],
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
@@ -560,13 +563,13 @@ pub(crate) fn build(
         providers = l.providers;
         l.notices.sort();
         l.notices.dedup();
-        lowered.push((root, l.plan, l.pending, flows, l.notices));
+        lowered.push((root, l.plan, l.pending, flows, l.notices, l.restricted));
     }
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, diagnostics) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, diagnostics, restricted) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
             let hash = installed[&child.target].verified().hash();
@@ -613,8 +616,16 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
-        let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports)
-            .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        let mut withheld = None;
+        let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports, |verified| {
+            withheld = restricted
+                .into_iter()
+                .find(|(template, hole, _)| verified.text_editor(*template, *hole).is_none());
+        })
+        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        if let Some((_, _, error)) = withheld {
+            return Err(error);
+        }
         let result = LinkedPlan {
             root: root.clone(),
             plan_bytes: artifact.bytes,

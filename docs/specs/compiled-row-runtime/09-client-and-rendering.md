@@ -859,6 +859,11 @@ the server and in the browser.
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
   diagnostics, and error text.
+  - `cf-input` and `cf-textarea` receive a `value` that not everyone may read
+    only from the field they edit: their edit handler writes the text to that
+    field and does nothing else. The compiler refuses any other control whose
+    `value` reads a field with a declared restriction, because the control
+    would stay blank.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

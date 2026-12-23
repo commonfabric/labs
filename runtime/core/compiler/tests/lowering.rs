@@ -107,6 +107,40 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 }
 
 #[test]
+fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
+    let source = |scope: &str, body: &str, control: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+interface State {{ query: {scope}; all: PerSession<Default<boolean, false>> }}
+const edit=handler<{{ detail: {{ value: string }} }}, State>((event, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>
+  {control}
+</div> }}));"#
+        ))
+    };
+    let private = "PerSession<Private<Default<string, \"\">>>";
+    let setter = "s.query = event.detail.value;";
+    let both = "s.query = event.detail.value; s.all = false;";
+    for control in ["cf-input", "cf-textarea"] {
+        let bound = format!("<{control} value={{s.query}} oncf-input={{edit(s)}} />");
+        accepted(&source(private, setter, &bound));
+        accepted(&source("PerSession<Default<string, \"\">>", both, &bound));
+        for (body, control) in [
+            (both, bound),
+            (setter, format!("<{control} value={{s.query}} />")),
+        ] {
+            let error = refused(&source(private, body, &control), "CLIENT-62");
+            assert_eq!(error.line, 7, "{error:?}");
+            assert!(error.message.contains("private `query`"), "{error:?}");
+        }
+    }
+    // Other elements show the text to the viewer it belongs to.
+    accepted(&source(private, both, "<p>{s.query}</p>"));
+}
+
+#[test]
 fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
     let source = |names: &str, list: &str| {
         request(&format!(

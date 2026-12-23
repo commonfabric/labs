@@ -60,6 +60,8 @@ struct Projection {
     disclosures: Vec<Vec<ValueId>>,
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
+    /// The values of text controls that only their own editor may show.
+    restricted: Vec<(HoleId, Error)>,
     deferred: Map<FieldId, TypeId>,
 }
 
@@ -88,6 +90,7 @@ impl Projection {
             disclosures: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
+            restricted: vec![],
             deferred: Map::new(),
         }
     }
@@ -805,6 +808,11 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.prediction_holes(&mut root, &p.affected);
+        self.restricted.extend(
+            std::mem::take(&mut p.restricted)
+                .into_iter()
+                .map(|(hole, at)| (id, hole, at)),
+        );
         if !p.editors.is_empty() {
             self.plan
                 .interface
@@ -1625,7 +1633,31 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        let restricted = match tag {
+                            "cf-input" | "cf-textarea" if key == "value" => value
+                                .trace
+                                .iter()
+                                .find(|read| {
+                                    let policy = read
+                                        .policy
+                                        .and_then(|id| self.plan.policies.get(&PolicyId(id)));
+                                    policy.is_some_and(flow::restricts_readers)
+                                })
+                                .cloned(),
+                            _ => None,
+                        };
                         let hole = p.hole(value, sink);
+                        if let Some(read) = restricted {
+                            let message = format!(
+                                "`{tag}` cannot show the private `{0}`, because the control \
+                                 does not edit just that field. Bind an edit handler that \
+                                 writes the text to `{0}` and does nothing else, and derive \
+                                 other values in the view",
+                                read.read
+                            );
+                            let at = self.graph.error(&f.file, e.span(), "CLIENT-62", message);
+                            p.restricted.push((hole, at));
+                        }
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
