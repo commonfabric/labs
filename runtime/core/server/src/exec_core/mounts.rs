@@ -592,6 +592,7 @@ pub(crate) fn captured_world(
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
+        withheld: parent.withheld.mounted(),
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
