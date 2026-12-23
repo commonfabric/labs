@@ -90,6 +90,11 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub require_plan_endorsement: bool,
 
+    /// Record an `AuthoredFor` claim on what a
+    /// delegate writes into a field that declares authorship.
+    #[serde(default)]
+    pub record_delegate_authors: bool,
+
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,
@@ -863,7 +868,7 @@ pub(crate) struct Shared {
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
     /// Answers for the spaces that other servers host.
-    pub(super) remote: Arc<dyn super::remote::RemoteView>,
+    pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
     /// The host's runtime. The directory can open before it starts.
