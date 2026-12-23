@@ -540,6 +540,108 @@ fn a_projection_keeps_a_hidden_value_separate_from_public_membership() {
     assert_eq!(views[0], views[1]);
 }
 
+/// Evaluates a query on its own, where each row keeps its own label.
+fn evaluate(fixture: &mut Fixture, plan: &ExecutablePlan, query: QueryId, fuel: u64) -> Run {
+    let library = BTreeMap::new();
+    let environment = Environment {
+        origin: Default::default(),
+        delegate: None,
+        world: &fixture.world,
+        clearance: &fixture.reader,
+        reader: None,
+        library: &library,
+        identity: &fixture.identity,
+        ingress: 1,
+    };
+    interpret_query(plan, query, vec![], &environment, &mut fixture.labels, fuel).unwrap()
+}
+
+/// Gives the first left row a hidden number, which decides whether the filter
+/// keeps the row.
+fn hide_first(fixture: &mut Fixture, number: i64) {
+    let mut order = fixture.world.row_order.iter();
+    let first = order.find(|(key, order)| key.relation == RELATION && order.0 == 0);
+    let key = first.unwrap().0.clone();
+    let value = fixture.hidden(Value::Int(number));
+    let row = fixture.world.rows.get_mut(&key).unwrap();
+    row.fields.insert(FIELD, value);
+}
+
+// T-LABEL-44
+#[test]
+fn a_query_gives_each_row_the_label_of_its_own_reads() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let Operator::Filter { predicate, .. } = plan.queries[&QueryId(2)].nodes[2].operator else {
+        panic!("expected a filter")
+    };
+    let mut projections = vec![];
+    for first in [false, true] {
+        let id = QueryId(plan.queries.len() as u32);
+        let mut query = plan.queries[&QueryId(2)].clone();
+        let project = Operator::Project {
+            from: edge(2, ROW),
+            sources: vec![],
+            arguments: vec![],
+            function: predicate,
+            filter: true,
+            first,
+        };
+        query.nodes.push(QueryNode {
+            row_type: ROW,
+            operator: project,
+        });
+        query.output = edge(3, ROW);
+        plan.queries.insert(id, query);
+        projections.push(id);
+    }
+    assert!(encode_executable(&plan).is_ok());
+    // Which rows are secret when the filter keeps the first row, and when it
+    // rejects it. The label of the whole result is the join of all rows read.
+    let own = [vec![true, false, false], vec![false, false]];
+    for (query, expected) in [
+        (QueryId(2), own.clone()),
+        (QueryId(3), own.clone()),
+        (projections[0], own),
+        // A later row depends on the rows before it.
+        (projections[1], [vec![true], vec![true]]),
+        // These steps look at all rows at once.
+        (QueryId(4), [vec![true; 2], vec![true; 2]]),
+        (QueryId(5), [vec![true], vec![true]]),
+        (QueryId(9), [vec![true], vec![true]]),
+    ] {
+        for (number, expected) in [5, -5].into_iter().zip(expected) {
+            hide_first(&mut fixture, number);
+            let result = evaluate(&mut fixture, &plan, query, 4096).result.unwrap();
+            let Value::Array(rows) = &*result.value else {
+                panic!("expected a row set")
+            };
+            let secret = |row: &Datum| row.label == fixture.secret;
+            let found: Vec<_> = rows.iter().map(secret).collect();
+            assert_eq!(found, expected, "{query:?} with {number}");
+            assert_eq!(result.label, fixture.secret, "{query:?} with {number}");
+        }
+    }
+}
+
+#[test]
+fn a_query_that_stops_has_the_label_of_the_rows_read_before() {
+    let mut fixture = Fixture::new();
+    let (plan, _) = query_fixture(&mut fixture);
+    hide_first(&mut fixture, 5);
+    // The hidden number decided which rows the filter passes on, so a fault in
+    // the projection that follows is secret for the public rows as well.
+    let filtered = evaluate(&mut fixture, &plan, QueryId(2), 4096).fuel_used;
+    let projected = evaluate(&mut fixture, &plan, QueryId(3), 4096).fuel_used;
+    assert!(filtered < projected);
+    for fuel in filtered..projected {
+        let error = evaluate(&mut fixture, &plan, QueryId(3), fuel).result;
+        let error = error.unwrap_err();
+        assert_eq!(error.fault, RunFault::FuelExhausted);
+        assert_eq!(error.label, fixture.secret, "{fuel} of {projected}");
+    }
+}
+
 #[test]
 fn an_aggregate_observes_values_from_its_contributing_rows() {
     let mut fixture = Fixture::new();

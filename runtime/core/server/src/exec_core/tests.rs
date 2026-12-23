@@ -1038,3 +1038,168 @@ fn plan_assets_install_allows_active_followed_plan_and_refuses_replacement() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn a_change_without_a_writer_declines_its_event_and_keeps_the_rest_of_the_batch() -> HostResult<()>
+{
+    use crate::{
+        protocol::ClientMessage,
+        queue::{Running, SpaceConfig},
+    };
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_store::members::Subject;
+    // Only the directory writer creates instances. The per-session column
+    // lets the machine stage one here, after its other checks.
+    let source = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+interface Shown {}
+type NoteInput={title:Default<string,"Note">};
+export const Note=pattern<NoteInput,Shown>((s:PatternState<NoteInput>)=>({[UI]:<p>{s.title}</p>}));
+type State={title:Default<string,"">;
+ pieces:Default<{name:string;piece:InstanceRef<Shown>}[],[]>;
+ marks:Default<{name:string;open:PerSession<Default<boolean,false>>}[],[]>;
+ log:Default<{text:string}[],[]>};
+const make=handler<void,Pick<State,"title"|"pieces">>((_,s)=>{
+ s.title="Made";
+ const piece:InstanceRef<Shown>=Note({title:"New"});
+ s.pieces.push({name:"New",piece});
+});
+const mark=handler<void,Pick<State,"log"|"title">>((_,s)=>{s.log.push({text:s.title+"!"});});
+export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}</span>
+ <button onClick={make(s)}>Make</button><button onClick={mark(s)}>Mark</button>
+ {s.pieces.map(t=><p>{t.name}</p>)}{s.log.map(l=><p>{l.text}</p>)}
+ {s.marks.map(m=><p>{m.name}{m.open?"open":"shut"}</p>)}
+</div>}));
+"#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let dir = tempfile::tempdir()?;
+    let plan = decode_executable(&compiled.plan_bytes)?;
+    let hash = write(dir.path(), &plan);
+    let mut paths = vec![
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0))),
+    ];
+    for link in &compiled.links {
+        let path = dir
+            .path()
+            .join(format!("{}.plan", crate::auth::hex(&link.plan_hash)));
+        std::fs::write(&path, &link.plan_bytes)?;
+        paths.push(path);
+    }
+    let lock = &compiled.updated_lock;
+    let mut seed = Bootstrap::default();
+    let board = lock.relations.active["entry#Board/PerSpace"];
+    for (name, &field) in &lock.fields[&board].active {
+        for kind in ["input", "state"] {
+            let input = lock.exports.active[&format!("{kind}:entry#Board.{name}")];
+            seed.inputs.push([input, board, field]);
+        }
+    }
+    let members = [1, 2].map(|n| PrincipalId(SigningKey::from_seed(&[n; 32]).did().digest()));
+    let mut core = ExecSpaceCore::new(Arc::new(PlanAssets::load(&paths)?), members.to_vec(), seed);
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("db"),
+        limits: Default::default(),
+    };
+    let mut store = Store::open(&config.database)?;
+    store.set_member(Subject::Principal(members[0]), Some(Role::Owner))?;
+    store.set_member(Subject::Principal(members[1]), Some(Role::Writer))?;
+    let queue = config.queue(true)?;
+    let running = Running::from_store(store, &config, &mut core, &queue, None)?;
+    let (mut store, _paused) = running.pause()?;
+    let instance = store.configured_instance(plan.header.lineage)?;
+    let mut sessions = vec![];
+    for (n, (member, handler)) in [
+        (members[0], "make"),
+        (members[1], "mark"),
+        (members[0], "mark"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (session, output) = queue.connect(member, member).unwrap();
+        let event = EventMessage {
+            space: config.id.clone(),
+            instance: instance.as_bytes().to_vec(),
+            handler: lock.handlers.active[&format!("entry#{handler}")],
+            owning_row: None,
+            plan: Some(hash.0),
+            arguments: vec![0; 4],
+            client_event_id: vec![n as u8; 32],
+            created_at_ms: crate::lifecycle::now() as f64,
+            evidence: None,
+            dependencies: vec![],
+            session_values: vec![],
+        };
+        queue.request(session.clone(), ClientMessage::Event(event), 1)?;
+        sessions.push((session, output));
+    }
+    let batch = queue.take_step().unwrap().batch().unwrap();
+    assert_eq!(batch.events.len(), 3);
+    let mut labels = LabelStore::open(&store)?;
+    let mut sequencer = Sequencer::open(&mut store, Default::default())?;
+    let delivery = core.batch(
+        SpaceResources {
+            sequencer: &mut sequencer,
+            labels: &mut labels,
+            worlds: &mut Default::default(),
+            admission_work: Default::default(),
+        },
+        &batch.events,
+    )?;
+    let settled = delivery
+        .outcomes
+        .into_iter()
+        .map(|outcome| match outcome {
+            Outcome::Receipt(receipt) => receipt.disposition,
+            other => panic!("Expected a receipt, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&settled[0], Disposition::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{settled:?}"
+    );
+    for disposition in &settled[1..] {
+        assert!(
+            matches!(disposition, Disposition::Committed { .. }),
+            "{settled:?}"
+        );
+    }
+    drop(sequencer);
+    let read = |name: &str| {
+        let (relation, field) = lock
+            .fields
+            .iter()
+            .find_map(|(r, f)| Some((RelationId(*r), *f.active.get(name)?)))
+            .unwrap();
+        let rows = store.read(|s| s.scan_relation(key(&plan, relation)))?;
+        HostResult::Ok(
+            rows.into_iter()
+                .filter_map(|row| row.fields.get(&field).cloned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(read("piece")?.is_empty());
+    // The refused handler wrote a title that no later event may read.
+    assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    Ok(())
+}

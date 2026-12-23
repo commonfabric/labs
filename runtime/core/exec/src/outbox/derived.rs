@@ -403,6 +403,7 @@ impl DerivedRequests {
         }
         let joined = labels
             .join_ids(&source, &row.record.label)
+            .and_then(|label| labels.join_ids(&label, &output.existence))
             .map_err(|_| invalid_row())?;
         let label = labels.resolve(&joined).map_err(|_| invalid_row())?;
         let class = classes.find_class(label).ok_or_else(invalid_row)?;

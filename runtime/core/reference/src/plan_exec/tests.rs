@@ -2193,7 +2193,7 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
 }
 
 #[test]
-fn t_label_44_a_write_claims_only_what_its_origin_shows() {
+fn t_label_45_a_write_claims_only_what_its_origin_shows() {
     let by = IntegrityAtom::AuthoredBy {
         sender: "alice".into(),
         message_id: None,

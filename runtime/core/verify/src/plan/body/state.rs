@@ -58,7 +58,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let value = self.value(*row)?;
                 let row = self.row_type(value, false)?;
                 if matches!(s.ty(value.ty)?, TypeDef::Reference { .. })
-                    && s.relations_for(row).is_empty()
+                    && s.relations_for(row)?.is_empty()
                 {
                     self.binding_read(value, row)?;
                 } else {
@@ -300,7 +300,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.row_type(reference, true)?;
                 self.require_mutation_origin(reference)?;
                 self.exact_result(None)?;
-                let relations = s.relations_for(row);
+                let relations = s.relations_for(row)?;
                 require(
                     !relations.is_empty()
                         && relations.iter().all(|id| effects.removes.contains(id)),
@@ -328,6 +328,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::TextSearch { query, arguments }
             | Operation::Nearest { query, arguments } => {
                 let def = s.query(*query)?;
+                s.charge_scan(def.nodes.len())?;
                 require(
                     def.nodes.iter().any(|node| {
                         matches!(
@@ -470,6 +471,7 @@ impl InstructionCheck<'_, '_, '_> {
                         if *out != interface {
                             let target = s.interface(interface)?;
                             let result = s.interface(*out)?;
+                            s.charge(interface_work(target))?;
                             require(
                                 result.inputs.is_empty()
                                     && target.outputs == result.outputs
@@ -541,6 +543,7 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let result = s.interface(*remaining)?;
+                    s.charge(interface_work(contract))?;
                     require(
                         contract
                             .inputs
@@ -758,7 +761,7 @@ impl InstructionCheck<'_, '_, '_> {
     ) -> Check<bool> {
         let s = self.schema();
         let mut found = false;
-        for &id in s.relations_for(row) {
+        for &id in s.relations_for(row)? {
             if let RelationSource::Occurrences { order, .. } = s.relation(id)?.source {
                 found = true;
                 if !covers(&self.body.function.effects, id, order) {
@@ -786,7 +789,7 @@ impl InstructionCheck<'_, '_, '_> {
         let reads = &self.body.function.effects.reads;
         require(
             self.schema()
-                .relations_for(row)
+                .relations_for(row)?
                 .iter()
                 .all(|id| reads.relations.contains(id)),
             UndeclaredRead,
@@ -801,7 +804,7 @@ impl InstructionCheck<'_, '_, '_> {
             require_reference_origin(value.provenance.origins)?;
         }
         let relations = if !reference || value.provenance.origins & LOCAL != 0 {
-            s.relations_for(row)
+            s.relations_for(row)?
         } else {
             &[]
         };
@@ -880,6 +883,7 @@ impl InstructionCheck<'_, '_, '_> {
 
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
         let def = self.schema().query(query)?;
+        self.schema().charge_scan(def.parameters.len())?;
         let params: Vec<_> = def
             .parameters
             .iter()
@@ -974,7 +978,7 @@ impl InstructionCheck<'_, '_, '_> {
             RefKind::Writable { row_type, field } => (row_type, field, true),
             _ => return Err(InvalidReferenceKind),
         };
-        let relations = s.relations_for(row);
+        let relations = s.relations_for(row)?;
         require(!relations.is_empty(), InvalidRelationShape)?;
         for id in relations {
             require(
