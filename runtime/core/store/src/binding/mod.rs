@@ -37,6 +37,7 @@ pub(crate) mod sender;
 pub use sender::SenderLimits;
 mod source;
 mod source_event;
+mod source_stage;
 pub(crate) mod steps;
 mod text;
 
@@ -2146,7 +2147,9 @@ impl Writer<'_> {
                         .map_err(invalid)
                 })?;
                 let lineage = item.plan.header.lineage;
-                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog)?;
+                // A save copies the values of the rows that it moves.
+                let copies = source.is_some();
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog, copies)?;
                 if source.is_some() {
                     self.advance_instances(item.plan, hash)?;
                 }
@@ -2486,6 +2489,41 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
+    check_retained_fields(previous, schema, retirement)?;
+    if columns::add(db, key, plan, previous, schema)? {
+        return Ok(());
+    }
+    let staged = format!("{table}_migration");
+    db.batch(&schema.create_table(&staged))?;
+    let select = format!(
+        "SELECT {} FROM {table}",
+        previous.value_columns().join(", ")
+    );
+    for raw in rows::select_rows(db, &select, [], previous)? {
+        let hashes = raw.blob_hashes(catalog, table, previous)?;
+        let mut row = raw.decode(db, catalog, table, previous)?;
+        files::change(db, Some(&row), None)?;
+        convert_row(previous, schema, &mut row, |index, row| {
+            visibility(key, index, row)
+        })?;
+        files::change(db, None, Some(&row))?;
+        rows::upsert(db, catalog, table, &staged, schema, &row)?;
+        sender::refresh(db, key, schema, &row)?;
+        for hash in hashes {
+            release_blob(db, &hash)?;
+        }
+    }
+    db.batch(&format!(
+        "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
+    ))?;
+    for ddl in schema.create_indexes(table) {
+        db.batch(&ddl)?;
+    }
+    crate::labels::retire_bindings(db, key, previous, schema)
+}
+
+/// A stored field keeps its type and path until a migration function maps it.
+fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
@@ -2506,54 +2544,39 @@ fn migrate(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
-    if columns::add(db, key, plan, previous, schema)? {
-        return Ok(());
+    Ok(())
+}
+
+/// Fits a stored row to the next layout. Each value keeps its label, and only
+/// an index that the previous layout lacked gets a new visibility class.
+fn convert_row(
+    previous: &Schema,
+    schema: &Schema,
+    row: &mut Row,
+    mut visibility: impl FnMut(Index, &Row) -> Result<crate::LabelClassId>,
+) -> Result<()> {
+    row.fields
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.field_labels
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.reference_labels
+        .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
+    let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    schema
+        .normalize_values(&mut fields)
+        .map_err(Error::Format)?;
+    row.fields = fields.into_owned();
+    for (name, index) in &schema.indexes {
+        if previous.indexes.get(name) != Some(index) {
+            let class = visibility(index_id(name), row)?;
+            row.visibility.insert(index_id(name), class);
+        }
     }
-    let staged = format!("{table}_migration");
-    db.batch(&schema.create_table(&staged))?;
-    let select = format!(
-        "SELECT {} FROM {table}",
-        previous.value_columns().join(", ")
-    );
-    for raw in rows::select_rows(db, &select, [], previous)? {
-        let hashes = raw.blob_hashes(catalog, table, previous)?;
-        let mut row = raw.decode(db, catalog, table, previous)?;
-        files::change(db, Some(&row), None)?;
-        row.fields
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.field_labels
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.reference_labels
-            .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
-        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    row.visibility.retain(|index, _| {
         schema
-            .normalize_values(&mut fields)
-            .map_err(Error::Format)?;
-        row.fields = fields.into_owned();
-        for (name, index) in &schema.indexes {
-            if previous.indexes.get(name) != Some(index) {
-                row.visibility
-                    .insert(index_id(name), visibility(key, index_id(name), &row)?);
-            }
-        }
-        row.visibility.retain(|index, _| {
-            schema
-                .indexes
-                .contains_key(&crate::schema::index_name(*index))
-        });
-        files::change(db, None, Some(&row))?;
-        rows::upsert(db, catalog, table, &staged, schema, &row)?;
-        sender::refresh(db, key, schema, &row)?;
-        for hash in hashes {
-            release_blob(db, &hash)?;
-        }
-    }
-    db.batch(&format!(
-        "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
-    ))?;
-    for ddl in schema.create_indexes(table) {
-        db.batch(&ddl)?;
-    }
+            .indexes
+            .contains_key(&crate::schema::index_name(*index))
+    });
     Ok(())
 }
 

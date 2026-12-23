@@ -77,6 +77,26 @@ fn column_defaults(
     (defaults.is_empty() || additive(previous, schema)).then_some(defaults)
 }
 
+/// Reports whether `add` completes the change without copying the rows.
+pub(super) fn adds_in_place(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    previous: &Schema,
+    schema: &Schema,
+) -> bool {
+    additive(previous, schema) && column_defaults(plan, relation, previous, schema).is_some()
+}
+
+/// Reports whether populated rows lack a value that the schema requires.
+pub(super) fn lacks_default(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    previous: &Schema,
+    schema: &Schema,
+) -> bool {
+    column_defaults(plan, relation, previous, schema).is_none()
+}
+
 impl Snapshot<'_> {
     /// Tests the same required additions as the installing transaction.
     /// An empty table needs no values for earlier rows.
