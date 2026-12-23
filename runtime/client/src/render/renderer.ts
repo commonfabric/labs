@@ -29,6 +29,7 @@ import type {
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
@@ -138,7 +139,7 @@ interface List {
 }
 
 interface Mounted {
-  readonly shown: Map<HoleId, string>;
+  readonly shown: Map<HoleId, string | number | bigint | boolean>;
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -740,7 +741,7 @@ export class Renderer {
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
-        targets.map(({ path, name, sink, component }) => {
+        targets.map(({ path, name, sink, component, shape }) => {
           const node = atPath(fragment, path);
           const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
@@ -775,7 +776,7 @@ export class Renderer {
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
-            write,
+            write: shape ? namedWriter(shape, write) : write,
             refused,
           };
         }),
@@ -867,7 +868,7 @@ export class Renderer {
           columns.set(String(id), definition.holes.get(id)!.field);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
-          disclosed[id] = value;
+          disclosed[id] = String(value);
         }
         return {
           ...review,
@@ -997,7 +998,11 @@ export class Renderer {
         (name) => {
           const attr = attributes.get(name);
           if (!attr) return;
-          if (attr.kind === "Hole") return mounted.shown.get(attr.hole);
+          if (attr.kind === "Hole") {
+            const value = mounted.shown.get(attr.hole);
+            if (value === undefined) return;
+            return String(attr.shape ? restoreNames(attr.shape, value) : value);
+          }
           const value = constants.get(attr.value);
           if (
             typeof value === "string" || typeof value === "boolean"
@@ -1143,9 +1148,10 @@ export class Renderer {
     if (!accepted) report({ ...issue, ...naming(declaration) });
     if (
       accepted &&
-      ["boolean", "string", "number", "bigint"].includes(typeof value)
+      (typeof value === "boolean" || typeof value === "string" ||
+        typeof value === "number" || typeof value === "bigint")
     ) {
-      mounted.shown.set(hole, String(value));
+      mounted.shown.set(hole, value);
     } else mounted.shown.delete(hole);
   }
 

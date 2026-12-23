@@ -430,7 +430,7 @@ impl<'a> Checker<'a, '_> {
                     if tag == "cf-url-param"
                         && k == "name"
                         && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
-                            if commonfabric_core_verify::url_parameter(&l.value))
+                            if commonfabric_core_verify::url_parameter(&String::from_utf16_lossy(&crate::frontend::jsx_attribute(l).to_utf16())))
                     {
                         return Err(c.error(
                             a.span,
@@ -754,8 +754,8 @@ impl Ty {
     }
 }
 
-// Structural component records reach the browser with ordinal columns.
-// Extra fields or stored rows would change the meaning of those ordinals.
+// The map reads a marker's values from the record itself. A stored row would
+// arrive as a reference, and an extra field has no meaning to the map.
 fn map_columns(name: &str, value: &Ty) -> bool {
     let position = |ty: &Ty| matches!(ty, T::Record(fields) if fields.len() == 2);
     match (name, value) {

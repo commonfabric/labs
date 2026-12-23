@@ -102,7 +102,7 @@ impl<'a> Tree<'a> {
                 };
                 (ty, self.constant(*value)?)
             }
-            Attribute::Hole { hole } => {
+            Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                 let slot = &self.plan.templates[&node.template].holes[hole];
                 (slot.ty, node.row.field(slot.field).map_err(debug)?.clone())
             }
@@ -315,7 +315,9 @@ impl<'a> Tree<'a> {
         let attr = |name: &str| -> Result<Option<String>> {
             Ok(match attributes.get(&Text::from(name)) {
                 Some(Attribute::Constant { value }) => Some(display(&self.constant(*value)?)),
-                Some(Attribute::Hole { hole }) => Some(display(self.hole(row, t, *hole)?)),
+                Some(Attribute::Hole { hole } | Attribute::Named { hole, .. }) => {
+                    Some(display(self.hole(row, t, *hole)?))
+                }
                 None => None,
             })
         };
@@ -349,10 +351,10 @@ impl<'a> Tree<'a> {
         // A literal initializes the component once. Only a hole keeps
         // writing the state from the view on later renders.
         let kept = |field: &'static str| -> Result<Option<(Toggle, bool)>> {
-            if matches!(
-                attributes.get(&Text::from(field)),
-                Some(Attribute::Hole { .. })
-            ) {
+            if attributes
+                .get(&Text::from(field))
+                .is_some_and(|a| a.hole().is_some())
+            {
                 return Ok(None);
             }
             Ok(Some((
@@ -663,7 +665,9 @@ impl Runner<'_> {
         {
             let disabled = match attr {
                 Attribute::Constant { value } => tree.constant(*value)?,
-                Attribute::Hole { hole } => tree.hole(row, *template, *hole)?.clone(),
+                Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
+                    tree.hole(row, *template, *hole)?.clone()
+                }
             };
             if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));

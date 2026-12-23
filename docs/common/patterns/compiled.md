@@ -312,10 +312,12 @@ confirmed result separate.
   directly inside the outermost element of the entry's `[UI]`, as its last
   child. Computing a private value can label everything the view computes
   after it, and a button there could then no longer write a public field. Opening
-  `#recipe=plum` calls the handler once, and from then on the URL follows
-  `value`. An empty `value` removes the parameter. The handler takes
+  `#recipe=plum` calls the handler once, unless `value` is already `plum`.
+  The link's text stays in the URL until `value` changes, even where the
+  handler refuses it. From then on the URL follows `value`, and an empty
+  `value` removes the parameter. The handler takes
   `{ detail: { value: string } }`, checks the text and writes only
-  `PerSession` fields. The value can be private to the viewer.
+  `PerSession` fields. Bind one handler, not a conditional. The value can be private to the viewer.
   It stays in the browser, but its history keeps the URL and a copied URL
   shares it, so choose fields a person expects to find in a link. The
   control does nothing in a sub-pattern, a list item, a conditional or an

@@ -38,9 +38,15 @@ export interface MembershipTarget {
   send(handler: number, args: Bytes, eventId: string): Promise<EventOutcome>;
 }
 
+/** Home operations used to start a join and finish a pending membership change. */
+type MembershipDirectory = Pick<
+  PersonalDirectory,
+  "principal" | "pending" | "spaces" | "join" | "record" | "remove"
+>;
+
 /** Resumes from fresh reads even when neither server retains any receipts. */
 export function resumeRun(
-  directory: PersonalDirectory,
+  directory: MembershipDirectory,
   target: MembershipTarget,
   runId: string,
   secret?: Bytes,
@@ -50,7 +56,7 @@ export function resumeRun(
 
 /** The gesture must redeem even when the principal already has a role. */
 async function driveRun(
-  directory: PersonalDirectory,
+  directory: MembershipDirectory,
   target: MembershipTarget,
   runId: string,
   fresh: boolean,
@@ -109,7 +115,7 @@ async function driveRun(
 }
 
 /** Rejects a mixed-principal session before recording any intent. */
-function checkTarget(directory: PersonalDirectory, target: MembershipTarget) {
+function checkTarget(directory: MembershipDirectory, target: MembershipTarget) {
   if (
     !target.principal || directory.principal !== target.principal ||
     target.did === directory.principal
@@ -139,23 +145,39 @@ export async function leaveRowSpace(
   return resumeRun(directory, target, id);
 }
 
+/** A link can omit the instance, which a pending Home run already names. */
+interface InvitationTarget {
+  /** Space DID from the link. */
+  did: string;
+
+  /** Instance supplied by the link or a successful preview. */
+  instance?: string;
+
+  /** Previews the invitation only when neither the link nor Home has a route. */
+  open(instance?: string): Promise<MembershipTarget>;
+}
+
 /** Starts redemption, or records a membership already granted by creation. */
 export async function joinRowSpace(
-  target: MembershipTarget,
-  directory: PersonalDirectory,
+  destination: MembershipTarget | InvitationTarget,
+  directory: MembershipDirectory,
   invitationId = "",
   secret?: Bytes,
   eventId?: string,
 ) {
+  const { did, instance } = destination;
+  const pending = invitationId || eventId
+    ? (await directory.pending()).find((run) =>
+      run.kind === "join" && run.did === did &&
+      (instance === undefined || run.instance === instance) &&
+      run.invitationId === invitationId && run.needsSecret === !!secret
+    )
+    : undefined;
+  const target = "open" in destination
+    ? await destination.open(instance ?? pending?.instance)
+    : destination;
   checkTarget(directory, target);
-  if (invitationId || eventId) {
-    const pending = (await directory.pending()).find((run) =>
-      run.kind === "join" && run.did === target.did &&
-      run.instance === target.instance && run.invitationId === invitationId &&
-      run.needsSecret === !!secret
-    );
-    if (pending) return resumeRun(directory, target, pending.id, secret);
-  }
+  if (pending) return resumeRun(directory, target, pending.id, secret);
   const id = await directory.join(
     target.did,
     target.instance,

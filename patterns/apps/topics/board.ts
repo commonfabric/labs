@@ -380,7 +380,8 @@ export const selectTopic = handler<
 export const openLinked = handler<Input, Pick<Board, "selectedNumber">>(
   ({ detail }, state) => {
     const number = Number(detail.value);
-    state.selectedNumber = Number.isSafeInteger(number) && number > 0
+    state.selectedNumber = Number.isSafeInteger(number) && number > 0 &&
+        String(number) === detail.value
       ? number
       : 0;
   },

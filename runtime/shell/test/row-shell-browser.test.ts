@@ -411,12 +411,14 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.goto(page.url().replace("topic=1", "topic=2"));
         await heading("#2 Dinner").waitFor();
 
-        await page.goto(page.url().replace("topic=2", "topic=nonsense"));
-        await page.getByText("Select a topic to read the discussion.")
-          .waitFor();
-        // Nothing was displayed in its place, so the text stays until the
-        // next selection.
-        expect(fragment()).toBe("#topic=nonsense");
+        for (const text of ["nonsense", "0x2"]) {
+          await page.goto(page.url().replace(/topic=.*/, "topic=" + text));
+          await page.getByText("Select a topic to read the discussion.")
+            .waitFor();
+          // Nothing was displayed in its place, so the text stays until the
+          // next selection.
+          expect(fragment()).toBe("#topic=" + text);
+        }
         await page.getByRole("button", { name: "#1 Lunch · " }).click();
         await page.waitForURL(/#topic=1$/);
       },

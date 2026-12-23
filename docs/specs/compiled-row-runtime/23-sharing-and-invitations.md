@@ -231,6 +231,16 @@ once, and every page that reads it reads it the same way.
   and secret as parameters. Each returns, on any failure, the refusal a
   missing space gets, in equal bytes, so neither tells whether the space
   exists, whether the invitation ever did, or why it does not hold.
+
+  When a link omits the space instance identifier, the client leaves the
+  instance empty on the one-shot read of `invitation` (view 5). The server
+  routes that read to the space instance. The first delivery of a successful
+  preview identifies the instance to use for `redeem`. On a direct join the
+  client first checks Home for a pending join for this space and invitation.
+  A matching run supplies the instance even if redemption spent the last use.
+  If the link supplies an instance, the run must match it. A fresh join with
+  no known instance needs a preview before the client records the join.
+  Ordinary address resolution still requires access ([ADDR-15](18-addresses.md)).
 - **SHARE-9.** `redeem` takes an invitation's identifier and, for an open
   invitation, its secret. In one transaction it checks that the
   invitation holds at the event's time, that the acting principal is the

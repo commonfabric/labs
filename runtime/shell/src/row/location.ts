@@ -79,6 +79,18 @@ export function readLocation(url: URL): RowLocation {
   return state;
 }
 
+/** Milliseconds before a change of the URL that the browser refused is retried. */
+const retryDelay = 1000;
+
+/** The parameters of a page's URL, with what the shell needs to keep them. */
+export interface PageParameters extends UrlParameters {
+  /**
+   * Takes the fragment of a URL the person moved to. Returns whether the page
+   * has to open again, which it does once the pattern has read a parameter.
+   */
+  moved(url: URL): boolean;
+}
+
 /**
  * Lets the pattern on the page read and change the parameters of its URL. A
  * change drops every parameter the pattern has not claimed, and leaves out a
@@ -87,11 +99,25 @@ export function readLocation(url: URL): RowLocation {
 export function pageParameters(
   state: RowLocation,
   replace: (url: URL) => void,
-): UrlParameters {
+): PageParameters {
   const claimed = new Set<string>();
   // One control can change the URL before another has read its own value.
-  const opened = state.parameters;
+  let opened = state.parameters;
   const current = () => state.parameters ?? new Map<string, string>();
+  const link = () => rowLocation(new URL(location.href), state);
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  function show() {
+    retry = undefined;
+    const url = link();
+    if (url.href === location.href) return;
+    try {
+      replace(url);
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      // A browser limits how often a page changes its URL.
+      retry = setTimeout(show, retryDelay);
+    }
+  }
   return {
     read(name) {
       if (claimed.has(name)) return current().get(name);
@@ -103,16 +129,23 @@ export function pageParameters(
       const next = new Map(
         [...current()].filter(([key]) => key !== name && claimed.has(key)),
       );
-      if (value !== undefined) next.set(name, value);
-      const link = () =>
-        rowLocation(new URL(location.href), { ...state, parameters: next });
-      let url = link();
-      if (url.hash.length > fragmentLimit) {
-        next.delete(name);
-        url = link();
-      }
       state.parameters = next;
-      if (url.href !== location.href) replace(url);
+      if (value !== undefined) {
+        next.set(name, value);
+        if (link().hash.length > fragmentLimit) next.delete(name);
+      }
+      if (retry === undefined) show();
+    },
+    moved({ hash }) {
+      if (claimed.size) return true;
+      opened = state.parameters = new Map(
+        hash.length > fragmentLimit
+          ? []
+          : [...new URLSearchParams(hash.slice(1))].filter(([name]) =>
+            isUrlParameter(name)
+          ),
+      );
+      return false;
     },
   };
 }

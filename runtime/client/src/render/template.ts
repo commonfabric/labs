@@ -8,6 +8,7 @@ import type {
   SinkClass,
   TemplateDef,
   TemplateNode,
+  ValueShape,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
 import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
@@ -20,6 +21,9 @@ interface Target {
   readonly name?: string;
   readonly sink: SinkClass;
   readonly component: boolean;
+
+  /** Names to restore before the component receives the value. */
+  readonly shape?: ValueShape;
 }
 
 interface ConstantTarget extends Target {
@@ -133,13 +137,19 @@ export function compileTemplate(
   const urlParameters: { path: Path; name: string; change: number }[] = [];
   const rejectedConstants: (string | undefined)[] = [];
 
-  function addHole(hole: HoleId, path: Path, name?: string, component = false) {
+  function addHole(
+    hole: HoleId,
+    path: Path,
+    name?: string,
+    component = false,
+    shape?: ValueShape,
+  ) {
     const declaration = definition.holes.get(hole);
     if (!declaration) {
       throw new TemplateCompileError("Template references an undeclared hole");
     }
     const targets = holes.get(hole) ?? [];
-    targets.push({ path, name, component, sink: declaration.sink });
+    targets.push({ path, name, component, sink: declaration.sink, shape });
     holes.set(hole, targets);
   }
 
@@ -339,7 +349,7 @@ export function compileTemplate(
             else throw new TemplateCompileError("Unknown UI declaration");
           }
           if (attribute.kind === "Hole") {
-            addHole(attribute.hole, path, name, component);
+            addHole(attribute.hole, path, name, component, attribute.shape);
           } else {
             if (!constants.has(attribute.value)) {
               throw new TemplateCompileError("Missing template constant");
