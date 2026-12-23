@@ -690,7 +690,53 @@ fn minimum_fits(
         views: Default::default(),
         queries: Default::default(),
     };
+    let retain_columns =
+        |contract: &mut ConsumerContract<'_>,
+         name: &ExportName,
+         result: &commonfabric_core_verify::MemberResult| {
+            let view = result.view;
+            let Some(previous) = bound.interface.outputs.get(&view) else {
+                return false;
+            };
+            if !previous.name.accepts(name) {
+                return false;
+            }
+            let columns = contract.views.entry(view).or_default();
+            for (&key, field) in &provider.interface.outputs[&view].fields {
+                if result.selects(field.field) {
+                    if !previous
+                        .fields
+                        .get(&key)
+                        .is_some_and(|old| field.name.accepts(&old.name))
+                    {
+                        return false;
+                    }
+                    columns.insert(key);
+                }
+            }
+            true
+        };
     for field in minimum.outputs.values() {
+        if let Some(shape) = reader.array_result(field, provider) {
+            let optional = field.ty.optional
+                || matches!(
+                    reader.types[field.ty.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+            if optional
+                && !bound
+                    .interface
+                    .outputs
+                    .values()
+                    .any(|o| o.name.accepts(&field.name))
+            {
+                continue;
+            }
+            if !retain_columns(&mut contract, &field.name, &shape) {
+                return false;
+            }
+            continue;
+        }
         for (&view, output) in &bound.interface.outputs {
             if output.name.accepts(&field.name) {
                 for (&column, f) in &output.fields {
@@ -726,25 +772,8 @@ fn minimum_fits(
     }
     for query in minimum.queries.values() {
         if let Some(binding) = reader.member_query(query, provider) {
-            let view = binding.result.view;
-            let Some(previous) = bound.interface.outputs.get(&view) else {
+            if !retain_columns(&mut contract, &query.name, &binding.result) {
                 return false;
-            };
-            if !previous.name.accepts(&query.name) {
-                return false;
-            }
-            let columns = contract.views.entry(view).or_default();
-            for (&key, field) in &provider.interface.outputs[&view].fields {
-                if binding.result.selects(field.field) {
-                    if !previous
-                        .fields
-                        .get(&key)
-                        .is_some_and(|old| field.name.accepts(&old.name))
-                    {
-                        return false;
-                    }
-                    columns.insert(key);
-                }
             }
             continue;
         }

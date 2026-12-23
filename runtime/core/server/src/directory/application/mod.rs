@@ -105,7 +105,8 @@ pub(super) struct Worker {
     pub held: RefCell<Vec<super::SpaceId>>,
     /// The images the current read has consulted.
     pub remote: RefCell<super::remote::Pass>,
-    /// The edges the current read could not follow because of `held`.
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The number of edges on the longest path the current read followed.
     pub height: std::cell::Cell<usize>,

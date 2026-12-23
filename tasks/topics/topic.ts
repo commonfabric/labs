@@ -34,6 +34,17 @@ export const discussion = z.object({
 export type Topic = z.infer<typeof discussion>;
 type TopicComment = Topic["comments"][number];
 
+/**
+ * What the link a Topic cited as `top/42` carries starts with: the team's
+ * short link to it, which the browser opens in its reader.
+ */
+export const TOPIC_LINK = "http://top/";
+
+/** The link a Topic cited as `top/<number>` carries. */
+export function topicLink(number: string): string {
+  return TOPIC_LINK + number;
+}
+
 /** The fields a result row needs without downloading a discussion. */
 export type Listing =
   & Pick<
