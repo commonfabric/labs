@@ -199,15 +199,15 @@ impl Session {
     }
 
     async fn request(&self, id: u64, message: &Value) -> Result<Value> {
-        let op = text(message, "op")?;
-        let claimed = match op {
+        let name = text(message, "op")?;
+        let claimed = match name {
             "clear" | "replay" | "retire" => Some(fixed(text(message, "event")?)?),
             _ => journaled_event(message),
         };
         let _claim = claimed
             .map(|event| InUse::claim(&self.in_use, event))
             .transpose()?;
-        match op {
+        match name {
             "connect" => {
                 if !self.options.recover {
                     return Err(usage("connect needs a session with --recover").into());
@@ -238,7 +238,7 @@ impl Session {
         let mut repeated = false;
         loop {
             let lease = self.lease().await?;
-            let result = self.run(lease.client, id, op, message).await;
+            let result = self.run(lease.client, id, name, message).await;
             let lost = match &result {
                 Err(error) => ClientError::is_lost_connection(error.as_ref()),
                 Ok(_) => false,
@@ -251,7 +251,7 @@ impl Session {
                 return result;
             }
             self.discard(lease.number).await;
-            if repeated || !self.repeatable(op, message) {
+            if repeated || !self.repeatable(name, message) {
                 return result;
             }
             repeated = true;
@@ -261,13 +261,13 @@ impl Session {
     /// Whether a request cut off by a lost connection can run again without
     /// the host deciding. A write can only if it was never journaled, which
     /// means that it was never sent.
-    fn repeatable(&self, op: &str, message: &Value) -> bool {
-        !UNREPEATABLE.contains(&op)
+    fn repeatable(&self, name: &str, message: &Value) -> bool {
+        !UNREPEATABLE.contains(&name)
             && journaled_event(message)
                 .is_none_or(|event| self.journal.holds(event).is_ok_and(|held| !held))
     }
 
-    async fn run(&self, mut client: Client, id: u64, op: &str, message: &Value) -> Result<Value> {
+    async fn run(&self, mut client: Client, id: u64, name: &str, message: &Value) -> Result<Value> {
         let target = || address(text(message, "address")?);
         let space = || address(text(message, "space")?);
         let event = || fixed(text(message, "event")?);
@@ -278,7 +278,7 @@ impl Session {
             }
             outcome.json
         };
-        Ok(match op {
+        Ok(match name {
             "resolve" => client.resolve(&target()?).await?,
             "describe" => client.describe(&target()?).await?,
             "read" => {
