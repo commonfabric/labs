@@ -96,7 +96,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
   exports and the actor's read access for each instance, including those
   inside record and array literals.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
-  every row in order. Import `including` to require a subset in any order.
+  every row in order. State `undefined` for an absent field and `null` for a
+  field that holds `null`. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a
   condition. A query takes `ada.sees(query, expected).given(parameters)`.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name
@@ -215,8 +216,9 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
 ```
 
 - A `once` call runs right after the commit that gives its event a value, and
-  before the next step. It runs as the person whose step committed. A call in
-  the user scope also runs when that person first reads its value.
+  before the next step. It runs as the creator of the instance, who is the
+  first owner that the test names. A call in the user scope runs as the person
+  whose step committed, and also when that person first reads its value.
 - An `agent` call stays pending until a `wait`. The reply is the result as
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step

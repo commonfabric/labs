@@ -4756,6 +4756,11 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
         Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Null => oracle::Value::Null,
+        Value::Union { tag, payload } => oracle::Value::Union {
+            tag: *tag,
+            payload: oracle_value(payload),
+        },
         Value::Vector { origin, components } => oracle::Value::Vector {
             origin: origin.clone(),
             components: components.clone(),
@@ -4767,6 +4772,7 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 
 /// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
@@ -4774,6 +4780,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()

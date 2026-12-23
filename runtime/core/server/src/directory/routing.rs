@@ -3517,10 +3517,7 @@ impl Shared {
                         shared.finish_sources(&mut live)?;
                         let writer = live.application.response_writer.take();
                         if before != live.application.changed.as_ref().map(|c| c.0) {
-                            let cause = writer.map(|actor| RuleCause {
-                                writer: RuleWriter::new(actor, None),
-                                peer: None,
-                            });
+                            let cause = writer.map(|writer| RuleCause { writer, peer: None });
                             shared.invalidate_from(id, cause)?;
                         }
                         Ok(live)
@@ -5162,10 +5159,8 @@ impl Live {
                 .upgrade()
                 .map(|p| RuleCause::session(&p))
                 .or_else(|| {
-                    self.application.response_writer.map(|actor| RuleCause {
-                        writer: RuleWriter::new(actor, None),
-                        peer: None,
-                    })
+                    let writer = self.application.response_writer.clone();
+                    writer.map(|writer| RuleCause { writer, peer: None })
                 })
             && let Some(directory) = self.application.directory.upgrade()
             && directory.unpublished_cut(self.core.space_id()).is_some()
@@ -9658,6 +9653,7 @@ export const Work = pattern((s: PatternState<State>) => {
             user: None,
             rule: 0,
             at,
+            period: None,
             class: 0,
         };
         Store::open(data.join("space.sqlite"))?.set_due_events(&[due], &[])?;
@@ -14261,6 +14257,66 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[tokio::test]
+    async fn a_lookup_in_a_list_with_nullable_fields_loads_only_its_rows() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Issue {title:string; closed:string|null; rank?:number|null}
+interface State {issues:Default<Issue[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.issues.push({title:"copy",closed:"2026-01-02",rank:1});});
+const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null,rank:-0});});
+const byNull=handler<void,State>((_,s)=>{s.seen=`null ${s.issues.filter((i)=>i.closed===null).map((i)=>i.title).join(" ")}`;});
+const byRank=handler<void,State>((_,s)=>{s.seen=`rank ${s.issues.filter((i)=>i.rank===0).map((i)=>i.title).join(" ")}`;});
+const byTitle=handler<void,State>((_,s)=>{s.seen=`title ${s.issues.filter((i)=>i.title==="open").map((i)=>i.title).join(" ")}`;});
+const byStart=handler<void,State>((_,s)=>{s.seen=`start ${s.issues.filter((i)=>i.title.startsWith("o")).map((i)=>i.title).join(" ")}`;});
+export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s),byStart:byStart(s)}));"#;
+        let (mut loads, mut scans) = (vec![], vec![]);
+        for size in [20, 200] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, 1, &first, "fill")?;
+            space.copies(shared, &mut turn, space.relation("closed"), 0..size, true)?;
+            space.submit(shared, &mut turn, 2, &first, "add")?;
+            for (n, verb, seen) in [
+                (3, "byNull", "null open"),
+                (4, "byRank", "rank open"),
+                (5, "byTitle", "title open"),
+                (6, "byStart", "start open"),
+            ] {
+                let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))?;
+                if verb == "byStart" {
+                    scans.push(rows);
+                } else {
+                    loads.push(rows);
+                }
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                let rows = core
+                    .store()
+                    .read(|s| s.scan_relation(space.relation("seen")))?;
+                let expected = Value::text(&seen.into());
+                assert!(rows[0].fields.values().any(|v| *v == expected), "{rows:?}");
+            }
+        }
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(loads[..3], loads[3..]);
+            assert!(loads.iter().all(|&rows| rows < 20), "{loads:?}");
+        }
+        // No index serves a test of the first letters, so it reads each row.
+        assert!(scans[0] > 20 && scans[1] > 200, "{scans:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_rule_loads_only_the_lists_that_it_reads() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
@@ -14639,6 +14695,76 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A session that acts for a person causes an event over its allowance, and
+    /// ends. The retry sends the event as the creator. Another space learns that
+    /// the change came from that session, and not from the person.
+    #[tokio::test]
+    async fn a_retry_keeps_the_limits_of_a_session_that_ended() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::Delegate, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &creator, code, |plan| {
+            let budget = &mut plan.rules.values_mut().next().unwrap().budget;
+            budget.effects = 1;
+            budget.interval_seconds = 1;
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(delegate.session.principal);
+            Ok(store.set_member(person, Some(Role::Writer))?)
+        })?;
+        space.submit(shared, &mut turn, 1, &creator, "add")?;
+        space.submit(shared, &mut turn, 2, &delegate, "add")?;
+        let relation = space.key(space.plan.rules.keys().next().unwrap().0);
+        let markers = |turn: &Turn| {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            store
+                .read(|s| s.scan_relation(relation))
+                .map(|rows| rows.len())
+        };
+        assert_eq!(markers(&turn)?, 1);
+
+        let edge = (space.id, crate::directory::catalog::EdgeKind::RuleTrigger);
+        shared.catalog.replace_edges([9; 32], &[edge])?;
+        turn.slot.update(|mut live| {
+            live.application.issue_time = Some(start + 2_000);
+            let (&ingress, _) = live.application.issue_deadlines.first_key_value().unwrap();
+            Ok(live
+                .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                .0)
+        })?;
+        assert_eq!(markers(&turn)?, 2);
+        let causes = shared.catalog.pending_rules(None)?;
+        let [cause] = &causes[..] else {
+            panic!("{} causes", causes.len())
+        };
+        assert!(cause.writer.actor == delegate.session.principal);
+        assert_eq!(cause.writer.session, Some(delegate.id));
+        assert!(cause.writer.proof.is_some());
+        Ok(())
+    }
+
     /// Two instances of one pattern in a space, made by two people. A sender's
     /// change causes the event of a `once` call and starts no agent.
     #[tokio::test]
@@ -14710,7 +14836,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             space.submit(shared, &mut turn, n, &sender, "add")?;
             let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), n.into());
+            assert_eq!(actors.len(), usize::from(n));
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
             assert!(actors.contains(&creator), "{n}");
             assert!(sent(&turn, true)?.is_empty(), "{n}");
@@ -16169,9 +16295,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                 if !deferred {
                     assert!(pending.is_empty());
                     // Only the first writer holds the connector grant. The second
-                    // attempt must be refused under its own principal, even when
-                    // the first writer's response triggers another issue scan.
-                    // Its call then reads as an error.
+                    // attempt must be refused under its own principal. Its call
+                    // then reads as an error.
                     assert_eq!(rows.len(), 2);
                     let refused = rows
                         .iter()
@@ -16220,7 +16345,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                     drop(turn);
                     shared.tasks.close();
                     shared.tasks.wait().await;
-                    assert_eq!(calls.lock().unwrap().len(), 1);
+                    // The first writer's run waits until a harness asks for it.
+                    assert!(calls.lock().unwrap().is_empty());
                     return Ok(());
                 }
                 assert_eq!(actors.len(), 1);

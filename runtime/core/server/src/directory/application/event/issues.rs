@@ -252,6 +252,9 @@ impl Live {
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
+            // A retry keeps the limits of the session that caused the scan, also
+            // after that session has ended.
+            let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
             let (installed, readable) = {
                 let reader = &mut self.reader.borrow_mut();
                 (
@@ -316,7 +319,7 @@ impl Live {
                 }
                 if fired {
                     if retry.is_some() {
-                        self.application.response_writer = Some(actor);
+                        self.application.response_writer = cause;
                     }
                     self.publish_response(target.instance)?;
                     if retry.is_some() {
@@ -329,8 +332,10 @@ impl Live {
             }
             // A refusal settles the scan but cannot establish withdrawal.
             // Keep what runs as a person pinned to the triggering event.
-            let holder = Holder::Batch(batch, target.instance);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            if self.core.store().holds_issues(batch)? {
+                let holder = Holder::Batch(batch, target.instance);
+                restore::release_creator_issues(self.core.store().path(), holder)?;
+            }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
             store.write(|w| {
@@ -406,8 +411,10 @@ impl Live {
             }
         }
         if retry.is_none() {
-            let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            if !self.core.store().queued_issues(cause.id)?.is_empty() {
+                let holder = Holder::Cause(cause.id);
+                restore::release_creator_issues(self.core.store().path(), holder)?;
+            }
             // A newer projection may have withdrawn a deferred candidate.
             let mut remaining = self.core.store().queued_issues(cause.id)?;
             if unrun && remaining.is_empty() {

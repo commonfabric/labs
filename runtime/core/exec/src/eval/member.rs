@@ -192,6 +192,15 @@ fn translate(
                 .map(|v| translate(v, ty, labels, remaining))
                 .collect::<Result<_, _>>()?,
         ),
+        (Translation::Union(cases), Value::Union { tag, payload }) => Value::Union {
+            tag: *tag,
+            payload: translate(
+                payload,
+                cases.get(tag).ok_or(Refusal::InvalidInput)?,
+                labels,
+                remaining,
+            )?,
+        },
         (Translation::Record(columns), Value::Record(fields)) => {
             let mut result = PlanTable::new();
             for column in columns {

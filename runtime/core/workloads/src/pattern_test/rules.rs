@@ -353,14 +353,7 @@ impl Runner<'_> {
     /// `view` reads when `actor` reads it.
     pub(super) fn fire(&mut self, actor: usize, index: usize, view: Option<ViewId>) -> Result<()> {
         let plan = self.instances[index].plan.verified();
-        let mut rules = caused(&plan, view);
-        if view.is_none() && !self.role(actor).is_some_and(space::Role::can_write) {
-            rules.retain(|rule| !firing::personal(&plan.rules[rule].principal));
-        }
-        if rules.is_empty() {
-            return Ok(());
-        }
-        self.run_rules((actor, index, view), &rules, None)
+        self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
 
     /// As `fire`, for the member that a response's request belongs to.
@@ -505,10 +498,14 @@ impl Runner<'_> {
     ) -> Result<bool> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
+        // A sender's act starts no event of theirs and refuses none of the
+        // creator. A writer's later act does.
+        let writes = view.is_some() || self.role(cause).is_some_and(space::Role::can_write);
         let runner = self.runner(cause, index, principal);
-        // A sender's act refuses nothing. A writer's later one does.
-        let writes = || self.role(cause).is_some_and(space::Role::can_write);
-        let Some(actor) = runner.or_else(|| writes().then_some(cause)) else {
+        let Some(actor) = runner
+            .filter(|_| writes || !personal)
+            .or_else(|| writes.then_some(cause))
+        else {
             return Ok(false);
         };
         let mut snap = self.snapshot(actor, index)?;
