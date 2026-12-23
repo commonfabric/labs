@@ -11,6 +11,8 @@ use commonfabric_core_store::{
         EventOutcome, EventTarget, IngressReservations, PrincipalId, ReadAdmission,
         complete_internal, enqueue_internal, pending_internal, reserved_bound,
     },
+    outbox::{Outbox, oldest_unanswered},
+    park::{ParkedSpace, SpaceLifecycle},
 };
 use rusqlite::{Connection, params};
 
@@ -874,4 +876,31 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
         error.to_string(),
         "The event outcome must be a BLOB at byte 0"
     );
+}
+
+#[test]
+fn the_oldest_unanswered_request_is_found_without_reading_answered_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    drop(Outbox::open(open(&path, 4)).unwrap());
+    // Two answers wait, for batches 700 and 900. The event of batch 3 waits
+    // too, but it is no answer. A store without the index receives it when it
+    // opens.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+         INSERT INTO events SELECT 1000+i, zeroblob(32), zeroblob(40), NULL, i, x'00' FROM n;
+         INSERT INTO outbox_responses
+            SELECT CAST(ingress AS BLOB), ingress, x'00', 0 FROM events;
+         UPDATE events SET outcome=NULL WHERE batch IN (700, 900);
+         INSERT INTO events VALUES (5000, zeroblob(32), zeroblob(40), NULL, 3, NULL);
+         DROP INDEX waiting_batch;",
+    )
+    .unwrap();
+    drop(db);
+    let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+    let open = space.open_space(0, |_| Ok(())).unwrap();
+    let (oldest, work) = open.read(oldest_unanswered).unwrap();
+    assert_eq!(oldest, Some(700));
+    assert!(work.read_steps < 500, "{work:?}");
 }

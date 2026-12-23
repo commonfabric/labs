@@ -61,7 +61,7 @@ pub fn oldest_unanswered(snapshot: &Snapshot<'_>) -> Result<Option<u64>> {
         "SELECT min(batch) FROM (
             SELECT batch FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
             UNION ALL SELECT batch FROM events WHERE outcome IS NULL
-                AND ingress IN (SELECT ingress FROM outbox_responses))",
+                AND EXISTS (SELECT 1 FROM outbox_responses r WHERE r.ingress=events.ingress))",
         [],
         |row| row.get(0),
     )?;
