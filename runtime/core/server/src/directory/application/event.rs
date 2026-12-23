@@ -2154,43 +2154,49 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
             && !plan.relations.values().any(|r| r.allow_skip);
-        let mut projection = match super::cursor::direct(
+        let direct = super::cursor::direct(
             self.live,
             peer,
             installed.branch.is_some(),
             self.request.is_some(),
-        ) {
+        );
+        // Reviewing the action evaluates the mounted template, which
+        // reads relations the handler's effects do not name.
+        // Admission checks the existence of every reference, even
+        // when the handler never reads any of the row's fields.
+        let supplied;
+        let argument = match input {
+            _ if full => None,
+            Input::Verb(_, message, ..) if direct.is_some() => {
+                supplied = commonfabric_core_abi::Core::pending_arguments(
+                    &message.arguments,
+                    &commonfabric_core_kernel::LabelDictionary::new().public(),
+                )
+                .ok_or(ReasonClass::Invalid)?;
+                Some(&supplied)
+            }
+            Input::Issue(peer, _, _, argument, _) if direct.is_some() || peer.is_none() => {
+                Some(argument)
+            }
+            _ => None,
+        };
+        let named = argument.and_then(|argument| {
+            let ty = definition.argument_row_type;
+            let targets = client::event_relations(plan, ty, argument)?;
+            super::cursor::handler(plan, handler, targets)
+        });
+        let mut projection = match direct {
             Some((live, peer)) => {
-                // Reviewing the action evaluates the mounted template, which
-                // reads relations the handler's effects do not name.
-                // Admission checks the existence of every reference, even
-                // when the handler never reads any of the row's fields.
-                let supplied;
-                let argument = match input {
-                    _ if full => None,
-                    Input::Verb(_, message, ..) => {
-                        supplied = commonfabric_core_abi::Core::pending_arguments(
-                            &message.arguments,
-                            &commonfabric_core_kernel::LabelDictionary::new().public(),
-                        )
-                        .ok_or(ReasonClass::Invalid)?;
-                        Some(&supplied)
-                    }
-                    Input::Issue(_, _, _, argument, _) => Some(argument),
-                    _ => None,
-                };
-                let named = argument.and_then(|argument| {
-                    let ty = definition.argument_row_type;
-                    let targets = client::event_relations(plan, ty, argument)?;
-                    super::cursor::handler(plan, handler, targets)
-                });
                 let windows = named
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
                 live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
-            None => self.project_for(actor, peer, instance, installed, false),
+            None => {
+                let labels = commonfabric_core_kernel::LabelDictionary::new();
+                self.project_with(actor, peer, instance, installed, false, labels, named)
+            }
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
