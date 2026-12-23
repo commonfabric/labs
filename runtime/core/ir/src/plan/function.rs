@@ -723,6 +723,8 @@ tagged! {
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        // The stored response to the request a demand rule's query computes for these rows.
+        110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 
