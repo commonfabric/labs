@@ -37,7 +37,7 @@ type NativeIntrinsic = {
   >;
 };
 
-/** Presentation attributes shared by the supported SVG shapes. */
+/** Presentation attributes shared by the elements of a drawing. */
 type ShapeProps = NativeProps<{
   class?: string;
   role?: "img" | "none" | "presentation";
@@ -49,6 +49,10 @@ type ShapeProps = NativeProps<{
   strokeLinecap?: "butt" | "round" | "square";
   strokeLinejoin?: "miter" | "round" | "bevel";
   opacity?: string | number;
+  fillOpacity?: string | number;
+  "fill-opacity"?: string | number;
+  strokeOpacity?: string | number;
+  "stroke-opacity"?: string | number;
   transform?: string;
 }>;
 
@@ -100,8 +104,10 @@ type MapMarker = { position: MapPosition; title?: string };
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
 
-/** Groups may nest other shapes. */
-type GroupProps = ShapeProps & { children?: ViewChild<JSXElement> };
+/** Groups may nest other shapes, also under a condition. */
+type GroupProps = ShapeProps & {
+  children?: ViewChild<JSXElement | false | null | undefined>;
+};
 
 export declare namespace JSX {
   type Element = JSXElement;
@@ -390,6 +396,9 @@ export declare namespace JSX {
     circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    ellipse: ShapeProps & Dimensions<"cx" | "cy" | "rx" | "ry">;
+    polyline: ShapeProps & { points?: string };
+    polygon: ShapeProps & { points?: string };
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
       onSubmit?: (event: {
         text: string;

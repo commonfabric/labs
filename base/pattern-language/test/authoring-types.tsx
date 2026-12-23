@@ -446,6 +446,10 @@ export const presentation = (
             <circle cx={10} cy={10} r={2} />
             <rect width={4} height={5} />
             <line x1={0} y1={0} x2={4} y2={5} />
+            <ellipse cx={4} cy={5} rx="2" ry={1} fillOpacity={0.5} />
+            <polyline points="0,0 4,5" stroke-opacity="0.5" />
+            <polygon points="0,0 4,5 4,0" />
+            {[1].length > 1 && <circle r={2} />}
           </g>
         </svg>
       </cf-card>

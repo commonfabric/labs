@@ -22,7 +22,7 @@ count. A native replacement has to preserve the requested behavior.
 
 ## Try the native view first
 
-**Night sky.** Use [literal SVG](../../common/patterns/compiled.md#static-vector-graphics)
+**Night sky.** Use [inline SVG](../../common/patterns/compiled.md#vector-graphics)
 for a fixed roofline. Put each star in a labeled native button. Change the
 button's `left` and `top` as the slider moves. The
 [CSS subset](../../../runtime/client/src/render/css.ts) supports finite

@@ -89,6 +89,9 @@ struct Lower<'a, 'b> {
     regions: Map<(String, u32), Vec<[String; 2]>>,
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 struct Slot {
@@ -415,6 +418,7 @@ pub(crate) fn build(
             tool_signatures: Map::new(),
             tool_views: Map::new(),
             style_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers

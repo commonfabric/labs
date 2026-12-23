@@ -24,10 +24,11 @@ T-CLIENT-36
 # any package.
 T-CLIENT-37
 
-# Client and rendering: embedded space views and attribute lists. Both have
+# Client and rendering: embedded space views, attribute lists and drawings. All have
 # tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
 T-CLIENT-38
 T-CLIENT-39
+T-CLIENT-40
 
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
