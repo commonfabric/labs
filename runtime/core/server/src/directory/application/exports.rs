@@ -9,6 +9,7 @@ use super::{
     *,
 };
 use crate::{
+    directory::remote::{Pass, SourceCut},
     exec_core::{PublishedSpaceHead, roots::Snapshot},
     interconnect::GateRefusal,
 };
@@ -53,7 +54,7 @@ pub(crate) enum Missing {
 
 /// What a read depended on.
 pub(crate) struct Basis {
-    heads: BTreeMap<SpaceId, Weak<PublishedSpaceHead>>,
+    heads: BTreeMap<SpaceId, SourceCut>,
     homes: BTreeMap<SpaceId, Option<Weak<Snapshot>>>,
     /// When the result stops holding, in milliseconds since the epoch.
     expires: Option<u64>,
@@ -99,11 +100,11 @@ impl Basis {
     /// Whether every space that was read is still at the state it was read
     /// at. It says nothing about the sources that could not be read.
     pub(crate) fn unchanged(&self, directory: &Shared) -> bool {
-        let same = |old: &Weak<PublishedSpaceHead>, id| {
+        let same = |old: &SourceCut, id| {
             directory
                 .heads
                 .get(id)
-                .is_some_and(|head| old.ptr_eq(&Arc::downgrade(&head)))
+                .is_some_and(|head| old.is_head(&head))
         };
         self.heads.iter().all(|(&id, old)| same(old, id))
             && self.homes.iter().all(|(&id, old)| {
@@ -131,6 +132,7 @@ struct ReadingState {
     cuts: BTreeSet<SpaceId>,
     dependencies: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
+    remote: Pass,
     height: usize,
 }
 
@@ -145,6 +147,7 @@ impl ReadingState {
             &mut worker.remote_dependencies.borrow_mut(),
         );
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
+        std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
         self.height = worker.height.replace(self.height);
     }
 }
@@ -164,6 +167,8 @@ impl<'a> Isolated<'a> {
         let mut read = ReadingState::default();
         read.swap(self.worker);
         read.sources.clear();
+        // This server does not read through a third one for a peer.
+        read.busy.append(&mut read.remote.touched);
         read
     }
 }
@@ -283,9 +288,9 @@ impl SourceRead<'_> {
         let mut heads: BTreeMap<_, _> = read
             .observed
             .iter()
-            .map(|(&id, observed)| (id, observed.head.clone()))
+            .map(|(&id, observed)| (id, observed.cut.clone()))
             .collect();
-        heads.insert(space, Arc::downgrade(&head));
+        heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
         Some(Exports {
             plan: installed.hash,
             audience,
