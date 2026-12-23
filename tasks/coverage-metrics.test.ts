@@ -39,7 +39,7 @@ test("source inventory helpers group tracked files by package", () => {
     isTrackedSourcePath("runtime/client/test/cell.test.ts"),
     false,
   );
-  assertEquals(isTrackedSourcePath("scripts/start-local-dev.sh"), false);
+  assertEquals(isTrackedSourcePath("scripts/install-cf.sh"), false);
   assertEquals(isTrackedSourcePath("scripts/build.ts"), false);
   assertEquals(isTrackedSourcePath("runtime/client/README.md"), false);
   assertEquals(isTrackedSourcePath("base/static/assets/app.js"), false);

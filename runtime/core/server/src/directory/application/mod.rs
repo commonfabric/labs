@@ -81,8 +81,11 @@ pub(super) struct Worker {
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+<<<<<<< HEAD
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
+=======
+>>>>>>> origin/main
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
@@ -393,7 +396,10 @@ impl Worker {
             writer: Default::default(),
             issue_deadlines: Default::default(),
             failed_triggers: Default::default(),
+<<<<<<< HEAD
             settled_rules: Default::default(),
+=======
+>>>>>>> origin/main
             #[cfg(test)]
             issue_time: None,
             changed: None,
