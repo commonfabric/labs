@@ -10,8 +10,8 @@ pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<
     check_bound(plan, ty, value, None, false)
 }
 
-/// With `isolated`, a reason passes in place of a value of any type. Only the
-/// read of a view may set it, since each use of the reason then gives a reason.
+/// With `isolated`, a failure passes in place of a value of any type. Only the
+/// read of a view may set it, since each use of the value then fails too.
 pub(super) fn check_bound(
     plan: &ExecutablePlan,
     ty: TypeId,
@@ -40,7 +40,7 @@ fn matches(
         return false;
     }
     *nodes -= 1;
-    if isolated && matches!(*value.value, Value::Reason(_)) {
+    if isolated && value.failed() {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]

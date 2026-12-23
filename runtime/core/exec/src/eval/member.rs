@@ -472,7 +472,7 @@ impl QuerySource {
                 .ok_or(Refusal::Limit)?;
             let output = match output {
                 Err(error) if reader.isolated && error != Refusal::Limit => {
-                    let mut failed = counters.take_refusal().ok_or(error)?;
+                    let mut failed = counters.take_failure_or_bound().ok_or(error)?;
                     if let Some(floor) = floor {
                         failed.label = join(dictionary, &failed.label, floor)?;
                     }

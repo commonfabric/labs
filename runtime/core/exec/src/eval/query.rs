@@ -243,7 +243,7 @@ pub(super) fn evaluate(
         // A failure outside the fields of a row belongs to all of them, and
         // not to another row (CORE-58).
         if evaluator.isolated
-            && let Value::Reason(_) = *row.record.value
+            && row.record.failed()
             && let TypeDef::Row { fields } = &evaluator.plan.types[row_type.0 as usize]
         {
             let failed = &row.record;
@@ -514,8 +514,7 @@ impl Read<'_, '_> {
             // Each expression that uses a failed value fails by itself. A
             // value that is refused or not there yet stops the query, and so
             // does a wish that nothing answers.
-            let failed = self.evaluator.isolated
-                && matches!(*value.value, Value::Reason(UnavailableReason::Error));
+            let failed = self.evaluator.isolated && value.failed();
             if matches!(*value.value, Value::Reason(_))
                 && !failed
                 && matches!(parameter.source, ParameterSource::Input { .. })
@@ -530,8 +529,7 @@ impl Read<'_, '_> {
                 continue;
             }
             let plan = self.evaluator.plan();
-            if self.evaluator.isolated
-                && matches!(*value.value, Value::Reason(_))
+            if failed
                 && !matches!(
                     plan.types[parameter.ty.0 as usize],
                     TypeDef::Available { .. }
@@ -1488,6 +1486,7 @@ impl Read<'_, '_> {
                         ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
+                    self.known(array)?;
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
                         return Err(Refusal::Refused);
@@ -2357,7 +2356,7 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.evaluator.isolated && matches!(*value.value, Value::Reason(_));
+        let failed = self.evaluator.isolated && value.failed();
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
@@ -2544,20 +2543,18 @@ impl Read<'_, '_> {
     /// Refuses the query where it cannot go on without this value. A record
     /// can hold a failed field that the query does not need.
     fn known(&mut self, value: &Datum) -> Result<(), Refusal> {
-        match *value.value {
-            Value::Reason(_) => self.complete(value),
-            _ => Ok(()),
+        if value.failed() {
+            return self.complete(value);
         }
+        Ok(())
     }
 
     /// Refuses a query that needs every part of this value, as a key.
     fn complete(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if self.evaluator.isolated
-            && let Some(reason) = value.reason()
-        {
+        if self.evaluator.isolated && value.has_failure() {
             let label = value.joined_label(self.labels);
             self.counts.unavailable = Some(crate::availability::Unavailable {
-                reason: reason.into(),
+                reason: UnavailableReason::Error.into(),
                 label: label.map_err(|_| Refusal::Refused)?,
             });
             return Err(Refusal::Refused);
@@ -2756,6 +2753,7 @@ impl Read<'_, '_> {
                     Some(_) if rows.len() == 1 => WindowKey::Numeric(Some(0.0)),
                     Some((field, _)) => {
                         this.observe(&row.record.label)?;
+                        this.known(&row.record)?;
                         WindowKey::Numeric(numeric_key(row, *field, |key| this.value(key))?)
                     }
                     None => WindowKey::Ordered(this.window_order(

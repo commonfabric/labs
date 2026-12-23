@@ -14,17 +14,6 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// The form in which a row carries this reason.
-    pub(crate) fn kind(&self) -> UnavailableReason {
-        match self {
-            Self::Pending => UnavailableReason::Pending,
-            Self::Syncing => UnavailableReason::Syncing,
-            Self::Refused => UnavailableReason::Refused,
-            Self::Error { .. } => UnavailableReason::Error,
-            Self::Obsolete { .. } => UnavailableReason::Obsolete,
-        }
-    }
-
     pub(crate) fn priority(&self) -> u8 {
         match self {
             Self::Error { .. } | Self::Obsolete { .. } | Self::Refused => 0,
@@ -146,17 +135,4 @@ pub(crate) fn nested(
         }
     }
     Ok(winner)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reason_keeps_its_kind_in_a_row() {
-        use UnavailableReason::*;
-        for kind in [Pending, Syncing, Refused, Error, Obsolete] {
-            assert_eq!(Reason::from(kind).kind(), kind);
-        }
-    }
 }

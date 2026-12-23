@@ -178,16 +178,21 @@ impl Declaration<'_> {
                 withheld.insert(input, source);
                 continue;
             }
-            match projected_member(world, id, interface, export) {
+            let value = projected_member(world, id, interface, export);
+            // A list that failed is the source of its rows too, so that a view
+            // of them fails for the same reason.
+            if self.plan.array_type(required).is_some()
+                && value.as_ref().is_some_and(|value| {
+                    !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
+                })
+            {
+                world.member_arrays.insert(
+                    input,
+                    commonfabric_core_exec::runtime::ArraySource::Member(id, interface, export),
+                );
+            }
+            match value {
                 Some(value) if !matches!(*value.value, Value::Reason(_)) => {
-                    if self.plan.array_type(required).is_some() {
-                        world.member_arrays.insert(
-                            input,
-                            commonfabric_core_exec::runtime::ArraySource::Member(
-                                id, interface, export,
-                            ),
-                        );
-                    }
                     arguments.insert(input, value);
                 }
                 reason => {
@@ -592,7 +597,7 @@ impl Frame {
         if self.hash != decl.plan.hash() {
             return Err("Plan changed".into());
         }
-        counters.take_refusal();
+        counters.take_failure_or_bound();
         let output = match Evaluator::new(
             &decl.plan,
             &self.world,
@@ -614,7 +619,7 @@ impl Frame {
                     report_export(decl, view, kind == "Limit");
                 }
                 // The label says what the failure of the whole view depends on.
-                let Some(mut datum) = counters.take_refusal() else {
+                let Some(mut datum) = counters.take_failure_or_bound() else {
                     return Ok(Err(Unreadable::Refused(unavailable.label)));
                 };
                 if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {

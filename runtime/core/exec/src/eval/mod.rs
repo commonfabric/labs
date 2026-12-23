@@ -76,28 +76,21 @@ pub struct EvalCounters {
 }
 
 impl EvalCounters {
-    /// Takes the reason, with its label, why a view had no result.
+    /// Takes the failed value that left a view without a result.
     pub fn take_failure(&mut self) -> Option<Datum> {
         let outcome = self.unavailable.take()?;
-        Some(Datum::new(
-            Value::Reason(outcome.reason.kind()),
-            outcome.label,
-        ))
+        matches!(outcome.reason, crate::availability::Reason::Error { .. })
+            .then(|| Datum::new(Value::Reason(UnavailableReason::Error), outcome.label))
     }
 
-    /// Takes the reason why a view had no result, whatever ended its query,
-    /// with the label of everything the query observed until then. Only a
-    /// failed computation and a bound are errors. Anything else is a refusal,
-    /// which the view of another instance does not leave out (VIEW-83).
-    pub fn take_refusal(&mut self) -> Option<Datum> {
+    /// Takes the failed value, or the bound that was reached, that left a view
+    /// without a result, with the label of everything its query observed until
+    /// then. Whatever else ended the query is a refusal, and none of these.
+    pub fn take_failure_or_bound(&mut self) -> Option<Datum> {
         let label = self.query_fault_label.take();
         self.take_failure().or_else(|| {
-            let reason = if self.limited {
-                UnavailableReason::Error
-            } else {
-                UnavailableReason::Refused
-            };
-            Some(Datum::new(Value::Reason(reason), label?))
+            let label = label.filter(|_| self.limited)?;
+            Some(Datum::new(Value::Reason(UnavailableReason::Error), label))
         })
     }
 }

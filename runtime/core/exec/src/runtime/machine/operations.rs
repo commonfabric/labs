@@ -172,16 +172,8 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            // A failed property leaves the others available (VIEW-79). A
-            // refused one stops the view.
-            let value = self.datum(frame.slot(entry.value)?)?;
-            if self.isolated
-                && let Value::Reason(reason) = *value.value
-                && reason != UnavailableReason::Error
-            {
-                return Err(Failure::unavailable(value));
-            }
-            fields.push((entry.field, value));
+            // A failed property leaves the others available (VIEW-79).
+            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -562,7 +554,7 @@ impl Machine<'_, '_, '_> {
                 let arguments = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
-                            && matches!(*kind, FailureKind::Unavailable(_)) =>
+                            && matches!(*kind, FailureKind::Unavailable) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));

@@ -344,6 +344,17 @@ impl Datum {
         Ok(label)
     }
 
+    /// Whether this value is a failed computation, which a view goes on
+    /// without (VIEW-79). No other reason is a failure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    }
+
+    /// Whether this value or one that it holds is a failed computation.
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed() || self.children().any(Self::has_failure)
+    }
+
     /// Gives the first-ranked reason that this value, or one that it holds, is
     /// unavailable (VIEW-80).
     pub fn reason(&self) -> Option<UnavailableReason> {

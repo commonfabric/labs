@@ -36,8 +36,8 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
-    /// An operand without a value. It carries the reason and its label.
-    Unavailable(Datum),
+    /// An operand that is a failed value.
+    Unavailable,
     Policy,
 }
 
@@ -64,11 +64,7 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            // A value that is refused or not there yet stops the view, as a
-            // refused read does.
-            FailureKind::Unavailable(value) => value
-                .reason()
-                .filter(|reason| *reason == UnavailableReason::Error),
+            FailureKind::Unavailable => Some(UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -85,8 +81,8 @@ impl Failure {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn unavailable(reason: Datum) -> Self {
-        Self(Box::new(FailureKind::Unavailable(reason)))
+    fn unavailable() -> Self {
+        Self(Box::new(FailureKind::Unavailable))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -478,9 +474,9 @@ pub(crate) fn execute(
         }
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy => return Err(crate::Refusal::Refused),
-                // The refusal depends on everything that led to the value.
-                FailureKind::Unavailable(_) => (RunFault::ReadRefused, None),
+                FailureKind::Policy | FailureKind::Unavailable => {
+                    return Err(crate::Refusal::Refused);
+                }
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
                 }
@@ -626,10 +622,10 @@ impl<'p> Machine<'p, '_, '_> {
         self.available(value)
     }
 
-    /// Stops a computation whose input is unavailable (VIEW-80).
+    /// Stops a computation of a view whose input failed (VIEW-80).
     fn available(&self, value: Datum) -> Step<Datum> {
-        if self.isolated && matches!(*value.value, Value::Reason(_)) {
-            return Err(Failure::unavailable(value));
+        if self.isolated && value.failed() {
+            return Err(Failure::unavailable());
         }
         Ok(value)
     }
@@ -638,10 +634,9 @@ impl<'p> Machine<'p, '_, '_> {
     /// the parts that did not fail. Nothing else runs on a value of which a
     /// part failed (VIEW-84), since a comparison would answer for that part.
     fn whole(&mut self, value: &Datum) -> Step<()> {
-        if self.isolated {
-            return self.available(value.clone()).map(drop);
-        }
-        if value.reason().is_none() {
+        if matches!(*value.value, Value::Reason(_)) {
+            self.available(value.clone())?;
+        } else if self.isolated || !value.has_failure() {
             return Ok(());
         }
         let label = value.joined_label(self.labels)?;
@@ -678,7 +673,7 @@ impl<'p> Machine<'p, '_, '_> {
         let value = self.freeze(value, 0)?;
         // A collection inside this value can have become unavailable since the
         // value was made.
-        if self.isolated && mutable && value.reason().is_some() {
+        if self.isolated && mutable && value.has_failure() {
             self.inspect(&value, false)?;
         }
         Ok(value)
@@ -743,8 +738,8 @@ impl<'p> Machine<'p, '_, '_> {
             }
             let selected = inherited || value.selected;
             self.branch_on()?;
-            if self.isolated && matches!(*value.value, Value::Reason(_)) {
-                return Err(Failure::unavailable(value.clone()));
+            if self.isolated && value.failed() {
+                return Err(Failure::unavailable());
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -1377,12 +1372,9 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
-        // A refused read and a source that is not there yet refuse the view.
-        if self.isolated
-            && let Some(reason) = counters.take_failure()
-            && matches!(*reason.value, Value::Reason(UnavailableReason::Error))
-        {
-            return Err(Failure::unavailable(reason));
+        // A refused read and a source that is not there yet stop the view.
+        if self.isolated && counters.take_failure().is_some() {
+            return Err(Failure::unavailable());
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {
