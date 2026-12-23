@@ -31,7 +31,7 @@ use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
 use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 
-use crate::{Datum, Refusal, Value, World};
+use crate::{Datum, Refusal, RowKey, Value, World};
 
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
@@ -308,8 +308,34 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
-/// Reads of present and absent rows use the same authenticated bound.
+/// The label of a read of a whole collection. The read is refused if the host
+/// left out one of the rows (LABEL-39).
 pub(crate) fn membership(
+    world: &World,
+    relation: ir::RelationId,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    if world.withholds_any(relation) {
+        return Err(Refusal::Refused);
+    }
+    membership_bound(world, relation, labels)
+}
+
+/// The label of a read of one row. The read is refused if the host left out
+/// that row. Other rows do not matter.
+pub(crate) fn row_membership(
+    world: &World,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    if world.omitted.contains_key(key) {
+        return Err(Refusal::Refused);
+    }
+    membership_bound(world, key.relation, labels)
+}
+
+/// Reads of present and absent rows use the same authenticated bound.
+fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,

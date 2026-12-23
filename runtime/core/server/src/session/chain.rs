@@ -144,6 +144,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Bytes the transport appends after the directory encodes a description.
+    pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     /// The key the client signed its `open` with. A routed session has
@@ -261,6 +263,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: None,
@@ -448,6 +451,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: Some(Arc::new(public_key)),
@@ -619,6 +623,30 @@ impl Verified {
         .then(|| PrincipalId(read.reads_for_principal.digest()))
     }
 
+    /// Digest of everything that limits what this session may read. It is
+    /// equal for two sessions only if they hold the same delegations.
+    pub(crate) fn read_authority(&self) -> HostResult<[u8; 32]> {
+        let mut bytes = vec![self.cap() as u8];
+        let mut part = |part: &[u8]| {
+            bytes.extend((part.len() as u64).to_be_bytes());
+            bytes.extend(part);
+        };
+        part(self.signer.as_str().as_bytes());
+        part(self.authority.principal.as_str().as_bytes());
+        match &self.authority.scope.reads {
+            Some(reads) => reads.iter().for_each(|id| part(id.as_str().as_bytes())),
+            None => part(b"all"),
+        }
+        for link in &self.links {
+            part(&link.encode()?);
+        }
+        if let Some((grant, _)) = &self.read {
+            part(b"reads-for");
+            part(&grant.encode()?);
+        }
+        Ok(commonfabric_core_identity::sha256(&bytes))
+    }
+
     pub(crate) fn has_read_grant(&self) -> bool {
         self.read.is_some()
     }
@@ -705,6 +733,13 @@ impl Verified {
             Ceiling::Reader => Role::Reader,
             Ceiling::Sender => Role::Sender,
         }
+    }
+
+    /// Narrows the session to reading, whatever its principal may do.
+    pub(crate) fn capped_at_reader(mut self) -> Self {
+        let role = &mut self.authority.scope.role;
+        *role = (*role).min(Ceiling::Reader);
+        self
     }
 
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck

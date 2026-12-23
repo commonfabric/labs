@@ -95,12 +95,14 @@ sampled by `load.py`.
 **2. Load-narrowing soundness check (`CF_CHECK_LOADS`).** Implemented in
 `runtime/core/server/src/exec_core/cursor.rs`,
 `runtime/core/server/src/exec_core/window.rs`,
-`runtime/core/server/src/exec_core/projection.rs`, and
-`runtime/core/server/src/directory/application/event.rs`. Setting
-`CF_CHECK_LOADS` to any value runs narrowed view reads, checked projections, and
-event handlers a second time against all relations of the instance and panics if
-rows, labels, positions, dependencies, or bounds diverge. Use it in tests after
-narrowing loads or adding indexes. Leave it unset while collecting timings.
+`runtime/core/server/src/exec_core/projection.rs`,
+`runtime/core/server/src/directory/application/event.rs`, and
+`runtime/core/server/src/directory/application/event/issues.rs`. Setting
+`CF_CHECK_LOADS` to any value runs narrowed view reads, checked projections,
+event handlers and the trigger queries of rules a second time against all
+relations of the instance and panics if rows, labels, positions, dependencies,
+bounds, or events diverge. Use it in tests after narrowing loads or adding
+indexes. Leave it unset while collecting timings.
 
 **3. Native Rust release workloads and floors (`runtime/core/`).** Isolate
 server, store, search, and executor scaling without browser variance

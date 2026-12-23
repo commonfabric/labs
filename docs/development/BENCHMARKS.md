@@ -103,6 +103,17 @@ results for 90 days.
   artifact contains `topics-figures.jsonl`, which has every timing with its
   rows, pages and syncs. Each run starts with metadata followed by the workload's
   measurements.
+- The job times compiling, checking and installing a small pattern (Bookmarks)
+  and a large one (FabriChat) with `deno task bench-patterns`, and
+  `tasks/add-pattern-benchmarks.ts` adds the six timings to the same report. They
+  are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=bench-patterns`. "Compile" runs
+  `commonfabric-compiler --compile` on local files. "Check" runs `cf check`
+  against a local server. "Install" runs `cf save` and then `cf instantiate` in a
+  new space. Each time includes the start of the programs, as an author waits for
+  it. The server compiles the pattern again for a check and for a save. The
+  sources are those of the measured commit, so a timing also rises when the
+  pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
   `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.

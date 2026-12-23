@@ -23,7 +23,7 @@ use commonfabric_core_exec::outbox::{
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
-    outbox::{Egress, Outbox, Request},
+    outbox::{Egress, Outbox, Request, largest_response},
 };
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
@@ -126,6 +126,16 @@ impl Registry {
         if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
             return Err("Invalid or duplicate connector".into());
         }
+        let largest = largest_response();
+        if spec.max_response_bytes > largest {
+            return Err(format!(
+                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
+                 bytes can be delivered",
+                crate::auth::hex(&id),
+                spec.max_response_bytes
+            )
+            .into());
+        }
         let mut sites = self
             .bindings
             .values()
@@ -185,6 +195,9 @@ struct InFlight {
     request: Request,
     cancellation: CancellationToken,
     frames: Receiver<Frame>,
+    /// The size of the chunks so far.
+    received: usize,
+    /// The chunks, unless the end frame holds the complete response.
     bytes: Vec<u8>,
     limit: usize,
     complete_end_frame: bool,
@@ -354,6 +367,7 @@ impl OutboxDispatcher {
                         InFlight {
                             cancellation,
                             frames,
+                            received: 0,
                             bytes: Vec::new(),
                             limit: self.sinks[&request.sink_id].max_response_bytes,
                             complete_end_frame: connector.complete_end_frame(),
@@ -401,15 +415,23 @@ impl OutboxDispatcher {
             } else {
                 active.frames.try_recv()
             };
+            // The chunks before a complete end frame are not part of the response.
+            let received = match frame {
+                Ok(Frame::End(_)) if active.complete_end_frame => 0,
+                _ => active.received,
+            };
             match frame {
                 Ok(Frame::Chunk(bytes) | Frame::End(Ok(bytes)))
-                    if bytes.len() > active.limit.saturating_sub(active.bytes.len()) =>
+                    if bytes.len() > active.limit.saturating_sub(received) =>
                 {
                     active.cancellation.cancel();
                     Err(Failure::Decode)
                 }
                 Ok(Frame::Chunk(chunk)) => {
-                    active.bytes.extend_from_slice(&chunk);
+                    active.received += chunk.len();
+                    if !active.complete_end_frame {
+                        active.bytes.extend_from_slice(&chunk);
+                    }
                     return Ok(Progress::Chunk(
                         chunk,
                         active.request.binding.response_label.clone(),

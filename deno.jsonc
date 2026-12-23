@@ -57,6 +57,7 @@
     "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
     "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
+    "bench-patterns": "deno run -A --frozen runtime/client/scripts/bench-patterns.ts",
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
     "bench-server-guard": "deno run -A --frozen runtime/client/scripts/bench-server-guard.ts",
     "bench-topics-guard": "deno run -A --frozen runtime/client/scripts/bench-topics-guard.ts",
@@ -83,7 +84,7 @@
     "check-command-docs": "cd runtime/core && cargo test --locked -p commonfabric-core-cf --bin cf surface::command_docs -- --exact",
     // Reports the docs/ link graph; --allow-write serves its --out flag.
     "docs-links": "deno run --allow-read --allow-write ./scripts/docs-links.ts",
-    "topics": "deno run --frozen --unstable-lazy-dynamic-imports --allow-env=TOPICS_LABS_ROOT,TOPICS_BOARD,CF_KEY_FILE,CF_IDENTITY,CF_SERVER,CF_DEPLOYMENT,CF_AGENT_NAME,XDG_CACHE_HOME,HOME,INIT_CWD --allow-read --allow-write --allow-run=./bin/cf,\"$(deno eval \"console.log(Deno.execPath())\")\" ./tasks/topics/launcher.ts",
+    "topics": "deno run -q --frozen --unstable-lazy-dynamic-imports --allow-env=TOPICS_LABS_ROOT,TOPICS_BOARD,CF_KEY_FILE,CF_IDENTITY,CF_SERVER,CF_DEPLOYMENT,CF_AGENT_NAME,XDG_CACHE_HOME,HOME,INIT_CWD --allow-read --allow-write --allow-run=./bin/cf,open,pbcopy,xdg-open,xclip,\"$(deno eval \"console.log(Deno.execPath())\")\" ./tasks/topics/launcher.ts",
     "cf": "ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && \"$ROOT/bin/cf\"",
     "test": "./tasks/workspace-tests.ts",
     // The seed each `deno test` in the workspace shuffles by. Every test
