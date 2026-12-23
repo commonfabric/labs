@@ -855,3 +855,59 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
     together.limits.work_budget = 700_000;
     accepted(&together);
 }
+
+/// The compiler lowers a loop again until the facts about its variables settle.
+/// Each time it needs the pattern that a creation in the loop names.
+#[test]
+fn an_instance_is_created_in_each_form_of_a_loop() {
+    let create = "const shop: InstanceRef<Shown> = Shop({ name: 'Rye', reviews: [{ text }] }); s.shops.push({ shop });";
+    let from_reference = "for (const kind of s.kinds) { const shop: InstanceRef<Shown> = kind.make({ name: 'Rye' }); s.shops.push({ shop }); }";
+    let bind = "s.kinds.push({ make: Shop.bind({}) });";
+    let send = "for (const { shop } of s.held) shop.add({ text });";
+    for looped in [
+        "CALL",
+        "for (const word of ['a', 'b']) { CALL }",
+        "for (const word of s.words) { CALL }",
+        "for (const word of s.words) { if (word.text === text) { CALL break; } }",
+        "for (const word of s.words) { if (word.text !== text) continue; CALL return; }",
+        "let n = 0; for (const word of s.words) { n++; CALL } s.count = n;",
+        "for (let i = 0; i < 2; i++) { CALL }",
+        "let i = 0; while (i < 2) { i++; CALL }",
+        "let i = 0; do { i++; CALL } while (i < 2);",
+        "for (const word of s.words) { for (let i = 0; i < 2; i++) { if (i > 0) { CALL break; } } }",
+    ] {
+        for (call, targets) in [(create, 1), (from_reference, 1), (bind, 1), (send, 0)] {
+            let body = looped.replace("CALL", call);
+            let request = request(&format!(
+                r#"import {{ type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI, type Verb }} from "@commonfabric/pattern-language";
+interface Shown {{ total: number }}
+interface Review {{ text: string; stars: Default<number, 3> }}
+type Inner = {{ name: string; reviews: Default<Review[], []> }};
+export const Shop = pattern((s: PatternState<Inner>) => ({{ total: s.reviews.length, [UI]: <p>{{s.name}}</p> }}));
+type State = {{
+  shops: Default<{{ shop: InstanceRef<Shown> }}[], []>; words: Default<{{ text: string }}[], []>; count: Default<number, 0>;
+  held: Default<{{ shop: InstanceRef<{{ add: Verb<{{ text: string }}> }}> }}[], []>;
+  kinds: Default<{{ make: PatternRef<{{ name: string }}, Shown> }}[], []>;
+}};
+const run = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+{body}
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), totals: s.shops.map((row) => row.shop.total) }}));"#
+            ));
+            let (_, plan) = linked(&request);
+            let mut calls = 0;
+            for function in &plan.functions {
+                function.body.operations(&mut |op| {
+                    calls += usize::from(matches!(
+                        op,
+                        Operation::InstanceCreate { .. }
+                            | Operation::InstanceCreateRef { .. }
+                            | Operation::PatternBind { .. }
+                            | Operation::SendMember { .. }
+                    ));
+                });
+            }
+            assert_eq!((calls, plan.sub_plans.len()), (1, targets), "{body}");
+        }
+    }
+}

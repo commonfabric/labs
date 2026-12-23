@@ -383,7 +383,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let plan = replay.then(|| self.plan.clone());
+        let start = replay.then(|| (self.plan.clone(), self.applications.clone()));
         let sinks = self.sinks.len();
         let notices = self.notices.len();
         let mut grew = false;
@@ -398,7 +398,7 @@ impl<'a> Lower<'a, '_> {
                 body.refresh(acc);
             }
             let (reads, update) = step(self, &mut body, carried.as_ref())?;
-            let Some(entry) = plan.as_ref().filter(|_| !body.ended()) else {
+            let Some((entry, applications)) = start.as_ref().filter(|_| !body.ended()) else {
                 break (body, reads, update);
             };
             let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
@@ -442,6 +442,8 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
+            // The creation of an instance takes its application.
+            self.applications = applications.clone();
             self.operations
                 .retain(|id, _| (id.0 as usize) < entry.functions.len());
             self.sinks.truncate(sinks);

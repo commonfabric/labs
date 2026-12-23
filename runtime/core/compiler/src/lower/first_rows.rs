@@ -16,7 +16,9 @@ pub(super) enum Columns {
 
 pub(super) struct FirstRows {
     relation: RelationId,
-    pub columns: Map<String, (u32, FieldType, Option<ConstantId>)>,
+    /// The permanent ID, the type and the default of each column. A default is
+    /// a literal, because a loop that is lowered again drops its constants.
+    pub columns: Map<String, (u32, FieldType, Option<Literal>)>,
 }
 
 /// Whether a value of this type can hold a reference to a stored row. The
@@ -225,8 +227,7 @@ impl<'a> Lower<'a, '_> {
             };
             let default = schema::attribute(field, "Default")
                 .map(|value| self.default_value(ty, value))
-                .transpose()?
-                .map(|literal| self.constant(ty, literal));
+                .transpose()?;
             let id = self.lock.fields[&relation.0].active[name];
             columns.insert(
                 name.clone(),
@@ -295,14 +296,20 @@ impl<'a> Lower<'a, '_> {
         ty: TypeId,
         (mut fields, trace): (Vec<RecordEntry>, Trace),
     ) -> Result<Value> {
-        for (id, field, default) in self.first_rows[&ty].columns.values() {
-            if field.optional || fields.iter().any(|entry| entry.field == *id) {
-                continue;
-            }
-            let constant = default.ok_or_else(|| f.fail("provide every required row field"))?;
-            let value = f.push(field.ty, Operation::Constant { constant }, Trace::new());
+        let omitted: Vec<_> = self.first_rows[&ty]
+            .columns
+            .values()
+            .filter(|(id, field, _)| {
+                !field.optional && !fields.iter().any(|entry| entry.field == *id)
+            })
+            .cloned()
+            .collect();
+        for (field, column, default) in omitted {
+            let default = default.ok_or_else(|| f.fail("provide every required row field"))?;
+            let constant = self.constant(column.ty, default);
+            let value = f.push(column.ty, Operation::Constant { constant }, Trace::new());
             fields.push(RecordEntry {
-                field: *id,
+                field,
                 value: value.id,
             });
         }
