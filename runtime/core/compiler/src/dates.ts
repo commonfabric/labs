@@ -153,10 +153,16 @@ export function toISOString(value: number): string {
  */
 const LONGEST = 200;
 
-/** The number that `least` to `most` digits write, or not-a-number. */
+/**
+ * The number that `least` to `most` digits write, or not-a-number. Only digits
+ * come back as they were, which costs less than a regular expression. It holds
+ * up to fifteen digits, which a number keeps exactly.
+ */
 function count(text: string, least: number, most: number): number {
-  return text.length >= least && text.length <= most && /^\d+$/.test(text)
-    ? Number(text)
+  if (text.length < least || text.length > most) return 0 / 0;
+  const value = Number(text);
+  return value >= 0 && `${value}`.padStart(text.length, "0") === text
+    ? value
     : 0 / 0;
 }
 
@@ -230,7 +236,7 @@ function timed(
   const lead = rest.slice(0, 1);
   const known = (lead === "T" || lead === "t" || lead === " ") &&
     (point < 0 || whole.length >= 6) &&
-    !Number.isNaN(count(fraction, 1, digits));
+    fraction.length <= digits && /^\d+$/.test(fraction);
   return {
     time: known
       ? secondsOf(whole, true) * 1000 + Number((fraction + "00").slice(0, 3))
@@ -287,11 +293,16 @@ function mail(text: string, unknown: number): number {
   if (text.length > LONGEST) return 0 / 0;
   let plain = text;
   // Comments can hold comments. Mail programs write the name of the zone.
-  for (const _depth of [1, 2, 3]) {
-    if (plain.includes("(")) plain = plain.replace(/\([^()]*\)/g, " ");
+  if (text.includes("(")) {
+    for (const _depth of [1, 2, 3]) {
+      if (plain.includes("(")) plain = plain.replace(/\([^()]*\)/g, " ");
+    }
   }
   const comma = plain.indexOf(",");
-  let line = plain.slice(comma + 1).replace(/\s+/g, " ").trim();
+  let line = plain.slice(comma + 1).trim();
+  if (line.includes("  ") || line.includes("\t") || line.includes("\n")) {
+    line = line.replace(/[ \t\r\n]+/g, " ");
+  }
   if (line.includes(" :") || line.includes(": ")) {
     line = line.split(":").map((part) => part.trim()).join(":");
   }
@@ -451,7 +462,11 @@ function read(value: number): Read<number> {
 }
 
 export function Instant_decode(text: string): Read<number> {
-  const instant = instantIn(text);
+  // Only the date of a mail has a space or a comma this early.
+  const start = text.slice(0, 4);
+  const instant = start.includes(" ") || start.includes(",")
+    ? 0 / 0
+    : instantIn(text);
   // RFC 5322 reads letters without a known meaning as an offset of zero.
   return read(Number.isNaN(instant) ? mail(text, 0) : instant);
 }

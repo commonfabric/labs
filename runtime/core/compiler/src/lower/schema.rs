@@ -4,11 +4,16 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Row {
-    path: String,
-    scope: Scope,
-    fields: Fields,
-    collection: Option<Field>,
-    input: Option<String>,
+    pub(super) path: String,
+    pub(super) scope: Scope,
+    pub(super) fields: Fields,
+    pub(super) collection: Option<Field>,
+    pub(super) input: Option<String>,
+    /// The path of the declaration that gives a collection its read floor.
+    floor: String,
+    /// Whether the input declares a read floor itself, for the collection of
+    /// another pattern.
+    input_floor: bool,
     key: Option<Key>,
 }
 
@@ -70,6 +75,25 @@ pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> St
     }
 }
 
+/// The path of an output's policy beside a stored field of the same name.
+pub(super) fn own_output_path(path: &str) -> String {
+    format!("output:{path}")
+}
+
+/// Returns the path under which the lock names an output's policy.
+pub(super) fn output_path(lock: Option<&PlanLock>, path: &str, role: &str) -> String {
+    let own = own_output_path(path);
+    if lock.is_some_and(|l| {
+        l.policies
+            .active
+            .contains_key(&policy_path(Some(l), &own, role))
+    }) {
+        own
+    } else {
+        path.into()
+    }
+}
+
 pub(super) fn write_attribute(role: &str) -> bool {
     matches!(
         role,
@@ -86,13 +110,21 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
         } else {
             role.as_str()
         };
-        if !seen.insert(n) {
+        // Both wrappers declare the field's one authorship claim.
+        let slot = if n == "AuthoredForCurrentUser" {
+            "AuthoredByCurrentUser"
+        } else {
+            n
+        };
+        if !seen.insert(slot) {
             return Err(policy_error("duplicate field wrapper"));
         }
         match n {
             "Confidential" | "MaxConfidentiality" => d.policies.push(format!("{path}:{n}")),
             "WriteAuthorizedBy" => d.policies.push(format!("{path}:authorizedWriters")),
-            "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
+            "AuthoredByCurrentUser" | "AuthoredForCurrentUser" => {
+                d.policies.push(format!("{path}:authorship"))
+            }
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
@@ -150,9 +182,10 @@ fn row_policy(f: &Field) -> Option<Field> {
 }
 
 /// A child that receives a row must resolve it with the owner's permanent
-/// relation and field IDs. A second owner makes that choice ambiguous.
+/// relation and field IDs. A second owner makes that choice ambiguous, and
+/// its path is kept to name both.
 #[derive(Default)]
-pub(super) struct Owners(Map<Key, Option<Row>>);
+pub(super) struct Owners(Map<Key, (Row, Option<String>)>);
 
 impl Owners {
     /// Propagates the exact storage shape down application edges only.
@@ -161,15 +194,15 @@ impl Owners {
             if let Some(key) = &row.key {
                 self.0
                     .entry(key.clone())
-                    .and_modify(|prior| {
-                        if prior.as_ref().is_some_and(|r| r.path != row.path) {
-                            *prior = None;
+                    .and_modify(|(first, second)| {
+                        if first.path != row.path {
+                            second.get_or_insert_with(|| row.path.clone());
                         }
                     })
                     .or_insert_with(|| {
                         let mut shared = row.clone();
                         shared.input = None;
-                        Some(shared)
+                        (shared, None)
                     });
             }
         }
@@ -178,8 +211,15 @@ impl Owners {
     fn provider(&self, key: &Key) -> std::result::Result<Option<Row>, String> {
         match self.0.get(key) {
             None => Ok(None),
-            Some(Some(row)) => Ok(Some(row.clone())),
-            Some(None) => Err("ambiguous row provider".into()),
+            Some((row, None)) => Ok(Some(row.clone())),
+            Some((first, Some(second))) => {
+                let name = |path: &str| path.rsplit('.').next().unwrap_or(path).to_owned();
+                Err(format!(
+                    "ambiguous row provider: `{}` and `{}` hold rows of the same type, and an instance created here takes rows of that type. Give one of the two lists an `interface` of its own",
+                    name(&first.path),
+                    name(second),
+                ))
+            }
         }
     }
 }
@@ -337,8 +377,10 @@ pub(super) fn inventory(
                 }
                 if source.attributes.is_empty() && !f.attributes.is_empty() {
                     provider.collection = Some(f.clone());
+                    provider.floor.clone_from(&path);
                 }
                 provider.input = Some(name.clone());
+                provider.input_floor = attribute(f, "Confidential").is_some();
                 borrowed.insert(provider.path.clone());
                 if rows.insert(provider.path.clone(), provider).is_some() {
                     return Err("ambiguous collection input".into());
@@ -349,6 +391,7 @@ pub(super) fn inventory(
                 matches!(
                     name.as_str(),
                     "AuthoredByCurrentUser"
+                        | "AuthoredForCurrentUser"
                         | "RepresentsCurrentUser"
                         | "RequiresIntegrity"
                         | "AddIntegrity"
@@ -367,6 +410,7 @@ pub(super) fn inventory(
             rows.insert(
                 path.clone(),
                 Row {
+                    floor: path.clone(),
                     path,
                     scope,
                     fields: fields.clone(),
@@ -377,6 +421,7 @@ pub(super) fn inventory(
                     },
                     collection: Some(f.clone()),
                     input: Some(name.clone()),
+                    input_floor: false,
                 },
             );
         } else {
@@ -389,11 +434,13 @@ pub(super) fn inventory(
             };
             rows.entry(key.clone())
                 .or_insert_with(|| Row {
+                    floor: key.clone(),
                     path: key,
                     scope,
                     fields: Map::new(),
                     collection: None,
                     input: None,
+                    input_floor: false,
                     key: None,
                 })
                 .fields
@@ -413,11 +460,13 @@ pub(super) fn inventory(
                 .attributes
                 .push(("Default".into(), Some(Ty::Boolean(true))));
             Row {
+                floor: path.clone(),
                 path,
                 scope: Scope::PerSpace,
                 fields: Map::from([(name.into(), owner)]),
                 collection: None,
                 input: None,
+                input_floor: false,
                 key: None,
             }
         });
@@ -488,11 +537,13 @@ pub(super) fn inventory(
                 declare_row_policies(&format!("{path}.{n}"), field, d).map_err(|e| e.message)?;
             }
             nested.push(Row {
+                floor: path.clone(),
                 path,
                 scope: row.scope,
                 fields: (**fields).clone(),
                 collection: None,
                 input: None,
+                input_floor: false,
                 key: Some(key.clone()),
             });
         }
@@ -773,40 +824,35 @@ pub(super) fn viewer_policy() -> PolicyDef {
 
 impl Lower<'_, '_> {
     pub(super) fn policy(&mut self, path: &str, f: &Field, role: &str) -> Result<Option<PolicyId>> {
-        let Some(value) = attribute(f, role) else {
+        let mut clauses = |role: &str| {
+            let Some(value) = attribute(f, role) else {
+                return Ok(None);
+            };
+            policy_clauses(value, |item| {
+                Ok(match item {
+                    Ty::Policy(key) => self.module_policy(key),
+                    _ => atom(item, &self.policy_inputs),
+                })
+            })?
+            .map(Some)
+            .ok_or_else(|| {
+                Error::error(
+                    &self.graph.request.entry,
+                    "PLAN-50",
+                    format!("unresolved {role} policy on {path}"),
+                )
+            })
+        };
+        let Some(mut policy) = clauses(role)? else {
             return Ok(None);
         };
-        let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
-        let mut clauses = policy_clauses(value, |item| {
-            Ok(match item {
-                Ty::Policy(key) => self.module_policy(key),
-                _ => atom(item, &self.policy_inputs),
-            })
-        })?
-        .ok_or_else(|| {
-            Error::error(
-                &self.graph.request.entry,
-                "PLAN-50",
-                format!("unresolved {role} policy on {path}"),
-            )
-        })?;
-        if role == "MaxConfidentiality"
-            && let Some(floor) =
-                self.lock
-                    .policies
-                    .active
-                    .get(&policy_path(Some(&self.lock), path, "Confidential"))
-        {
-            clauses.extend(
-                self.plan.policies[&PolicyId(*floor)]
-                    .confidentiality
-                    .clauses
-                    .iter()
-                    .cloned(),
-            );
+        // A write ceiling includes the read floor of the same declaration.
+        if role == "MaxConfidentiality" {
+            policy.extend(clauses("Confidential")?.into_iter().flatten());
         }
+        let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
         let policy = PolicyDef {
-            confidentiality: Confidentiality { clauses },
+            confidentiality: Confidentiality { clauses: policy },
             integrity: IntegrityExpr::None,
             authorship: None,
             represented_principal: None,
@@ -925,12 +971,14 @@ impl Lower<'_, '_> {
         // Replacing another writer's evidence requires an explicit floor
         // for the acting principal on the new value.
         if alternatives.len() > 1
-            && f.attributes
-                .iter()
-                .any(|(n, _)| n == "AuthoredByCurrentUser")
+            && let Some(kind) = f.attributes.iter().find_map(|(n, _)| match n.as_str() {
+                "AuthoredByCurrentUser" => Some(atom_kind::AUTHORED_BY),
+                "AuthoredForCurrentUser" => Some(atom_kind::AUTHORED_FOR),
+                _ => None,
+            })
         {
             policy.integrity = IntegrityExpr::Atom {
-                atom: current_principal(atom_kind::AUTHORED_BY),
+                atom: current_principal(kind),
             };
         }
         policy.authorized_writers = Some(Confidentiality {
@@ -954,6 +1002,11 @@ impl Lower<'_, '_> {
                 atom_kind::AUTHORED_BY,
             ),
             (
+                "AuthoredForCurrentUser",
+                "authorship",
+                atom_kind::AUTHORED_FOR,
+            ),
+            (
                 "RepresentsCurrentUser",
                 "representedPrincipal",
                 atom_kind::REPRESENTS_PRINCIPAL,
@@ -964,10 +1017,10 @@ impl Lower<'_, '_> {
             }
             let mut policy = floor.map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
             let atom = current_principal(kind);
-            if kind == atom_kind::AUTHORED_BY {
-                policy.authorship = Some(atom)
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.represented_principal = Some(atom)
+            } else {
+                policy.authorship = Some(atom)
             }
             floor = Some(self.install_policy(path, role, policy));
         }
@@ -1020,6 +1073,7 @@ impl Lower<'_, '_> {
             let kind = match item.principal_claim().ok_or_else(fail)? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => return Err(fail()),
             };
             terms.push(IntegrityExpr::Atom {
@@ -1452,18 +1506,14 @@ impl Lower<'_, '_> {
                 .as_ref()
                 .is_some_and(|f| f.attributes.iter().any(|(n, _)| n == "AllowListingSkip"));
             if let Some(f) = row.collection {
+                // Do not decide this from the lock. An output of the same name
+                // can have a policy there, with other readers.
                 let path = row
                     .input
                     .as_ref()
-                    .filter(|name| {
-                        self.lock.policies.active.contains_key(&policy_path(
-                            Some(&self.lock),
-                            &format!("{root}.{name}"),
-                            "Confidential",
-                        ))
-                    })
+                    .filter(|_| row.input_floor)
                     .map(|name| format!("{root}.{name}"))
-                    .unwrap_or_else(|| row.path.clone());
+                    .unwrap_or(row.floor);
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
@@ -1482,8 +1532,13 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry
-                            || row.scope != Scope::PerSpace
+                        if !self.entry {
+                            let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
+                            return Err(policy_error(&format!(
+                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                            )));
+                        }
+                        if row.scope != Scope::PerSpace
                             || f.attributes
                                 .iter()
                                 .any(|(name, _)| !matches!(name.as_str(), "Default" | "PerSpace"))
@@ -1496,7 +1551,7 @@ impl Lower<'_, '_> {
                                 .all(|field| is_plain_scalar(&self.plan.types, field.ty.ty))
                         {
                             return Err(policy_error(
-                                "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",
+                                "starting rows require a per-space collection of plain scalar fields without policies",
                             ));
                         }
                         let mut rows = Vec::with_capacity(items.len());

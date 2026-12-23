@@ -286,6 +286,7 @@ fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
                     sender: Some(subject),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
                 atom_kind::REPRESENTS_PRINCIPAL => {
                     IntegrityPattern::RepresentsPrincipal { subject }
                 }
@@ -317,4 +318,64 @@ pub(super) fn declaration(
         label.confidentiality.push(alternatives);
     }
     FactoredLabel::new(label, vec![]).map_err(|_| Error::UnsupportedPolicy(id))
+}
+
+#[test]
+fn a_stored_value_keeps_the_claim_an_upgrade_requires() {
+    let subject = |name: &str| AtomParameter::Principal { value: name.into() };
+    let requires = |kind, parameter| IntegrityExpr::Atom {
+        atom: PolicyAtom {
+            kind,
+            parameters: vec![parameter],
+            guards: Default::default(),
+            evidence: Default::default(),
+        },
+    };
+    let direct = requires(atom_kind::AUTHORED_BY, subject("alice"));
+    let either = requires(atom_kind::AUTHORED_FOR, subject("alice"));
+    let represents = requires(atom_kind::REPRESENTS_PRINCIPAL, subject("alice"));
+    let by_alice = [IntegrityAtom::AuthoredBy {
+        sender: "alice".into(),
+        message_id: None,
+    }];
+    let for_alice = [IntegrityAtom::AuthoredFor {
+        principal: "alice".into(),
+        delegate: "agent".into(),
+    }];
+    let as_alice = [IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    }];
+    // The claims that satisfy each requirement, in the order above.
+    for (required, expected) in [
+        (&direct, [true, false, false]),
+        (&either, [true, true, false]),
+        (&represents, [false, false, true]),
+        (
+            &requires(atom_kind::AUTHORED_FOR, subject("bob")),
+            [false; 3],
+        ),
+        // Neither names a claim about one known principal.
+        (&requires(atom_kind::HANDLER, subject("alice")), [false; 3]),
+        (
+            &requires(
+                atom_kind::AUTHORED_FOR,
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                },
+            ),
+            [false; 3],
+        ),
+    ] {
+        let actual =
+            [&by_alice, &for_alice, &as_alice].map(|evidence| satisfies(required, evidence));
+        assert_eq!(actual, expected, "{required:?}");
+    }
+    let terms = vec![direct, represents];
+    let any = IntegrityExpr::Any {
+        terms: terms.clone(),
+    };
+    let all = IntegrityExpr::All { terms };
+    assert!(satisfies(&any, &by_alice));
+    assert!(!satisfies(&all, &by_alice));
+    assert!(satisfies(&all, &[by_alice.as_slice(), &as_alice].concat()));
 }

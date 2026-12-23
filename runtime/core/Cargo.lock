@@ -392,6 +392,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -538,6 +539,7 @@ dependencies = [
  "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]

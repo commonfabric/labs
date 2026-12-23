@@ -58,7 +58,7 @@ impl<'a> Checker<'a, '_> {
             "undefined" => Ok(T::Undefined),
             "NaN" | "Infinity" => Ok(T::Number),
             "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt"
-            | "Temporal" => Ok(T::Builtin(id.name.to_string())),
+            | "Uint8Array" | "Temporal" => Ok(T::Builtin(id.name.to_string())),
             n => Err(self.bad(s, &format!("unresolved name {n}"))),
         }
     }

@@ -19,11 +19,12 @@ deno run --allow-read=runtime/core/oplib/vectors runtime/core/oplib/generate-vec
 Each file holds an ordered list of cases with an operation, inputs, and an
 expected output. Numbers carry big-endian binary64 bits under `f64`, including
 signed zero, infinities, and canonical NaN. Bigints carry decimal text under
-`bigint`. Ill-formed strings carry their UTF-16 code units under `utf16`.
-`{"kind":"undefined"}` represents an absent value. A `record` pair list
-preserves own-property creation order when a case observes that order. `fault`
-records the JavaScript error class. Mutation fixtures include the returned value
-and the resulting container where applicable.
+`bigint`. Ill-formed strings carry their UTF-16 code units under `utf16`. Bytes
+carry hexadecimal digits under `bytes`. `{"kind":"undefined"}` represents an
+absent value. A `record` pair list preserves own-property creation order when a
+case observes that order. `fault` records the JavaScript error class. Mutation
+fixtures include the returned value and the resulting container where
+applicable.
 
 From `runtime/core`, run the same fixture assertions in both builds.
 
@@ -40,6 +41,7 @@ The default feature set replays these suites directly in the Rust library tests.
 | Number, Math, bigint       | Conversion, predicates, arithmetic, comparison, binary64 formatting including explicit radices, checked bigint shifts and exponentiation |
 | Boolean, array, collection | Typed truthiness and selection, dense reads and edits, callback traversal and stable sorting, detached ordered row edits                 |
 | Record, Map, Set, JSON     | Own-field order, typed patches, insertion order, SameValueZero for scalar keys, parsing into a declared boundary type and serialization  |
+| Bytes                      | Conversion to and from base64 and hexadecimal text and UTF-8, with malformed input from a fixed seed                                     |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
 | Time zone                  | Names in any case and links, offsets around changes of the clocks, local times that occur twice or not at all                            |
 | HTML                       | Conversion to Markdown: inline marks, blocks, lists, tables, preformatted text, links, hidden content and escaped text                   |
