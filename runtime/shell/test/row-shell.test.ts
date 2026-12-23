@@ -1,5 +1,6 @@
 import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import {
   type Deployment,
@@ -19,8 +20,10 @@ import {
   type Described,
   encodeMessage,
   encodeResolution,
+  invitationKey,
   joseToBeSigned,
   jws,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -45,6 +48,8 @@ import {
   bootRowShell,
   consumeRowJoin,
   type InvitationClient,
+  joinRowSpace,
+  pageParameters,
   readLocation,
   rowLocation,
   showUnconfirmed,
@@ -186,6 +191,9 @@ function browser(
   };
 }
 
+/** The deployment that `linked` links a device to. */
+const deployment = new SigningKey();
+
 /** Links the shell and exposes only the authenticator prompt count and public records. */
 async function linked(now = () => BigInt(Date.now())) {
   const root = new SigningKey(new Uint8Array(32).fill(67));
@@ -204,6 +212,7 @@ async function linked(now = () => BigInt(Date.now())) {
   const device = await DeviceIdentity.link(
     storage,
     prompt,
+    deployment.did,
     expires,
     record,
     now,
@@ -357,6 +366,147 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("joinRowSpace()", () => {
+  const principal = "guest";
+  const instance = "12".repeat(32);
+  const pending = {
+    kind: "join",
+    did: space,
+    instance,
+    invitationId,
+    needsSecret: true,
+    membershipId: "",
+    id: "23".repeat(32),
+  } as const;
+
+  const member = { membershipId: "34".repeat(16), role: "writer" };
+
+  function committed(clientEventId: string) {
+    return {
+      kind: "committed",
+      generation: 0n,
+      clientEventId,
+      minted: [],
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+    } as const;
+  }
+
+  /** Home starts with one interrupted join and no recorded membership. */
+  function interruptedJoin() {
+    type Directory = Parameters<typeof joinRowSpace>[1];
+    const runs: Awaited<ReturnType<Directory["pending"]>> = [pending];
+    const saved: Awaited<ReturnType<Directory["spaces"]>> = [];
+    const directory: Directory = {
+      principal,
+      pending: () => Promise.resolve(runs),
+      spaces: () => Promise.resolve(saved),
+      join(did, instance, invitationId, needsSecret) {
+        const id = "56".repeat(32);
+        runs.push({
+          kind: "join",
+          did,
+          instance,
+          invitationId,
+          needsSecret,
+          membershipId: "",
+          id,
+        });
+        return Promise.resolve(id);
+      },
+      remove() {
+        throw new Error("Unexpected removal");
+      },
+      record(run, entry, clientEventId) {
+        const index = runs.findIndex((item) => item.id === run.id);
+        if (index < 0) throw new Error("Missing join");
+        runs.splice(index, 1);
+        saved.push({ did: run.did, name: "", ...entry });
+        return Promise.resolve(committed(clientEventId));
+      },
+    };
+    return directory;
+  }
+
+  it("records an existing membership using the pending instance without redeeming again", async () => {
+    const home = interruptedJoin();
+    const result = await joinRowSpace(
+      {
+        did: space,
+        open(route) {
+          expect(route).toBe(instance);
+          return Promise.resolve({
+            principal,
+            did: space,
+            instance,
+            me: () => Promise.resolve(member),
+            send() {
+              throw new Error("Already redeemed");
+            },
+          });
+        },
+      },
+      home,
+      invitationId,
+      secret,
+    );
+    expect(result).toBe("complete");
+    expect(await home.pending()).toEqual([]);
+    expect(await home.spaces()).toEqual([{ did: space, name: "", ...member }]);
+  });
+
+  it("leaves a different invitation pending when a fresh preview fails", async () => {
+    const home = interruptedJoin();
+    await expect(joinRowSpace(
+      {
+        did: space,
+        open(route) {
+          expect(route).toBeUndefined();
+          throw new Error("Invitation unavailable");
+        },
+      },
+      home,
+      "67".repeat(16),
+      secret,
+    )).rejects.toThrow("Invitation unavailable");
+    expect(await home.pending()).toEqual([pending]);
+  });
+
+  it("redeems an explicit instance separately when Home names a different one", async () => {
+    const home = interruptedJoin();
+    const explicit = "45".repeat(32);
+    let redeemed = false;
+    await joinRowSpace(
+      {
+        did: space,
+        instance: explicit,
+        open(route) {
+          expect(route).toBe(explicit);
+          return Promise.resolve({
+            principal,
+            did: space,
+            instance: explicit,
+            me: () => Promise.resolve(redeemed ? member : undefined),
+            send(handler, args, eventId) {
+              expect(handler).toBe(spaceVerbs.redeem);
+              expect(args).toEqual(
+                invitationKey(Uint8Array.fromHex(invitationId), secret),
+              );
+              redeemed = true;
+              return Promise.resolve(committed(eventId));
+            },
+          });
+        },
+      },
+      home,
+      invitationId,
+      secret,
+    );
+    expect(await home.pending()).toEqual([pending]);
+    expect(await home.spaces()).toEqual([{ did: space, name: "", ...member }]);
+  });
+});
 
 describe("matchesDelegation()", () => {
   const pending = Uint8Array.of(1, 2, 3);
@@ -1237,7 +1387,9 @@ describe("Row shell browser", () => {
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);
-    expect(() => readLocation(new URL(url.href + "&secret=x"))).toThrow();
+    for (const more of ["&secret=x", "&panel=history", "#k=x", "#Secret=x"]) {
+      expect(() => readLocation(new URL(url.href + more)), more).toThrow();
+    }
     expect(() => rowLocation(url, { ...state, address: address + "#secret" }))
       .toThrow();
     expect(() =>
@@ -1246,6 +1398,94 @@ describe("Row shell browser", () => {
         address: address.replace("server", "SERVER"),
       })
     ).toThrow();
+  });
+
+  it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
+    const state = {
+      address,
+      embed: false,
+      panel: "history" as const,
+      parameters,
+    };
+    const url = rowLocation(new URL(origin), state);
+    expect(url.search).toBe("?panel=history");
+    expect(readLocation(url)).toEqual(state);
+    expect(
+      readLocation(
+        new URL(base + "?panel=history#q=a%20b%2Bc%26d&topic=4819"),
+      ),
+    ).toEqual(state);
+    for (
+      const more of [
+        "?topic=1",
+        "#topic=1&topic=2",
+        "#topic=" + "1".repeat(2048),
+        "/1#topic=1",
+      ]
+    ) expect(() => readLocation(new URL(base + more)), more).toThrow();
+  });
+
+  it("changes a claimed parameter and drops the ones no pattern claims", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base + "#other=x&topic=1&q=tea");
+    const state = readLocation(new URL(page.location.href));
+    const parameters = pageParameters(
+      state,
+      (url) => history.replaceState(null, "", url),
+    );
+    expect(parameters.read("topic")).toBe("1");
+    parameters.write("topic", "2");
+    expect(page.location.hash).toBe("#topic=2");
+    // A second control still receives what the link gave it.
+    expect(parameters.read("q")).toBe("tea");
+    parameters.write("q", "tea");
+    expect(page.location.hash).toBe("#topic=2&q=tea");
+    state.panel = "history";
+    parameters.write("topic", undefined);
+    expect(page.location.search).toBe("?panel=history");
+    expect(page.location.hash).toBe("#q=tea");
+    expect(parameters.read("topic")).toBeUndefined();
+    parameters.write("q", "x".repeat(4096));
+    expect(page.location.hash).toBe("");
+    expect(readLocation(new URL(page.location.href)).panel).toBe("history");
+  });
+
+  it("shows the newest value once the browser accepts changes again", () => {
+    using time = new FakeTime();
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base);
+    let refuse = true;
+    let attempts = 0;
+    const parameters = pageParameters(readLocation(new URL(base)), (url) => {
+      attempts++;
+      if (refuse) throw new DOMException("Too many calls", "SecurityError");
+      history.replaceState(null, "", url);
+    });
+    parameters.write("topic", "1");
+    parameters.write("topic", "2");
+    expect(attempts).toBe(1);
+    time.tick(1000);
+    expect(attempts).toBe(2);
+    expect(page.location.hash).toBe("");
+    refuse = false;
+    time.tick(1000);
+    expect(page.location.hash).toBe("#topic=2");
+    time.tick(5000);
+    expect(attempts).toBe(3);
+  });
+
+  it("opens the page again for a new fragment only once a pattern reads one", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using _page = browser(base + "#topic=1");
+    const state = readLocation(new URL(base + "#topic=1"));
+    const parameters = pageParameters(state, () => {});
+    expect(parameters.moved(new URL(base + "#Section"))).toBe(false);
+    expect(state.parameters?.size).toBe(0);
+    expect(parameters.moved(new URL(base + "#topic=2"))).toBe(false);
+    expect(parameters.read("topic")).toBe("2");
+    expect(parameters.moved(new URL(base + "#topic=3"))).toBe(true);
   });
 
   it("lists each unsaved action before a trusted reload choice (T-CONN-10)", () => {
@@ -1503,16 +1743,18 @@ describe("Row shell browser", () => {
       expect([...entropy]).toEqual([0, 0, 0, 0]);
 
       const root = new SigningKey();
+      const identity = new SigningKey().did;
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        identity,
         { lifetimeMs: 7n * 24n * 60n * 60n * 1000n },
         () => Promise.resolve(),
       );
       const server = {
         authority: "server.invalid",
         endpoint: "wss://server.invalid/api/storage/memory",
-        identity: { did: "did:key:zServer" },
+        identity,
         now: () => BigInt(Date.now()),
       } as unknown as Deployment;
 

@@ -49,11 +49,14 @@ def main():
 
     # Breadth-first numbering makes each node's children a contiguous range.
     queue = [(0, root)]
-    data = bytearray()
+    nodes = []
     for unit, node in queue:
-        data.extend(struct.pack("<HHB", unit, len(queue), node.pop(None, 0)))
+        nodes.append(struct.pack("<HHB", unit, len(queue), node.pop(None, 0)))
         queue.extend(sorted(node.items()))
-    data.extend(struct.pack("<HHB", 0, len(queue), 0))
+    nodes.append(struct.pack("<HHB", 0, len(queue), 0))
+    # One column per byte of a node. Neighboring nodes differ little in each
+    # byte, so columns compress to about a third of the size of whole nodes.
+    data = bytes(byte for column in zip(*nodes) for byte in column)
     Path(__file__).with_name("emoji.bin").write_bytes(data)
 
 

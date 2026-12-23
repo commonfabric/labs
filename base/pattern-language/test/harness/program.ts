@@ -1,4 +1,4 @@
-/** In-memory TypeScript programs for the plain probes and native type agreement fixtures. */
+/** In-memory TypeScript programs for the fixtures and the native type agreement check. */
 
 import ts from "typescript";
 
@@ -9,9 +9,6 @@ import jsxRuntime from "../../src/jsx-runtime.ts" with {
   type: "text",
 };
 import entry from "../../src/mod.ts" with { type: "text" };
-import plainEval from "../../src/plain-eval.ts" with {
-  type: "text",
-};
 import searchLog from "../../src/search-log.ts" with {
   type: "text",
 };
@@ -74,7 +71,6 @@ const library = {
   "/authoring.ts": authoring,
   "/jsx-runtime.ts": jsxRuntime,
   "/mod.ts": entry,
-  "/plain-eval.ts": plainEval,
   "/search-log.ts": searchLog,
   "/search.ts": search,
   "/tokenizer.ts": tokenizer,

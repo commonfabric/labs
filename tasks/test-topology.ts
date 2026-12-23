@@ -15,10 +15,13 @@
  */
 
 import { coverageGateSuite } from "@commonfabric/ci/coverage-gates";
+import type { CoverageMember } from "@commonfabric/ci/repository";
 import type { Suite } from "@commonfabric/ci/suite";
 import { LINUX } from "./ci-capabilities.ts";
 import { loadBinarySuites } from "./test-topology/binaries.ts";
+import { crateMembers, loadCargoSuites } from "./test-topology/cargo.ts";
 import { loadGateSuites } from "./test-topology/gates.ts";
+import { loadNativeSuites } from "./test-topology/native.ts";
 import {
   coverageMembers,
   loadUnitSuites,
@@ -42,7 +45,20 @@ export async function loadTopology(
     ...await loadGateSuites(root),
     ...await loadUnitSuites(root, RUNS_WHOLE),
     ...loadBinarySuites(),
+    ...await loadCargoSuites(root),
+    ...await loadNativeSuites(root),
   ].map((suite) => ({ ...suite, needs: [...suite.needs, LINUX] }));
   // Built from the measured sets the suites above declare.
-  return [...suites, coverageGateSuite(suites, await coverageMembers(root))];
+  return [...suites, coverageGateSuite(suites, await allCoverageMembers(root))];
+}
+
+/**
+ * The coverage members of the tree at `root`, sorted by name: the workspace
+ * members, and the runtime's Rust crates.
+ */
+export async function allCoverageMembers(
+  root: string,
+): Promise<CoverageMember[]> {
+  const members = [...await coverageMembers(root), ...await crateMembers(root)];
+  return members.sort((a, b) => a.name.localeCompare(b.name));
 }

@@ -37,6 +37,12 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Literal(s) => format!("literal{:?}", s.index_key()),
         Ty::Numeric(n) => format!("number{n}"),
         Ty::Boolean(b) => b.to_string(),
+        Ty::Function(args, result, effect) => format!(
+            "function({:?},{})->{}",
+            args.iter().map(contract_shape).collect::<Vec<_>>(),
+            *effect != crate::types::Effect::PURE,
+            contract_shape(result)
+        ),
         Ty::Verb(t) => format!("verb({})", contract_shape(t)),
         Ty::Instance(t) => format!("instance({})", contract_shape(t)),
         Ty::Pattern(i, o) => contract_path(Some(i), o),
@@ -94,6 +100,12 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
         | Ty::RequiresOwner(t)
         | Ty::Writable(t)
         | Ty::Verb(t) => return declare(t, d),
+        Ty::Function(parameters, result, _) => {
+            for parameter in parameters.iter() {
+                declare(parameter, d)?;
+            }
+            return declare(result, d);
+        }
         Ty::Map(key, value) => {
             declare(key, d)?;
             return declare(value, d);
@@ -161,6 +173,7 @@ impl<'a> Lower<'a, '_> {
         let mut inputs = Map::new();
         let mut outputs = Map::new();
         let mut verbs = Map::new();
+        let mut queries = Map::new();
         for (name, f) in input.and_then(Ty::fields).into_iter().flatten() {
             let id = contract_input(name);
             if inputs.contains_key(&id) {
@@ -180,7 +193,26 @@ impl<'a> Lower<'a, '_> {
             .iter()
             .filter(|(name, _)| UiTarget::from_export(name).is_none());
         for (i, (name, field)) in fields.enumerate() {
-            if let Ty::Verb(event) = &field.ty {
+            if let Ty::Function(parameters, result, crate::types::Effect::PURE) = &field.ty {
+                let [parameter] = parameters.as_slice() else {
+                    return Err(Error::error("", "PLAN-14", "use a single query argument"));
+                };
+                check_contract_field(field, false)?;
+                queries.insert(
+                    // The presentation query owns the interface ID. Reserve its
+                    // slot even if the lock assigned it a small ordinal.
+                    ExportQueryId(i as u32 + u32::from(i as u32 >= id.0)),
+                    ContractQuery {
+                        name: export(name),
+                        parameters: vec![Parameter {
+                            id: ParameterId(0),
+                            source: ParameterSource::Caller,
+                            ty: self.scalar(parameter)?,
+                        }],
+                        row_type: self.scalar(result)?,
+                    },
+                );
+            } else if let Ty::Verb(event) = &field.ty {
                 let verb = VerbId(self.lock.handlers.active[&format!("provide:{path}.{name}")]);
                 let mut fields = Map::new();
                 let mut names = vec![];
@@ -243,15 +275,19 @@ impl<'a> Lower<'a, '_> {
             }
         }
         let row_type = self.ty(TypeDef::Row { fields: Map::new() });
-        let queries = [(
-            ExportQueryId(id.0),
-            ContractQuery {
-                name: export("[UI]"),
-                parameters: vec![],
-                row_type,
-            },
-        )]
-        .into();
+        if queries
+            .insert(
+                ExportQueryId(id.0),
+                ContractQuery {
+                    name: export("[UI]"),
+                    parameters: vec![],
+                    row_type,
+                },
+            )
+            .is_some()
+        {
+            return Err(fail());
+        }
         self.plan.interface.requires.insert(
             id,
             MinimumInterface {

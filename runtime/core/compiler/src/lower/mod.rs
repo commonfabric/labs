@@ -22,7 +22,10 @@ mod function;
 mod interface;
 mod issue;
 mod iteration;
+mod json;
+mod null;
 mod query;
+mod removal;
 mod schema;
 mod view;
 use crate::LinkedPlan;
@@ -44,6 +47,7 @@ struct PendingUse {
 type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 
 struct Lower<'a, 'b> {
+    entry: bool,
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
     positions: Vec<usize>,
@@ -72,6 +76,8 @@ struct Lower<'a, 'b> {
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
+    /// The names that hold a copy of a stored collection's rows.
+    copies: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -336,6 +342,7 @@ pub(crate) fn build(
             ..
         } = patterns.remove(&root).unwrap();
         let mut l = Lower {
+            entry: root == selected,
             graph,
             applications,
             positions: Vec::new(),
@@ -364,6 +371,7 @@ pub(crate) fn build(
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
+            copies: Set::new(),
             sites,
             regions,
             lists,
@@ -378,7 +386,7 @@ pub(crate) fn build(
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows, root == selected)?;
+        l.schema(&root, rows)?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
                 return Err(error(
@@ -537,6 +545,18 @@ pub(crate) fn build(
             l.graph.budget,
         )?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
+        for (&ty, names) in &l.names {
+            if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
+                && fields.len() == names.len()
+                && !l.member_records.contains(&ty)
+            {
+                l.graph.budget.charge(&root, names.len() * 8)?;
+                l.plan.interface.record_names.insert(
+                    ty,
+                    names.iter().map(|name| Text::from(name.as_str())).collect(),
+                );
+            }
+        }
         #[cfg(test)]
         inspect(&l.plan, &flows);
         for (id, mut trace) in l.arguments {
@@ -546,6 +566,8 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        l.notices.sort();
+        l.notices.dedup();
         lowered.push((root, l.plan, l.pending, flows, l.notices));
     }
 
@@ -659,7 +681,10 @@ impl Lower<'_, '_> {
     }
 
     fn constant(&mut self, ty: TypeId, value: Literal) -> ConstantId {
-        let c = Constant::Value { ty, value };
+        self.intern_constant(Constant::Value { ty, value })
+    }
+
+    fn intern_constant(&mut self, c: Constant) -> ConstantId {
         if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
             return ConstantId(i as u32);
         }

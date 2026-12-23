@@ -1,5 +1,4 @@
 /** A two-principal trace bound by permanent declaration IDs. */
-import type { ExecutablePlan } from "../plan/schema.ts";
 import type { PlanLock } from "../plan/lock.ts";
 
 export const colors = ["green", "red", "yellow"];
@@ -33,11 +32,13 @@ export const scenario = [
   ["clearVisits", "bob"],
 ] as const;
 
+/** Each handler's inputs in the order of its parameters. */
+export type HandlerState = Record<string, { state: number[] }>;
+
 /** Constructs typed arguments and initial rows from the compiler's own lock. */
 export function ballot(
-  result: { plan: ExecutablePlan; lock: PlanLock; planBytes: Uint8Array },
+  { handlers, lock }: { handlers: HandlerState; lock: PlanLock },
 ) {
-  const { plan, lock } = result;
   const prefix =
     Object.keys(lock.handlers.active).find((name) => name.endsWith("#join"))!
       .split("#")[0] + "#";
@@ -96,7 +97,6 @@ export function ballot(
     save?: string,
   ) {
     const handler = lock.handlers.active[prefix + name];
-    const def = plan.handlers.get(handler)!;
     const bindings: Record<number, Ref & { field: number }> = {};
     for (const relation of [user, session, space]) {
       for (const [name, field] of Object.entries(fields(relation))) {
@@ -114,9 +114,7 @@ export function ballot(
     }
     const args = [
       event,
-      ...[...def.state].sort(([a], [b]) => a - b).map(([, input]) =>
-        bindings[input]
-      ),
+      ...handlers[handler].state.map((input) => bindings[input]),
     ];
     return {
       handler,
@@ -155,9 +153,7 @@ export function ballot(
   });
   return {
     handlerRuns,
-    plan,
     lock,
-    planBytes: result.planBytes,
     rows,
     step,
     fields,

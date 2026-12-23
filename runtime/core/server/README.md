@@ -104,12 +104,15 @@ lowercase hexadecimal ID. Readers also accept flat entries directly under each
 tree. A deleted space keeps its registration tombstone.
 
 Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
-backup. A directory without a catalog requires a one-time scan to import
-registrations and recover writers. Subsequent starts reconcile only marked
-writers, interrupted creations and deletions, and pending effects. Disabling
-connectors leaves pending effects marked for recovery. The catalog also holds
-creator counts, revocations, one-shot wake deadlines and follow subscriptions.
-Deleting the catalog loses schedules and subscriptions.
+backup. Copy and restore each space directory whole, so `space.sqlite`, its
+`-wal` file and its `-synced` file come from one moment. A space whose log is
+older than its `-synced` file does not open. A directory without a catalog
+requires a one-time scan to import registrations and recover writers. Subsequent
+starts reconcile only marked writers, interrupted creations and deletions, and
+pending effects. Disabling connectors leaves pending effects marked for
+recovery. The catalog also holds creator counts, revocations, one-shot wake
+deadlines and follow subscriptions. Deleting the catalog loses schedules and
+subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -139,8 +142,11 @@ supply the policy as JSON.
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
 `CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
-confined `compile-worker` with an empty environment. An explicit
-`compile.executable` selects a standalone framed compiler. The compatibility
+confined `compile-worker` with an empty environment. A save whose child fails or
+passes a limit is answered `fault`, and the server logs the reason and how long
+the child ran. An explicit `compile.executable` selects a standalone framed
+compiler, which receives its memory and processor time limits as arguments and
+sets them itself, so build it from the server's revision. The compatibility
 binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
 resolves paths from the working directory.
 
@@ -207,13 +213,15 @@ projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
 
-Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
-with a full load of the instance. The server panics if the two evaluations
-disagree on rows, labels, positions, dependencies, or bounds. The comparison
-deliberately scans relations and disables page reuse. Leave it unset when
-measuring indexed read costs. It does not apply to projections over already
-resident inputs. The server reads the setting once at startup. It has no field
-in the configuration file.
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
+the rows loaded for a rule with a full load of the instance. The server panics
+if the two evaluations disagree on rows, labels, positions, dependencies,
+bounds, or the events of the rule. It also evaluates each rule that a commit
+skips because nothing that its query reads has changed, and panics if that rule
+has an event to send. The comparison deliberately scans relations and disables
+page reuse. Leave it unset when measuring indexed read costs. It does not apply
+to projections over already resident inputs. The server reads the setting once
+at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -259,8 +267,14 @@ positive `leaseMs` (default 30,000). The connector refuses durations above
 duration if the configured maximum is below 30,000. Only the current signing key
 can renew a live lease. Once it expires, another worker can claim the row. A
 session's write floor must fit the request's response label. Only the current
-claimant can call `recordResult` with `requestId` and the text `result`. See
-`tests/support/harness_delivery.rs` for the complete server and worker setup.
+claimant can call `recordResult` with `requestId` and the text `result`.
+
+The requester can call `cancel` on a pending or claimed row and `remove` on a
+completed or canceled one, both with `requestId`. The server admits them only in
+the requester's own session and refuses one that acts for them. Cancellation
+settles the original effect with a `canceled` error. `remove` returns busy until
+the effect has its response. See `tests/support/harness_delivery.rs` for the
+complete server and worker setup.
 
 ## Standalone delivery
 
@@ -293,6 +307,13 @@ For browser boot, a live unrestricted reader can send its session token as
 client receives verified plan bytes through its subscription. Public assets,
 discovery and health provide no space index or executable download.
 
+An HTML file of the build is served with the content security policy in
+[src/page_policy.rs](src/page_policy.rs), which admits scripts from this server
+and the inline scripts the file holds. `/.guest` serves the document in which
+the shell places a guest frame. A proxy must pass both through with their
+headers (CLIENT-74, CLIENT-133 in
+[Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
+
 See
 [Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
 for the signature inputs and
@@ -318,21 +339,40 @@ own order, so it never negotiates it.
 
 The router verifies its client's `open` and starts each stream with a header:
 `CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
-`did:peer:3` carries), the epoch as a little-endian `u64`, and the space's DID
-as a length byte and its text. After the header each direction is a sequence of
+`did:peer:3` carries), the epoch as a little-endian `u64`, the space's DID as a
+length byte and its text, and the extensions. The extensions are a count byte
+and then, in ascending order of tag, a tag byte, a little-endian `u32` length
+and the value of each: tag 1 is a signed session's binding, 2 the proof of that
+binding, 3 the client kind and 4 the session's delegation, which holds its
+chain, scope and read grant. After the header each direction is a sequence of
 frames, a little-endian `u32` length and then the bytes. Towards the server a
 frame is one CRAB message of at most `MAX_FRAME_BYTES`. Towards the router it is
 tag 0 and a CRAB message, tag 1 and the server's epoch (stale epoch), or tag 2
 followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
 last frame on its stream.
 
-The server serves each stream as a session of its own: the principal acting as
-itself, with no delegation chain, scope or read grant, through the same dispatch
-as the session socket. A request may act only on the header's space, and the
-server answers any other with its refusal, as it answers a request for a space
-the session cannot see. The router renews the client's session, so a renewal on
-a stream ends it. A session that ends for another reason ends the stream without
-a CRAB `closing`, since the router's client session goes on.
+The server serves each stream under a lease of its own: the principal acting as
+itself, or with the delegation the header carries, through the same dispatch as
+the session socket. A request may act only on the header's space, and the server
+answers any other with its refusal, as it answers a request for a space the
+session cannot see. The router renews the client's session, so a renewal on a
+stream ends it. A session that ends for another reason ends the stream without a
+CRAB `closing`, since the router's client session goes on.
+
+A client may name only an identifier the server has sent to its session
+([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+The router splits one client session into a stream for each space, so the server
+keeps those identifiers for the client session: an event on one stream can carry
+a reference the server sent on another. Streams belong to the same session when
+the router's certificate and the header's session identifier, principal, binding
+and delegation are all equal. The identifiers are dropped when the session's
+last stream closes. A router must draw the session identifier at random for each
+client session it authenticates and never take it from the client. A stream
+whose session identifier is zero shares with no other.
+
+The server logs `Refused event` with the reason class of an event it refuses, a
+pseudonym for the space that lasts until the process exits, and the router if
+there is one. It logs at most 32 for each client session.
 
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
@@ -372,8 +412,49 @@ still starts. Without a gate, opening a directory recovers every such space.
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed
 (`open_bytes` of the router's nonce, the identity its `challenge` named, and the
-authority). It accepts only an `open` with no chain and no scope, since the
-header can name nothing more than the principal, and returns that principal.
-`verify_routed_open` currently lives in `session/chain.rs` alongside the core
-workspace crates (`core-abi`, `core-exec`, `core-identity`, `core-kernel`,
-`core-protocol`, and `core-store`).
+authority). It accepts only an `open` with no chain and no scope and returns the
+principal. A router that accepts a delegated `open` verifies the chain itself
+and puts it in the header's delegation extension, and the server verifies it
+again when the stream opens. `verify_routed_open` currently lives in
+`session/chain.rs` alongside the core workspace crates (`core-abi`, `core-exec`,
+`core-identity`, `core-kernel`, `core-protocol`, and `core-store`).
+
+## Peer reads
+
+Another server of the deployment can read exports of this server's spaces for
+its own viewers over `cf-peer/1`. The
+[`abi` README](../abi/README.md#peer-reads) lists the messages.
+`PeerSource::new` takes the identity on which the deployment's sessions open and
+returns a `PeerAcceptor` with the source. Give the source to
+`Auth::with_peer_source`. The directory needs an interconnect, whose gate names
+the epoch of each space. The embedding server owns the transport: it
+authenticates the consumer server, limits how many streams that server opens,
+and passes each stream to `PeerAcceptor::accept`.
+
+A stream serves one viewer in one space. Its `Open` forwards the evidence the
+consumer server got from its router. The source verifies the client's signature,
+the delegation and its revocations again, and refuses evidence that does not
+name its own server and authority. It caps the viewer at reader, whatever the
+viewer's role in the space. It refuses a signed read proof.
+
+> **Security:** Forwarded evidence names neither the consumer server nor a
+> space, and has no expiry of its own. A server that holds it can read whatever
+> that viewer can read here. For a delegated session that lasts until the
+> delegation ends. For a session on the viewer's own key it has no end. Accept
+> streams only from servers of the same deployment.
+
+The source sends an image of each watched export set and a new one when it
+changes. A revocation, a closed gate, another epoch and expired evidence each
+end the stream without waiting for a request. The source finds a delegation that
+another server revoked at its next read or renewal. `Renewed` states that every
+watch is current to its cut. The source checks the gate and the evidence first,
+and has already sent every change up to that cut. A consumer renews on its own
+schedule and stops showing an image that it has not renewed.
+
+A space that is unknown, deleted or closed to the viewer gets the same bytes in
+reply. So does an instance. The gate comes before the viewer's access, as it
+does for a router, so `Ended` can show that a space exists here. A consumer
+server must not show its viewer which of the two it got. A plan is sent only
+after an image on the stream has named it. A stream holds at most 64 watches.
+The source refuses a watch with arguments, because it does not select from
+parameterized exports.

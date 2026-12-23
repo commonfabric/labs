@@ -3,9 +3,9 @@
 //! A projection loads the rows of the relations a request names and of the
 //! relations every evaluation needs, and scans no other relation. A request
 //! names relations through the plan's verified summaries: a view through its
-//! inputs, and an event through its handler's effects. Where a request cannot
-//! be bounded this way, the functions here return `None` and the projection
-//! loads every relation.
+//! inputs, an event through its handler's effects, and a rule through its
+//! trigger query. Where a request cannot be bounded this way, the functions here
+//! return `None` and the projection loads every relation.
 //!
 //! A view that is a window over a sort of a relation, with an index declared
 //! for the sort, names the relation and reads only the rows at the start of
@@ -17,7 +17,10 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
+use commonfabric_core_exec::{
+    eval::indexed::{Bound, SortedWindow, sorted_window_for},
+    issues::markers,
+};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
@@ -42,11 +45,24 @@ pub(crate) struct Named {
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
+    /// Whether the request evaluates a view. Any call in it reads its marker.
+    evaluates: bool,
 }
 
 impl Named {
     pub(crate) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.windows.keys().copied()
+    }
+
+    /// Each collection needs its own bounded order. A second use of a
+    /// collection removes its window in `view`. Scalar bindings are loaded
+    /// separately, before the viewer's equality keys are resolved.
+    pub(crate) fn independent_windows(&self) -> bool {
+        self.relations.iter().all(|r| {
+            self.windows.get(r).is_some_and(|window| {
+                window.sorted && window.rows.is_some() && window.first.is_none()
+            })
+        })
     }
 
     pub(crate) fn demand(
@@ -68,7 +84,24 @@ impl Named {
             seeks: Default::default(),
             search: None,
             appends: Default::default(),
+            evaluates: self.evaluates,
         })
+    }
+
+    /// The same rows without an index, whose rows are checked against a session.
+    pub(crate) fn scanning(mut self) -> Self {
+        let seeks = self.seeks.iter().map(|&(relation, _)| relation);
+        self.relations.extend(seeks);
+        self.relations.extend(self.windows.keys());
+        self.relations
+            .extend(self.search.map(|(_, relation)| relation));
+        Self {
+            posting_query: None,
+            seeks: Default::default(),
+            windows: Default::default(),
+            search: None,
+            ..self
+        }
     }
 
     pub(crate) fn searching(&self) -> bool {
@@ -80,7 +113,8 @@ impl Named {
     }
 }
 
-/// Only a live peer's direct verb has a complete local effect summary.
+/// The live space and the session of an event that reads the current rows. A
+/// branch and a queued request read rows that a handler's effects do not name.
 pub(crate) fn direct<L, P>(
     live: Option<L>,
     peer: Option<P>,
@@ -171,6 +205,22 @@ pub(crate) fn mounted(
     root: ViewId,
     resolve_relations: bool,
 ) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
+    inspect(plan, root, resolve_relations, &mut BrowserInputs::default())
+}
+
+/// Browser state that a collection window alone cannot supply.
+#[derive(Default)]
+pub(super) struct BrowserInputs {
+    pub provider: bool,
+    pub predicts: bool,
+}
+
+fn inspect(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    resolve_relations: bool,
+    inputs: &mut BrowserInputs,
+) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
     let mut views = BTreeSet::new();
     let mut relations = BTreeSet::new();
     let mut pending = plan
@@ -192,6 +242,14 @@ pub(crate) fn mounted(
         }
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
+            if let TemplateNode::Element { events, .. }
+            | TemplateNode::Component { events, .. }
+            | TemplateNode::Guest { events, .. } = node
+            {
+                inputs.predicts |= events
+                    .values()
+                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }));
+            }
             match node {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
@@ -267,10 +325,11 @@ pub(crate) fn mounted(
     Some((views, relations))
 }
 
-/// A final JSX projection with no additional sources, arguments or
+/// A final JSX projection with no additional sources, inputs or
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
-/// always receives the original verified plan.
+/// always receives the original verified plan. The function that supplies
+/// shared values may read nothing stored: it would find only the loaded rows.
 pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
@@ -289,8 +348,9 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
         else {
             continue;
         };
+        let (fixed, _) = QueryArgument::split_shared(arguments);
         if !sources.is_empty()
-            || !arguments.is_empty()
+            || !fixed.is_empty()
             || !matches!(
                 query.nodes.get(from.node.0 as usize).map(|n| &n.operator),
                 Some(Operator::Window { .. })
@@ -311,7 +371,10 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             function: *function,
             sub_key: None,
         };
-        if let Some(window) = sorted_window_for(lookup, id, &[]) {
+        if let Some(window) = sorted_window_for(lookup, id, &[])
+            && QueryArgument::shared_function(arguments)
+                .is_none_or(|shared| plan.reads_nothing(shared))
+        {
             windows.insert(id, window);
         }
     }
@@ -347,7 +410,20 @@ pub(crate) fn view(
     count: Option<u32>,
     projected: &BTreeMap<QueryId, SortedWindow>,
 ) -> Option<Named> {
-    let (views, mut relations) = mounted(plan, root, true)?;
+    Some(browser_view(plan, root, caller, count, projected)?.0)
+}
+
+/// Resolves the browser's input requirements during the same walk that
+/// identifies shared collections and their usable windows.
+pub(super) fn browser_view(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    caller: &[Literal],
+    count: Option<u32>,
+    projected: &BTreeMap<QueryId, SortedWindow>,
+) -> Option<(Named, BrowserInputs)> {
+    let mut browser = BrowserInputs::default();
+    let (views, mut relations) = inspect(plan, root, true, &mut browser)?;
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
@@ -357,6 +433,12 @@ pub(crate) fn view(
     for id in std::iter::once(root).chain(views) {
         let view = plan.views.get(&id)?;
         let query = plan.queries.get(&view.query)?;
+        // An array field and a scalar both name a binding. Only an
+        // input operator needs a provider to turn that field into rows.
+        browser.provider |= query
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::Input { .. }));
         // An item template can bind the response without naming its stored
         // relation. Keep that row available to the same join as a full load.
         relations.extend(super::window::response_relations(plan, id));
@@ -397,14 +479,16 @@ pub(crate) fn view(
         }
     }
     windows.retain(|r, _| !shared.contains(r));
-    Some(Named {
+    let named = Named {
         seeks: Default::default(),
         relations,
         windows,
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
-    })
+        evaluates: true,
+    };
+    Some((named, browser))
 }
 
 /// Only a bounded, locally stored window can supply keys for prediction.
@@ -463,9 +547,13 @@ pub(crate) fn handler(
     }
     let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
     include_type_targets(plan, parameters, &mut mandatory)?;
+    let mut functions = vec![handler.function];
     for query in &effects.reads.queries {
-        mandatory.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+        let query = plan.queries.get(query)?;
+        mandatory.extend(sources(plan, &query.inputs)?);
+        functions.extend(query.dependencies(plan).functions);
     }
+    mandatory.extend(markers(plan, functions)?);
     // A relation used solely by the review can use the mounted view's
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
@@ -502,6 +590,30 @@ pub(crate) fn handler(
         relations,
         windows,
         search: None,
+        evaluates: reviewed,
+    })
+}
+
+/// The relations that a query reads, with the markers of the calls that it
+/// reaches.
+fn query(plan: &ExecutablePlan, id: QueryId) -> Option<BTreeSet<RelationId>> {
+    let query = plan.queries.get(&id)?;
+    let mut relations = sources(plan, &query.inputs)?;
+    relations.extend(markers(plan, query.dependencies(plan).functions)?);
+    Some(relations)
+}
+
+/// The relations that the trigger query of `rule` reads, with the markers of
+/// the calls that it reaches. One of them is the marker relation of `rule`.
+pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
+    Some(Named {
+        posting_query: None,
+        seeks: BTreeSet::new(),
+        relations: query(plan, plan.rules.get(&rule)?.query)?,
+        windows: BTreeMap::new(),
+        search: None,
+        appends: BTreeSet::new(),
+        evaluates: false,
     })
 }
 
@@ -606,7 +718,7 @@ impl Loaded {
 }
 
 /// The relations to scan for a request that names `named`: those, the input
-/// singletons, the inputs of every rule's query, the sources of a relation
+/// singletons, the inputs of every demand rule's query, the sources of a relation
 /// that is not stored, and the relations their rows can reference. A
 /// relation the request reads as a window of an index is scanned only where
 /// one of those needs it too. Returns `None` where the plan does not bound
@@ -624,6 +736,7 @@ pub(crate) fn loaded(
         mut windows,
         search,
         appends,
+        evaluates,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
@@ -649,7 +762,7 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    let scanned = scanned(plan, lock, relations, inputs.is_some())?;
+    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates)?;
     seeks.retain(|(r, _)| !scanned.contains(r));
     windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
@@ -911,12 +1024,15 @@ pub(crate) fn prefix(
     Some(vec![Some(value.clone())])
 }
 
-/// The relations a projection scans for a request that names `named`.
+/// The relations a projection scans for a request that names `named`. A
+/// projection joins the responses of demand rules, so it needs what their
+/// queries read. A rule that runs as its writer has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,
     configured: bool,
+    evaluates: bool,
 ) -> Option<BTreeSet<RelationId>> {
     if !configured || lock.is_some() {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
@@ -944,20 +1060,25 @@ fn scanned(
     }
     for (id, rule) in &plan.rules {
         if matches!(rule.principal, RulePrincipal::Writer { .. }) {
-            named.insert(RelationId(id.0));
+            if evaluates {
+                named.insert(RelationId(id.0));
+            }
+            continue;
         }
-        named.extend(sources(plan, &plan.queries.get(&rule.query)?.inputs)?);
+        named.extend(query(plan, rule.query)?);
     }
     loop {
         let before = named.len();
         for relation in named.clone() {
             match &plan.relations.get(&relation)?.source {
                 RelationSource::Stored | RelationSource::Occurrences { .. } => {}
-                RelationSource::Derived { query, .. }
+                RelationSource::Derived { query: id, .. }
                 | RelationSource::Interface {
-                    collection: CollectionSource::Query { query },
+                    collection: CollectionSource::Query { query: id },
                     ..
-                } => named.extend(sources(plan, &plan.queries.get(query)?.inputs)?),
+                } => {
+                    named.extend(query(plan, *id)?);
+                }
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
                     ..
@@ -988,12 +1109,12 @@ fn scanned(
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
 /// so the projection has to load that row to decide.
-pub(crate) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
+pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
             admits_class(id, resolved_class(store, id), |label| {
-                peer.verified.admits_label(label)
+                peer.is_none_or(|p| p.verified.admits_label(label))
             })
         })
 }

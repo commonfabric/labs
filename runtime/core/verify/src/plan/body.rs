@@ -2,7 +2,13 @@
 
 use std::cell::RefCell;
 
-use super::{effects::*, reasons::*, *};
+use super::{
+    effects::*,
+    imports::interface_work,
+    reasons::*,
+    schema::{RecordFields, scan_work},
+    *,
+};
 
 mod arrays;
 mod data;
@@ -22,6 +28,7 @@ enum Tag {
     #[default]
     Unknown,
     Case(u32),
+    Index(u32),
     IsSome(ValueId),
 }
 
@@ -117,7 +124,7 @@ struct Body<'s, 'p> {
     return_type: TypeId,
     parameter_origins: u128,
     records: RefCell<Vec<PlanMap<u32, Provenance>>>,
-    array_writes: RefCell<ArrayWrites>,
+    array_writes: &'s RefCell<ArrayWrites>,
     array_analysis: ArrayAnalysis<'s>,
     mutation_origins: &'s RefCell<MutationOrigins>,
     regexes: &'s CompiledRegexes,
@@ -197,7 +204,9 @@ impl Schema<'_> {
             required: vec![0; self.plan.functions.len()],
             callers: vec![PlanMap::new(); self.plan.functions.len()],
         });
+        let array_writes = RefCell::new(ArrayWrites::new(self.plan.types.len()));
         for (index, function) in self.plan.functions.iter().enumerate() {
+            array_writes.borrow_mut().next_function();
             let (parameters, result) = self.signature(function.signature)?;
             require(
                 function.body.parameters == parameters && function.body.result.is_none(),
@@ -233,7 +242,7 @@ impl Schema<'_> {
                 return_type: result,
                 parameter_origins,
                 records: RefCell::default(),
-                array_writes: RefCell::default(),
+                array_writes: &array_writes,
                 array_analysis,
                 mutation_origins: &mutation_origins,
                 regexes,
@@ -278,6 +287,9 @@ impl<'p> Body<'_, 'p> {
         self.schema.limit(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
         )?;
+        // Callers copy the locals for the block, and at most three exits merge
+        // them.
+        self.schema.charge(scan_work(locals.len() * 4))?;
         require(
             arguments
                 .iter()
@@ -319,6 +331,15 @@ impl<'p> Body<'_, 'p> {
                 provenance = Provenance::default();
             }
             let tag = match instruction.operation {
+                Operation::Constant { constant } => {
+                    match &self.schema.plan.constants[constant.0 as usize] {
+                        Constant::Value {
+                            value: Literal::Int { value },
+                            ..
+                        } => u32::try_from(*value).map_or(Tag::Unknown, Tag::Index),
+                        _ => Tag::Unknown,
+                    }
+                }
                 Operation::OptionalSome { .. } => Tag::Case(1),
                 Operation::OptionalNone => Tag::Case(0),
                 Operation::UnionNew { tag, .. } => Tag::Case(tag),
@@ -371,6 +392,50 @@ impl<'p> Body<'_, 'p> {
         }
         let frame = frames.pop().ok_or(InvalidExit)?;
         Ok((frame.exit_locals, frame.exit_provenance.unwrap_or_default()))
+    }
+
+    /// Reports, for each parameter of a loop body, whether every next
+    /// iteration receives the value that this iteration received.
+    fn forwarded(&self, body: &Block) -> Check<Vec<bool>> {
+        let mut forwarded = vec![true; body.parameters.len()];
+        let mut blocks = vec![(body, 0)];
+        while let Some((block, depth)) = blocks.pop() {
+            self.schema
+                .charge(1 + forwarded.len() + block.instructions.len())?;
+            let branches = match &block.exit {
+                Exit::Branch { target } => [Some(target), None],
+                Exit::BranchIf { yes, no, .. } => [Some(yes), Some(no)],
+                _ => [None, None],
+            };
+            for branch in branches.into_iter().flatten() {
+                if !matches!(branch.kind, BranchKind::Continue) || branch.depth != depth {
+                    continue;
+                }
+                for (index, forwarded) in forwarded.iter_mut().enumerate() {
+                    // A nested block numbers its values separately, so its
+                    // arguments do not identify the parameters of the loop.
+                    *forwarded &= depth == 0
+                        && branch.arguments.get(index).map(|value| value.0 as usize) == Some(index);
+                }
+            }
+            for instruction in &block.instructions {
+                let depth = depth + 1;
+                match &instruction.operation {
+                    Operation::Block { arm } => blocks.push((&arm.body, depth)),
+                    Operation::If { yes, no, .. } => {
+                        blocks.extend([(&yes.body, depth), (&no.body, depth)]);
+                    }
+                    Operation::Loop { body, .. } => blocks.push((body, depth)),
+                    Operation::Switch { arms, default, .. } => blocks.extend(
+                        arms.values()
+                            .chain(default.as_deref())
+                            .map(|arm| (&arm.body, depth)),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        Ok(forwarded)
     }
 
     fn branch(
@@ -492,11 +557,22 @@ impl<'p> Body<'_, 'p> {
             Operation::Loop { initial, body } => {
                 require(body.result == check.result, LoopSignature)?;
                 let mut values = check.arguments(initial, &body.parameters, LoopSignature)?;
-                // Later iterations can receive any compatible argument or local reference.
-                for value in &mut values {
+                // Later iterations can receive any compatible argument or
+                // local reference, except where every iteration passes on the
+                // reference it received.
+                let forwarded = self.forwarded(body)?;
+                for (value, forwarded) in values.iter_mut().zip(forwarded) {
                     if self.schema.contains_reference(value.ty)? {
-                        value.provenance =
-                            (value.provenance.origins | self.parameter_origins | UNBOUND).into();
+                        let origins = value.provenance.origins;
+                        // Writes can replace the references inside an array
+                        // or a record. A reference itself cannot change.
+                        value.provenance = if forwarded
+                            && matches!(self.schema.ty(value.ty)?, TypeDef::Reference { .. })
+                        {
+                            origins.into()
+                        } else {
+                            (origins | self.parameter_origins | UNBOUND).into()
+                        };
                     }
                     value.tag = Tag::Unknown;
                 }

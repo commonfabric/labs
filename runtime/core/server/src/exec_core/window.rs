@@ -540,8 +540,8 @@ impl DeliveryKind {
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
-        if plan.interface.outputs.contains_key(&view) && crate::http::root_view(plan) != Some(view)
-        {
+        let root = crate::http::root_view(plan) == Some(view);
+        if plan.interface.outputs.contains_key(&view) && !root {
             return Self::Rows;
         }
         // An editor stream needs its owning queue subscription. The queue
@@ -557,14 +557,23 @@ impl DeliveryKind {
                 Self::Session
             };
         }
-        if plan.relations.len() == 1
+        // An entry template can bind several independent lists to the
+        // viewer's controls. Keep session and provider state on its usual
+        // route, and require an index window for every collection it reads.
+        let single = plan.relations.len() == 1;
+        if (single
+            || root
+                && plan.rules.is_empty()
+                && plan.interface.text_editors.is_empty()
+                && plan.interface.reviewed_writers.is_empty()
+                && cursor::session_independent(plan))
             && plan
                 .templates
                 .values()
                 .flat_map(|t| t.holes.values())
                 .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
             && let Some(arguments) = commonfabric_core_abi::view_parameters(&request.parameters)
-            && let Some(named) = cursor::view(
+            && let Some((named, inputs)) = cursor::browser_view(
                 plan,
                 view,
                 &arguments,
@@ -572,7 +581,14 @@ impl DeliveryKind {
                 projected,
             )
             && named.window_relations().next().is_some()
+            && (single || !inputs.provider && named.independent_windows())
         {
+            // A configured root gets the public singleton rows used for
+            // prediction from its queue. Directory instances keep their
+            // windowed projection under the same delivery contract.
+            if !single && inputs.predicts {
+                return Self::Directory;
+            }
             return Self::Indexed;
         }
         // Member views and row-embedded instance export reads without
@@ -805,7 +821,7 @@ impl super::Worlds {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
         }
-        if retain && world.projection_bytes() <= PAGE_BYTES {
+        if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {
                 self.windows.pop_front();
             }

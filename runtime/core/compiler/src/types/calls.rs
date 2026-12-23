@@ -167,7 +167,7 @@ impl<'a> Checker<'a, '_> {
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {
-            return Ok(self.method(obj, n, &args, s, expected)?.optional());
+            return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
         }
         if let T::Generic(k) = callee {
             callee = self.generic(k, &ts, &args, s)?
@@ -276,12 +276,18 @@ impl<'a> Checker<'a, '_> {
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
-            (T::Function(ps, r, writes), _) if ps.len() == args.len() => {
+            (T::Function(ps, r, effect), _) if ps.len() == args.len() => {
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
-                if writes {
-                    self.write(s)
+                // Lowering refuses a cycle of helpers and names it.
+                let recursive = matches!(
+                    call.callee.get_inner_expression(),
+                    Expression::Identifier(id)
+                        if self.symbol(id).is_some_and(|k| self.defining.contains(&k))
+                );
+                if !recursive {
+                    self.called(effect, s);
                 }
                 Ok((*r).clone())
             }
@@ -317,7 +323,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 Ok(T::Instance(output))
             }
-            (T::Method(obj, n), _) => self.method(&obj, &n, args, s, expected),
+            (T::Method(obj, n), _) => self.method(&obj, &n, call, args, s, expected),
             _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
         }
     }
@@ -421,7 +427,7 @@ impl<'a> Checker<'a, '_> {
         e: &'a Expression<'a>,
         params: &[Ty],
         result: Option<Ty>,
-    ) -> Result<(Ty, Option<Span>)> {
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
         let (ty, write) = match e.without_parentheses() {
             Expression::ArrowFunctionExpression(f) => self.arrow(f, params, result.clone())?,
             Expression::FunctionExpression(f) => self.function_with_write(f, params)?,
@@ -439,7 +445,8 @@ impl<'a> Checker<'a, '_> {
         if let Some(t) = result {
             self.require(&r, &t, e.span())?
         }
-        Ok(((*r).clone(), w.then(|| write.unwrap_or(e.span()))))
+        let write = write.unwrap_or((w, e.span()));
+        Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
@@ -492,6 +499,9 @@ impl<'a> Checker<'a, '_> {
             {
                 "Views and derived expressions cannot mutate values. Use collection operations in a handler to change stored rows."
             }
+            T::Array(_, Mode::Mutable) => {
+                "Views and derived expressions cannot mutate values. Change a local array in a function at module scope, or state in a handler."
+            }
             _ => {
                 "Views and derived expressions cannot mutate values. Move the mutation to a handler."
             }
@@ -502,12 +512,22 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
-    fn derived_write(&self, site: Span) -> Diagnostic {
+    fn derived_write(&self, effect: Effect, site: Span) -> Diagnostic {
+        let local = || {
+            self.error(
+                site,
+                "The body of a pattern cannot change a local value. Move the loop or \
+                 assignment to a function at module scope that returns the result.",
+            )
+        };
         let Some((call, target, _)) =
             self.facts
                 .calls
                 .get(&(self.file.clone(), site.start, site.end))
         else {
+            if !effect.has(Effect::STATE) {
+                return local();
+            }
             return self.error(
                 site,
                 "A view or derived value cannot write state. Move the write to a handler.",
@@ -526,6 +546,7 @@ impl<'a> Checker<'a, '_> {
                 site,
                 "A view or derived expression cannot invoke a verb. Call it from a handler.",
             ),
+            _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
                 "A view or derived value cannot call a function that writes state. \
@@ -586,6 +607,17 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
+                let params = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
+                    Expression::FunctionExpression(f) => Some(&f.params),
+                    _ => None,
+                };
+                if let Some(first) = params.and_then(|params| params.items.first()) {
+                    for id in first.pattern.get_binding_identifiers() {
+                        let key = self.key(id)?;
+                        self.events.insert(key);
+                    }
+                }
                 let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
                 let opened =
                     direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
@@ -620,8 +652,8 @@ impl<'a> Checker<'a, '_> {
                     })
                     .transpose()?;
                 let (out, write) = self.callback(cb, &[state, ctx], expected)?;
-                if let Some(site) = write {
-                    return Err(self.derived_write(site));
+                if let Some((effect, site)) = write {
+                    return Err(self.derived_write(effect, site));
                 }
                 if out.fields().is_none() {
                     return Err(self.error(s, "expected pattern output record"));
@@ -987,6 +1019,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         obj: &Ty,
         n: &str,
+        call: &CallExpression,
         args: &Args<'a>,
         s: Span,
         expected: Option<&Ty>,
@@ -1071,7 +1104,11 @@ impl<'a> Checker<'a, '_> {
             _ => self.standard(obj, n, args, s, expected)?,
         };
         if writes {
-            self.write(s)
+            let effect = match (obj, call.callee.as_member_expression()) {
+                (T::Array(_, Mode::Mutable), Some(m)) => self.changed_array(m.object()),
+                _ => Effect::STATE,
+            };
+            self.change(effect, s)
         }
         Ok(result)
     }
@@ -1148,7 +1185,16 @@ impl<'a> Checker<'a, '_> {
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
-                                "JSON.stringify requires plain data without references. Use cf-principal to display a principal",
+                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }). Use cf-principal to display a principal",
+                            ));
+                        }
+                        if obj.owner() == "JSON"
+                            && n == "stringify"
+                            && matches!(t, T::Optional(_) | T::Undefined)
+                        {
+                            return Err(self.error(
+                                s,
+                                "JSON.stringify has no text for an absent value. Narrow the value or use ?? before the call",
                             ));
                         }
                         if n == "from" {
@@ -1219,6 +1265,12 @@ impl<'a> Checker<'a, '_> {
                             }
                             "some" | "every" | "find" | "findLast" | "findIndex"
                             | "findLastIndex" | "filter" => Some(T::Bool),
+                            // The result is a new array, so no other reader
+                            // sees it at the callback's own narrower type.
+                            "map" => match expected.map(T::present) {
+                                Some(T::Array(item, _)) => Some((*item).clone()),
+                                _ => None,
+                            },
                             _ => None,
                         };
                         let prior = self.for_each;
@@ -1237,16 +1289,22 @@ impl<'a> Checker<'a, '_> {
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;
-                        if n == "forEach" {
-                            self.flow.facts.retain(|(key, _), _| {
-                                self.sources[key.0.as_str()].stable.contains(&key.1)
-                            });
-                        }
-                        if let Some(site) = write {
-                            self.facts
-                                .writes
-                                .insert((self.file.clone(), x.span().start));
-                            self.write(site)
+                        if let Some((effect, site)) = write {
+                            if effect.has(Effect::STATE) {
+                                self.facts
+                                    .writes
+                                    .insert((self.file.clone(), x.span().start));
+                            }
+                            if matches!(
+                                x.without_parentheses(),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                self.change(effect, site);
+                                self.forget_changed(x.span());
+                            } else {
+                                self.called(effect, site);
+                            }
                         }
                         mapped = Some(t);
                     }
@@ -1323,9 +1381,18 @@ impl<'a> Checker<'a, '_> {
                 t.array()
             }
             "acc" => mapped.ok_or_else(|| self.bad(s, "write the accumulator type"))?,
-            "decoded" => expected
-                .cloned()
-                .ok_or_else(|| self.bad(s, "write the decoded type"))?,
+            "decoded" => {
+                let decoded = expected
+                    .cloned()
+                    .ok_or_else(|| self.bad(s, "write the decoded type"))?;
+                if !json_input(&decoded) {
+                    return Err(self.error(
+                        s,
+                        "JSON.parse reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result",
+                    ));
+                }
+                decoded
+            }
             "matches" if n == "matchAll" => T::String.array().array(),
             "matches" => T::Nullable(T::String.array().into()),
             _ => return Err(self.bad(s, "unsupported operation result")),
@@ -1409,7 +1476,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
-            let ty = c.function(f)?;
+            let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
             // Only a local alias can capture these parameters. Recursive
@@ -1478,7 +1545,8 @@ impl<'a> Checker<'a, '_> {
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
-        T::Null => true,
+        // An absent field is left out. A `null` is written.
+        T::Undefined | T::Null => true,
         T::Record(fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
@@ -1487,6 +1555,22 @@ fn json_value(t: &Ty) -> bool {
             json_value(t)
         }
         _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
+    }
+}
+
+/// Accepts each type whose values JSON can write, so a parsed value cannot
+/// stand for a principal, a reference or a value with its own policy.
+fn json_input(t: &Ty) -> bool {
+    match t {
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
+        T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
+        T::Null => true,
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_input(t)
+        }
+        _ => decodable(t) && !matches!(t, T::Array(..)),
     }
 }
 

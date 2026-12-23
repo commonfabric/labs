@@ -24,7 +24,8 @@ use crate::{
     members::Role,
     schema::RelationKey,
     sequencer::{
-        BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowId, Sequencer,
+        BatchLimits, BatchOptions, DeriveHook, EventOverlay, OverlayView, QueuedEvent, RowId,
+        Sequencer,
     },
 };
 
@@ -221,6 +222,7 @@ fn commit_event(
     event: &crate::space::SpaceEvent<'_>,
     mut overlay: EventOverlay,
     policy: policy::Policy,
+    derive: Option<&mut dyn DeriveHook>,
     result: crate::space::SpaceResult,
 ) -> Result<()> {
     overlay.plane_records = policy.records()?;
@@ -230,6 +232,7 @@ fn commit_event(
         overlay,
         BatchOptions {
             write_plane: Some(Box::new(move |writer, _| policy.persist(writer))),
+            derive,
             ..Default::default()
         },
         |_| Ok(result),

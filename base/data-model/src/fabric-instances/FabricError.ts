@@ -183,6 +183,10 @@ export class FabricError extends FabricNativeWrapper<Error>
         this.#extras.set(key, value);
       }
     }
+
+    if (new.target === FabricError) {
+      Object.seal(this);
+    }
   }
 
   /** Constructor name of the originating JS `Error`, e.g. `TypeError`. */
@@ -455,11 +459,6 @@ export class FabricError extends FabricNativeWrapper<Error>
   // Static members
   //
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class FabricErrorCodec
       extends BaseNonterminalCodec<never, FabricPlainObject> {
@@ -565,6 +564,11 @@ export class FabricError extends FabricNativeWrapper<Error>
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {

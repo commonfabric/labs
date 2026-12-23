@@ -1,7 +1,8 @@
 //! Interfaces, bindings, templates, and portable label references.
 
 mod guest;
-use super::{effects::*, query::QueryCheck, reasons::*, *};
+use super::{effects::*, imports::name_work, query::QueryCheck, reasons::*, schema::scan_work, *};
+use commonfabric_core_oplib::numeric::{is_finite_decimal, is_unit_decimal};
 
 #[derive(Clone, Copy)]
 enum LabelParameters<'a> {
@@ -17,18 +18,17 @@ enum EventSource {
     Guest,
 }
 
-impl Schema<'_> {
-    /// A stored predecessor supplies a schema for row carry only. Its original
-    /// handler-only gesture condition can never authorize a new execution.
-    pub(super) fn writer_id(&self, atom: &PolicyAtom) -> Option<HandlerId> {
-        if self.predecessor
-            && let Some(handler) = crate::plan::predecessor_writer(atom)
-        {
-            return Some(handler);
-        }
-        atom.writer().map(|(handler, _)| handler)
-    }
+/// One template with the results of two searches that its events share.
+struct Scene<'t> {
+    id: TemplateId,
+    template: &'t TemplateDef,
+    /// The reviewed events by node.
+    sites: PlanTable<u32, ReviewedSite<'t>>,
+    /// The holes that a reviewed event can disclose.
+    shown: PlanKeys<HoleId>,
+}
 
+impl Schema<'_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
         let mut editors = editors::Editors::default();
@@ -36,6 +36,7 @@ impl Schema<'_> {
         self.exports()?;
         for (field, input) in &self.plan.interface.ref_inputs {
             let def = self.input(*input)?;
+            self.charge(self.plan.interface.provides.len())?;
             let compatible = self
                 .plan
                 .interface
@@ -116,7 +117,9 @@ impl Schema<'_> {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
                 SubPlanMode::PerRow { query } => {
-                    let query = self.durable_query(query)?;
+                    // Each row mounts a child of its own, also in a listing.
+                    require(!self.reads_room(query)?, InvalidBinding)?;
+                    let query = self.query(query)?;
                     require(query.identity != ElementIdentity::Untraced, QueryIdentity)?;
                     Some(query.output.row_type)
                 }
@@ -124,16 +127,20 @@ impl Schema<'_> {
             self.sub_bindings(sub, &sub.bindings, row, &mut bound)?;
         }
         if !self.predecessor && !self.plan.interface.reviewed_writers.is_empty() {
-            let mut seen = std::collections::BTreeSet::new();
+            let mut hashes = Vec::new();
             for template in self
                 .plan
                 .templates
                 .values()
                 .filter(|t| t.has_reviewed_event())
             {
-                let hash = template_hash(template).map_err(|_| InvalidTemplate)?;
-                require(seen.insert(hash), DuplicateReviewedTemplate)?;
+                hashes.push(template_hash(template).map_err(|_| InvalidTemplate)?);
             }
+            let count = hashes.len();
+            require(
+                hashes.into_iter().collect::<PlanKeys<_>>().len() == count,
+                DuplicateReviewedTemplate,
+            )?;
         }
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
@@ -155,8 +162,14 @@ impl Schema<'_> {
                     self.policy(policy)?;
                 }
             }
+            let scene = Scene {
+                id: template_id,
+                template,
+                sites: template.reviewed_sites(),
+                shown: template.root.shown_holes(),
+            };
             self.template_node(
-                (template_id, template),
+                &scene,
                 &template.root,
                 view.row_type,
                 &mut editors,
@@ -165,7 +178,11 @@ impl Schema<'_> {
             )?;
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
-            writers.extend(self.plan.bound_field_writers());
+            for (&id, handler) in &self.plan.handlers {
+                if handler.bound && !self.gestures(id).is_empty() {
+                    writers.insert(id);
+                }
+            }
         }
         require(
             writers == self.plan.interface.reviewed_writers,
@@ -253,11 +270,11 @@ impl Schema<'_> {
                     } => {
                         nodes.extend(children);
                         for attr in attributes.values() {
-                            if let Attribute::Hole { hole } = attr {
+                            if let Some(hole) = attr.hole() {
                                 require(
                                     template
                                         .holes
-                                        .get(hole)
+                                        .get(&hole)
                                         .is_some_and(|h| h.sink != SinkClass::Title),
                                     InvalidTemplate,
                                 )?;
@@ -524,7 +541,7 @@ impl Schema<'_> {
             RefKind::Writable { row_type, field } => (row_type, field, true),
             _ => return Err(InvalidBinding),
         };
-        let relations = self.relations_for(row);
+        let relations = self.relations_for(row)?;
         require(!relations.is_empty(), InvalidBinding)?;
         for id in relations {
             require(
@@ -559,6 +576,51 @@ impl Schema<'_> {
 
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
+        for (&ty, names) in &interface.record_names {
+            self.charge(names.len())?;
+            let TypeDef::Record { fields } = self.ty(ty)? else {
+                return Err(InvalidBinding);
+            };
+            require(
+                fields.keys().copied().eq(0..names.len() as u32)
+                    && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
+                InvalidBinding,
+            )?;
+        }
+        for view in &interface.sequences {
+            require(interface.outputs.contains_key(view), InvalidBinding)?;
+        }
+        for (&id, member) in &interface.member_inputs {
+            let RefKind::Instance { interface } =
+                self.reference(self.input(member.instance)?.ty)?
+            else {
+                return Err(InvalidReferenceKind);
+            };
+            // The engine projects only the contracts a plan requires.
+            let export = &self
+                .plan
+                .interface
+                .requires
+                .get(interface)
+                .ok_or(UnknownInterface(*interface))?
+                .outputs
+                .get(&member.export)
+                .ok_or(InvalidBinding)?
+                .ty;
+            let input = self.input(id)?;
+            let ty = match self.ty(input.ty)? {
+                TypeDef::Optional { value } if export.optional => *value,
+                _ if export.optional => return Err(InvalidBinding),
+                _ => input.ty,
+            };
+            require(
+                ty == export.ty
+                    && input.requires_integrity == export.requires_integrity
+                    && input.wish.is_none()
+                    && input.default.is_none(),
+                InvalidBinding,
+            )?;
+        }
         if let Some(input) = interface.delegate {
             let def = self.input(input)?;
             let RefKind::Instance { interface: id } = self.reference(def.ty)? else {
@@ -587,17 +649,17 @@ impl Schema<'_> {
         } else {
             require(interface.delegate_mount.is_none(), InvalidBinding)?;
         }
-        let mut targets = std::collections::BTreeSet::new();
+        let mut targets = PlanKeys::new();
         for (&id, target) in &interface.presentations {
             let view = self.view(id)?;
+            let parameters = &self.query(view.query)?.parameters;
+            self.charge_scan(parameters.len())?;
             require(
                 targets.insert(target.name())
                     && view.template.is_some()
                     && !interface.outputs.contains_key(&id)
                     && !interface.queries.contains_key(&ExportQueryId(id.0))
-                    && !self
-                        .query(view.query)?
-                        .parameters
+                    && !parameters
                         .iter()
                         .any(|p| p.source == ParameterSource::Caller),
                 InvalidTemplate,
@@ -650,6 +712,7 @@ impl Schema<'_> {
                                 | Operator::Project { .. }
                                 | Operator::Map { .. }
                                 | Operator::Filter { .. }
+                                | Operator::Sort { .. }
                         )
                     })
                     && query.nodes.get(node.0 as usize).is_some_and(|n| {
@@ -657,6 +720,29 @@ impl Schema<'_> {
                     }),
                 QueryRowSetMode,
             )?;
+            // A function may receive one row of the listing. An array of its
+            // rows would let the function count without the omitted ones.
+            let mut omits = vec![false; query.nodes.len()];
+            omits[node.0 as usize] = true;
+            for (index, node) in query.nodes.iter().enumerate() {
+                let (Operator::Window { from, .. }
+                | Operator::Map { from, .. }
+                | Operator::Filter { from, .. }
+                | Operator::Sort { from, .. }
+                | Operator::Project { from, .. }) = &node.operator
+                else {
+                    continue;
+                };
+                if let Operator::Project { sources, .. } = &node.operator {
+                    require(
+                        sources
+                            .iter()
+                            .all(|edge| omits.get(edge.node.0 as usize) == Some(&false)),
+                        QueryRowSetMode,
+                    )?;
+                }
+                omits[index] |= omits.get(from.node.0 as usize) != Some(&false);
+            }
         }
         for (&id, setters) in &interface.member_setters {
             let contract = self.interface(id)?;
@@ -682,12 +768,9 @@ impl Schema<'_> {
             }
         }
         for (&id, &policy) in &interface.trusted_actions {
-            self.policy(policy)?;
+            let policy = self.policy(policy)?;
             require(
-                self.handler(id)?.exported_verb.is_some()
-                    && self.plan.policies[&policy]
-                        .condition(atom_kind::UI_ACTION)
-                        .is_some(),
+                self.handler(id)?.exported_verb.is_some() && policy.action.is_some(),
                 InvalidPolicy,
             )?;
         }
@@ -771,6 +854,8 @@ impl Schema<'_> {
                 let expected = contract.outputs.get(&field).ok_or(InvalidBinding)?;
                 require(self.ty(expected.ty.ty)? == &TypeDef::String, InvalidBinding)?;
                 if interface.provides.contains_key(&id) {
+                    let name = name_work(&expected.name);
+                    self.charge_scan(interface.outputs.len().saturating_mul(name))?;
                     if expected.ty.optional
                         && !interface
                             .outputs
@@ -803,11 +888,7 @@ impl Schema<'_> {
             }
             let view = self.view(id)?;
             require(
-                view.row_type == output.row_type
-                    && self
-                        .query(view.query)?
-                        .presence_fields(self.plan)
-                        .is_empty(),
+                view.row_type == output.row_type && !self.reads_room(view.query)?,
                 ViewType,
             )?;
             for field in output.fields.values() {
@@ -818,9 +899,9 @@ impl Schema<'_> {
             }
         }
         for export in interface.queries.values() {
-            let query = self.query(export.query)?;
+            let query = self.strict_query(export.query)?;
             require(
-                query.presence_fields(self.plan).is_empty()
+                !self.reads_room(export.query)?
                     && export.row_type == query.output.row_type
                     && export.parameters == query.parameters,
                 ViewType,
@@ -1048,6 +1129,8 @@ impl Schema<'_> {
             }
             Binding::Query { query, captured } => {
                 let query = self.durable_query(*query)?;
+                self.charge(query.parameters.len())?;
+                let mut matched = 0;
                 let mut unbound = Vec::new();
                 for parameter in &query.parameters {
                     if let Some(binding) = captured.get(&parameter.id) {
@@ -1056,15 +1139,19 @@ impl Schema<'_> {
                                 && self.binding(binding, row, bound)? == parameter.ty,
                             InvalidBinding,
                         )?;
+                        matched += 1;
                     } else if parameter.source == ParameterSource::Caller {
                         unbound.push(parameter.ty);
                     }
                 }
-                for id in captured.keys() {
-                    require(
-                        query.parameters.iter().any(|parameter| &parameter.id == id),
-                        UnknownParameter(*id),
-                    )?;
+                if matched != captured.len() {
+                    self.charge_scan(captured.len().saturating_mul(query.parameters.len()))?;
+                    for id in captured.keys() {
+                        require(
+                            query.parameters.iter().any(|parameter| &parameter.id == id),
+                            UnknownParameter(*id),
+                        )?;
+                    }
                 }
                 self.signature_ref(&unbound, query.output.row_type, false)?
             }
@@ -1118,6 +1205,7 @@ impl Schema<'_> {
     }
 
     fn imported_output_type(&self, imported: &ExecutablePlan, remote: TypeId) -> Check<TypeId> {
+        self.charge_scan(self.plan.types.len())?;
         for (index, ty) in self.plan.types.iter().enumerate() {
             let TypeDef::Reference {
                 kind: RefKind::Output { row_type },
@@ -1132,7 +1220,13 @@ impl Schema<'_> {
         Err(InvalidBinding)
     }
 
-    fn find_type(&self, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+    pub(super) fn find_type(&self, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+        self.find_type_by(1, has)
+    }
+
+    /// Finds a type with a test that compares up to `entries` entries for each.
+    fn find_type_by(&self, entries: usize, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+        self.charge_scan(self.plan.types.len().saturating_mul(entries))?;
         self.plan
             .types
             .iter()
@@ -1142,7 +1236,7 @@ impl Schema<'_> {
     }
 
     fn signature_ref(&self, params: &[TypeId], result: TypeId, verb: bool) -> Check<TypeId> {
-        self.find_type(|ty| match ty {
+        self.find_type_by(1 + params.len(), |ty| match ty {
             TypeDef::Reference {
                 kind: RefKind::Verb { signature },
             } if verb => self
@@ -1167,7 +1261,7 @@ impl Schema<'_> {
         children: &[TemplateNode],
     ) -> Check {
         let attr = |name: &str| props.get(&Text::from(name));
-        let bound = |name: &str| matches!(attr(name), Some(Attribute::Hole { .. }));
+        let bound = |name: &str| attr(name).is_some_and(|a| a.hole().is_some());
         let constant = |attr: &Attribute| match attr {
             Attribute::Constant { value } => self.plan.constants.get(value.0 as usize),
             _ => None,
@@ -1258,7 +1352,20 @@ impl Schema<'_> {
         Ok(())
     }
 
-    /// Accepts static geometry only. No other template node inherits this namespace.
+    /// Returns the value of a constant attribute. Every attribute that names a
+    /// constant reads its text again, so each use is charged for the length.
+    fn attribute_constant(&self, id: ConstantId) -> Check<&Literal> {
+        let Constant::Value { value, .. } = self.constant(id)? else {
+            return Err(InvalidConstant);
+        };
+        if let Literal::String { value } = value {
+            self.charge(scan_work(value.index_key().len()))?;
+        }
+        Ok(value)
+    }
+
+    /// Accepts static geometry and paint, with a fixed name for assistive
+    /// technology. No other template node inherits this namespace.
     fn static_svg(&self, node: &TemplateNode) -> Check {
         let children = match node {
             TemplateNode::Text { value }
@@ -1290,50 +1397,8 @@ impl Schema<'_> {
                     let Attribute::Constant { value } = attribute else {
                         return Err(InvalidTemplate);
                     };
-                    let Constant::Value { value, .. } = self.constant(*value)? else {
-                        return Err(InvalidTemplate);
-                    };
-                    let text = literal_text(value).ok_or(InvalidTemplate)?;
-                    let numeric = |s: &str| s.parse::<f64>().is_ok_and(f64::is_finite);
-                    let valid = match name.index_key() {
-                        b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
-                        b"fill" | b"stroke" => {
-                            !text.is_empty()
-                                && (text.bytes().all(|b| b.is_ascii_alphabetic())
-                                    || text.strip_prefix('#').is_some_and(|v| {
-                                        matches!(v.len(), 3 | 4 | 6 | 8)
-                                            && v.bytes().all(|b| b.is_ascii_hexdigit())
-                                    }))
-                        }
-                        b"stroke-linecap" => matches!(text.as_str(), "butt" | "round" | "square"),
-                        b"stroke-linejoin" => matches!(text.as_str(), "round" | "bevel" | "miter"),
-                        b"opacity" => text.parse::<f64>().is_ok_and(|v| (0.0..=1.0).contains(&v)),
-                        b"viewBox" | b"points" => {
-                            let mut values = text
-                                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                                .filter(|v| !v.is_empty());
-                            let n = values.clone().count();
-                            (if name.index_key() == b"viewBox" {
-                                n == 4
-                            } else {
-                                n > 0 && n.is_multiple_of(2)
-                            }) && values.all(numeric)
-                        }
-                        b"d" => {
-                            text.starts_with(['M', 'm'])
-                                && text.bytes().all(|b| {
-                                    b.is_ascii_whitespace()
-                                        || b"MmZzLlHhVvCcSsQqTtAaEe0123456789.,+-".contains(&b)
-                                })
-                        }
-                        b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x"
-                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => numeric(
-                            text.strip_suffix('%')
-                                .or_else(|| text.strip_suffix("px"))
-                                .unwrap_or(&text),
-                        ),
-                        _ => false,
-                    };
+                    let value = self.attribute_constant(*value)?;
+                    let valid = drawing_attribute(name, value) == Some(true);
                     require(valid, InvalidTemplate)?;
                 }
                 children
@@ -1364,6 +1429,8 @@ impl Schema<'_> {
                 _ => return Ok(false),
             };
         let block = &self.function(id)?.body;
+        // At most four values are looked up, each with one scan.
+        self.charge_scan(block.instructions.len() * 4)?;
         let op = |value: ValueId| {
             block
                 .instructions
@@ -1385,6 +1452,7 @@ impl Schema<'_> {
         let Some(Operation::RecordNew { fields }) = op(result) else {
             return Ok(false);
         };
+        self.charge_scan(fields.len() + query.parameters.len())?;
         let value = fields
             .iter()
             .find(|v| v.field == field.0)
@@ -1411,13 +1479,14 @@ impl Schema<'_> {
 
     fn template_node(
         &self,
-        (template_id, template): (TemplateId, &TemplateDef),
+        scene: &Scene<'_>,
         node: &TemplateNode,
         row: TypeId,
         editors: &mut editors::Editors,
         bound: &mut PlanKeys<HandlerId>,
         attributes_by_hole: &mut PlanTable<HoleId, bool>,
     ) -> Check {
+        let template = scene.template;
         match node {
             TemplateNode::Element {
                 tag,
@@ -1445,6 +1514,31 @@ impl Schema<'_> {
                             && children.is_empty()
                             && attributes.contains_key(&Text::from("act"))
                             && attributes.contains_key(&Text::from("verb")),
+                        InvalidTemplate,
+                    )?;
+                }
+                if tag.index_key() == b"cf-url-param" {
+                    // A link raises this event with no gesture, so its handler
+                    // may change nothing outside the session.
+                    let mut events = events.iter();
+                    let (Some((event, binding)), None) = (events.next(), events.next()) else {
+                        return Err(InvalidTemplate);
+                    };
+                    let name = match attributes.get(&Text::from("name")) {
+                        Some(Attribute::Constant { value }) => match self.constant(*value)? {
+                            Constant::Value { value, .. } => literal_text(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    require(
+                        !native
+                            && children.is_empty()
+                            && attributes.len() == 2
+                            && attributes.contains_key(&Text::from("value"))
+                            && name.is_some_and(|name| url_parameter(&name))
+                            && event.index_key() == b"cf-change"
+                            && binding.prediction == Prediction::SessionLocal,
                         InvalidTemplate,
                     )?;
                 }
@@ -1531,7 +1625,7 @@ impl Schema<'_> {
                     } else {
                         EventSource::Element
                     };
-                    self.event_binding(template, event, row, bound, source)?;
+                    self.event_binding(scene, event, row, bound, source)?;
                     if file_event {
                         require(
                             tag.index_key() == b"cf-file"
@@ -1610,23 +1704,28 @@ impl Schema<'_> {
                         let Attribute::Constant { value } = attribute else {
                             return Err(InvalidTemplate);
                         };
+                        let text = literal_text(self.attribute_constant(*value)?);
                         require(
-                            matches!(self.plan.constants.get(value.0 as usize),
-                                Some(Constant::Value { value: Literal::String { value }, .. })
-                                if String::from_utf16(&value.to_utf16()).is_ok_and(|s| !s.trim().is_empty())),
+                            text.is_some_and(|text| !text.trim().is_empty()),
                             InvalidTemplate,
                         )?;
                     }
                     match attribute {
                         Attribute::Constant { value } => {
-                            let Constant::Value { value, .. } = self.constant(*value)? else {
-                                return Err(InvalidConstant);
-                            };
+                            let value = self.attribute_constant(*value)?;
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
-                        Attribute::Hole { hole } => {
+                        Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            if let Attribute::Named { shape, .. } = attribute {
+                                require(
+                                    !native
+                                        && matches!(hole.sink, SinkClass::ComponentProperty { .. }),
+                                    InvalidTemplate,
+                                )?;
+                                self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
+                            }
                             // These components receive public properties. An attribute
                             // hole would check only the viewer's display clearance.
                             if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
@@ -1673,7 +1772,7 @@ impl Schema<'_> {
                                     ty = *value;
                                 }
                                 editors.record(
-                                    (template_id, id),
+                                    (scene.id, id),
                                     editor.filter(|_| {
                                         self.plan.types[ty.0 as usize] == TypeDef::String
                                     }),
@@ -1689,26 +1788,12 @@ impl Schema<'_> {
                     return Ok(());
                 }
                 for child in children {
-                    self.template_node(
-                        (template_id, template),
-                        child,
-                        row,
-                        editors,
-                        bound,
-                        attributes_by_hole,
-                    )?;
+                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(
-                        (template_id, template),
-                        child,
-                        row,
-                        editors,
-                        bound,
-                        attributes_by_hole,
-                    )?;
+                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
                 }
             }
             TemplateNode::Text { .. } => {}
@@ -1721,7 +1806,7 @@ impl Schema<'_> {
                 )?;
             }
             TemplateNode::Guest { frame, events } => {
-                self.guest(template, row, frame, events, bound)?
+                self.guest(scene, row, frame, events, bound)?
             }
             TemplateNode::Region {
                 selector,
@@ -1755,6 +1840,7 @@ impl Schema<'_> {
                     query: self.query(view.query)?,
                 };
                 check.window(view.row_type, window)?;
+                self.charge_scan(check.query.nodes.len())?;
                 check.identity(key)?;
                 require(*key != ElementIdentity::Untraced, QueryIdentity)?;
             }
@@ -1765,6 +1851,8 @@ impl Schema<'_> {
                         let SubPlanMode::PerRow { query } = sub.mode else {
                             return Err(InvalidReferenceOrigin);
                         };
+                        let nodes = self.plan.queries.values().map(|q| q.nodes.len());
+                        self.charge_scan(nodes.fold(0, usize::saturating_add))?;
                         let applied = self.plan.queries.values().flat_map(|q| &q.nodes).any(|node| {
                             matches!(node.operator,Operator::PerRowRef{sub_plan:id,..} if id==*sub_plan)
                         });
@@ -1798,8 +1886,10 @@ impl Schema<'_> {
                             },
                         InvalidReferenceOrigin,
                     )?;
+                    let inputs = &self.interface(interface)?.inputs;
+                    self.charge_scan(inputs.len())?;
                     require(
-                        self.interface(interface)?.inputs.iter().all(|(id, input)| {
+                        inputs.iter().all(|(id, input)| {
                             input.ty.optional || bindings.contains_key(&InputId(id.0))
                         }),
                         InvalidBinding,
@@ -1839,12 +1929,13 @@ impl Schema<'_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn event_binding(
         &self,
-        template: &TemplateDef,
+        scene: &Scene<'_>,
         event: &EventBinding,
         row: TypeId,
         bound: &mut PlanKeys<HandlerId>,
         source: EventSource,
     ) -> Check {
+        let template = scene.template;
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
             EventBindingTarget::Handler { handler }
@@ -1853,7 +1944,7 @@ impl Schema<'_> {
                     require(
                         !self.plan.interface.trusted_actions.contains_key(handler)
                             && !self.plan.interface.reviewed_writers.contains(handler)
-                            && self.plan.field_actions(*handler).next().is_none(),
+                            && self.gestures(*handler).is_empty(),
                         InvalidEventBinding,
                     )?;
                 }
@@ -1862,27 +1953,26 @@ impl Schema<'_> {
                     node, discloses, ..
                 } = &event.target
                 {
+                    let site = scene
+                        .sites
+                        .get(node)
+                        .filter(|site| std::ptr::eq(event, site.event))
+                        .ok_or(InvalidEventBinding)?;
+                    let constants = &self.plan.constants;
                     require(
                         self.plan.interface.reviewed_writers.contains(handler)
                             && event.prediction == Prediction::ConfirmedOnly
-                            && if self.predecessor {
-                                template
-                                    .reviewed(*node)
-                                    .is_some_and(|first| std::ptr::eq(event, first))
-                            } else {
-                                template
-                                    .reviewed_action(*node, &self.plan.constants)
-                                    .is_some_and(|(first, contract)| {
-                                        std::ptr::eq(event, first)
-                                            && self.plan.admits_action(*handler, &contract)
-                                    })
-                            },
+                            && (self.predecessor
+                                || match site.contract(constants) {
+                                    Some(contract) => self.admits_action(*handler, &contract)?,
+                                    None => false,
+                                }),
                         InvalidEventBinding,
                     )?;
                     let mut columns = PlanKeys::new();
                     for hole in discloses {
                         let def = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
-                        require(template.root.shows(*hole), InvalidEventBinding)?;
+                        require(scene.shown.contains(hole), InvalidEventBinding)?;
                         columns.insert(def.field);
                     }
                     for argument in event.arguments.values() {
@@ -1906,12 +1996,11 @@ impl Schema<'_> {
                     }
                 }
                 bound.insert(*handler);
-                let handler = self.handler(*handler)?;
                 require(
-                    handler.argument_row_type == event.argument_row_type,
+                    self.handler(*handler)?.argument_row_type == event.argument_row_type,
                     InvalidEventBinding,
                 )?;
-                Some(handler)
+                Some(*handler)
             }
             EventBindingTarget::VerbRef { reference } => {
                 let RefKind::Verb { signature } =
@@ -1924,7 +2013,7 @@ impl Schema<'_> {
                     InvalidEventBinding,
                 )?;
                 match reference {
-                    Binding::Verb { handler, .. } => Some(self.handler(*handler)?),
+                    Binding::Verb { handler, .. } => Some(*handler),
                     _ => None,
                 }
             }
@@ -1979,6 +2068,7 @@ impl Schema<'_> {
                 self.event_argument(binding, row, expected)?;
             }
         }
+        self.charge_scan(argument.len())?;
         require(
             argument
                 .iter()
@@ -1989,6 +2079,7 @@ impl Schema<'_> {
         let mut lookups = PlanKeys::new();
         for lookup_entry in &event.lookups {
             let query = self.query(lookup_entry.query)?;
+            self.charge_scan(query.parameters.len())?;
             lookups.insert(lookup_entry.query);
             let mut count = 0;
             for p in query
@@ -2017,46 +2108,19 @@ impl Schema<'_> {
                 EventSessionReads,
             )?;
         }
-        if let Some(handler) = handler {
+        if let Some(id) = handler {
+            let handler = self.handler(id)?;
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
+            if event.prediction != Prediction::SessionLocal {
+                for &id in &handler.effects.reads.queries {
+                    require(!self.reads_room(id)?, EventPrediction)?;
+                }
+            }
             require(
-                event.prediction == Prediction::SessionLocal
-                    || !handler.effects.reads.queries.iter().any(|id| {
-                        self.plan
-                            .queries
-                            .get(id)
-                            .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
-                    }),
-                EventPrediction,
+                *self.session_reads(id)? == event.session_reads,
+                EventSessionReads,
             )?;
-            let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
-            let mut expected = PlanKeys::new();
-            for field in &effects.reads.fields {
-                if session(&field.relation) {
-                    expected.insert(field.clone());
-                }
-            }
-            // A captured writable singleton is a field even when the handler
-            // accesses it through a parameter instead of a row instruction.
-            let params = &self.function(handler.function)?.body.parameters;
-            for (&parameter, fields) in &effects.reads.through_parameters {
-                if let RefKind::Writable { row_type, field } =
-                    self.reference(parameter_type(params, parameter)?)?
-                    && fields.contains(field)
-                {
-                    for &relation in self.relations_for(*row_type) {
-                        self.charge(1)?;
-                        if session(&relation) {
-                            expected.insert(FieldUse {
-                                relation,
-                                field: *field,
-                            });
-                        }
-                    }
-                }
-            }
-            require(expected == event.session_reads, EventSessionReads)?;
             if self.predecessor {
                 return Ok(());
             }
@@ -2081,109 +2145,11 @@ impl Schema<'_> {
                     )?;
                 }
                 Prediction::SessionLocal => {
-                    let EventBindingTarget::Handler { handler: id } = event.target else {
-                        return Err(EventPrediction);
-                    };
-                    // A local lookup can consume only room snapshots. A declared
-                    // input alone cannot prove that all the operators are local.
-                    for &id in &effects.reads.queries {
-                        let query = self.query(id)?;
-                        self.charge(query.nodes.len() + query.inputs.len())?;
-                        let mut rooms = PlanKeys::new();
-                        for node in &query.nodes {
-                            let Operator::Present { field } = &node.operator else {
-                                return Err(EventPrediction);
-                            };
-                            rooms.insert(ViewInput::Relation {
-                                relation: field.relation,
-                            });
-                        }
-                        require(
-                            !rooms.is_empty()
-                                && rooms == query.inputs
-                                && query.parameters.is_empty(),
-                            EventPrediction,
-                        )?;
-                    }
-                    let captured: PlanKeys<_> = effects
-                        .reads
-                        .through_parameters
-                        .keys()
-                        .filter_map(|param| handler.state.get(param).copied())
-                        .collect();
-                    let mut relations: PlanKeys<_> = effects.reads.relations.clone();
-                    relations.extend(
-                        effects
-                            .reads
-                            .fields
-                            .iter()
-                            .chain(&effects.writes)
-                            .map(|f| f.relation),
-                    );
-                    relations.extend(effects.creates.iter().chain(&effects.removes).copied());
-                    let mut fields: Vec<_> = argument.values().collect();
-                    let mut seen = PlanKeys::new();
-                    while let Some(field) = fields.pop() {
-                        self.charge(1)?;
-                        require(field.requires_integrity.is_none(), EventPrediction)?;
-                        if seen.insert(field.ty)
-                            && let TypeDef::Record { fields: nested } = self.ty(field.ty)?
-                        {
-                            self.charge(nested.len())?;
-                            fields.extend(nested.values());
-                        }
-                    }
                     require(
-                        !effects.context.contains(&ContextValue::Time)
-                            && !effects.context.contains(&ContextValue::Random)
-                            && effects
-                                .reads
-                                .inputs
-                                .iter()
-                                .all(|input| captured.contains(input))
-                            && !self.plan.interface.trusted_actions.contains_key(&id)
-                            && !self.plan.interface.event_floors.contains_key(&id)
-                            && !self.plan.interface.member_requirements.contains_key(&id)
-                            && handler.state.values().all(|input| {
-                                self.plan.inputs.get(input).is_some_and(|def| {
-                                    def.wish.is_none() && def.requires_integrity.is_none()
-                                })
-                            })
-                            && handler.exported_verb.is_none_or(|verb| {
-                                self.plan
-                                    .interface
-                                    .verbs
-                                    .get(&verb)
-                                    .is_some_and(|v| v.caller_requirements.is_none())
-                            }),
+                        matches!(event.target, EventBindingTarget::Handler { .. }),
                         EventPrediction,
                     )?;
-                    for &parameter in effects
-                        .writes_through_parameters
-                        .keys()
-                        .chain(effects.reads.through_parameters.keys())
-                    {
-                        let RefKind::Writable { row_type, .. } =
-                            self.reference(parameter_type(params, parameter)?)?
-                        else {
-                            return Err(EventPrediction);
-                        };
-                        let targets = self.relations_for(*row_type);
-                        self.charge(targets.len())?;
-                        require(!targets.is_empty(), EventPrediction)?;
-                        relations.extend(targets.iter().copied());
-                    }
-                    require(
-                        effects.effects.is_empty()
-                            && effects.sends.is_empty()
-                            && effects.creates_instances.is_empty(),
-                        EventPrediction,
-                    )?;
-                    for id in relations {
-                        let relation = self.relation(id)?;
-                        self.charge(relation.fields.len())?;
-                        require(relation.session_local(&self.plan.policies), EventPrediction)?;
-                    }
+                    self.session_local(id)?;
                 }
             }
         } else {
@@ -2191,6 +2157,117 @@ impl Schema<'_> {
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
                 self.predecessor || event.prediction == Prediction::ConfirmedOnly,
+                EventPrediction,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Checks that a handler can run in one session without a server.
+    pub(super) fn local_handler(&self, id: HandlerId) -> Check {
+        let handler = self.handler(id)?;
+        let function = self.function(handler.function)?;
+        let effects = &function.effects;
+        // A local lookup can consume only room snapshots. A declared
+        // input alone cannot prove that all the operators are local.
+        for &id in &effects.reads.queries {
+            let query = self.query(id)?;
+            self.charge(query.nodes.len() + query.inputs.len())?;
+            let mut rooms = PlanKeys::new();
+            for node in &query.nodes {
+                let Operator::Present { field } = &node.operator else {
+                    return Err(EventPrediction);
+                };
+                rooms.insert(ViewInput::Relation {
+                    relation: field.relation,
+                });
+            }
+            require(
+                !rooms.is_empty() && rooms == query.inputs && query.parameters.is_empty(),
+                EventPrediction,
+            )?;
+        }
+        let captured: PlanKeys<_> = effects
+            .reads
+            .through_parameters
+            .keys()
+            .filter_map(|param| handler.state.get(param).copied())
+            .collect();
+        let mut fields: Vec<_> = self.row(handler.argument_row_type)?.values().collect();
+        let mut seen = PlanKeys::new();
+        while let Some(field) = fields.pop() {
+            self.charge(1)?;
+            require(field.requires_integrity.is_none(), EventPrediction)?;
+            if seen.insert(field.ty)
+                && let TypeDef::Record { fields: nested } = self.ty(field.ty)?
+            {
+                self.charge(nested.len())?;
+                fields.extend(nested.values());
+            }
+        }
+        require(
+            !effects.context.contains(&ContextValue::Time)
+                && !effects.context.contains(&ContextValue::Random)
+                && effects
+                    .reads
+                    .inputs
+                    .iter()
+                    .all(|input| captured.contains(input))
+                && !self.plan.interface.trusted_actions.contains_key(&id)
+                && !self.plan.interface.event_floors.contains_key(&id)
+                && !self.plan.interface.member_requirements.contains_key(&id)
+                && handler.state.values().all(|input| {
+                    self.plan
+                        .inputs
+                        .get(input)
+                        .is_some_and(|def| def.wish.is_none() && def.requires_integrity.is_none())
+                })
+                && handler.exported_verb.is_none_or(|verb| {
+                    self.plan
+                        .interface
+                        .verbs
+                        .get(&verb)
+                        .is_some_and(|v| v.caller_requirements.is_none())
+                }),
+            EventPrediction,
+        )?;
+        let mut relations = Vec::new();
+        for used in [&effects.reads.relations, &effects.creates, &effects.removes] {
+            relations.extend(used);
+        }
+        for field in effects.reads.fields.iter().chain(&effects.writes) {
+            relations.push(field.relation);
+        }
+        for &parameter in effects
+            .writes_through_parameters
+            .keys()
+            .chain(effects.reads.through_parameters.keys())
+        {
+            let RefKind::Writable { row_type, .. } =
+                self.reference(parameter_type(&function.body.parameters, parameter)?)?
+            else {
+                return Err(EventPrediction);
+            };
+            let targets = self.relations_for(*row_type)?;
+            require(!targets.is_empty(), EventPrediction)?;
+            relations.extend(targets);
+        }
+        require(
+            effects.effects.is_empty()
+                && effects.sends.is_empty()
+                && effects.creates_instances.is_empty(),
+            EventPrediction,
+        )?;
+        // Handlers can share one function, and with it these effects.
+        self.charge(relations.len())?;
+        let relations: PlanKeys<_> = relations.into_iter().collect();
+        for id in relations {
+            let relation = self.relation(id)?;
+            self.charge(1 + relation.fields.len())?;
+            require(
+                relation.session_local_with(|id| {
+                    self.policy(id).is_ok_and(|policy| policy.session_local)
+                }),
                 EventPrediction,
             )?;
         }
@@ -2288,12 +2365,16 @@ impl Schema<'_> {
                 )?;
             }
         }
+        let named = interface.module_policies.values().flat_map(|policy| {
+            policy
+                .transformations()
+                .map(|symbol| (&policy.module, symbol))
+        });
+        let named: PlanKeys<_> = named.collect();
         for (&id, op) in &interface.transformations {
+            self.charge_scan(op.symbol.index_key().len())?;
             require(
-                interface
-                    .module_policies
-                    .values()
-                    .any(|p| p.module == op.module && p.mentions(&op.symbol))
+                named.contains(&(&op.module, &op.symbol))
                     && transformation_binding(self.plan, id, &op.module, &op.symbol)
                         == Ok(op.binding),
                 InvalidPolicy,
@@ -2579,7 +2660,9 @@ impl Schema<'_> {
             AtomParameter::Input { input } => {
                 self.input(*input)?;
             }
-            AtomParameter::Policy { policy } => self.policy(*policy)?,
+            AtomParameter::Policy { policy } => {
+                self.policy(*policy)?;
+            }
             AtomParameter::Tuple { values } => {
                 for value in values {
                     self.atom_parameter(value)?;
@@ -2592,11 +2675,16 @@ impl Schema<'_> {
 
     fn label(&self, label: &LabelExpr, parameters: LabelParameters<'_>) -> Check {
         match label {
-            LabelExpr::Declared { policy } => self.policy(*policy)?,
+            LabelExpr::Declared { policy } => {
+                self.policy(*policy)?;
+            }
             LabelExpr::Param { parameter: id } => {
                 let valid = match parameters {
                     LabelParameters::Positional(len) => (id.0 as usize) < len,
-                    LabelParameters::Query(params) => params.iter().any(|p| p.id == *id),
+                    LabelParameters::Query(params) => {
+                        self.charge_scan(params.len())?;
+                        params.iter().any(|p| p.id == *id)
+                    }
                 };
                 require(valid, InvalidLabelParameter(*id))?
             }
@@ -2664,6 +2752,13 @@ pub(super) fn instruction_site<'a>(
         .operation)
 }
 
+/// Accepts a finite CSS number. A browser ignores one with a dot that no digit
+/// follows.
+fn is_svg_number(text: &str) -> bool {
+    let digit_follows = |(_, after): (&str, &str)| after.starts_with(|c: char| c.is_ascii_digit());
+    is_finite_decimal(text) && text.split_once('.').is_none_or(digit_follows)
+}
+
 /// Accepts the renderer's HTML surface and declared row components. SVG
 /// uses its own grammar because it changes the namespace of its children.
 fn allowed_tag(tag: &Text, native: bool) -> bool {
@@ -2684,8 +2779,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vscroll
-        cf-vstack
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names
@@ -2719,6 +2814,69 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
         SinkClass::Attribute => true,
         _ => false,
     }
+}
+
+/// Whether an element of a drawing accepts this value of the attribute. The
+/// answer is `None` for a name that no element of a drawing has.
+pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
+    let written = match value {
+        Literal::Bool { value } if name.index_key() == b"aria-hidden" => Some(value.to_string()),
+        value => literal_text(value),
+    };
+    let text = written.as_deref().unwrap_or_default();
+    let valid = match name.index_key() {
+        b"aria-hidden" => matches!(text, "true" | "false"),
+        b"aria-label" => true,
+        b"role" => matches!(text, "img" | "none" | "presentation"),
+        b"fill" | b"stroke" => {
+            !text.is_empty()
+                && (text.bytes().all(|b| b.is_ascii_alphabetic())
+                    || text.strip_prefix('#').is_some_and(|v| {
+                        matches!(v.len(), 3 | 4 | 6 | 8) && v.bytes().all(|b| b.is_ascii_hexdigit())
+                    }))
+        }
+        b"stroke-linecap" => matches!(text, "butt" | "round" | "square"),
+        b"stroke-linejoin" => matches!(text, "round" | "bevel" | "miter"),
+        b"opacity" => is_svg_number(text) && is_unit_decimal(text),
+        b"viewBox" | b"points" => {
+            let mut values = text
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|v| !v.is_empty());
+            let n = values.clone().count();
+            (if name.index_key() == b"viewBox" {
+                n == 4
+            } else {
+                n > 0 && n.is_multiple_of(2)
+            }) && values.all(is_svg_number)
+        }
+        b"d" => {
+            text.starts_with(['M', 'm'])
+                && text.bytes().all(|b| {
+                    b.is_ascii_whitespace() || b"MmZzLlHhVvCcSsQqTtAaEe0123456789.,+-".contains(&b)
+                })
+        }
+        b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x" | b"y" | b"x1"
+        | b"x2" | b"y1" | b"y2" | b"stroke-width" => is_svg_number(
+            text.strip_suffix('%')
+                .or_else(|| text.strip_suffix("px"))
+                .unwrap_or(text),
+        ),
+        _ => return None,
+    };
+    Some(valid && written.is_some())
+}
+
+/// Accepts a name that a pattern may give a parameter of its page's URL. The
+/// shell keeps `panel`, the `k` of a device link and every name that begins
+/// with `cf-` for itself.
+pub fn url_parameter(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && !matches!(name, "panel" | "k")
+        && !name.starts_with("cf-")
 }
 
 /// Matches the browser renderer's restrictions on named component properties.
@@ -2781,9 +2939,16 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {
+    // These ARIA attributes change how a screen reader presents elements
+    // outside the one that carries them, which can belong to the shell or to
+    // another view on the page.
     const BLOCKED: &[&[u8]] = &[
         b"__proto__",
         b"archive",
+        b"aria-activedescendant",
+        b"aria-flowto",
+        b"aria-modal",
+        b"aria-owns",
         b"attributionsrc",
         b"codebase",
         b"constructor",

@@ -7,6 +7,112 @@ use commonfabric_core_protocol::describe::Type;
 
 use super::*;
 
+/// The most bytes of a view that a model is shown.
+pub(super) const VIEW_BYTES: u64 = 64 * 1024;
+
+/// The bytes of a view kept free for what stands around its rows.
+const AROUND_ROWS: usize = 1024;
+
+/// The most rows that one result shows.
+const PAGE_ROWS: usize = 100;
+
+/// What a handle adds to the length of the `null` it takes the place of.
+const HANDLE_BYTES: usize = 16;
+
+/// The kind of the referent that continues a read.
+pub(super) const PAGE: &str = "page";
+
+/// The leading half of a row's identifier.
+type RowKey = [u8; 16];
+
+fn row_key(id: &Id) -> RowKey {
+    std::array::from_fn(|i| id[i])
+}
+
+/// Reads the row keys that the identity of a page ends with.
+fn rows_of(written: &str) -> Result<BTreeSet<RowKey>> {
+    let bytes = hex::decode(written)?;
+    Ok(bytes.as_chunks().0.iter().copied().collect())
+}
+
+/// A read that shows a list in parts. What continues it holds the rows it has
+/// shown and no place in the list. A row that is added, removed, or moved
+/// between two calls therefore causes no other row to be left out or to be
+/// shown twice.
+#[derive(Default)]
+struct Reading {
+    /// The start of the identity of what continues this read: a digest of the
+    /// export's address and the arguments.
+    prefix: String,
+    /// The rows that earlier results showed.
+    shown: BTreeSet<RowKey>,
+    /// The label of the results that showed them. The rows can have changed
+    /// or left since, and this result still depends on them.
+    label: Option<Label>,
+    /// The name of the input that continues the read.
+    more: String,
+}
+
+impl Reading {
+    /// The read that a call begins or continues.
+    fn of(
+        references: &[Reference],
+        address: &Address,
+        parameters: &[u8],
+        more: String,
+        ceiling: &Label,
+    ) -> Result<Self> {
+        let query = [address.to_string().as_bytes(), b"\n", parameters].concat();
+        let prefix = format!("{PAGE}:{}:", Digest::of(&query));
+        let pointer = catalog::child("", &more);
+        let (shown, label) = match references.iter().find(|r| r.pointer == pointer) {
+            None => Default::default(),
+            Some(Reference { referent, .. }) => {
+                let Some(rows) = referent.identity.strip_prefix(&prefix) else {
+                    return Err(client::usage(&format!(
+                        "The handle in `{more}` continues a read of another query or with other arguments."
+                    ))
+                    .into());
+                };
+                let label = referent.label.as_ref().unwrap_or(ceiling);
+                (rows_of(rows)?, Some(label.clone()))
+            }
+        };
+        Ok(Self {
+            prefix,
+            shown,
+            label,
+            more,
+        })
+    }
+
+    /// Adds to `out` what continues the read after the rows it has shown.
+    fn follow(self, out: &mut ToolOutcome, fields: &mut Value) -> Result<()> {
+        let rows = self.shown.into_iter().collect::<Vec<_>>().concat();
+        fields["note"] = json!(format!(
+            "More rows follow. To read them, repeat this call with `{}` from this result.",
+            self.more
+        ));
+        fields[&self.more] = Value::Null;
+        let referent = out.referents.len().try_into()?;
+        out.referents.push(Referent {
+            identity: format!("{}{}", self.prefix, hex::encode(rows)),
+            kind: PAGE.into(),
+            space: None,
+            shape: PAGE.into(),
+            label: None,
+        });
+        out.view
+            .get_or_insert_default()
+            .field_referents
+            .push(FieldReferent {
+                pointer: catalog::child("", &self.more),
+                referent,
+            });
+        Ok(())
+    }
+}
+
 pub(super) fn join(a: &Label, b: &Label) -> Label {
     if a == b {
         return a.clone();
@@ -103,18 +209,45 @@ pub(super) fn redact(
     Ok(())
 }
 
+/// The value with each text cut to `most` bytes.
+fn shortened(value: &Value, most: usize) -> Value {
+    match value {
+        Value::String(text) if text.len() > most => {
+            let mut end = most;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let whole = text.len();
+            json!(format!(
+                "{}\n[The text was cut: {end} of its {whole} bytes are shown.]",
+                &text[..end]
+            ))
+        }
+        Value::Array(items) => items.iter().map(|v| shortened(v, most)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, v)| (k.clone(), shortened(v, most)))
+            .collect(),
+        _ => value.clone(),
+    }
+}
+
 fn projection(
     address: &Address,
     pages: Vec<Delivery>,
     schema: Option<&Type>,
     delegate: Option<Id>,
     ceiling: &Label,
+    mut reading: Reading,
 ) -> Result<ToolOutcome> {
     let mut rows = Vec::new();
+    let mut free = VIEW_BYTES as usize - AROUND_ROWS;
+    let mut full = false;
     let mut out = ToolOutcome::of(Disposition::Ok);
-    let mut labels = Vec::new();
+    let mut labels = Vec::from_iter(reading.label.take());
     let mut raw = vec![];
     for delivery in pages {
+        let mut kept = Vec::new();
         let mut updates = delivery.json["edits"]
             .as_array()
             .ok_or("Missing edits")?
@@ -135,6 +268,10 @@ fn projection(
                     // The delegate comparison influences even an empty listing.
                     labels.push(label.clone());
                     let item = updates.next().ok_or("Missing update")?;
+                    let key = row_key(id.as_bytes());
+                    if full || reading.shown.contains(&key) {
+                        continue;
+                    }
                     let mut data = item["fields"].clone();
                     if let Some(delegate) = delegate {
                         if data["7"] != hex::encode(delegate) {
@@ -142,7 +279,12 @@ fn projection(
                         }
                         data = json!({"lineage":data["2"],"created_at":data["5"],"root":data["6"]});
                     }
+                    if rows.len() == PAGE_ROWS {
+                        full = true;
+                        continue;
+                    }
                     let path = format!("/rows/{}", rows.len());
+                    let named = out.referents.len();
                     let identity =
                         client::at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string();
                     let kind = if delegate.is_some() {
@@ -171,12 +313,53 @@ fn projection(
                             }
                         }
                     }
-                    rows.push(json!({(kind):null,"fields":data}));
+                    let row = |data| json!({(kind):null,"fields":data});
+                    let size = |row: &Value, named: usize| {
+                        row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
+                    };
+                    let mut shown = row(data);
+                    let mut keep = out.referents.len();
+                    if size(&shown, named) > free {
+                        if rows.is_empty() {
+                            // A row larger than a whole view begins a page,
+                            // and its long texts are cut.
+                            let fits = [15, 14, 13, 12, 11, 10, 9, 8]
+                                .map(|n| 1 << n)
+                                .into_iter()
+                                .map(|most| shortened(&shown, most))
+                                .find(|cut| size(cut, named) <= free);
+                            shown = fits.unwrap_or_else(|| {
+                                // The row can still be named.
+                                keep = named + 1;
+                                row(json!("The fields of this row are too large to show."))
+                            });
+                        } else {
+                            keep = named;
+                            full = true;
+                        }
+                    }
+                    free = free.saturating_sub(size(&shown, named));
+                    out.referents.truncate(keep);
+                    let view = out.view.get_or_insert_default();
+                    view.field_referents.truncate(keep);
+                    if !full {
+                        reading.shown.insert(key);
+                        rows.push(shown);
+                        kept.push(item.clone());
+                    }
                 }
                 _ => {}
             }
         }
-        raw.push(delivery.json);
+        // Each page reads the rows before it again, and its raw output holds
+        // its own rows only.
+        if !kept.is_empty() || raw.is_empty() {
+            let mut page = json!({"edits":kept});
+            for key in ["address", "position", "user_position", "generation"] {
+                page[key] = delivery.json[key].clone();
+            }
+            raw.push(page);
+        }
     }
     out.label = Some(
         labels
@@ -184,7 +367,11 @@ fn projection(
             .reduce(|a, b| join(&a, &b))
             .unwrap_or_else(|| ceiling.clone()),
     );
-    out.view.get_or_insert_default().fields = Some(json!({"rows":rows}));
+    let mut fields = json!({"rows":rows});
+    if full {
+        reading.follow(&mut out, &mut fields)?;
+    }
+    out.view.get_or_insert_default().fields = Some(fields);
     out.raw = Some(Content::Inline(Value::Array(raw)));
     Ok(out)
 }
@@ -199,7 +386,7 @@ fn references(
     ty: &Type,
     value: &mut Value,
     path: &str,
-    call: Call<'_>,
+    held: &[Reference],
     generic: bool,
 ) -> Result<()> {
     match ty {
@@ -209,8 +396,7 @@ fn references(
             } else {
                 path.into()
             };
-            let r = &call
-                .references
+            let r = &held
                 .iter()
                 .find(|r| r.pointer == pointer)
                 .ok_or_else(invalid)?
@@ -230,12 +416,14 @@ fn references(
                 _ => return Err(invalid().into()),
             };
         }
-        Type::Optional(t) if !value.is_null() => references(t, value, path, call, generic)?,
+        Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
         Type::Record(fs) | Type::Union(fs) => {
-            for f in fs {
-                if let Some(v) = value.get_mut(&f.name) {
-                    references(&f.ty, v, &catalog::child(path, &f.name), call, generic)?;
-                }
+            // The client also accepts a field's ID as its key. A tool's
+            // schema has only names, and a skipped field would reach the
+            // client with an address that no handle supplied.
+            for (name, v) in value.as_object_mut().into_iter().flatten() {
+                let f = fs.iter().find(|f| f.name == *name).ok_or_else(invalid)?;
+                references(&f.ty, v, &catalog::child(path, name), held, generic)?;
             }
         }
         Type::Array(t) => {
@@ -245,7 +433,7 @@ fn references(
                 .iter_mut()
                 .enumerate()
             {
-                references(t, v, &format!("{path}/{i}"), call, generic)?;
+                references(t, v, &format!("{path}/{i}"), held, generic)?;
             }
         }
         _ => {}
@@ -259,12 +447,18 @@ pub(super) fn arguments(call: Call<'_>, e: &Export, generic: bool) -> Result<Val
     } else {
         call.input.clone()
     };
+    if e.kind != ExportKind::Verb
+        && !generic
+        && let Some(args) = args.as_object_mut()
+    {
+        args.remove(&catalog::more(&e.parameters));
+    }
     let params = Type::Record(e.parameters.clone());
     references(
         e.event.as_ref().unwrap_or(&params),
         &mut args,
         "",
-        call,
+        call.references,
         generic,
     )?;
     Ok(args)
@@ -283,6 +477,55 @@ pub(super) fn instance(call: Call<'_>, field: &str) -> Result<Address> {
     Ok(address)
 }
 
+/// AGENT-36. The server binds an instance input to the address in its text,
+/// so an instance comes from a handle and a literal cannot name one.
+pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<()> {
+    let named = |v: &Value| {
+        v.as_str()
+            .and_then(|s| parse_lenient(s, None).ok())
+            .is_some_and(|a| a.entity().is_some())
+    };
+    let handle = |field: &str| -> Result<Value> { Ok(json!(instance(call, field)?.to_string())) };
+    let fields = args.as_object_mut().ok_or_else(invalid)?;
+    let raw = if verb == "bind" {
+        if fields.remove("reference").is_some() {
+            let old = fields.insert("binding".into(), handle("reference")?);
+            if old.is_some() {
+                return Err(client::usage("Pass a binding or a reference").into());
+            }
+            return Ok(());
+        }
+        fields.get("binding").is_some_and(named)
+    } else {
+        let written = fields.remove("bindings");
+        let absent = written.is_none();
+        let mut literals = match written {
+            Some(Value::Object(literals)) => literals,
+            None => Map::new(),
+            Some(_) => return Err(invalid().into()),
+        };
+        let raw = literals.values().any(named);
+        fields.remove("handles");
+        if let Some(links) = fields.remove("references") {
+            for (input, index) in links.as_object().ok_or_else(invalid)? {
+                let index = index.as_u64().ok_or_else(invalid)?;
+                let address = handle(&format!("handles/{index}"))?;
+                if literals.insert(input.clone(), address).is_some() {
+                    return Err(client::usage("Pass a binding or a reference").into());
+                }
+            }
+        }
+        if !absent || !literals.is_empty() {
+            fields.insert("bindings".into(), Value::Object(literals));
+        }
+        raw
+    };
+    if raw {
+        return Err(client::usage("Pass an instance as a reference, not as text").into());
+    }
+    Ok(())
+}
+
 impl Engine {
     pub async fn read(
         &mut self,
@@ -290,12 +533,29 @@ impl Engine {
         e: &Export,
         args: Value,
         listing: bool,
+        call: Call<'_>,
+        generic: bool,
     ) -> Result<ToolOutcome> {
         let address = export(base, &e.name)?;
         let parameters = self.client.parameters(&address, e, &args).await?;
-        let count = self.client.limits.window.min(100);
+        let more = if generic {
+            "more".into()
+        } else {
+            catalog::more(&e.parameters)
+        };
+        let reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
+        // One window holds the rows already shown, a page, and one row more,
+        // which tells whether rows follow. A listing filters the rows it
+        // reads, so it asks for all of them at once.
+        let limit = self.client.limits.window;
+        let count = if listing {
+            limit
+        } else {
+            u32::try_from(reading.shown.len() + PAGE_ROWS + 1)?.min(limit)
+        };
         let mut after = None;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut unshown = 0;
         let mut pages = Vec::new();
         loop {
             let page = self
@@ -304,7 +564,7 @@ impl Engine {
                     &address,
                     Read {
                         parameters: parameters.clone(),
-                        count: listing.then_some(count),
+                        count: Some(count),
                         after,
                         ..Default::default()
                     },
@@ -322,7 +582,11 @@ impl Engine {
                 })
                 .collect::<Vec<_>>();
             pages.push(page);
-            if !listing || placed.len() < count as usize {
+            unshown += placed
+                .iter()
+                .filter(|(_, id)| !reading.shown.contains(&row_key(id)))
+                .count();
+            if placed.len() < count as usize || (!listing && unshown > PAGE_ROWS) {
                 break;
             }
             let (_, next) = placed.into_iter().max().ok_or("Missing catalog cursor")?;
@@ -337,6 +601,7 @@ impl Engine {
             e.rows.as_ref(),
             listing.then_some(self.delegate),
             &self.ceiling,
+            reading,
         )
     }
 
@@ -347,7 +612,9 @@ impl Engine {
             .find(|r| r.pointer == "/target")
             .ok_or_else(invalid)?
             .referent;
-        let addr = parse_lenient(&reference.identity, None)?;
+        // A handle of any kind passes the loop's check of this position, and
+        // what it names need not be an address.
+        let addr = parse_lenient(&reference.identity, None).map_err(|_| invalid())?;
         let Some(Entity::Row(id)) = addr.entity() else {
             return Err(invalid().into());
         };
@@ -383,7 +650,7 @@ impl Engine {
             arguments(call, e, true)?
         };
         let description = catalog::description(&d)?;
-        let mut out = self.read(&base, e, args, false).await?;
+        let mut out = self.read(&base, e, args, false, call, true).await?;
         out.label = Some(join(
             out.label.as_ref().unwrap_or(&self.ceiling),
             &description,
@@ -450,9 +717,240 @@ mod tests {
             field(2, Type::Reference(5)),
             field(3, Type::Instance(7)),
         ]);
-        let out = projection(&space, vec![page], Some(&schema), None, &Label::default()).unwrap();
+        let out = projection(
+            &space,
+            vec![page],
+            Some(&schema),
+            None,
+            &Label::default(),
+            Reading::default(),
+        )
+        .unwrap();
         assert_eq!(out.referents[1].shape, "relation/37");
         assert_eq!(out.referents[2].kind, "instance");
+    }
+
+    // AGENT-36. The client reads a field by its name or its ID.
+    #[test]
+    fn a_field_id_cannot_carry_an_address_past_the_reference_check() {
+        use commonfabric_core_protocol::describe::Field;
+        let field = |id, name: &str, ty| Field {
+            id,
+            ty,
+            name: name.into(),
+            label: String::new(),
+            optional: true,
+        };
+        let shop = Type::Record(vec![field(5, "shop", Type::Instance(7))]);
+        let event = Type::Record(vec![field(2, "at", shop)]);
+        let held = [Reference {
+            pointer: "/handles/0".into(),
+            referent: Referent {
+                space: None,
+                identity: "held".into(),
+                kind: "instance".into(),
+                shape: "instance".into(),
+                label: None,
+            },
+            held: None,
+        }];
+        let check = |mut args: Value| references(&event, &mut args, "", &held, true).map(|()| args);
+        assert_eq!(
+            check(json!({"at":{"shop":0}})).unwrap(),
+            json!({"at":{"shop":"held"}})
+        );
+        for args in [
+            json!({"at":{"5":"cf://example.com/other"}}),
+            json!({"2":{"shop":"cf://example.com/other"}}),
+            json!({"at":{"shop":"cf://example.com/other"}}),
+        ] {
+            assert!(check(args.clone()).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn t_tool_4_a_page_ends_at_the_bound_and_begins_with_a_larger_row() {
+        use commonfabric_core_protocol::{outcome::Value as Data, payload::server};
+
+        let long = "spelt".repeat(VIEW_BYTES as usize / 5 + 1);
+        let breads = ["rye", &long, "oat"];
+        let list = || {
+            let mut w = Writer::payload();
+            for word in [0, 1, 7, 0, breads.len() as u32] {
+                w.u32(word).unwrap();
+            }
+            for (id, bread) in (0..).zip(breads) {
+                w.byte(2).unwrap();
+                w.bytes(&[id; 32]).unwrap();
+                w.byte(1).unwrap();
+                w.u32(0).unwrap();
+                if id == 0 {
+                    evidence::encode(&mut w, &client::Label::default()).unwrap();
+                }
+                w.u32(1).unwrap();
+                w.u32(4).unwrap();
+                w.bytes(&[1, 0, 1]).unwrap();
+                server::values(&mut w, &Data::text(&bread.into()), 0).unwrap();
+                w.u32(0).unwrap();
+                w.u32(0).unwrap();
+            }
+            let edits = breads.map(|bread| json!({"op":"update","fields":{"4":bread}}));
+            Delivery {
+                changes: decode_projection(&w.finish(), false).unwrap(),
+                json: json!({"edits":edits}),
+            }
+        };
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let read = |shown| {
+            let reading = Reading {
+                prefix: "page:orders:".into(),
+                shown,
+                more: "more".into(),
+                ..Default::default()
+            };
+            let none = Label::default();
+            projection(&space, vec![list()], None, None, &none, reading).unwrap()
+        };
+        let fields = |out: &ToolOutcome| out.view.clone().unwrap().fields.unwrap();
+        // The raw output has whole rows, and no other page's rows.
+        let raw = |out: &ToolOutcome, breads: &[&str]| {
+            let Some(Content::Inline(raw)) = &out.raw else {
+                panic!("{:?}", out.raw);
+            };
+            let row = |bread: &&str| json!({"op":"update","fields":{"4":bread}});
+            let rows: Vec<_> = breads.iter().map(row).collect();
+            assert_eq!(raw.as_array().unwrap().len(), 1);
+            assert_eq!(raw[0]["edits"], json!(rows));
+        };
+
+        let first = read(BTreeSet::new());
+        assert_eq!(
+            fields(&first)["rows"],
+            json!([{"row":null,"fields":{"4":"rye"}}])
+        );
+        raw(&first, &breads[..1]);
+        let [row, page] = first.referents.as_slice() else {
+            panic!("{:?}", first.referents);
+        };
+        assert_eq!((row.kind.as_str(), page.kind.as_str()), ("row", PAGE));
+        assert_eq!(first.view.unwrap().field_referents[1].pointer, "/more");
+        let shown = rows_of(page.identity.strip_prefix("page:orders:").unwrap()).unwrap();
+        assert_eq!(shown.len(), 1);
+
+        let last = read(shown);
+        let fields = fields(&last);
+        assert!(fields.to_string().len() < VIEW_BYTES as usize);
+        assert!(fields.get("more").is_none());
+        assert_eq!(last.referents.len(), 2);
+        assert_eq!(fields["rows"][1]["fields"]["4"], "oat");
+        let text = fields["rows"][0]["fields"]["4"].as_str().unwrap();
+        let (start, cut) = text.split_once('\n').unwrap();
+        assert!(long.starts_with(start) && start.len() >= 1 << 14);
+        let (some, all) = (start.len(), long.len());
+        assert_eq!(
+            cut,
+            format!("[The text was cut: {some} of its {all} bytes are shown.]")
+        );
+        raw(&last, &breads[1..]);
+    }
+
+    /// Instances that one agent made, one under each of `labels`.
+    fn labeled(labels: &[Label]) -> Delivery {
+        let mut w = Writer::payload();
+        for word in [0, 1, 7, 0, labels.len() as u32] {
+            w.u32(word).unwrap();
+        }
+        let mut named = Vec::new();
+        for (i, label) in (0u32..).zip(labels) {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            w.byte(2).unwrap();
+            w.bytes(&id).unwrap();
+            w.byte(1).unwrap();
+            // A label is written once, where it is first named.
+            let at = named.iter().position(|l| *l == label);
+            w.u32(at.unwrap_or(named.len()) as u32).unwrap();
+            if at.is_none() {
+                evidence::encode(&mut w, &label.0).unwrap();
+                named.push(label);
+            }
+            w.u32(0).unwrap();
+        }
+        let agent = json!({"op":"update","fields":{"7":hex::encode([5; 32])}});
+        Delivery {
+            changes: decode_projection(&w.finish(), false).unwrap(),
+            json: json!({"edits":vec![agent; labels.len()]}),
+        }
+    }
+
+    fn private(seed: u8) -> Label {
+        let mut label = Label::default();
+        let user = SigningKey::from_seed(&[seed; 32]);
+        label
+            .0
+            .confidentiality
+            .push(vec![Atom::User(user.did().to_string())]);
+        label
+    }
+
+    #[test]
+    fn t_tool_4_a_page_carries_the_labels_of_rows_it_does_not_show() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let read = |labels: &[Label], reading| {
+            let agent = Some([5; 32]);
+            let ceiling = Label::default();
+            projection(
+                &space,
+                vec![labeled(labels)],
+                None,
+                agent,
+                &ceiling,
+                reading,
+            )
+            .unwrap()
+        };
+        let more = |out: &ToolOutcome| {
+            let fields = out.view.as_ref().unwrap().fields.as_ref().unwrap();
+            fields.get("more").is_some()
+        };
+        let begin = |references: &[Reference], parameters: &[u8]| {
+            let more = "more".to_string();
+            Reading::of(references, &space, parameters, more, &Label::default())
+        };
+        // One label of its own on the first row, and one on the row that
+        // tells whether rows follow.
+        let mut labels = vec![Label::default(); PAGE_ROWS + 1];
+        labels[0] = private(1);
+        labels[PAGE_ROWS] = private(2);
+        let first = read(&labels, begin(&[], b"open").unwrap());
+        assert!(more(&first));
+        assert_eq!(first.label, Some(join(&private(1), &private(2))));
+
+        // A handle's label is the outcome's. The next page depends on it,
+        // whatever the rows that were shown have become.
+        let mut referent = first.referents.last().unwrap().clone();
+        assert_eq!((referent.kind.as_str(), &referent.label), (PAGE, &None));
+        referent.label = first.label.clone();
+        let held = [Reference {
+            pointer: "/more".into(),
+            referent,
+            held: None,
+        }];
+        labels.fill(Label::default());
+        let last = read(&labels, begin(&held, b"open").unwrap());
+        assert!(!more(&last));
+        assert_eq!(last.referents.len(), 1);
+        assert_eq!(last.label, first.label);
+
+        // Of a row that a later page does not show again, too.
+        labels[1] = private(4);
+        let last = read(&labels, begin(&held, b"open").unwrap());
+        let all = join(first.label.as_ref().unwrap(), &private(4));
+        assert_eq!(last.label, Some(all));
+
+        assert!(begin(&held, b"finished").is_err());
     }
 
     #[test]
@@ -461,15 +959,6 @@ mod tests {
 
         let owner = SigningKey::from_seed(&[3; 32]);
         let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
-        let private = |seed| {
-            let mut label = Label::default();
-            let user = SigningKey::from_seed(&[seed; 32]);
-            label
-                .0
-                .confidentiality
-                .push(vec![Atom::User(user.did().to_string())]);
-            label
-        };
         let row = private(1);
         let delegate = private(2);
         let mut w = Writer::payload();
@@ -493,7 +982,15 @@ mod tests {
             changes: decode_projection(&w.finish(), false).unwrap(),
             json: json!({"edits":[{"op":"update","fields":{"7":hex::encode([4;32])}}]}),
         };
-        let out = projection(&space, vec![page], None, Some([5; 32]), &Label::default()).unwrap();
+        let out = projection(
+            &space,
+            vec![page],
+            None,
+            Some([5; 32]),
+            &Label::default(),
+            Reading::default(),
+        )
+        .unwrap();
         assert!(out.referents.is_empty());
         assert_eq!(out.view.unwrap().fields, Some(json!({"rows":[]})));
         assert_eq!(out.label, Some(join(&row, &delegate)));
@@ -527,7 +1024,15 @@ mod tests {
             changes: decode_projection(&w.finish(), false).unwrap(),
             json: json!({"edits":[{"op":"update","fields":{}},{"op":"update","fields":{}}]}),
         };
-        let out = projection(&space, vec![page], None, None, &Label::default()).unwrap();
+        let out = projection(
+            &space,
+            vec![page],
+            None,
+            None,
+            &Label::default(),
+            Reading::default(),
+        )
+        .unwrap();
         assert_eq!(out.label, Some(join(&labels[0], &labels[1])));
         assert_eq!(out.referents.len(), 2);
         for (r, label) in out.referents.iter().zip(labels) {

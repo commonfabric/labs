@@ -430,6 +430,20 @@ impl Client {
         headers: &[Header],
         body: Vec<u8>,
     ) -> Result<Reply, HttpError> {
+        self.send_with_idle(target, method, path, headers, body, self.idle)
+            .await
+    }
+
+    /// Sends one request using an explicit per-request idle timeout.
+    pub(crate) async fn send_with_idle(
+        &self,
+        target: &Target,
+        method: &'static str,
+        path: &str,
+        headers: &[Header],
+        body: Vec<u8>,
+        idle: Duration,
+    ) -> Result<Reply, HttpError> {
         let mut request = Request::builder()
             .method(method)
             .uri(target.path(path))
@@ -449,13 +463,18 @@ impl Client {
                 request,
                 async { self.open(target).await.map(TokioIo::new) },
                 self.connect,
-                self.idle,
+                idle,
             )
             .await
     }
 }
 
 impl Reply {
+    /// Updates the idle bound applied while reading this response's body.
+    pub(crate) fn set_idle(&mut self, idle: Duration) {
+        self.idle = idle;
+    }
+
     /// The value of a header, where it is text.
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.to_str().ok()

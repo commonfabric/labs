@@ -572,6 +572,7 @@ async fn delegation_then_row_write_advances_the_attached_browser() {
     let link = Delegation::issue(
         &socket::key(7),
         socket::key(4).did().clone(),
+        Some(socket::key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now - 1000,

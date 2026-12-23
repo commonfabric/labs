@@ -8,7 +8,7 @@ use crate::{
     connection::{self, Access, Admission},
     describe, export,
     home::Home,
-    run,
+    init, run,
     service::{Grant, Injected, Service},
     sign_in::{self, Auth},
     socket::Socket,
@@ -39,6 +39,15 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
   auth logout GATEWAY [--owner OWNER]
       Signs in to a gateway, stores the API key on standard input, or removes
       the credential.
+  config init --adapter openai-compatible --format responses|chat-completions
+      --address URL --model MODEL [--owner OWNER | --key-variable NAME | --no-key]
+  config init --adapter codex --address URL --model MODEL
+      --sign-in-address URL --client-id ID [--owner OWNER]
+      Writes a first configuration and a profile into a home that has neither,
+      and prints the commands that lead to a first run. It changes no file
+      that exists. Both forms take --gateway NAME and --profile NAME, which
+      are `main` where not stated, and --fabric FILE, which adds the file's
+      entry of the Fabric provider to the profile.
   config check | config path
       Checks the home's files, or prints the home's path.
   models
@@ -264,7 +273,7 @@ fn command(mut given: Vec<String>) -> Result<u8, End> {
         }
         "export" => export(Arguments::read(given, &["--session", "--to"], &[])?),
         "auth" => auth(Arguments::read(given, &["--owner"], &["--device"])?),
-        "config" => config(Arguments::read(given, &[], &[])?),
+        "config" => config(Arguments::read(given, INIT, &["--no-key"])?),
         "models" => models(Arguments::read(given, &[], &[])?),
         "whoami" => whoami(Arguments::read(given, &[], &[])?),
         "help" | "--help" | "-h" => {
@@ -559,9 +568,57 @@ fn auth(mut arguments: Arguments) -> Result<u8, End> {
     Ok(0)
 }
 
-fn config(arguments: Arguments) -> Result<u8, End> {
+/// The options of `config init` that take a value.
+const INIT: &[&str] = &[
+    "--adapter",
+    "--format",
+    "--address",
+    "--model",
+    "--gateway",
+    "--profile",
+    "--owner",
+    "--key-variable",
+    "--sign-in-address",
+    "--client-id",
+    "--fabric",
+];
+
+fn init(mut arguments: Arguments) -> Result<u8, End> {
+    let options = init::Options {
+        adapter: arguments.required("--adapter")?,
+        format: arguments.value("--format")?,
+        address: arguments.required("--address")?,
+        model: arguments.required("--model")?,
+        gateway: arguments.value("--gateway")?,
+        profile: arguments.value("--profile")?,
+        owner: arguments.value("--owner")?,
+        key_variable: arguments.value("--key-variable")?,
+        no_key: arguments.flag("--no-key"),
+        sign_in_address: arguments.value("--sign-in-address")?,
+        client_id: arguments.value("--client-id")?,
+        fabric: arguments.value("--fabric")?,
+    };
+    let named = arguments.home.is_some();
     let home = Home::open(arguments.home)?;
+    let files = init::Files::new(&home, options).map_err(End::Arguments)?;
+    files.write(&home)?;
+    println!("Wrote {}", home.configuration_file().display());
+    println!("Wrote {}", home.profiles_file().display());
+    println!("{}", files.next(named.then(|| home.path())));
+    Ok(0)
+}
+
+fn config(arguments: Arguments) -> Result<u8, End> {
     let words: Vec<&str> = arguments.rest.iter().map(String::as_str).collect();
+    if words == ["init"] {
+        return init(arguments);
+    }
+    if !arguments.values.is_empty() || !arguments.flags.is_empty() {
+        return Err(End::Arguments(
+            "Only `config init` takes options other than `--home`.".into(),
+        ));
+    }
+    let home = Home::open(arguments.home)?;
     match &words[..] {
         ["path"] => println!("{}", home.path().display()),
         ["check"] => {
@@ -576,7 +633,9 @@ fn config(arguments: Arguments) -> Result<u8, End> {
             );
         }
         _ => {
-            return Err(End::Arguments("`config` takes `check` or `path`.".into()));
+            return Err(End::Arguments(
+                "`config` takes `init`, `check`, or `path`.".into(),
+            ));
         }
     }
     Ok(0)

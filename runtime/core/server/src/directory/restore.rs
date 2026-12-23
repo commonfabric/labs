@@ -5,7 +5,7 @@ use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
     binding::{self, Error},
-    events::EventTarget,
+    events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
     outbox::{Attempt, Outbox},
 };
@@ -866,8 +866,10 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
     Ok(())
 }
 
-// The open store registers this VFS. All writers must truncate the old WAL
-// frames when starting a new cycle or the store can reject the next open.
+// The open store registers this VFS. It removes old WAL frames when a write
+// starts a new cycle, and those after the last commit at a connection's first
+// write. Without that the store can reject the next open. Each connection from
+// here therefore makes one transaction.
 pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
@@ -942,6 +944,9 @@ pub(super) struct DeferredScan {
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
     pub targets: std::collections::BTreeSet<Vec<u8>>,
+    /// The rules whose trigger query failed in this scan.
+    #[serde(default)]
+    pub failed: std::collections::BTreeSet<u32>,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -969,7 +974,7 @@ pub(super) fn settle_withdrawn(
 pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> HostResult<()> {
     space_writer(database)?.execute(
         "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
-        params![ingress, rmp_serde::to_vec(scan)?],
+        params![ingress, rmp_serde::to_vec_named(scan)?],
     )?;
     Ok(())
 }
@@ -987,19 +992,57 @@ pub(super) fn deferred_scan(database: &Path, ingress: u64) -> HostResult<Option<
     Ok(bytes.map(|b| rmp_serde::from_slice(&b)).transpose()?)
 }
 
+/// The writer of an event, and the depth at which it was first found.
+#[derive(Serialize, Deserialize)]
+pub(super) struct IssueWriter {
+    actor: PrincipalId,
+    session: Option<super::SpaceId>,
+    proof: Option<commonfabric_core_store::space::Provenance>,
+    #[serde(default)]
+    pub depth: u32,
+}
+
+impl IssueWriter {
+    fn new(writer: &super::routing::RuleWriter, depth: u32) -> Self {
+        Self {
+            actor: writer.actor,
+            session: writer.session,
+            proof: writer.proof.clone(),
+            depth,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn actor(&self) -> PrincipalId {
+        self.actor
+    }
+
+    pub fn is(&self, writer: &super::routing::RuleWriter) -> bool {
+        (self.actor, self.session, &self.proof) == (writer.actor, writer.session, &writer.proof)
+    }
+}
+
+/// The events that `batch` caused and that have not been sent.
+pub(super) fn pinned_issues(database: &Path, batch: u64) -> HostResult<Vec<Vec<u8>>> {
+    Ok(reader(database)?
+        .prepare("SELECT target FROM issue_sources WHERE source=?")?
+        .query_map([batch], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
 /// observe the same key but cannot substitute their own authority.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
-    writer: &super::routing::RuleWriter,
+    (writer, depth): (&super::routing::RuleWriter, u32),
     targets: impl Iterator<Item = EventTarget>,
-) -> HostResult<Vec<(super::routing::RuleWriter, bool)>> {
+) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
-    let bytes = rmp_serde::to_vec(writer)?;
+    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth))?;
     for target in targets {
         let key = target.encode();
         if tx.execute(
@@ -1521,6 +1564,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deferred_scan_without_a_record_of_failures_can_be_read() -> HostResult<()> {
+        let actor = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::new(actor, None);
+        let targets = std::collections::BTreeSet::from([vec![2u8]]);
+        let bytes = rmp_serde::to_vec(&(&writer, 3u64, &targets))?;
+        let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
+        assert_eq!((scan.deadline, scan.targets), (3, targets));
+        assert!(scan.failed.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("space.sqlite");
@@ -1563,16 +1618,16 @@ mod tests {
                 &path,
                 Some(batch),
                 None,
-                &writer,
+                (&writer, batch as u32),
                 markers.into_iter().map(target),
             )?;
-            assert_eq!(writers[0].0.actor.0, [10; 32]);
+            assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
             assert_eq!(writers[0].1, batch == 10);
             assert!(
                 writers
                     .iter()
                     .skip(1)
-                    .all(|(w, owns)| *owns && w == &writer)
+                    .all(|(w, owns)| *owns && w.is(&writer) && w.depth == 20)
             );
             db.execute(
                 "UPDATE events SET outcome=? WHERE ingress=?",

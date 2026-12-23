@@ -11,8 +11,8 @@ use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
     plan::{
-        ExecutablePlan, InputDef, InputId, InputKind, LineageId, PlanHash, RefKind, SiteId,
-        SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
+        ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
+        SiteId, SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
@@ -29,7 +29,7 @@ use commonfabric_core_store::{
         RelationKey, Value,
         outcome::{Disposition, ReasonClass},
     },
-    sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
+    sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
     space::Provenance,
 };
@@ -122,14 +122,13 @@ pub enum SaveRefusal {
     Claim { actual: PlanHash },
     Condition { present_revision: Option<u64> },
     Upgrade(UpgradeRejection),
-    Downgrade,
     MigrationRequired,
 }
 
 impl SaveRefusal {
     pub fn class(self) -> ReasonClass {
         match self {
-            Self::Condition { .. } | Self::Downgrade => ReasonClass::Guard,
+            Self::Condition { .. } => ReasonClass::Guard,
             _ => ReasonClass::Invalid,
         }
     }
@@ -1062,10 +1061,16 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let source = self
-            .installed_source(saved.plan_hash)?
-            .filter(|b| Some(b.bundle_hash) == saved.bundle_id)
-            .ok_or(INVALID)?;
+        // A release and a later save can run one plan from different sources.
+        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
+        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
+            Some(source) => source,
+            None => self
+                .store
+                .source_bundle(saved.plan_hash)?
+                .filter(current)
+                .ok_or(INVALID)?,
+        };
         Ok((saved, source))
     }
 
@@ -1339,7 +1344,6 @@ impl SpaceInstance {
 
         let base = branch.as_ref().map_or(u64::MAX, Branch::base_batch);
         let mut previous = None;
-        let mut downgrade = false;
         let mut revision = 0;
         if let Some(versions) = self.admin.versions.get(&lineage) {
             for &(_, version) in versions
@@ -1349,9 +1353,6 @@ impl SpaceInstance {
                 previous = version;
                 if let Some(v) = version {
                     revision = v.revision;
-                    downgrade |= v.plan_hash == plan_hash;
-                } else {
-                    downgrade = false;
                 }
             }
         }
@@ -1386,7 +1387,6 @@ impl SpaceInstance {
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
-                    downgrade |= saved.plan_hash == plan_hash;
                     private = Some(plan);
                 }
             }
@@ -1498,18 +1498,6 @@ impl SpaceInstance {
                 && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
             refusal = Some(SaveRefusal::MigrationRequired);
-        }
-        if downgrade && plan_hash != verified.hash() {
-            // FOLLOW-47. After unfollow, recompiling earlier modules against
-            // the release lock is a new revision. The ordinary upgrade checks
-            // above still require the lock to extend the current one.
-            let from_release = match previous {
-                Some(saved) if branch.is_none() => self.release_files(saved)?.is_some(),
-                _ => false,
-            };
-            if !from_release {
-                refusal = Some(SaveRefusal::Downgrade);
-            }
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
@@ -1942,6 +1930,33 @@ fn compatible_value(
     }
 }
 
+/// Resolve the interface of a required or optional instance slot.
+/// Optionality changes whether the handle may be absent.
+pub fn instance_interface(plan: &ExecutablePlan, slot: &InputDef) -> Option<InterfaceId> {
+    let ty = match plan.types[slot.ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => slot.ty,
+    };
+    match plan.types[ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+fn instance_binding(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    id: InputId,
+    slot: &InputDef,
+    binding: &Binding,
+) -> bool {
+    matches!(&binding.source, Source::Instance(edge)
+        if instance_interface(plan,slot).is_some_and(|i| i.0 == edge.interface)
+            && edge.consumer == hash.0 && edge.input == id.0)
+}
+
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
 pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
@@ -1969,6 +1984,7 @@ pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Bindi
 
 /// Initial browser state checked against the installed plan by the host.
 pub struct InitialState {
+    pub external: Vec<commonfabric_core_store::instances::ExternalInstance>,
     pub descriptor: Option<Vec<u8>>,
     pub members: Vec<InputId>,
     pub rows: Vec<(RelationKey, Row)>,
@@ -2114,18 +2130,10 @@ impl SpaceInstance {
         let mut members = Vec::new();
         for (&id, slot) in &plan.inputs {
             let ty = &plan.types[slot.ty.0 as usize];
-            let inner = match ty {
-                TypeDef::Optional { value } => &plan.types[value.0 as usize],
-                _ => ty,
-            };
             match bindings.get(&id) {
-                Some(value) if compatible(&plan, slot, value) => {}
-                Some(Binding {
-                    source: Source::Instance(edge),
-                    ..
-                }) if matches!(inner, TypeDef::Reference { kind: RefKind::Instance { interface } }
-                        if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
-                    {}
+                Some(value)
+                    if compatible(&plan, slot, value)
+                        || instance_binding(&plan, saved.plan_hash, id, slot, value) => {}
                 Some(Binding {
                     source: Source::Instance(edge),
                     ..
@@ -2179,8 +2187,8 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let (descriptor, mut rows) = initial
-            .map(|state| (state.descriptor, state.rows))
+        let (descriptor, mut rows, external) = initial
+            .map(|state| (state.descriptor, state.rows, state.external))
             .unwrap_or_default();
         let defaults = super::collection_defaults(
             &self.store,
@@ -2211,6 +2219,9 @@ impl SpaceInstance {
                 operation.map(|(event, pos)| (content_hash(event), pos)),
             ),
             |writer| {
+                for address in external {
+                    writer.bind_external_instance(address)?;
+                }
                 writer.create_instance(instance, bindings)?;
                 // RULING-PENDING(IDENT-26) Creation and visibility commit together.
                 if let Some(class) = existence {
@@ -2318,29 +2329,29 @@ impl SpaceInstance {
         self.editable(actor, id)?;
         let current = self.store.read(|s| s.instance(id))?.ok_or(INVALID)?;
         let plan = self.plan(current.plan)?;
-        if !plan
-            .inputs
-            .get(&input)
-            .is_some_and(|slot| compatible(&plan, slot, binding))
+        let slot = plan.inputs.get(&input).ok_or(ReasonClass::Invalid)?;
+        let handle = instance_binding(&plan, current.plan, input, slot, binding);
+        if !handle && !compatible(&plan, slot, binding) {
+            return Err(ReasonClass::Invalid.into());
+        }
+        let prior = self.store.read(|s| Ok(s.bindings(id)?.remove(&input)))?;
+        if prior.is_none()
+            && !(handle && matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. }))
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let prior = self
-            .store
-            .read(|s| Ok(s.bindings(id)?.remove(&input)))?
-            .ok_or(ReasonClass::Invalid)?;
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
         let batch = self.next_batch()?;
         let mut rows = projection::load(&self.store, projection::BINDINGS)?;
         let key = content_hash(&batch.to_le_bytes());
-        if let Source::Value(value) = prior.source {
+        if let Some(Source::Value(value)) = prior.map(|b| b.source) {
             let mut row = projection::row(key, batch, value.value);
             row.existence = value.label;
             rows.insert(key, row);
         }
         self.write_admin(call, Change::Bind(id, input), |writer| {
-            writer.rebind(id, input, binding)?;
             update(writer)?;
+            writer.rebind(id, input, binding)?;
             projection::publish(writer, projection::BINDINGS, rows)
         })
     }
@@ -2365,7 +2376,7 @@ impl SpaceInstance {
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
     }
 
-    /// Restores the scalar bindings visible at a retained branch base.
+    /// Restores the scalar and instance bindings visible at a retained branch base.
     /// Missing prior evidence fails closed instead of substituting main.
     pub fn bindings_at(
         &self,
@@ -2379,6 +2390,7 @@ impl SpaceInstance {
         }
         Ok(self.store.read(|snapshot| {
             let mut bindings = snapshot.bindings(id)?;
+            let mut absent = Vec::new();
             for (&input, binding) in &mut bindings {
                 let Some(&(batch, _)) = self
                     .admin
@@ -2388,6 +2400,14 @@ impl SpaceInstance {
                 else {
                     continue;
                 };
+                if matches!(binding.source, Source::Instance(_)) {
+                    let position = self.prior_binding_batch(id, input, base).ok_or(INVALID)?;
+                    match snapshot.binding_change(position, id, input)? {
+                        Some(previous) => *binding = previous,
+                        None => absent.push(input),
+                    }
+                    continue;
+                }
                 let prior = projection::get(
                     &self.store,
                     projection::BINDINGS,
@@ -2398,6 +2418,9 @@ impl SpaceInstance {
                     value: prior.fields[&1].clone(),
                     label: prior.existence,
                 });
+            }
+            for input in absent {
+                bindings.remove(&input);
             }
             Ok(bindings)
         })?)
@@ -2881,13 +2904,16 @@ impl SpaceInstance {
     }
 
     /// A retained event is individually undoable only when its batch
-    /// contains no other event. M11.3 stores prior values per batch.
+    /// contains no other event. M11.3 stores prior values per batch. The
+    /// hook writes the text index entries of the changed rows. Without one
+    /// the commit unpublishes the indexes over their collections.
     pub fn undo(
         &mut self,
         session: Session,
         sender: PrincipalId,
         event_id: &[u8],
         now_ms: i64,
+        derive: Option<&mut dyn DeriveHook>,
     ) -> Result<UndoReport> {
         let actor = session.principal;
         let role = self.require_role(actor)?;
@@ -2918,6 +2944,7 @@ impl SpaceInstance {
             &mut self.store,
             target.0,
             &call.event(None),
+            derive,
             |report| undo_result(report).into(),
         )?)
     }

@@ -73,9 +73,9 @@ comments:
 A pull request's labels say how much its run runs, in one vocabulary every
 repository uses: `ci: full` runs everything, and `ci: <n>x` multiplies the tests
 chosen by score by n, which are none on a `nightly` platform. The `ci:`
-namespace holds these run-size labels alone. A repository adds no other `ci:`
-label, and the lane-count job refuses any label beginning `ci:` in another form.
-A need such as "run this lane when that file changes" or "always run this suite"
+namespace holds these and the labels a repository lists in `ownLabels`, which
+the lane-count job passes over; it refuses any other label beginning `ci:`. A
+need such as "run this lane when that file changes" or "always run this suite"
 is expressed in the topology, as a suite, a variant, or a `reachedBy`
 declaration, not as a label.
 
@@ -133,6 +133,78 @@ paths it is handed as repository-relative arguments, such as `cf test`; it
 measures into the directory `measuringInto()` gives its own name. A command
 suite or a path suite asked for a unit it does not hold throws.
 
+A suite of Rust tests is one `cargoSuite()` (`./cargo`) builds, over one Cargo
+build configuration: the workspace, the `cargoArgs` every command takes (such as
+`--locked`), the `features` its tests are built with, the variables its commands
+run with, the commands and `cargo build` steps a batch runs first for the units
+that need them (such as one writing fixtures some tests read, or a build of
+another package's binary some tests start), and which tests marked `#[ignore]`
+it runs. Its units are the targets `cargoTargets()` reads from the workspace's
+manifests, each named by its root source file, such as `core/server/src/lib.rs`
+or `core/server/tests/wire.rs`. `cargoCrates()` reads, from the same manifests,
+each crate with the crates of the workspace it depends on, so that a repository
+can make a check that builds a crate reachable by a change to that crate or to
+any crate it depends on. The manifests are read without Cargo, so anything that
+lists a repository's tests, a workstation's local run among them, needs no Rust
+toolchain. The reading follows the part of Cargo's rules the workspaces it
+serves use: members named by path, packages of the 2018 edition or later, the
+targets Cargo finds in their usual places and those a manifest declares, path
+dependencies between members, and features. A manifest that reaches past that
+part, with a member glob, an `auto*` key, an inherited dependency or the like,
+throws, naming the field, which is a reason to extend `src/cargo/manifest.ts`.
+The check `src/cargo/metadata.ts <workspace>`, run where there is one, fails
+where the reading differs from what `cargo metadata` says, and a repository with
+a Rust workspace runs it over that workspace as a check of its own; the tests in
+`test/cargo/` run it over their fixture. A target is reached by the files of its
+modules, which `src/cargo/modules.ts` reads from its root by the rules rustc
+follows, for the forms the runtime's crates use, and throws for any other form,
+naming the file and the form. A test of a target is written in the files of the
+nearest module around it that has files of its own, and a change makes it
+mandatory only where it changes one of those. A target's names are qualified by
+its file. A target whose manifest says `harness = false` runs whole, as one test
+named for the target, and one whose binary lists no tests, as most binaries do,
+is one test named for the target and skipped. `cargoSuite()` throws for a target
+needing a feature the suite does not turn on. `featuresOff()` throws where a
+feature the target needs and the suite leaves off is one another member can turn
+on through its dependency on the target's package: Cargo unifies features across
+the packages one build selects, so whether it builds the target would depend on
+which packages a build selects with it. A library's doctests are not among its
+tests: a repository whose libraries hold doctests runs `cargo test --doc` as a
+check.
+
+A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
+the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
+every package of the suite and turns on its features, so that every batch
+resolves its tests' features alike and reuses one set of dependency builds. A
+`cargo build` step takes only the suite's `cargoArgs`, and its own arguments
+choose what it builds. Cargo chooses targets by kind and name across the
+packages it selects, so a batch also builds, without running them, the other
+packages' targets of the kinds it chose, such as every library's tests where it
+runs one. A target Cargo built no binary for fails with the compiler's errors in
+it, or with every error of the build where none was in the target itself. It
+asks each test binary for its tests with `--list`, records each test the skip
+list names as skipped, and runs every other test in a process of its own, from
+its package's directory, with the variables and library search path `cargo test`
+would give it, in the order the run's seed shuffles them into and one for each
+processor at a time (`jobs` sets another number). Each result is in the spool as
+soon as its test ends. Where the batch measures a member, the driver builds the
+workspace's own crates with `-C instrument-coverage` through a
+`RUSTC_WORKSPACE_WRAPPER` kept in the workspace's target directory, so the
+dependencies are the ones an uninstrumented build uses and both builds stay
+cached side by side. It then writes an LCOV report of the member's measured
+targets, and of the binaries the build wrote for them to start, with the
+toolchain's `llvm-profdata` and `llvm-cov`. Listing a measured target's tests
+leaves a profile too, which runs none of its code, so a measured target whose
+tests all go unrun, or that has none, reports every line unrun rather than
+nothing. A binary holding none of the workspace's instrumented code, such as the
+host's build of a crate written for another architecture, has no coverage
+mapping, which `llvm-objdump` shows, and is left out of the report. Every other
+instrumented process writes its profile into the batch's own directory, outside
+the checkout. A suite needs the capability `cargoCapability(directories)`
+returns, which a repository registers under `cargo`. It provides the toolchain
+each listed directory pins and that toolchain's `llvm-tools` component. The
+tests in `test/cargo/` drive Cargo over a fixture workspace and need it too.
+
 A runner other than `deno test` writes what a run did in the results-file format
 of `@commonfabric/test-support/records` into the spool the context names, reads
 the skip list the context names, and shuffles by the seed from
@@ -140,9 +212,11 @@ the skip list the context names, and shuffles by the seed from
 runner's output.
 
 A capability opens a piece of setup once per lane and hands the suites that
-asked for it the environment it exports. One whose state makes coverage measured
-under it incomparable with a usual run, such as a cache it found empty, says so
-in its `OpenCapability.incomparable`; the lane writes that to
+asked for it the environment it exports. Where several of a suite's capabilities
+export `PATH`, each one's own directories are put before the lane's path, so a
+suite finds every one's tools. One whose state makes coverage measured under it
+incomparable with a usual run, such as a cache it found empty, says so in its
+`OpenCapability.incomparable`; the lane writes that to
 `coverage-incomparable.txt` beside its reports, and the coverage report marks
 the repository-wide figure it publishes from such a run.
 

@@ -51,16 +51,19 @@ mod derivations;
 mod editors;
 pub use editors::TextEditor;
 mod effects;
+mod facts;
 mod flows;
 mod imports;
+mod member_query;
+pub use member_query::{MemberQuery, MemberResult, Translation};
 mod lookup;
 mod profile;
 mod query;
-pub use lookup::{Equality, Lookup, ReferenceLookup, reference_lookup, row_lookup};
+pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_lookup, row_lookup};
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{safe_preview_url, safe_property, safe_url};
+pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
 
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
@@ -703,8 +706,7 @@ fn check_sections(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget)?;
-    schema.predecessor = predecessor;
+    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;

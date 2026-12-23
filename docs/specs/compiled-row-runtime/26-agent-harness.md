@@ -145,9 +145,14 @@ of a session of its own (AGENT-39).
 - **AGENT-10.** A run has limits on model requests, tool calls, elapsed time,
   bytes of output, the size of its context, and cost. Each is in the snapshot.
   The model is told when two requests remain. A run that ends at a limit fails
-  with the limit's name (AH-LIFE-4). Elapsed time is counted on the wall clock
-  from the event that started the run, so time in which the machine slept or no
-  process ran counts.
+  with the limit's name (AH-LIFE-4). Within a process (including in-process
+  reloads and delegated children bounded by their parent's remaining budget),
+  elapsed time is counted on the monotonic active clock from when the run
+  started, so time in which the machine slept does not count toward
+  `elapsed_ms`. When a run is recovered across a process restart where the
+  prior process's monotonic clock origin is unavailable, the remaining budget
+  falls back to wall-clock elapsed time since the run's start event, so time
+  spent without a running process still counts on cross-process recovery.
 
 ### A turn
 
@@ -233,13 +238,15 @@ of a session of its own (AGENT-39).
   providers' calls and its children, and waits until every process the run
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
   request to cancel is stored when it arrives, before it is answered, so a run
-  whose process ends after a cancel was accepted is canceled when it is resumed
-  and is not continued. A call that was sent before its run ended, by a cancel
-  or by a limit, is never recorded as not run. Its provider is asked to cancel
-  it and then for its outcome, within a bound, and an outcome it gives is
-  recorded as the call's. Where it gives none, the record says that the call was
-  sent and that its effect is unknown, and the model of a later turn is told so.
-  Only a call that was never sent is recorded as not run.
+  whose process ends after a cancel was accepted is canceled when it is
+  resumed and is not continued. The requester's cancellation of a request from
+  a pattern ([EFFECT-55](10-effects-and-agents.md)) is such a request to
+  cancel. A call that was sent before its run ended, by a cancel or by a
+  limit, is never recorded as not run. Its provider is asked to cancel it and
+  then for its outcome, within a bound, and an outcome it gives is recorded as
+  the call's. Where it gives none, the record says that the call was sent and
+  that its effect is unknown, and the model of a later turn is told so. Only a
+  call that was never sent is recorded as not run.
 - **AGENT-19.** The loop replaces a session's context when the next
   request would pass a threshold that the snapshot states as a share of
   the model's context size, or never, where the snapshot says replacement
@@ -252,7 +259,8 @@ of a session of its own (AGENT-39).
   (AH-CFC-5). A replacement that fails is tried again at a later step or
   fails the run. It is never turned off for the rest of the session.
 - **AGENT-53.** A model view larger than its tool's bound is cut, the cut
-  is stated in the view, and the whole output is kept in the raw output.
+  is stated in the view, and the whole output is kept in the raw output. A
+  cut view shows the start of the view's text with its fields after it.
 
 ### The model gateway
 

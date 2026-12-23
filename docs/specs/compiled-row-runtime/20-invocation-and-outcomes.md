@@ -110,7 +110,13 @@ a restart and through a restore that the restore journal covers
   identifier and the contracts are equal, the event runs under the plan the
   lineage runs. Where they differ, or the server no longer holds the stated
   plan, the outcome is `plan-changed`. A difference of the hash alone
-  refuses nothing.
+  refuses nothing. An event that names a bound handler is compared by the
+  verb that handler exports in the stated plan, and it runs that handler or
+  none. Where the plan the lineage runs exports the verb through another
+  handler, the outcome is `plan-changed`: a person who pressed one button
+  never gets another button's action. An event that settled before the plan
+  changed is still a redelivery, because its target is the handler the
+  client named (STORE-15).
 - **CALL-9.** The server sends an outcome only after it is durable
   (SERVER-11), in a `frame`. A session with no subscription receives the
   frame as any session does. No client learns an outcome by waiting for a
@@ -121,7 +127,7 @@ A client holds an event in one of these states:
 | State | Meaning | What the client does next |
 | --- | --- | --- |
 | Sent | The message left and no response has arrived | Waits |
-| Waiting | The last response was `busy` | Sends the same message after the stated time (CLIENT-24) |
+| Waiting | The last response was `busy`. The event may have committed, if its space failed during the turn ([SERVER-65](11-server-host.md#faults)) | Sends the same message after the stated time (CLIENT-24) |
 | Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, checks `outcome` (CALL-18) first whenever needed to exclude an unjournaled restore gap (such as on a sender-only session with no `first` or when `sent_generation` is unknown), moves to `Unknowable` if a gap cannot be excluded, and otherwise re-signs under the new session's anchor and sends again; for a reviewed action, always queries `outcome` first without re-signing gesture evidence (CLIENT-112): applies if `Settled` (including after a `SERVER-49` restore), waits if `Admitted`, prompts for a fresh gesture only if `NotRecorded` proves non-execution (`created_at_ms >= trimmed_before_ms` and no unjournaled restore gap since `sent_generation`, CALL-18), and moves to `Unknowable` otherwise |
 | Settled | An outcome arrived | Acts on it, and may forget the event |
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |
@@ -561,6 +567,10 @@ identifier and the step, and it keeps no journal.
   the event, it runs under the new plan and commits. Where it does not,
   the outcome is `plan-changed`, it is recorded, and a redelivery returns
   it.
+  A press of a button commits, its response is lost, and an upgrade makes
+  the verb of the button's handler an export of another handler. The same
+  event sent again gets its recorded outcome, and a new press from the older
+  page gets `plan-changed`. Neither runs the other handler.
 - **T-CALL-10. Effects.** A verb enqueues a request to a sink that is held
   for a stated time. The outcome arrives before the sink is called and
   holds nothing about the request. The caller disconnects, the response

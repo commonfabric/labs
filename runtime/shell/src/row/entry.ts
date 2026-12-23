@@ -14,7 +14,6 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
-  type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
@@ -33,10 +32,16 @@ import {
   type DeviceLinkFragment,
   looksLikeDeviceLink,
 } from "../lib/device-link.ts";
+import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
-import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
+import {
+  openExternalUrl,
+  pageParameters,
+  readLocation,
+  rowLocation,
+} from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
@@ -108,16 +113,6 @@ async function deployment(initial?: SignedDescription): Promise<Deployment> {
   );
   spaceDigest(server.identity);
   return server;
-}
-
-/** Keeps the worker and core together when the entry uses a signed listing. */
-function resources({ manifest }: VerifiedBuild): PatternAssets {
-  const path = (name: string) =>
-    manifest.files.find((f) => f.name === name)!.path;
-  return {
-    worker: path("worker.js"),
-    wasm: path("commonfabric_core_wasm.wasm"),
-  };
 }
 
 /** Shares an in-flight handshake and its space drivers for one active identity. */
@@ -196,6 +191,10 @@ async function browserRuntime(
   const inlinePatterns = new Set<
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
+  const patternAssets = async (): Promise<PatternAssets> => ({
+    ...(assets ?? buildAssets(await verifiedBuild(server, "startup"))),
+    guestHolder: "/.guest",
+  });
   let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -316,6 +315,23 @@ async function browserRuntime(
   const current = route === "personal"
     ? readLocation(new URL(location.href))
     : route;
+  // A framed page has no URL that a person can see or copy.
+  const urlParameters = current && !current.embed && self === top
+    ? pageParameters(
+      current,
+      (url) => history.replaceState(history.state, "", url),
+    )
+    : undefined;
+  if (urlParameters) {
+    // Only a person or a link in the page raises this event. Where the
+    // pattern uses the fragment, another one opens as another link does.
+    globalThis.addEventListener("hashchange", ({ newURL }) => {
+      const url = new URL(newURL);
+      if (!looksLikeDeviceLink(url.hash) && urlParameters.moved(url)) {
+        location.reload();
+      }
+    });
+  }
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (!session) {
@@ -566,7 +582,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -591,6 +607,9 @@ async function browserRuntime(
                   }
                 },
               {
+                urlParameters: sub.branch === undefined
+                  ? urlParameters
+                  : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),
@@ -687,7 +706,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -792,7 +811,8 @@ export async function startRowShell(
   installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
-  async function invitation(address: string, route?: string) {
+  let previewedInstance: string | undefined;
+  async function invitation(address: string) {
     const did = localSpace(address);
 
     joining ??= deployment().then((server) => browserRuntime(server, login))
@@ -804,12 +824,7 @@ export async function startRowShell(
       );
     const app = await joining;
     const remote = await app.connect(did);
-    return {
-      ...app,
-      did,
-      instance: route ?? await remote.driver.spaceInstance(),
-      remote,
-    };
+    return { ...app, did, remote };
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
@@ -821,20 +836,16 @@ export async function startRowShell(
       );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
-      const url = URL.createObjectURL(await build.file("main.js").blob());
-      try {
-        const module = await import(url);
-        if (typeof module.startRowShell === "function") {
-          // This build consumed the device link before it loaded the next.
-          await module.startRowShell(
-            initialUrl,
-            resources(build),
-            { kind: "absent" },
-            build.signedDescription,
-          );
-        }
-      } finally {
-        URL.revokeObjectURL(url);
+      const next = await importMainModule(build, import.meta.url);
+      const start = next ? next.startRowShell : startRowShell;
+      if (typeof start === "function") {
+        // This build consumed the device link before it loaded the next.
+        await start(
+          initialUrl,
+          buildAssets(build),
+          { kind: "absent" },
+          build.signedDescription,
+        );
       }
       return;
     }
@@ -842,25 +853,40 @@ export async function startRowShell(
       async preview(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { remote, instance } = await invitation(address, route);
-        return previewInvitation(remote, instance, invitationId, secret);
+        const { remote } = await invitation(address);
+        const terms = await previewInvitation(
+          remote,
+          route,
+          invitationId,
+          secret,
+        );
+        previewedInstance = terms.instance;
+        return terms;
       },
       async join(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { connect, principal, did, instance, remote } = await invitation(
-          address,
-          route,
-        );
+        const { connect, principal, did, remote } = await invitation(address);
         const personal = await directoryFor(connect, principal);
-        const target = membershipTarget(
-          remote.driver,
-          principal,
-          location.host,
-          did,
-          instance,
+        // A spent invitation cannot be previewed again after a lost receipt.
+        const open = async (instance?: string) => {
+          const id = instance ??
+            (await previewInvitation(remote, route, invitationId, secret))
+              .instance;
+          return membershipTarget(
+            remote.driver,
+            principal,
+            location.host,
+            did,
+            id,
+          );
+        };
+        await joinRowSpace(
+          { did, instance: route ?? previewedInstance, open },
+          personal,
+          invitationId,
+          secret,
         );
-        await joinRowSpace(target, personal, invitationId, secret);
         location.replace(rowLocation(new URL(location.href), {
           address: address.replace(/~space$/, "~root"),
           embed: false,

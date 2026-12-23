@@ -128,7 +128,7 @@ export class FabricKeyPair extends BaseFabricPrimitive {
    * which is also how a caller avoids the copy.
    *
    * The algorithm name follows Web Crypto's normalized spelling (e.g.
-   * `"Ed25519"`), which is what the `CryptoKeyPair` form reports.
+   * `"ECDSA"`), which is what the `CryptoKeyPair` form reports.
    */
   constructor(pair: CryptoKeyPair);
   constructor(
@@ -162,6 +162,8 @@ export class FabricKeyPair extends BaseFabricPrimitive {
         privateKey: priv,
       });
     }
+
+    Object.freeze(this);
   }
 
   //
@@ -178,7 +180,7 @@ export class FabricKeyPair extends BaseFabricPrimitive {
     return "FabricKeyPair";
   }
 
-  /** The algorithm name (e.g. `"Ed25519"`). */
+  /** The algorithm name (e.g. `"ECDSA"`). */
   get algorithm(): string {
     return this.#state.algorithm;
   }
@@ -273,11 +275,6 @@ export class FabricKeyPair extends BaseFabricPrimitive {
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   /**
    * The keys of a state holding material, in either format: the whole of what
@@ -469,6 +466,11 @@ export class FabricKeyPair extends BaseFabricPrimitive {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /**
    * The codec for instances of this class.

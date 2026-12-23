@@ -736,12 +736,7 @@ mod tests {
         };
         assert!(session.verify(payload, &evidence(&device)));
         assert!(!session.verify(payload, &evidence(&person)));
-        let vectors: serde_json::Value = serde_json::from_str(include_str!(
-            "../../identity/tests/vectors/hybrid-identity.json"
-        ))
-        .unwrap();
-        let legacy = hex::decode(vectors["signatures"][7]["signature"].as_str().unwrap()).unwrap();
-        assert_eq!(legacy.len(), 64);
-        assert!(!session.verify(payload, &legacy));
+        // The width of a bare Ed25519 signature, which no verifier accepts.
+        assert!(!session.verify(payload, &evidence(&device)[..64]));
     }
 }

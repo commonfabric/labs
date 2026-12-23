@@ -685,6 +685,43 @@ fn a_write_marks_later_reads_through_navigation_but_a_fresh_page_starts_clean() 
 }
 
 #[test]
+fn a_passage_of_a_cut_view_comes_from_the_pages_text() {
+    // The title is within its bound, and is longer when it is written in JSON.
+    let host = BrowserHost::start(SITE, |_| {
+        let text = format!("{WORDS} {}", "a".repeat(65_000));
+        let title = "\u{1}".repeat(1000);
+        Some(Reply::page(
+            SITE,
+            json!({"kind":"text","title":title,"text":text}),
+        ))
+    })
+    .unwrap();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let world = World::new(
+        vec![
+            observe(),
+            calls("browser_passage", json!({"text":"{\"title\":"})),
+            calls("browser_passage", json!({"text":WORDS})),
+            says("Done."),
+        ],
+        json!({"providers":[page]}),
+    );
+    releases(&world, json!(Label::default()));
+    let (events, export) = turn(&world, true);
+    let view = &events
+        .iter()
+        .find_map(|e| e.pointer("/body/record/outcome/view"))
+        .unwrap();
+    assert!(view["cut"].is_object());
+    assert!(view["text"].as_str().unwrap().contains("{\"title\":"));
+    let outcomes = outcomes(&events);
+    assert_ne!(outcomes[1]["state"], "ok");
+    assert_eq!(outcomes[2]["state"], "ok");
+    assert_eq!(passage_records(&export).last().unwrap()["text"], WORDS);
+}
+
+#[test]
 fn a_refused_message_preserves_the_runs_earlier_read_for_selection_and_replay() {
     let host = host();
     let mut page = entry(&host, &["browser_observe", "browser_passage"]);
@@ -897,4 +934,121 @@ fn selecting_a_private_observation_never_sends_it_to_the_site() {
         "type":"https://commonfabric.org/cfc/atom/Resource","class":"url-address","subject":"baker","scope":{"site":SITE}}])
     );
     assert_eq!(host.recorded().len(), 1);
+}
+
+/// Two binaries exercise the starter and the isolated main agent through TOOL-40.
+/// Run with a populated Deno workspace cache.
+#[test]
+#[ignore = "requires the Deno workspace"]
+fn weaver_job_reaches_a_named_session_through_the_external_tools_protocol() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+
+    struct Host(Child);
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut host = Host(
+        Command::new("deno")
+            .current_dir(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../agent-browsing"
+            ))
+            .args([
+                "run",
+                "--frozen",
+                "--cached-only",
+                "--allow-net=127.0.0.1",
+                "test/endpoint-host.ts",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut bindings = BufReader::new(host.0.stdout.take().unwrap()).lines();
+    let mut binding = || -> Value {
+        serde_json::from_str(&bindings.next().expect("missing endpoint").unwrap()).unwrap()
+    };
+    let runner = |binding: &Value, steps, tools: Value| {
+        let address = format!("127.0.0.1:{}", binding["port"]);
+        let world = World::new(
+            steps,
+            json!({"ceiling":private(),"providers":[{
+                "name":"weaver", "source":{"tool_endpoint":{"connect":{"loopback":address},"secret":{"value":binding["secret"]}}},
+                "trust":"mediator","required":true,"tools":tools
+            }]}),
+        );
+        world.configure(&json!({"destinations":{"tool_endpoint":private()}}));
+        world
+    };
+    let world = runner(
+        &binding(),
+        vec![
+            calls("start_browsing", json!({"request":true})),
+            says("Done."),
+        ],
+        json!(["start_browsing"]),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.order(&session, "Open the bakery").unwrap();
+
+    let main = binding();
+    let answer = "The bakery session opened.";
+    let child = runner(
+        &main,
+        vec![
+            calls(
+                "browser_sessions",
+                json!({
+                    "action":"open", "kind":"read-only", "url":"https://bakery.test/"
+                }),
+            ),
+            says(answer),
+        ],
+        json!([
+            "browser_sessions",
+            "browser_act",
+            "ask_agent",
+            "loom_search_released",
+            "state_need"
+        ]),
+    );
+    let mut isolated = child.serve();
+    let run = isolated.client.open(None).unwrap().session;
+    isolated
+        .client
+        .order(&run, main["task"].as_str().unwrap())
+        .unwrap();
+    let events = isolated.client.after_runs(&run, 1);
+    assert_eq!(outcomes(&events)[0]["state"], "ok", "{events:#?}");
+    let seen = request(&child, 1).to_string();
+    assert!(
+        seen.contains("web-") && seen.contains("read-only"),
+        "{seen}"
+    );
+    assert!(!seen.contains("start_browsing"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.to_string().contains(answer))
+    );
+    assert!(isolated.end().success());
+    host.0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answer.as_bytes())
+        .unwrap();
+
+    let events = serving.client.after_runs(&session, 1);
+    assert_eq!(outcomes(&events)[0]["state"], "ok", "{events:#?}");
+    let seen = request(&world, 1).to_string();
+    assert!(seen.contains("The bakery session opened."), "{seen}");
+    assert!(!seen.contains("historyLabel") && !seen.contains("browsingScope"));
+    assert!(serving.end().success());
 }

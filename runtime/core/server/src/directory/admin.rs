@@ -346,6 +346,7 @@ impl Live {
                     |store, instance| {
                         if initial.is_none()
                             && (!resolved.derived.is_empty()
+                                || !resolved.external.is_empty()
                                 || arguments::uses_roles(&plan)
                                 || *root && resolved.directory_members(&plan))
                         {
@@ -384,7 +385,22 @@ impl Live {
                 };
                 let instance = fixed(first)?;
                 let input = InputId((*input).try_into().map_err(|_| invalid())?);
-                let mut binding = self.binding(peer, arg(3)?)?;
+                let installed = self
+                    .instance_plan(peer, instance, None)
+                    .ok_or(ReasonClass::NotFound)?;
+                let mut resolved = arguments::Inputs::default();
+                let mut binding = if resolved.instance(
+                    self,
+                    peer,
+                    &installed.plan,
+                    installed.hash,
+                    input,
+                    arg(3)?,
+                )? {
+                    resolved.bindings.remove(&input).ok_or_else(invalid)?
+                } else {
+                    self.binding(peer, arg(3)?)?
+                };
                 if let Some(floor) = &floor {
                     self.stamp_binding(&mut binding, floor)?;
                 }
@@ -400,6 +416,9 @@ impl Live {
                     &binding,
                     time,
                     |writer| {
+                        for target in resolved.external {
+                            writer.bind_external_instance(target)?;
+                        }
                         for (key, row) in updates {
                             writer.upsert(key, &row)?;
                         }
@@ -477,7 +496,10 @@ impl Live {
                 if sender != actor && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(ReasonClass::Policy.into());
                 }
-                let report = self.core.undo(session, sender, bytes(first)?, time)?;
+                let mut text = crate::exec_core::PublishedText::default();
+                let report =
+                    self.core
+                        .undo(session, sender, bytes(first)?, time, Some(&mut text))?;
                 return Ok(commonfabric_core_exec::space_instance::undo_result(&report));
             }
             _ => return Err(invalid()),

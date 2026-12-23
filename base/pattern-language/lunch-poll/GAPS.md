@@ -53,10 +53,10 @@ through 49,999 and all vote counts through 200.
   the `border` shorthand. The bar puts the dynamic percentage on a
   `display:contents` wrapper. Its flex item inherits that width and declares the
   transition in a static style. Chrome fires a real `transitionrun`.
-- **SVG attributes differ across layers.** Rust rejects `aria-hidden` on `svg`.
-  The [browser geometry writer](../../../runtime/client/src/render/svg.ts)
-  rejects `role` and `style` on the SVG itself. The icon uses literal geometry
-  and paint, with layout on its HTML wrapper.
+- **An SVG takes no inline style.** The
+  [browser geometry writer](../../../runtime/client/src/render/svg.ts) rejects
+  `style` on the SVG itself. The icon uses literal geometry and paint, with
+  layout on its HTML wrapper.
 - **Identity and artwork depend on the host.** The
   [linked home demo](../profile/README.md) lets each principal set a display
   name. The standalone demo binds a profile per principal. Avatar resolution is

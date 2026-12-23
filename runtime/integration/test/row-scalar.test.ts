@@ -19,7 +19,7 @@ describe("row result subscriptions", { ignore: !ROW_ENGINE }, () => {
     it(`observes a committed ${example} write independently of Chrome`, async () => {
       const release = await acquireRowServer();
       try {
-        const identity = await Identity.generate({ implementation: "noble" });
+        const identity = Identity.generate();
         const changed = Promise.withResolvers<unknown>();
         const piece = await openRowScalar(
           identity,

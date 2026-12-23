@@ -29,20 +29,27 @@ import {
  */
 export const MEASURED_BATCH_SUFFIX = " with coverage";
 
-/** What each of a batch's five measurements is, as its name says it. */
+/**
+ * What each of a batch's measurements is, as its name says it: the six a
+ * lane writes for a batch that made a pass and whose units the packer
+ * priced, the five it writes for another, and the one more it writes for a
+ * batch the lane's stop cut short.
+ */
 const BATCH_MEASUREMENT_KINDS = [
   "spent",
   "ran",
   "units",
   "passes",
   "projected",
+  "priced",
+  "stoppedFloor",
 ] as const;
 
-/** One of the five a batch measurement is. */
+/** One of the kinds a batch measurement is. */
 export type BatchMeasurementKind = (typeof BATCH_MEASUREMENT_KINDS)[number];
 
 /**
- * The word a measurement's name carries to say which of the five it is.
+ * The words a measurement's name carries to say which kind it is.
  * What a batch spent is the one the lane has always written, and it is
  * unmarked. No name a word makes starts the way a name of another kind
  * does, or the way a capability's setup measurement does, so a reader
@@ -55,18 +62,31 @@ const BATCH_MEASUREMENT_LEAD: Record<BatchMeasurementKind, string> = {
   units: "units ",
   passes: "passes ",
   projected: "projected ",
+  priced: "priced ",
+  stoppedFloor: "stopped floor ",
 };
 
 /**
  * What a lane's measurement of one batch is called.
  *
- * A lane writes five of these per batch: what the batch spent, what its
- * tests and their units' hooks took between them, how many times it
- * opened a unit, how many passes it made, and what the packer charged the
- * lane for the batch. A batch that repeats a unit makes one pass per run,
- * each a fresh invocation of the suite's command over the units still
- * running. The first four are what the calibration is fitted from; the
- * fifth is what says how far the calibration it was charged by was out.
+ * A lane writes six of these for a batch that made a pass and whose units
+ * the packer priced, and the first five for another: what the
+ * batch spent, what its tests and their units' hooks took between them,
+ * how many times it opened a unit, how many passes it made, what the
+ * packer charged the lane for the batch, and what the packer priced the
+ * tests and hooks of the passes it made at, each pass counted whole. A
+ * batch that repeats a unit makes one pass per run, each a fresh
+ * invocation of the suite's command over the units still running. What it
+ * spent, the units it opened, its passes and its priced tests are what the
+ * calibration is fitted from, and what its tests took is what it was
+ * fitted from before the lanes priced them; what it was charged says how
+ * far the calibration it was charged by was out.
+ *
+ * Where the lane's stop cuts a batch short, those six fail, since they
+ * describe only the part it ran, and it writes one more: the floor the
+ * longest units of the passes it made set. That one passes where no
+ * command of the batch failed by itself, and says that the six, read
+ * together, bound what the passes it made take from below.
  */
 export function batchMeasurementName(
   suite: string,
@@ -79,7 +99,7 @@ export function batchMeasurementName(
 
 /**
  * The suite one batch measurement names, whether coverage was on for it,
- * and which of the five figures it carries. Nothing else for the name: a
+ * and which figure it carries. Nothing else for the name: a
  * reader that took it apart itself would be a second answer to how it is
  * composed, and the two would part company the first time either moved.
  *

@@ -19,13 +19,16 @@ dist/
 # Current and legacy local CLI state
 .cf/
 .ct/
+# The revision a working copy was read at, beside a pattern lock
+*.revisions
+*.revisions.lock
 .cf-harness-artifacts/
 .cf-harness-console*/
 .cf-harness-hostile-demo*/
 .cf-harness-demo-*/
 claude-research.key
 *.key
-# Backup keys the tailscale share script rotates aside (e.g. cf.key.implicit-trust.bak)
+# Backups of cf.key (e.g. cf.key.implicit-trust.bak), which hold private keys
 cf.key.*
 # Exported PKCS8/PEM identity keys (e.g. cf.pem) — never commit private keys
 *.pem
@@ -34,10 +37,6 @@ cf.key.*
 .page-agent-config.json
 .common.json
 .knowledge
-local-dev-toolshed.log
-local-dev-shell.log
-local-dev-console.log
-local-dev-console.log.previous
 .playwright-mcp/
 .worktrees
 tmp/

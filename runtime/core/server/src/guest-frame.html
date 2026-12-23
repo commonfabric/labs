@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <!--
+      The guest inherits this policy, which admits any inline script. The
+      policy the host writes into the guest names the scripts it holds.
+      `frame-src` decides where a guest can navigate its own frame.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="
+      default-src 'none';
+      script-src 'unsafe-inline' 'wasm-unsafe-eval';
+      style-src 'unsafe-inline';
+      worker-src blob:;
+      img-src data: blob:;
+      font-src data: blob:;
+      media-src data: blob:;
+      connect-src 'none';
+      frame-src 'none';
+      object-src 'none';
+      base-uri 'none';
+      form-action 'none'
+    ">
+    <meta name="color-scheme" content="light dark">
+    <style>
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+    }
+    </style>
+  </head>
+  <body>
+    <script>
+    // Holds one guest for the page that embeds this document. The guest sits
+    // in a shadow tree, so that it finds no window by index or name.
+    const page = new URL(location.href).origin;
+    const root = document.documentElement;
+    let frame;
+    addEventListener("message", ({ source, origin, data, ports }) => {
+      if (source !== parent || origin !== page) return;
+      // The guest shows the page behind it only while this document and the
+      // frame around it have the same color scheme.
+      if (data?.kind === "guest-scheme") root.style.colorScheme = data.scheme;
+      if (data?.kind !== "guest-document" || ports.length !== 1 || frame) return;
+      root.style.colorScheme = data.scheme;
+      frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", data.sandbox);
+      if (data.allow) frame.setAttribute("allow", data.allow);
+      frame.title = data.title;
+      frame.referrerPolicy = "no-referrer";
+      frame.style.cssText =
+        "display:block;width:100%;height:100%;border:0;background:transparent";
+      frame.srcdoc = data.srcdoc;
+      frame.addEventListener("load", () => {
+        frame.contentWindow.postMessage({ kind: "guest-port" }, "*", ports);
+      }, { once: true });
+      document.body.attachShadow({ mode: "open" }).append(frame);
+    });
+    </script>
+  </body>
+</html>

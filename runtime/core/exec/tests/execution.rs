@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_exec::runtime::{Destination, WritePolicy};
+use commonfabric_core_exec::runtime::{Destination, RunFault, WritePolicy};
 use commonfabric_core_exec::{
     Datum, Refusal, Row, RowKey, Value, World,
     cfc::Session,
@@ -16,7 +16,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
-use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interpret};
+use commonfabric_core_reference::plan_exec::{
+    self as oracle, Environment, LibraryOp, interpret, interpret_query,
+};
 
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
@@ -1320,6 +1322,24 @@ fn review_disclosures_match_browser_scalar_strings() {
     use commonfabric_core_exec::cfc::disclosure_text;
     let public = LabelDictionary::new().public();
     let datum = |v| Datum::new(v, public.clone());
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let ty = |n| TypeId(first + n);
+    plan.types.extend([
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Enum {
+            cases: [(0, "green".into()), (7, "yellow".into())].into(),
+        },
+        TypeDef::Record {
+            fields: Default::default(),
+        },
+        TypeDef::Union {
+            cases: [(0, ty(0)), (1, ty(1)), (2, ty(2)), (3, ty(3))].into(),
+        },
+        TypeDef::Optional { value: ty(2) },
+        TypeDef::Optional { value: ty(4) },
+    ]);
     for (value, text) in [
         (Value::Int(42), "42"),
         (Value::Number(Number::new(-0.0)), "0"),
@@ -1328,9 +1348,80 @@ fn review_disclosures_match_browser_scalar_strings() {
         (Value::Bool(false), "false"),
     ] {
         let present = datum(Value::Some(datum(value)));
-        assert_eq!(disclosure_text(&present).as_deref(), Some(text));
+        assert_eq!(
+            disclosure_text(&plan, ty(0), &present).as_deref(),
+            Some(text)
+        );
     }
-    assert_eq!(disclosure_text(&datum(Value::Undefined)), None);
+    assert_eq!(
+        disclosure_text(&plan, ty(5), &datum(Value::Undefined)),
+        None
+    );
+
+    let union = |tag, value| {
+        datum(Value::Union {
+            tag,
+            payload: datum(value),
+        })
+    };
+    for (value, text) in [
+        (union(0, Value::Number(Number::new(3.0))), Some("3")),
+        (union(1, Value::Text("none".into())), Some("none")),
+        (union(2, Value::Enum(7)), Some("yellow")),
+        (union(3, Value::Record(Default::default())), None),
+        (union(9, Value::Text("none".into())), None),
+    ] {
+        assert_eq!(disclosure_text(&plan, ty(4), &value).as_deref(), text);
+        let present = datum(Value::Some(value));
+        assert_eq!(disclosure_text(&plan, ty(6), &present).as_deref(), text);
+    }
+    for (tag, text) in [(0, Some("green")), (7, Some("yellow")), (1, None)] {
+        let value = datum(Value::Enum(tag));
+        assert_eq!(disclosure_text(&plan, ty(2), &value).as_deref(), text);
+        let present = datum(Value::Some(value));
+        assert_eq!(disclosure_text(&plan, ty(5), &present).as_deref(), text);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn displayed_unions_keep_the_label_of_every_wrapper() {
+    use commonfabric_core_exec::render::displayed;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let mut plan = fixture();
+    let number = TypeId(plan.types.len() as u32);
+    let union = TypeId(number.0 + 1);
+    plan.types.extend([
+        TypeDef::Number,
+        TypeDef::Union {
+            cases: [(4, number)].into(),
+        },
+    ]);
+    let three = Datum::new(Value::Number(Number::new(3.0)), ada);
+    let case = Datum::new(
+        Value::Union {
+            tag: 4,
+            payload: three.clone(),
+        },
+        ben.clone(),
+    );
+    assert_eq!(
+        displayed(&plan, union, &Datum::new(Value::Some(case), public.clone())),
+        Some(Datum::new(
+            Value::Some(Datum::new(Value::Some(three), ben)),
+            public
+        ))
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2545,6 +2636,40 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         .unwrap();
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
+
+    // The host left out a row. A listing and a lookup of another row still work.
+    // A total and a lookup of the row itself are refused.
+    world.rows.remove(&key(&identity, 3));
+    let mut strict = plan.clone();
+    strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
+    let strict = verify_plan(&strict).unwrap();
+    let elsewhere = RowKey {
+        relation: source,
+        ..key(&identity, 3)
+    };
+    for (withheld, plan, query, admitted) in [
+        (key(&identity, 3), &verified, QUERY, true),
+        (key(&identity, 3), &verified, lookup, true),
+        (key(&identity, 3), &strict, QUERY, false),
+        (elsewhere, &strict, QUERY, true),
+        (key(&identity, 1), &verified, lookup, false),
+    ] {
+        world.omitted = [(withheld.clone(), ())].into();
+        let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
+            query,
+            &[],
+            &mut labels,
+            65536,
+            &mut Default::default(),
+        );
+        let result = result.map(|read| read.rows.len());
+        let expected = if admitted {
+            Ok(1)
+        } else {
+            Err(commonfabric_core_exec::Refusal::Refused)
+        };
+        assert_eq!(result, expected, "{withheld:?}, {query:?}");
+    }
 }
 
 #[test]
@@ -4581,6 +4706,13 @@ fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
     function
 }
 
+fn oracle_key(key: &RowKey) -> oracle::RowKey {
+    oracle::RowKey {
+        relation: key.relation,
+        id: key.id,
+    }
+}
+
 fn oracle_value(datum: &Datum) -> oracle::Datum {
     let value = match &*datum.value {
         Value::Undefined => oracle::Value::Undefined,
@@ -4606,6 +4738,20 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
                     .collect(),
             })
         }
+        Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
+            oracle::Value::Reference(oracle::Reference::Row(oracle_key(row)))
+        }
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row,
+            field,
+            writable,
+        }) => oracle::Value::Reference(oracle::Reference::Field {
+            row: oracle_key(row),
+            field: *field,
+            writable: *writable,
+        }),
+        Value::Principal(value) => oracle::Value::Principal(value.clone()),
+        Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
@@ -4615,6 +4761,45 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
         value => panic!("unexpected differential fixture value {value:?}"),
     };
     oracle::Datum::new(value, datum.label.clone())
+}
+
+/// The library operations that the compared functions call.
+fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_verify::BootstrapLibraryOp::*;
+    [
+        (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
+        (StringLess, LibraryOp::String("less")),
+        (StringGreater, LibraryOp::String("greater")),
+        (StringRepeat, LibraryOp::String("repeat")),
+    ]
+    .map(|(id, operation)| (LibraryOpId(id as u32), operation))
+    .into()
+}
+
+fn oracle_query(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> oracle::Run {
+    interpret_query(
+        evaluator.plan(),
+        query,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            origin: Default::default(),
+            world: &oracle_world(evaluator.world),
+            clearance: evaluator.session.clearance(),
+            reader: None,
+            library: &oracle_library(),
+            identity: evaluator.identity,
+            ingress: 0,
+        },
+        labels,
+        1_000_000,
+    )
+    .unwrap()
 }
 
 fn oracle_run(
@@ -4632,7 +4817,7 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -4652,12 +4837,19 @@ fn assert_query_matches(
     let output = evaluator
         .query(query, args, labels, 1_000_000, &mut Default::default())
         .unwrap();
-    let expected = oracle_run(evaluator, reader, args, labels).result.unwrap();
-    let actual = Datum::new(
-        Value::Array(output.rows.iter().map(|row| row.record.clone()).collect()),
-        output.existence,
-    );
-    assert_eq!(oracle_value(&actual), expected);
+    let mut records: Vec<_> = output.rows.iter().map(|row| row.record.clone()).collect();
+    let list = |records: &Vec<Datum>| {
+        let list = Value::Array(records.clone());
+        oracle_value(&Datum::new(list, output.existence.clone()))
+    };
+    let expected = oracle_query(evaluator, query, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
+    // A function that reads the list gives each row the label of all of it.
+    for record in &mut records {
+        record.label = labels.join_ids(&output.existence, &record.label).unwrap();
+    }
+    let expected = oracle_run(evaluator, reader, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
     output.rows
 }
 
@@ -6229,8 +6421,20 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/json.rs"]
+mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/lookups.rs"]
+mod lookups;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
@@ -7776,3 +7980,217 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
         }
     }
 }
+
+#[test]
+fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
+    let mut plan = fixture();
+    let string = plan_type(&mut plan, TypeDef::String);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let flag = plan_type(&mut plan, TypeDef::Bool);
+    let either = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, string), (1, number)].into(),
+        },
+    );
+    let list = plan_type(&mut plan, TypeDef::Array { element: either });
+    let maybe = plan_type(&mut plan, TypeDef::Optional { value: flag });
+    let word = plan_type(
+        &mut plan,
+        TypeDef::Enum {
+            cases: [(3, "x".into()), (5, "y".into())].into(),
+        },
+    );
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let mut record = |fields: Vec<FieldType>| {
+        let fields = (0..).zip(fields).collect();
+        plan_type(&mut plan, TypeDef::Record { fields })
+    };
+    let pair = record(vec![field(maybe), field(word)]);
+    let round = record(vec![field(string), field(number)]);
+    let named = record(vec![field(string), optional(string)]);
+    let choice = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, round), (1, named)].into(),
+        },
+    );
+    let fields = [
+        field(list),
+        optional(number),
+        optional(pair),
+        optional(choice),
+        optional(number),
+    ];
+    let record = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: (0..).zip(fields).collect(),
+        },
+    );
+    let mut shape = |ty, shape| {
+        plan.constants.push(Constant::Json { ty, shape });
+        ConstantId(plan.constants.len() as u32 - 1)
+    };
+    let fields = |fields: &[(&str, ConstantId)]| JsonShape::Record {
+        fields: fields
+            .iter()
+            .map(|&(name, shape)| JsonField {
+                name: name.into(),
+                shape,
+            })
+            .collect(),
+    };
+    let literal = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    let text = shape(string, JsonShape::Scalar);
+    let count = shape(number, JsonShape::Scalar);
+    let truth = shape(flag, JsonShape::Scalar);
+    let words = shape(word, JsonShape::Scalar);
+    let (circle, label) = (
+        shape(string, literal("round")),
+        shape(string, literal("named")),
+    );
+    let sizes = [10., 20.].map(|value| Literal::Number {
+        value: Number::new(value),
+    });
+    let size = shape(
+        number,
+        JsonShape::Literals {
+            values: sizes.into(),
+        },
+    );
+    let part = shape(
+        either,
+        JsonShape::Union {
+            cases: vec![text, count],
+        },
+    );
+    let parts = shape(list, JsonShape::Array { element: part });
+    let maybe = shape(maybe, JsonShape::Optional { value: truth });
+    let pair = shape(
+        pair,
+        JsonShape::Tuple {
+            elements: vec![maybe, words],
+        },
+    );
+    let round = shape(round, fields(&[("kind", circle), ("size", count)]));
+    let named = shape(named, fields(&[("kind", label), ("name", text)]));
+    let choice = shape(
+        choice,
+        JsonShape::Tagged {
+            tag: "kind".into(),
+            cases: vec![round, named],
+        },
+    );
+    let whole = shape(
+        record,
+        fields(&[
+            ("a", parts),
+            ("b", count),
+            ("c", pair),
+            ("d", choice),
+            ("e", size),
+        ]),
+    );
+    let mut body = PureBody::new(vec![string]);
+    let convert = |op, value| Operation::Library {
+        op,
+        arguments: vec![value],
+        regex: Some(whole),
+    };
+    let parsed = body.add(record, convert(LibraryOpId::JSON_PARSE, ValueId(0)));
+    let written = body.add(string, convert(LibraryOpId::JSON_STRINGIFY, parsed));
+    let function = body.finish(&mut plan, string, written);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (source, expected) in [
+        (
+            r#"{"b":2,"a":[1,"x",-0.5],"z":null}"#,
+            Ok(r#"{"a":[1,"x",-0.5],"b":2}"#),
+        ),
+        (r#"{"a":[]}"#, Ok(r#"{"a":[]}"#)),
+        (
+            r#"{"a":["x",true]}"#,
+            Err("JSON.parse at a[1]: expected a string or a number, found a boolean"),
+        ),
+        (
+            "{",
+            Err("JSON.parse: the text is not valid JSON near the end"),
+        ),
+        (
+            r#"{"e":20,"d":{"size":-0,"kind":"round"},"c":[true,"y"],"a":[]}"#,
+            Ok(r#"{"a":[],"c":[true,"y"],"d":{"kind":"round","size":0},"e":20}"#),
+        ),
+        (
+            r#"{"d":{"name":"\ud800","kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named","name":"\ud800"}}"#),
+        ),
+        (
+            r#"{"d":{"kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named"}}"#),
+        ),
+        (
+            r#"{"a":[],"c":[false,"z"]}"#,
+            Err(r#"JSON.parse at c[1]: expected "x" or "y", found another string"#),
+        ),
+        (
+            r#"{"a":[],"d":{"kind":"bent"}}"#,
+            Err(
+                r#"JSON.parse at d: expected an object with "kind" set to "round" or "named", found another object"#,
+            ),
+        ),
+        (
+            r#"{"a":[],"e":30}"#,
+            Err("JSON.parse at e: expected 10 or 20, found another number"),
+        ),
+    ] {
+        for label in [labels.public(), private.clone()] {
+            let args = vec![Datum::new(Value::Text(source.into()), label.clone())];
+            let reference = oracle_run(&evaluator, function, &args, &mut labels);
+            let run = evaluator
+                .function(function, args, &mut labels, 1_000_000)
+                .unwrap();
+            assert_eq!(run.fuel_used, reference.fuel_used, "{source}");
+            match (run.result, reference.result, expected) {
+                (Ok(value), Ok(reference), Ok(expected)) => {
+                    assert_eq!(oracle_value(&value), reference);
+                    assert_eq!(value, Datum::new(Value::Text(expected.into()), label));
+                }
+                (Err(error), Err(reference), Err(expected)) => {
+                    assert_eq!(error.fault, RunFault::FailedAssertion(expected.into()));
+                    assert_eq!(
+                        reference.fault,
+                        oracle::RunFault::FailedAssertion(expected.into())
+                    );
+                    assert_eq!((&error.label, &reference.label), (&label, &label));
+                }
+                other => panic!("{source}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_events.rs"]
+mod row_events;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_labels.rs"]
+mod row_labels;
