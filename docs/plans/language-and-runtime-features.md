@@ -182,10 +182,12 @@ bytes from outside keep the label they arrived with.
     the pinned snapshot that the execution profile already names. Repeating
     events are out of scope: a library in the pattern language can expand them
     with this step.
-15. [ ] **HTML to Markdown.** One built-in function converts the visible content
-    of an HTML document or fragment. It drops scripts, styles and comments. It
-    does not guess which part of a page is the main content. Tools differ in
-    that, so it stays a choice of the author.
+15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
+    an HTML document or fragment
+    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    scripts, styles and comments. It does not guess which part of a page is the
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts

@@ -346,6 +346,49 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Convert HTML to Markdown
+
+A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its
+visible content as Markdown, which is shorter to store, search and send to a
+model:
+
+```tsx
+import {
+  type Default,
+  handler,
+  htmlToMarkdown,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  address: string;
+  text: string;
+}
+
+type State = { pages: Default<Page[], []> };
+
+const save = handler<{ address: string; html: string }, State>(
+  ({ address, html }, s) => {
+    s.pages.push({ address, text: htmlToMarkdown(html) });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  pages: s.pages,
+  save: save(s),
+}));
+```
+
+The result holds the whole visible page, with its menus and footers. Choose the
+part you need afterwards, for example from the first heading on. Convert the
+text in the handler that receives it and store the result. The browser does not
+have the function, so a view cannot call it, and the result appears when the
+server has run the handler. Such a handler cannot change `PerSession` state,
+which only the browser has: clear a draft in another handler. One handler run
+can store about 450,000 bytes of Markdown, which is far more than an ordinary
+page has. LANG-144 lists what is kept.
+
 ## Read a response and its headers
 
 In a pattern's body, a GET request with `fetch` gives the status, the text and

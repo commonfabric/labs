@@ -296,6 +296,13 @@ export declare function decode<T>(
   | { status: "fulfilled"; value: T }
   | { status: "rejected"; reason: string };
 
+/**
+ * Converts the visible content of an HTML document or fragment to Markdown.
+ * Scripts, styles, comments and hidden elements are left out. Only a handler
+ * can call it.
+ */
+export declare function htmlToMarkdown(html: string): string;
+
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
     NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,
