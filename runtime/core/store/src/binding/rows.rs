@@ -674,11 +674,26 @@ pub(super) fn cover_windows(
     relation: RelationKey,
     schema: &Schema,
 ) -> Result<()> {
-    use commonfabric_core_ir::plan::{IndexDef, Operator};
-    let table = schema.table(relation);
     for ddl in projection_indexes(relation, schema) {
         db.batch(&ddl)?;
     }
+    for (physical, ddl) in uncovered_windows(db, plan, relation, schema)? {
+        db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+    }
+    Ok(())
+}
+
+/// The names and definitions of the window indexes that `cover_windows`
+/// would build again.
+pub(super) fn uncovered_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<(String, String)>> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = schema.table(relation);
+    let mut uncovered = Vec::new();
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -736,11 +751,11 @@ pub(super) fn cover_windows(
                 |row| row.get::<_, String>(0),
             )?;
             if current.first() != Some(&ddl) {
-                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+                uncovered.push((physical, ddl));
             }
         }
     }
-    Ok(())
+    Ok(uncovered)
 }
 
 fn window_query<'a>(

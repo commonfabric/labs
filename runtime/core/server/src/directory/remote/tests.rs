@@ -3,7 +3,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -12,12 +15,13 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::{PlanHash, ViewId};
+use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     payload::{Edit, decode_projection},
 };
+use commonfabric_core_store::instances::{Binding, Labeled, Source};
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -39,8 +43,8 @@ use crate::{
 };
 
 const PEOPLE: &str = r#"
-import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef,
-    type Default} from "@commonfabric/pattern-language";
+import {pattern, handler, isSyncing, isUnavailable, UI, type PatternState,
+    type InstanceRef, type Default} from "@commonfabric/pattern-language";
 type Entry = {profile:InstanceRef<{name:string}>};
 type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
 const addProfile = handler<Entry,State>(({profile},s)=>{
@@ -54,10 +58,12 @@ const clear = handler<void,State>((_,s)=>{s.greeting="none";});
 const sign = handler<{text:string},State>(({text},s)=>{s.greeting=text;});
 export default pattern((s:PatternState<State>)=>({
     addProfile:addProfile(s), greet:greet(s), sign:sign(s),
-    names:s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name),
+    names:s.profiles.map(row=>isSyncing(row.profile.name) ? "syncing"
+        : isUnavailable(row.profile.name) ? "unavailable" : row.profile.name),
     greeting:s.greeting,
     [UI]:<div><button onClick={greetLast(s)}>Greet</button><button onClick={clear(s)}>Clear</button>
-        {s.profiles.map(row=><p>{isUnavailable(row.profile.name) ? "syncing" : row.profile.name}</p>)}</div>
+        {s.profiles.map(row=><p>{isSyncing(row.profile.name) ? "syncing"
+            : isUnavailable(row.profile.name) ? "unavailable" : row.profile.name}</p>)}</div>
 }));
 "#;
 
@@ -109,9 +115,18 @@ const INSTANCE: [u8; 32] = [0x55; 32];
 const SECOND: [u8; 32] = [0x56; 32];
 
 pub(crate) fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
+    compile_with(source, Default::default())
+}
+
+/// Compiles a pattern that imports from `modules`.
+fn compile_with(
+    source: &str,
+    mut modules: BTreeMap<String, String>,
+) -> (CompileRequest, Box<CompiledPlan>) {
+    modules.insert("main.tsx".into(), source.into());
     let request = CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -124,6 +139,19 @@ pub(crate) fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
         } => (request, plan),
         other => panic!("the test pattern does not compile: {other:?}"),
     }
+}
+
+/// Verifies a plan after the plans it links to, which come before it.
+fn installed(compiled: &CompiledPlan) -> InstalledPlan {
+    let mut links = vec![];
+    let link = |bytes: &[u8], hash, links: &[InstalledPlan]| {
+        let imports: Vec<_> = links.iter().collect();
+        InstalledPlan::install_with_imports(bytes, PlanHash(hash), &imports).unwrap()
+    };
+    for plan in &compiled.links {
+        links.push(link(&plan.plan_bytes, plan.plan_hash, &links));
+    }
+    link(&compiled.plan_bytes, compiled.plan_hash, &links)
 }
 
 /// Returns the image of a profile with one name, which anyone may read.
@@ -142,8 +170,12 @@ fn image(
     let compiled = compile(source).1;
     let plan = InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
     let verified = plan.verified();
-    let output = verified.interface.outputs.values().next().unwrap();
-    let column = output.fields.values().next().unwrap();
+    let mut columns = verified
+        .interface
+        .outputs
+        .values()
+        .flat_map(|o| o.fields.values());
+    let column = columns.find(|c| c.name.current == name.into()).unwrap();
     let labels = LabelDictionary::new();
     let value = Datum::new(value(labels.public()), labels.public());
     let field = Field::pack(&verified, &column.ty, &value, &labels).unwrap();
@@ -178,6 +210,8 @@ struct Peers {
     answer: Mutex<RemoteLookup>,
     requests: UnboundedSender<ImageKey>,
     arrivals: OnceLock<Arrivals>,
+    /// Whether this server can reach no other.
+    alone: AtomicBool,
 }
 
 impl Peers {
@@ -206,6 +240,10 @@ impl RemoteView for Peers {
 
     fn attach(&self, arrivals: Arrivals) {
         assert!(self.arrivals.set(arrivals).is_ok());
+    }
+
+    fn connected(&self) -> bool {
+        !self.alone.load(Ordering::Relaxed)
     }
 }
 
@@ -286,6 +324,13 @@ impl Host {
     }
 
     async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
+        Self::install(compile(source), answer).await
+    }
+
+    async fn install(
+        (request, compiled): (CompileRequest, Box<CompiledPlan>),
+        answer: RemoteLookup,
+    ) -> HostResult<Self> {
         use commonfabric_core_identity::SigningKey;
         let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _) = tests::connect(&deployment);
@@ -298,6 +343,7 @@ impl Host {
             answer: Mutex::new(answer),
             requests: sender,
             arrivals: Default::default(),
+            alone: Default::default(),
         });
         let policy = CreationPolicy {
             default: Some(1),
@@ -307,10 +353,28 @@ impl Host {
             Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
         gate.open(&did(&SigningKey::from_seed(&[3; 32]).did().digest()), 1);
         let (home, _) = tests::create_space(&directory, &peer)?;
-        let (request, compiled) = compile(source);
-        let plan =
-            InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
+        let plan = installed(&compiled);
         let lineage = plan.verified().header.lineage;
+        let owner = Binding {
+            source: Source::Value(Labeled {
+                value: commonfabric_core_store::schema::Value::Text(
+                    did(&peer.session.principal.0).as_str().into(),
+                ),
+                label: 0,
+            }),
+            fields: Default::default(),
+            allow_skip: false,
+        };
+        // An instance that names its owner belongs to the space's owner.
+        let executable = plan.verified();
+        let bindings = executable
+            .inputs
+            .iter()
+            .filter(|(_, input)| {
+                matches!(executable.types[input.ty.0 as usize], TypeDef::Principal)
+            })
+            .map(|(&id, _)| (id, owner.clone()))
+            .collect();
         let handlers = compiled.updated_lock.handlers.active.clone();
         let mut turn = directory.shared.turn(home).await?;
         turn.slot.wake(&directory.shared, home)?;
@@ -321,7 +385,7 @@ impl Host {
             .instantiate_event(
                 peer.session,
                 lineage,
-                &Default::default(),
+                &bindings,
                 false,
                 crate::lifecycle::now() as i64,
                 Some((&[33; 32], live.position + 1)),
@@ -368,6 +432,17 @@ impl Host {
     }
 
     fn event(&self, verb: &str, argument: Argument, id: u8) -> EventMessage {
+        self.event_with(verb, |fields| [(fields[0], argument)].into(), id)
+    }
+
+    /// Calls a verb with arguments for some of its fields, which come in the
+    /// order of their names.
+    fn event_with(
+        &self,
+        verb: &str,
+        arguments: impl FnOnce(&[u32]) -> BTreeMap<u32, Argument>,
+        id: u8,
+    ) -> EventMessage {
         let plan = self.plan.verified();
         let (verb, handler) = plan
             .handlers
@@ -377,13 +452,11 @@ impl Host {
                 (plan.interface.verbs[&id].name.current == verb.into()).then_some((id, handler))
             })
             .unwrap();
-        let commonfabric_core_ir::plan::TypeDef::Row { fields } =
-            &plan.types[handler.argument_row_type.0 as usize]
-        else {
+        let TypeDef::Row { fields } = &plan.types[handler.argument_row_type.0 as usize] else {
             panic!("a verb takes a row")
         };
-        let field = fields.first_key_value().unwrap().0.0;
-        self.message(verb.0, &[(field, argument)].into(), id)
+        let fields: Vec<_> = fields.keys().map(|field| field.0).collect();
+        self.message(verb.0, &arguments(&fields), id)
     }
 
     /// A click on a control of the pattern's page.
@@ -690,6 +763,43 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
 }
 
 #[tokio::test]
+async fn one_viewers_loading_image_does_not_change_what_another_is_told() -> HostResult<()> {
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let directory = &host.directory.shared;
+    let target = ExternalInstance {
+        space: ELSEWHERE,
+        instance: Id::from_bytes(INSTANCE),
+    };
+    let key = |viewer| ImageKey {
+        space: target.space,
+        instance: target.instance,
+        viewer: PrincipalId([viewer; 32]),
+        authority: [2; 32],
+        exports: Arc::new(["name".to_owned()].into()),
+        path: [host.home].into(),
+    };
+    let mut pass = Pass {
+        display: true,
+        ..Default::default()
+    };
+    host.peers
+        .script
+        .lock()
+        .unwrap()
+        .push_back(RemoteLookup::Unavailable);
+    for (viewer, reason) in [
+        (1, UnavailableReason::Syncing),
+        (3, UnavailableReason::Refused),
+    ] {
+        pass.viewer = Some(key(viewer).read_by());
+        pass.read(host.peers.as_ref(), &key(viewer));
+        let told = pass.absence(directory, &target, &Default::default());
+        assert_eq!(told, reason, "{viewer}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
     let (mut first, mut second) = (host.connect(), host.connect());
@@ -937,9 +1047,160 @@ async fn a_view_guards_a_value_that_failed_on_the_other_server() -> HostResult<(
         host.settle(&mut client, host.remote("addProfile", 1))
             .await?,
     );
-    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let waiting = ExportImage {
+        fields: Default::default(),
+        pending: ["name".to_owned()].into(),
+        ..profile("Ada", 1)
+    };
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    for (answer, expected) in [
+        (RemoteLookup::Pending, "syncing"),
+        (RemoteLookup::Unavailable, "syncing"),
+        (ready(waiting), "syncing"),
+        (RemoteLookup::Refused, "unavailable"),
+        (ready(profile("Ada", 1)), "Ada"),
+    ] {
+        host.peers.answer(answer);
+        let mut viewer = host.connect();
+        assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected]);
+        let mut browser = host.browse();
+        let shown = host.show(&mut browser, page).await?;
+        assert!(shown.contains(&expected.to_owned()), "{shown:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    let add = host.remote("addProfile", 1);
+    committed(host.settle(&mut client, add).await?);
+    host.peers.alone.store(true, Ordering::Relaxed);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
+
+    let space = did(&ELSEWHERE);
+    host.gate.open(&space, 1);
+    host.gate.seal(&space);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+
+    // This server serves the space now, but has never had it.
+    host.gate.open(&space, 2);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
+    let mut turn = host.directory.shared.turn(ELSEWHERE).await?;
+    turn.slot.fence(&crate::directory::fence::damage());
+    drop(turn);
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
+    Ok(())
+}
+
+/// Returns the image of an instance of the shipped Profile pattern. `name` is
+/// absent until its owner enters one.
+fn named_profile(name: Option<&str>, position: u64) -> RemoteLookup {
+    use crate::directory::system::PROFILE_SOURCE;
+    let record = |public: TimedLabel| {
+        let field = |value| Datum::new(value, public.clone());
+        name.map_or(Value::Undefined, |name| {
+            // `displayName` and `principal`, in the order of the field names.
+            let fields = [
+                (0, field(Value::Text(name.into()))),
+                (2, field(Value::Principal(did(&ELSEWHERE).as_str().into()))),
+            ];
+            Value::Some(field(Value::Record(fields.into_iter().collect())))
+        })
+    };
+    ready(image(PROFILE_SOURCE, "profile", record, position))
+}
+
+#[tokio::test]
+async fn home_adds_a_profile_on_another_server_when_the_event_is_sent_again() -> HostResult<()> {
+    use crate::directory::system::HOME_ROOT;
+    // The shipped plan links to others, unlike the patterns above.
+    assert!(!HOME_ROOT.compiled.links.is_empty());
+    let home = (HOME_ROOT.request.clone(), HOME_ROOT.compiled.clone().into());
+    let host = Host::install(home, RemoteLookup::Unavailable).await?;
+    let mut owner = host.connect();
+    let add = host.event_with(
+        "addProfile",
+        |fields| {
+            let target = Argument::ExternalInstance {
+                space: ELSEWHERE,
+                instance: INSTANCE,
+            };
+            let [root, _subjects, field] = fields else {
+                panic!("addProfile takes {fields:?}")
+            };
+            [
+                (*root, Argument::Text("cf://server.invalid/profile".into())),
+                (*field, target),
+            ]
+            .into()
+        },
+        1,
+    );
+    let outcome = host.settle(&mut owner, add.clone()).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+
+    host.peers.answer(named_profile(None, 1));
+    let position = committed(host.settle(&mut owner, add.clone()).await?);
+    assert_eq!(committed(host.settle(&mut owner, add).await?), position);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_profile_on_another_server_shows_as_loading_until_its_name_arrives() -> HostResult<()> {
+    const PAGE: &str = r#"
+import {pattern, handler, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+import {profileLabel, type ProfileEntry} from "./model.ts";
+type State = {profiles:Default<ProfileEntry[],[]>};
+const addProfile = handler<{target:ProfileEntry["target"]},State>(({target},s)=>{
+    s.profiles.push({target,address:"",retired:false,lastUsed:0});
+});
+export default pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s),
+    [UI]:<div>{s.profiles.map(row=><p>{profileLabel(row)}</p>)}</div>
+}));
+"#;
+    let modules = &crate::directory::system::HOME_ROOT.request.modules;
+    let compiled = compile_with(PAGE, modules.clone());
+    let mut host = Host::install(compiled, named_profile(None, 1)).await?;
+    let mut client = host.connect();
+    let add = host.remote("addProfile", 1);
+    committed(host.settle(&mut client, add).await?);
+
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    host.peers.answer(RemoteLookup::Pending);
+    let mut viewer = host.browse();
+    assert_eq!(host.show(&mut viewer, page).await?, ["Loading…"]);
+    host.requests.recv().await.unwrap();
+    for (answer, expected) in [
+        (named_profile(Some("Ada"), 2), "Ada"),
+        (named_profile(Some(" "), 3), "Unnamed profile"),
+        (RemoteLookup::Unavailable, "Loading…"),
+        (named_profile(None, 4), "Unnamed profile"),
+        (RemoteLookup::Refused, "Profile unavailable"),
+    ] {
+        host.peers.answer(answer);
+        assert_eq!(viewer.texts().await, [expected]);
+    }
     Ok(())
 }
 
@@ -997,8 +1258,8 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
     };
     let limit = crate::directory::wave::MAX_DERIVATION_HOPS;
     for (sources, hops, expected) in [
-        (vec![home], 1, "syncing"),
-        (vec![], limit, "syncing"),
+        (vec![home], 1, "unavailable"),
+        (vec![], limit, "unavailable"),
         (vec![], limit - 1, "Ada"),
     ] {
         host.peers.answer(ready(ExportImage {
