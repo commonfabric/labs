@@ -2688,10 +2688,12 @@ impl Shared {
             watchers.entry(source).or_default().extend(entries);
         }
         drop(watchers);
-        // Every retry reserves the same spaces. One that held only some of them
-        // while it waited for the rest could block the others again and again.
+        // A retry reserves every space that the turn read or tried to read. One
+        // that held only some of them while it waited for the rest could block
+        // another retry, also one of a later turn, again and again.
         let mut spaces = dependencies;
         spaces.extend(blocked.values().flat_map(|b| &b.asked));
+        spaces.extend(observed.keys());
         for (source, obstacles) in retry {
             self.retry_source(id, source, &spaces, &obstacles);
         }
@@ -3706,9 +3708,11 @@ impl Shared {
                 destination.slot.wake(&shared, home)?;
                 let mut delivered = true;
                 if destination.slot.home(home) && destination.slot.live.is_some() {
-                    destination
-                        .slot
-                        .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
+                    destination.slot.update(|live| {
+                        let mut live = live.announce(&notice, &mut delivered, &shared.policy)?;
+                        shared.finish_sources(&mut live)?;
+                        Ok(live)
+                    })?;
                 }
                 Ok((notice, delivered))
             })
@@ -4624,6 +4628,7 @@ impl Shared {
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
+                    live.application.forget_reads();
                     return Ok(());
                 }
                 if let Some((delta, positions)) = delta {
@@ -4817,6 +4822,7 @@ impl Shared {
                     }
                     crate::protocol::Outcome::Busy { .. } => {
                         peer.await_repeat(&admission, id, &m.client_event_id);
+                        live.application.forget_reads();
                     }
                     _ => {}
                 }
@@ -5246,14 +5252,11 @@ impl Live {
                 Publication::Private
             },
         )?;
-        if installed {
-            self.application
-                .directory
-                .upgrade()
-                .ok_or("Directory stopped")?
-                .finish_sources(self)?;
-        }
-        Ok(())
+        self.application
+            .directory
+            .upgrade()
+            .ok_or("Directory stopped")?
+            .finish_sources(self)
     }
 
     fn publish(

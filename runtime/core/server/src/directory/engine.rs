@@ -1634,7 +1634,7 @@ impl Live {
                 }
             }
             if let Some(directory) = self.application.directory.upgrade() {
-                for source in needed {
+                for &source in &needed {
                     if self.application.sources.get_mut().contains_key(&source) {
                         continue;
                     }
@@ -1650,10 +1650,13 @@ impl Live {
                 }
             }
             self.application.busy_sources.get_mut().extend(&waiting);
-            self.application
-                .remote_dependencies
-                .get_mut()
-                .extend(&waiting);
+            // A retry reserves the inputs that were free as well.
+            if !waiting.is_empty() {
+                self.application
+                    .remote_dependencies
+                    .get_mut()
+                    .extend(&needed);
+            }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
                     engine.queue.source_changed(session);

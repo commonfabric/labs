@@ -698,6 +698,10 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
+                    // An earlier read of this turn could still use it.
+                    if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
+                        blocked.obstacles.insert(space);
+                    }
                     return None;
                 }
             },
@@ -4328,21 +4332,40 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 }
             };
 
-            // An event waits while the host serves the leaf behind the shelves,
-            // even with the gate sealed.
+            // A request that finds the leaf in use does not refresh the page.
+            // Such a refresh would now wait for the leaf. The turn of the last
+            // request has ended once the next one starts.
             let before = batch();
             clear().await?;
+            let held = shared.turn(leaf).await.unwrap();
+            let frame = answer(&mut socket, &duplicate(35)).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
+                "{frame:?}"
+            );
+            for (message, sub_id, request_id) in [
+                (subscribe("available", true, 2), 2, 41),
+                (window.clone(), 1, 42),
+            ] {
+                let mut reply = exchange(&mut socket, message).await;
+                // A frame of an earlier refresh can still be on its way.
+                while matches!(reply, ServerMessage::Frame(_)) {
+                    reply = socket::receive(&mut socket).await;
+                }
+                busy(reply, sub_id, request_id);
+            }
+            drop(shared.turn(consumer).await.unwrap());
+            quiet(false).await;
+            drop(held);
+
+            // An event waits while the host serves the leaf behind the shelves,
+            // even with the gate sealed.
             gate.table.seal(&did(&leaf));
             let frame = answer(&mut socket, &duplicate(35)).await;
             assert!(
                 matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
                 "{frame:?}"
             );
-
-            // The event does not refresh the page. Its turn has ended once the
-            // next one starts.
-            drop(shared.turn(consumer).await.unwrap());
-            quiet(false).await;
 
             // A refresh of the page waits for the gate.
             refresh().await?;
