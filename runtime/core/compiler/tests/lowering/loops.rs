@@ -857,7 +857,8 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
 }
 
 /// The compiler lowers a loop again until the facts about its variables settle.
-/// Each time it needs the pattern that a creation in the loop names.
+/// Each time it needs the pattern that a creation in the loop names, and the
+/// default of a column that a first row leaves out.
 #[test]
 fn an_instance_is_created_in_each_form_of_a_loop() {
     let create = "const shop: InstanceRef<Shown> = Shop({ name: 'Rye', reviews: [{ text }] }); s.shops.push({ shop });";
@@ -895,19 +896,26 @@ const run = handler<{{ text: string }}, State>(({{ text }}, s) => {{
 export default pattern((s: PatternState<State>) => ({{ run: run(s), totals: s.shops.map((row) => row.shop.total) }}));"#
             ));
             let (_, plan) = linked(&request);
-            let mut calls = 0;
+            // The calls, and the places that give a review its default of 3.
+            let (mut calls, mut defaults) = (0, 0);
             for function in &plan.functions {
-                function.body.operations(&mut |op| {
-                    calls += usize::from(matches!(
-                        op,
-                        Operation::InstanceCreate { .. }
-                            | Operation::InstanceCreateRef { .. }
-                            | Operation::PatternBind { .. }
-                            | Operation::SendMember { .. }
-                    ));
+                function.body.operations(&mut |op| match op {
+                    Operation::InstanceCreate { .. }
+                    | Operation::InstanceCreateRef { .. }
+                    | Operation::PatternBind { .. }
+                    | Operation::SendMember { .. } => calls += 1,
+                    Operation::Constant { constant } => {
+                        defaults += usize::from(matches!(
+                            plan.constants[constant.0 as usize],
+                            Constant::Value { value: Literal::Number { value }, .. }
+                                if value == Number::new(3.)
+                        ));
+                    }
+                    _ => {}
                 });
             }
-            assert_eq!((calls, plan.sub_plans.len()), (1, targets), "{body}");
+            let found = (calls, defaults, plan.sub_plans.len());
+            assert_eq!(found, (1, usize::from(call == create), targets), "{body}");
         }
     }
 }

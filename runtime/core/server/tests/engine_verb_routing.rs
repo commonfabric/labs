@@ -1844,8 +1844,7 @@ async fn a_loop_creates_an_instance_with_rows_for_the_first_match() {
         r#"for (let i = 1; ; i++) { const text = i === 2 ? "two" : "one";"#,
     ] {
         let source = notes_with_lines(&format!(
-            r#"  s.marks.push({{ mark: "one" }});
-  s.marks.push({{ mark: "two" }});
+            r#"  for (const mark of ["one", "two"]) s.marks.push({{ mark }});
   {head}
     if (text === "two") {{
       const piece: InstanceRef<Shown> = Note({{ title: "New", lines: [{{ text }}] }});

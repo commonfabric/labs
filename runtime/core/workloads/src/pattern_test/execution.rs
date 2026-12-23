@@ -2533,7 +2533,24 @@ export const add = test("create a card", t => {
     )
     .trace_handler(handler, events, 1, labels, FUEL)
     .unwrap();
-    let length = LibraryOpId(BootstrapLibraryOp::ArrayLength as u32);
+    // The library operations that the loops call.
+    let library = Map::from(
+        [
+            (
+                BootstrapLibraryOp::StringLess,
+                reference::LibraryOp::String("less"),
+            ),
+            (
+                BootstrapLibraryOp::StringGreater,
+                reference::LibraryOp::String("greater"),
+            ),
+            (
+                BootstrapLibraryOp::ArrayLength,
+                reference::LibraryOp::Collection(Family::Array, "length"),
+            ),
+        ]
+        .map(|(id, operation)| (LibraryOpId(id as u32), operation)),
+    );
     let expected = reference::interpret_handler(
         decl.plan.executable(),
         handler,
@@ -2544,11 +2561,7 @@ export const add = test("create a card", t => {
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
-            library: &[(
-                length,
-                reference::LibraryOp::Collection(Family::Array, "length"),
-            )]
-            .into(),
+            library: &library,
             identity: &snap.identity,
             ingress: 1,
         },
