@@ -2763,8 +2763,15 @@ export const Links=pattern((s:PatternState<State>)=>({
             &labels.public(),
         )
         .unwrap();
+        let mut classes = commonfabric_core_ir::plan::PlanTable::new();
         for (&id, def) in &plan.policies {
-            policy.bindings.insert(id, 0);
+            let audience =
+                crate::exec_core::audience(def, &member.principal, &BTreeMap::new()).unwrap();
+            let class = u32::from(!audience.confidentiality.is_empty());
+            if class != 0 {
+                classes.insert(class, labels.intern(audience).unwrap());
+            }
+            policy.bindings.insert(id, class);
             if def.integrity != IntegrityExpr::None {
                 let mut floor = vec![];
                 integrity(&def.integrity, &member.principal, &mut floor).unwrap();
@@ -2772,6 +2779,9 @@ export const Links=pattern((s:PatternState<State>)=>({
             }
         }
         let (session, display) = policy.session(&member, 0, &labels).unwrap();
+        // The person sees the private condition that keeps an address back.
+        assert_eq!(classes.len(), 1);
+        assert!(display.allows(labels.resolve(&classes[&1]).unwrap()));
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let (&handler, definition) = plan.handlers.iter().next().unwrap();
@@ -2786,14 +2796,8 @@ export const Links=pattern((s:PatternState<State>)=>({
         };
         assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
         for channel in ["person", "engine", "connector", "model", "forwarded"] {
-            let mut world = client::materialize(
-                &policy,
-                &plan,
-                rows.clone(),
-                &mut labels,
-                &Default::default(),
-            )
-            .unwrap();
+            let mut world =
+                client::materialize(&policy, &plan, rows.clone(), &mut labels, &classes).unwrap();
             let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
@@ -2895,6 +2899,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             assert_eq!(actual, expected, "{channel}");
             let mut projected = policy.clone();
             projected.inputs.clear();
+            projected.bindings.values_mut().for_each(|class| *class = 0);
             let bytes = link_bytes(
                 &Release {
                     plan: &verified,

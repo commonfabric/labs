@@ -4785,13 +4785,9 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             both,
             Carol,
         ),
-        (
-            "",
-            "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)",
-            both,
-            Carol,
-        ),
         ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.note||t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.text&&t.text>>)", both, Everyone),
         // The condition decides whether there is an event, not its text.
         (
             "",
