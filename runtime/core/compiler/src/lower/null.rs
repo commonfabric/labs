@@ -179,14 +179,17 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Reads what a guard left of a value that can be absent or `null`. The
-    /// checker records the narrower type at each expression.
+    /// checker records the narrower type at each expression. A row stays as it
+    /// is: its uses accept one that can be absent, and a new value would hide
+    /// from the check of removed rows that two names hold the same row.
     pub(super) fn narrow(
         &mut self,
         f: &mut Frame,
         e: &'a Expression<'a>,
         v: Value,
     ) -> Result<Value> {
-        let optional = matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. });
+        let optional = matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. })
+            && !self.is_row(&v);
         if !optional && !self.admits_null(v.ty) {
             return Ok(v);
         }

@@ -6337,14 +6337,14 @@ export default pattern((s: PatternState<State>) => ({
         .filter(|hole| hole.sink == SinkClass::BlobSource)
         .collect::<Vec<_>>();
     assert_eq!(sources.len(), 4);
-    let optional = sources
-        .iter_mut()
-        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
-        .unwrap();
-    // An installed plan can present an optional file as an address. Its space
-    // still opens, and the display check refuses the file.
-    optional.sink = SinkClass::Url;
-    verify_plan(&plan).unwrap();
+    // The guard makes the optional file a file, which is no address.
+    assert!(
+        sources
+            .iter()
+            .all(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
 
     for replacement in [
         "s.file.hash",
