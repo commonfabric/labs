@@ -257,3 +257,42 @@ fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
         );
     }
 }
+
+/// What an index holds does not depend on who reads it or when. A search can
+/// compare a value of the row with the viewer or the day when it runs.
+#[test]
+fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
+    for (filter, compared) in [
+        ("r.by===viewer", true),
+        ("r.day===utcDay", true),
+        ("r.by!==viewer", false),
+        ("r.day<utcDay", false),
+        ("r.by===viewer&&r.day+7>utcDay", false),
+    ] {
+        let (compiled, plan) = accepted(&request(&format!(
+            "import {{pattern,searchText,type PatternState,type Default,type Principal}} from '@commonfabric/pattern-language';
+            type Entry = {{text:string; day:number; by:Principal}};
+            type State = {{entries:Default<Entry[],[]>}};
+            export default pattern((s:PatternState<State>,{{viewer,utcDay}})=>({{
+                hits:searchText(s.entries.filter(r=>{filter}),\"alpha\",{{fields:r=>[r.text]}}).map(hit=>hit.score)
+            }}));"
+        )));
+        let indexes = plan.relations.values().flat_map(|r| r.indexes.values());
+        let searches: Vec<_> = indexes
+            .filter_map(|index| match index {
+                IndexDef::Search { filter, parts, .. } => Some((*filter, parts.len())),
+                _ => None,
+            })
+            .collect();
+        if compared {
+            assert_eq!(searches, [(None, 1)], "{filter}");
+            assert!(recomputes(&compiled).is_empty(), "{filter}");
+        } else {
+            assert!(searches.is_empty(), "{filter}: {searches:?}");
+            let [notice] = recomputes(&compiled)[..] else {
+                panic!("{filter}: {:?}", compiled.diagnostics)
+            };
+            assert!(notice.message.contains("`===`"), "{filter}: {notice:?}");
+        }
+    }
+}

@@ -453,6 +453,43 @@ fn t_search_15_a_filtered_search_of_100_000_rows_matches_the_scan() {
     }
 }
 
+/// A build over stored rows runs the functions of a plan that no one gave it.
+#[test]
+fn t_search_15_a_filtered_search_is_indexed_when_its_rows_exist_already() {
+    let mut fixture = Fixture::new();
+    let mut draw = Draw(11);
+    for id in 1..=40 {
+        let row = fixture.note(&mut draw, id, false);
+        fixture.put(&[(id, Some(row))]);
+    }
+    let plan = fixture.plan.verified().executable().clone();
+    let hash = fixture.plan.verified().hash();
+    let built = ExecSpaceCore::ensure_directory_text(
+        &mut fixture.store,
+        &plan,
+        hash,
+        &mut Checked::default(),
+    )
+    .unwrap();
+    let built = &built.sites[&plan.header.lineage];
+    assert!(built.keys().eq(fixture.sites.keys()));
+    assert!(built.values().all(|site| !site.scan_only));
+    let owners: BTreeSet<_> = [[0; 32]].into();
+    fixture.sites = built
+        .iter()
+        .map(|(&id, site)| (id, site.clone().for_owners(owners.clone())))
+        .collect();
+    let [_, found, _] = fixture.compare(Asked {
+        text: "alpha",
+        room: "alpha",
+        least: 0.0,
+        done: false,
+        kind: 0,
+        private: false,
+    });
+    assert!(found > 4, "{found} found");
+}
+
 #[test]
 fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
     let mut fixture = Fixture::new();

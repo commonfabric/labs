@@ -801,6 +801,10 @@ any chain of `filter` and `map` over one, under these conditions:
   `o.shop === s.shop` compares a value of the row with a value that is the same
   for every row. Join such terms with `&&`.
 
+A search is refused when the filter reads a value that the viewer may not
+read, even in a row that the filter leaves out. The terms run from left to
+right, so put the term that leaves such rows out first.
+
 Any other search reads its whole input each time, and is refused when the input
 has more than 4,096 rows. The compiler then gives a notice that names the
 reason. Often a comparison can be stored with the row. For example,

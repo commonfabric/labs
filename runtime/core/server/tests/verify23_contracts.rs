@@ -913,8 +913,9 @@ async fn t_search_5_searches_match_the_rows_after_an_undo() {
 }
 
 const NOTES: &str = r#"
-import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
-interface Note {title:string;body:string;room:string;done:boolean}
+import {pattern,handler,UI,searchText,type Confidential,type CurrentPrincipal,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Note {title:Confidential<string,Mine>;body:string;room:string;done:boolean}
 interface State {needle:Default<string,"alpha">; room:Default<string,"attic">; notes:Default<Note[],[]>}
 const add=handler<{},State>((_,s)=>{
     for(const note of [
@@ -924,11 +925,11 @@ const add=handler<{},State>((_,s)=>{
     ])s.notes.push(note);
 });
 const move=handler<{},State>((_,s)=>{
-    const note=s.notes.find(n=>n.title==="alpha one");
+    const note=s.notes.find(n=>n.body==="first");
     if(note!==undefined)note.room="cellar";
 });
 const finish=handler<{},State>((_,s)=>{
-    const note=s.notes.find(n=>n.title==="alpha two");
+    const note=s.notes.find(n=>n.body==="second");
     if(note!==undefined)note.done=true;
 });
 const enter=handler<{},State>((_,s)=>{ s.room="cellar"; });
