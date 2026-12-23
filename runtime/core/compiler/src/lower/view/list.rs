@@ -292,6 +292,21 @@ impl<'a> Lower<'a, '_> {
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,
             };
+            if let Operator::Project { arguments, .. } = &n.operator
+                && let Some(function) = QueryArgument::shared_function(arguments)
+            {
+                let reads = &self.plan.functions[function.0 as usize].effects.reads;
+                for nested in &reads.queries {
+                    pipe.inputs
+                        .extend(self.plan.queries[nested].inputs.iter().cloned());
+                }
+                pipe.inputs.extend(
+                    reads
+                        .relations
+                        .iter()
+                        .map(|&relation| ViewInput::Relation { relation }),
+                );
+            }
             let fun = &self.plan.functions[function.0 as usize];
             for nested in &fun.effects.reads.queries {
                 pipe.inputs
@@ -2420,7 +2435,8 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
-        if f.wrote_capture(start, self.graph.budget)? {
+        let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
+        if wrote_capture {
             pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
         }
         pipe.trace.extend(value.trace);
@@ -2429,9 +2445,24 @@ impl<'a> Lower<'a, '_> {
         };
         let captures = self.captured_lists(pipe, &mut f, arg.span(), callback)?;
         let item_slot = ValueId(row.id.0 + captures.len() as u32);
-        let live = compact_block(&self.plan.functions, &mut f.block, Some(item_slot))?;
-        let (sources, arguments) =
+        let (live, callback) =
+            compact_callback(&self.plan.functions, &mut f.block, item_slot, callback)?;
+        let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
+        if !wrote_capture
+            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+        {
+            // The shared function receives the same guarded inputs.
+            for argument in &arguments {
+                if let QueryArgument::GuardedParameter { id, path, .. } = argument {
+                    pipe.guards.push(GuardedInput {
+                        parameter: *id,
+                        path: path.clone(),
+                        consumer: function,
+                    });
+                }
+            }
+        }
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {

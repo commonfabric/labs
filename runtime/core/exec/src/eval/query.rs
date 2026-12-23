@@ -262,22 +262,27 @@ impl Evaluator<'_> {
     ) -> Option<Vec<Id>> {
         let id = self.plan.views.get(&view)?.query;
         let query = self.plan.queries.get(&id)?;
+        let reads = |id: FunctionId| &self.plan.functions[id.0 as usize].effects.reads;
         // A second scan or a nested query would see only the candidates.
         for node in query.nodes.iter().skip(1) {
             let function = match &node.operator {
                 Operator::Project {
-                    sources, function, ..
-                } if sources.is_empty() => function,
+                    sources,
+                    function,
+                    arguments,
+                    ..
+                } if sources.is_empty()
+                    && QueryArgument::shared_function(arguments).is_none_or(|shared| {
+                        reads(shared).queries.is_empty() && reads(shared).relations.is_empty()
+                    }) =>
+                {
+                    function
+                }
                 Operator::Sort { compare, .. } => compare,
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if !self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-                .is_empty()
-            {
+            if !reads(*function).queries.is_empty() {
                 return None;
             }
         }
@@ -1672,15 +1677,21 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let (args, guarded, inputs) = match operator {
+        let mut later = None;
+        let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
                 sources,
                 arguments,
                 ..
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
-                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                let mut guarded = self.append_arguments(&mut args, fixed, params)?;
+                if !input.is_empty() && !shared.is_empty() {
+                    later = Some(self.shared.clone());
+                    self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
                     && !args.is_empty()
@@ -1713,7 +1724,12 @@ impl Read<'_, '_> {
             // The row is here because of what its label covers, even if the
             // function does not read it.
             self.depend(&row.record.label)?;
-            self.transform_row(operator, row, (&args, &guarded, &inputs), &mut output)?;
+            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+            // Only the row changes after the first call. Checking a large
+            // array again would cost its length for every row.
+            if checked.len() != args.len() {
+                checked = (0..args.len()).collect();
+            }
             for row in &mut output[start..] {
                 row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
             }
@@ -1722,6 +1738,13 @@ impl Read<'_, '_> {
             } else if !output.is_empty() {
                 break;
             }
+        }
+        // The rows of this operator depend on the values they share. The rows
+        // of a later one do not, unless a first match let them through.
+        if let Some(later) = later
+            && !first
+        {
+            self.shared = later;
         }
         Ok(output)
     }
@@ -1920,6 +1943,41 @@ impl Read<'_, '_> {
             args.push(self.argument(argument, params)?);
         }
         Ok(guarded)
+    }
+
+    /// Calculates the values that every row of a projection reads. Each keeps
+    /// the label it would have in the row's own function. A projection without
+    /// rows skips this, so it observes nothing on their behalf.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn append_shared(
+        &mut self,
+        args: &mut Vec<Datum>,
+        shared: &[QueryArgument],
+        checked: &mut Vec<usize>,
+        inputs: &mut QueryInputs,
+    ) -> Result<(), Refusal> {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let handed = crate::runtime::Handed::default();
+        let calculation = QueryInputs {
+            handed: Some(handed.clone()),
+            ..inputs.clone()
+        };
+        self.call_observed(*function, args.clone(), checked, calculation)?;
+        let values = handed.0.take();
+        for argument in shared {
+            let QueryArgument::Shared { field, .. } = argument else {
+                return Err(Refusal::InvalidInput);
+            };
+            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
+            let (value, rows) = value.clone();
+            inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
+            // The verifier fixed the type that this function returns.
+            checked.push(args.len());
+            args.push(value);
+        }
+        Ok(())
     }
 
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
@@ -2256,7 +2314,9 @@ impl Read<'_, '_> {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } => Err(Refusal::InvalidInput),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(Refusal::InvalidInput)
+            }
         }
     }
 
@@ -3261,6 +3321,7 @@ impl Evaluator<'_> {
             | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
             QueryArgument::Constant { .. }
             | QueryArgument::Compute { .. }
+            | QueryArgument::Shared { .. }
             | QueryArgument::Column { .. } => None,
         };
         let ids = [

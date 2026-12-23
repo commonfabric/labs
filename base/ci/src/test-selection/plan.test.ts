@@ -15,9 +15,11 @@ import {
   seededOrder,
   type Selection,
   type SelectionReason,
+  shapeCharge,
   suiteCharge,
   suiteLoad,
   testsOf,
+  unitPrices,
 } from "./plan.ts";
 import type { Calibration, Manifest, ManifestEntry } from "./manifest.ts";
 import type { WithheldReason } from "@commonfabric/test-support/records";
@@ -1855,6 +1857,52 @@ describe("plan", () => {
       }));
       expect(suiteCharge(manifest, "workspace-unit", held))
         .toBeCloseTo(4 * 1 + 2 * (2 * 4 + 3) + 2 * 4, 6);
+    });
+
+    it("prices one run of each unit at its tests and its hooks, which charge as the suite's charge does", () => {
+      const manifest = sampleManifest({
+        entries: entries(3, (i) => ({
+          cost: 1,
+          unit: `runtime/memory/test/${i}.test.ts`,
+        })),
+        calibration: {
+          setupCost: {},
+          suites: {
+            "workspace-unit": {
+              overhead: 0,
+              correction: 2,
+              unitOverhead: 1,
+              unitHooks: {
+                "runtime/memory/test/0.test.ts": 4,
+                "runtime/memory/test/1.test.ts": 3,
+              },
+            },
+          },
+          prologue: 0,
+        },
+      });
+      const held = manifest.entries.map((entry, i) => ({
+        entry,
+        repeats: i === 0 ? 2 : 1,
+      }));
+      // The first unit's one second and four of hooks, the second's one
+      // and three, the third's one.
+      const prices = unitPrices(manifest, "workspace-unit", held);
+      expect(Object.fromEntries(prices)).toEqual({
+        "runtime/memory/test/0.test.ts": 5,
+        "runtime/memory/test/1.test.ts": 4,
+        "runtime/memory/test/2.test.ts": 1,
+      });
+      // Two passes, the first of all three units and the second of the
+      // first alone, charged as the suite charges the lane for them.
+      expect(
+        shapeCharge(manifest.calibration.suites["workspace-unit"]!, {
+          passes: 2,
+          units: 4,
+          tests: 5 + 4 + 1 + 5,
+          floor: 5 + 5,
+        }),
+      ).toBeCloseTo(suiteCharge(manifest, "workspace-unit", held), 6);
     });
 
     it("leaves a unit's hooks out of what a lane pays before it runs anything", () => {
