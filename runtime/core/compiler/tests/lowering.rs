@@ -8354,6 +8354,8 @@ interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
+const isOpen=(r:Item)=>!r.done;
+function isNamed(r:Item) { return r.name==='x'; }
 const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
 const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
 const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
@@ -8399,6 +8401,8 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
             Some(form),
         ),
         ("busy(s.items)", Some(tests)),
+        ("s.items.find(isOpen)", Some(form)),
+        ("s.items.find(isNamed)", Some(form)),
         ("late(s.items,e.name)", Some(copy)),
         ("outer(s.items,e.name)", Some(copy)),
         ("s.items.some((r)=>r.count>e.row.count)", Some(tests)),

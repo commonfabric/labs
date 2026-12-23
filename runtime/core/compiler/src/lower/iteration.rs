@@ -720,7 +720,9 @@ impl<'a> Lower<'a, '_> {
         let slot = &self.state[source];
         let relation = slot.relation;
         let rel = &self.plan.relations[&relation];
-        let body = self.graph.callback(&f.file, call)?;
+        let Ok(body) = self.graph.callback(&f.file, call) else {
+            return Ok(Lookup::Scan(SCAN_FORM));
+        };
         let [param] = body.params.items.as_slice() else {
             return Ok(Lookup::Scan(SCAN_FORM));
         };
