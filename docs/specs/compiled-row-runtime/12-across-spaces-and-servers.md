@@ -371,6 +371,23 @@ commits, and they run one after the other.
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
   receiver discards a message for a generation it no longer holds.
 
+`cf-peer/1` is the encoding of a viewer's reads. The
+[`abi` crate](../../../runtime/core/abi/README.md#peer-reads) specifies its
+messages. A consumer server opens a stream for one viewer in one space, and
+watches exports there. The source evaluates them, pushes each change and
+revocation, and confirms on request that the watches are current. The messages
+carry no lease, event or commit, and the source reads for the viewer as at most
+a reader.
+
+A stream forwards the evidence of the session its viewer opened. The source
+verifies the viewer's signature itself, so a consumer server cannot name a
+viewer who never opened a session. The evidence does not meet XSPACE-17: it
+names no consumer server and no export, and it has no expiry of its own, so
+the evidence of a session on the viewer's own key never ends. A
+source therefore accepts it only from servers of its own deployment. The
+statement that XSPACE-17 describes has a place in the messages, and a source
+refuses it until the last ruling [below](#rulings-needed) is made.
+
 ### Mirrors and leases
 
 A _mirror_ is a copy, on the reading server, of a projection that a remote
@@ -805,7 +822,7 @@ milestone on two servers and the work on changes of access.
 | Statements read across issuers and partitions | §8.5 and §8.17 do not cover a set formed that way |
 | A fenced commit admitted as of a confirmed position | Whether a commit confirmed before a revocation and made durable after it is admitted |
 | Rows already derived from a source that is later revoked | XSPACE-51 relies on the stored label and retracts nothing |
-| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for the source to evaluate as that viewer |
+| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for the source to evaluate as that viewer, and which server the delegations behind it name, since a delegation counts only on the server it names ([IDENT-30](22-identity-and-delegation.md)) |
 
 ## Open questions
 

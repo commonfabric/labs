@@ -697,6 +697,51 @@ export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()})
 }
 
 #[test]
+fn a_build_returns_each_plan_notice_once() {
+    let notices = |source: &str| {
+        let response = parity(&request(source));
+        let CompileResponse::Analyzed {
+            executable: Some(plan),
+            diagnostics,
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        for notice in plan
+            .links
+            .iter()
+            .flat_map(|link| &link.diagnostics)
+            .chain(&plan.diagnostics)
+        {
+            assert_eq!(notice.severity, Severity::Notice);
+            assert_eq!(diagnostics.iter().filter(|d| *d == notice).count(), 1);
+        }
+        diagnostics
+            .into_iter()
+            .map(|d| (d.rule, d.line))
+            .collect::<Vec<_>>()
+    };
+    let at = |line| ("CLIENT-50".to_string(), line);
+    assert_eq!(notices(COUNTER), []);
+    // The child supplies a handler, a verb input and a member's verb.
+    let source = r#"import {UI,pattern,handler,type PatternState,type Default,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+type Lamp={toggle:Verb<void>;dim:Verb<{by:number}>};
+type State={items:Default<{title:string}[],[]>};
+const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const Controls=pattern((s:PatternState<{lamp:InstanceRef<Lamp>;add:Verb<{title:string}>}>)=>({[UI]:<div>
+<button onClick={()=>s.add({title:"One"})}>Add</button>
+<button onClick={()=>s.lamp.toggle()}>Toggle</button>
+<button onClick={()=>s.lamp.dim({by:1})}>Dim</button>
+</div>}));
+export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI]:<div>
+<button onClick={()=>add(s)({title:"Two"})}>Add</button>
+<Controls lamp={s.lamp} add={add(s)}/>
+</div>}));"#;
+    assert_eq!(notices(source), [at(6), at(7), at(8), at(11)]);
+}
+
+#[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
     assert!(!a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
@@ -7380,6 +7425,11 @@ fn guest_contract_and_files_are_verified() {
         commonfabric_core_ir::bundle::content_hash(&[255, 0, 1])
     );
     assert_eq!(frame.bindings.len(), 4);
+    let notice = artifact.diagnostics.iter().find(|d| d.rule == "PLAN-104");
+    assert_eq!(
+        notice.unwrap().message,
+        "The view gives this guest `count`, `increment`, `self`, `title`. Its grants are `gamepad`."
+    );
     for case in 0..5 {
         let mut bad = plan.clone();
         let TemplateNode::Guest { frame, events } =
