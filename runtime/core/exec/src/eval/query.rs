@@ -10,7 +10,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, LabelId, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},

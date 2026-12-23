@@ -92,9 +92,13 @@ fn sends(plan: &ExecutablePlan, function: FunctionId, rule: RuleId) -> bool {
 /// single rows. A whole list that it read would make its cost for each row grow
 /// with the number of rows in that list.
 fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
-    use Operation::{Query, RowScan};
+    use Operation::{PrincipalOf, Query, RowScan};
     let functions = reachable(plan, [function])?;
-    let single = |op: &_| computes(op) && !matches!(op, Query { .. } | RowScan { .. });
+    let single = |op: &_| match op {
+        Query { .. } | RowScan { .. } => false,
+        PrincipalOf { .. } => true,
+        op => computes(op),
+    };
     let mut bodies = functions
         .iter()
         .map(|id| &plan.functions[id.0 as usize].body);

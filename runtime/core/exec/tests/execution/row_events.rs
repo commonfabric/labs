@@ -154,6 +154,45 @@ fn an_event_has_the_label_of_the_value_inside_an_option() {
     assert_eq!((shown.len(), hidden), (3, 1));
 }
 
+/// A row's share of the fuel counts only the rows that its label covers.
+#[test]
+fn other_labels_do_not_change_what_a_row_may_use() {
+    let mut tasks = Tasks::new(EACH);
+    for id in 1..=100 {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    let long = "a".repeat(40);
+    tasks.insert(101, PUBLIC, &long, None);
+    let budget = &mut tasks.plan.rules.values_mut().next().unwrap().budget;
+    (budget.fuel, budget.effects) = (300, 64);
+    let sent = send(&mut tasks).unwrap();
+    let alone = public_events(&mut tasks, &sent).0;
+    assert_eq!(alone.len(), 101);
+    let hide = |tasks: &mut Tasks, ids: std::ops::RangeInclusive<u16>, label: Label| {
+        let label = tasks.labels.intern(label).unwrap();
+        for id in ids {
+            tasks.insert(id, PUBLIC, "a", None);
+            let mut rows = tasks.world.rows.iter_mut();
+            let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
+            row.existence = label.clone();
+        }
+    };
+    hide(&mut tasks, 102..=151, only_bob());
+    hide(&mut tasks, 152..=201, private());
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!(public_events(&mut tasks, &sent), (alone, 50));
+    assert_eq!(sent.failed.len(), 50);
+    // A private row counts the public ones as well.
+    tasks.insert(202, PUBLIC, &long, None);
+    let private = tasks.labels.intern(private()).unwrap();
+    let mut rows = tasks.world.rows.iter_mut();
+    let (_, row) = rows.find(|(key, _)| key.id == row_id(202)).unwrap();
+    row.existence = private;
+    let share = 64 * 300 / (101 + 51);
+    let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, share);
+    assert!(failures(&send(&mut tasks).unwrap()).contains(&(202, bound)));
+}
+
 /// Leaving out a row needs a record, and a rule makes none.
 #[test]
 fn a_withheld_row_fails_also_in_a_list_that_would_leave_it_out() {
@@ -174,6 +213,14 @@ fn a_withheld_row_fails_also_in_a_list_that_would_leave_it_out() {
         assert_eq!(sent.events.len(), 1);
         assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
     }
+}
+
+/// Who wrote a value is part of the row's own labels.
+#[test]
+fn a_callback_can_read_who_wrote_its_row() {
+    let list = r#"{ send, list: s.tasks.map((t) => once(send, principalOf(t.text, "authored-by") !== undefined ? { note: t.text } : undefined).pending) }"#;
+    let plan = Tasks::new(list).plan;
+    assert!(RowSteps::new(&plan, *plan.rules.keys().next().unwrap()).is_some());
 }
 
 /// A value that every row uses is read once, under the fuel of the rule.
