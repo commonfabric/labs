@@ -483,7 +483,8 @@ declared input and result types.
   names the plan and the instance that the person was shown. These verbs have
   no template. The verb's number is the action node of the evidence, the
   proposal ID and the settlement reference are its inputs, and it discloses
-  no binding.
+  no binding. The server accepts it only from a delivery of the `proposals`
+  view.
 
 ### The agent harness
 
@@ -778,8 +779,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   permission to propose subscribes and submits proposals. It cannot decide
   them. An unsigned owner decision fails. Signed approval, rejection and
   expiration by ID each reach the agent's open subscription. The shell signs
-  each decision together with its event. Evidence for another proposal is
-  refused, and so is a second use of the same evidence.
+  each decision together with its event. Evidence for another proposal, for
+  another verb, or from another view is refused. So is a decision by an
+  agent whose scope admits the verb, and a second use of the same evidence,
+  before and after a restart.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

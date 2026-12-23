@@ -14,6 +14,7 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
 import { writeValue } from "../../client/src/protocol/outcome.ts";
 import { proposalsPanel } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -29,6 +30,8 @@ interface Installed {
   lineage?: string;
   planHash: string;
   system?: true;
+  /** The instance is still listed, but the server has none. */
+  removed?: true;
 }
 
 /** An element that records its text, children and click handler. */
@@ -117,8 +120,11 @@ async function show(installed: Installed[]) {
   };
   const driver = {
     spaceInstance: () => Promise.resolve("space"),
-    describe: (instance: string) =>
-      Promise.resolve(
+    describe: async (instance: string) => {
+      if (instance !== "space" && find(instance).removed) {
+        throw new RowUnavailable("Request refused");
+      }
+      return await Promise.resolve(
         instance === "space" ? {} : {
           ...find(instance),
           exports: [
@@ -152,7 +158,8 @@ async function show(installed: Installed[]) {
             })),
           ],
         },
-      ),
+      );
+    },
     read: () =>
       Promise.resolve({
         edits: installed.map((item) => ({
@@ -263,9 +270,10 @@ describe("proposalsPanel()", () => {
     expect(page.texts().filter(Boolean)).toEqual(["Proposals unavailable"]);
   });
 
-  it("finds the server's pattern behind another one of its lineage", async () => {
+  it("finds the server's pattern behind others of its lineage", async () => {
     const page = await show([
       { instance: hash("a2"), planHash: hash("b2") },
+      { instance: hash("a3"), planHash: hash("b3"), removed: true },
       supplied,
     ]);
     await page.press("Reject");

@@ -434,7 +434,7 @@ fn rendered(
 
 /// Returns only a slice matching both signed digests, including the labels
 /// and provenance that distinguish otherwise identical displayed values.
-/// A deployment surface has no template and discloses no binding.
+/// A decision on a Home proposal has no template and discloses no binding.
 fn signed_slice(
     review: &trusted::interaction::Review,
     plan: [u8; 32],
@@ -472,14 +472,20 @@ pub(super) fn original_slice(
     signed_slice(&review, message.plan?, Some(action))
 }
 
+/// Reads the evidence signed with the event. `shown` names the view it must
+/// come from when no template contains the action.
 fn confirmation(
     peer: &Peer,
     message: &EventMessage,
     current: Option<&super::application::TemplateAction>,
+    shown: Option<u32>,
 ) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest};
     let (review, render) = rendered(peer, message)?;
+    if shown.is_some_and(|view| view != render.view) {
+        return None;
+    }
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
@@ -638,12 +644,12 @@ pub(super) fn verify_gesture(
     {
         (signed, None, None)
     } else {
-        // A row's own contract is confirmed in its template.
-        if template.is_none() && target.is_some() {
-            return Err(Refusal::Missing);
-        }
+        let shown = match template {
+            Some(_) => None,
+            None => Some(super::system::decision_view(surface).ok_or(Refusal::Missing)?),
+        };
         let (signed, record, slice) =
-            confirmation(peer, m, template.map(|t| t.0)).ok_or(Refusal::Binding)?;
+            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
         (
             signed,
             Some(ReviewNonce {

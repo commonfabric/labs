@@ -169,6 +169,18 @@ pub(crate) fn standalone(hash: PlanHash) -> bool {
     hash == PROPOSALS.hash() || hash == REQUESTS.hash()
 }
 
+/// The view that shows the person what a decision without a template is
+/// about. Only the deployment's own proposals have one.
+pub(super) fn decision_view(surface: &Surface) -> Option<u32> {
+    if surface.plan != hex(&PROPOSALS.hash().0) {
+        return None;
+    }
+    let mut outputs = PROPOSALS.plan.interface.outputs.iter();
+    outputs
+        .find(|(_, output)| output.name.current.index_key() == b"proposals")
+        .map(|(view, _)| view.0)
+}
+
 pub(super) fn decisions() -> [Surface; 3] {
     ["approve", "reject", "expire"].map(|name| Surface {
         plan: hex(&PROPOSALS.hash().0),

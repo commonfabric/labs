@@ -16,6 +16,7 @@ import {
   spaceArguments,
 } from "@commonfabric/client/protocol";
 
+import { RowUnavailable } from "../../../client/src/driver/mod.ts";
 import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";
 
@@ -59,7 +60,13 @@ async function inbox({ driver }: DeviceConnection) {
       id?.kind !== "bytes"
     ) continue;
     const instance = id.value.toHex();
-    found = { instance, api: await driver.describe(instance) };
+    try {
+      found = { instance, api: await driver.describe(instance) };
+    } catch (error) {
+      // An instance can be removed after it was listed.
+      if (!(error instanceof RowUnavailable)) throw error;
+      continue;
+    }
     if (found.api.system) break;
   }
   return found;
