@@ -154,6 +154,7 @@ pub(super) fn integrity(
                     sender: Some(subject),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
                 _ => return None,
             });
         }
@@ -1792,6 +1793,29 @@ mod tests {
             Some(&Value::Opaque(vec![])),
             Some(&target)
         ));
+    }
+
+    #[test]
+    fn a_floor_for_writing_on_a_principals_behalf_names_that_principal() {
+        let floor = |kind| {
+            let atom = PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            };
+            let mut floor = vec![];
+            integrity(&IntegrityExpr::Atom { atom }, "viewer", &mut floor).map(|()| floor)
+        };
+        assert_eq!(
+            floor(atom_kind::AUTHORED_FOR),
+            Some(vec![IntegrityPattern::AuthoredFor {
+                principal: "viewer".into()
+            }])
+        );
+        assert_eq!(floor(atom_kind::HANDLER), None);
     }
 
     fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
