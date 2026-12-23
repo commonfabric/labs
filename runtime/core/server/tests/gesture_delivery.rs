@@ -1007,12 +1007,19 @@ async fn a_draft_that_an_unsettled_event_can_clear_is_not_given_to_a_new_session
         app.fire(0, edit("Rolls")).await;
         app.reconnect(0).await;
         assert_eq!(app.view(0).one("span").text, "Rolls");
-
-        // Another plan can use the same field for something else.
-        app.reconnect_holding(0, vec![]).await;
-        assert_eq!(app.view(0).one("span").text, "");
         app.shutdown().await;
     }
+}
+
+/// CLIENT-7: another plan can use the same field for something else.
+#[tokio::test]
+async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
+    let [_, source] = draft_pages();
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    app.reconnect_holding(0, vec![]).await;
+    assert_eq!(app.view(0).one("span").text, "");
+    app.shutdown().await;
 }
 
 #[tokio::test]
