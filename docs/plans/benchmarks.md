@@ -17,7 +17,7 @@ does more work or takes longer.
 - Anyone can see how each timing moved over the last weeks.
 - The timings predict what people experience with the installed apps.
 
-[Targets and measurement](../specs/compiled-row-runtime/01-targets-and-measurement.md)
+[Targets and measurement](../specs/runtime/01-targets-and-measurement.md)
 holds the speed targets and the rules for taking a figure. This plan does not
 change them.
 
