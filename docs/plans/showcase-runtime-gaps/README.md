@@ -16,9 +16,9 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
-| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | reproducing |
+| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building; cause found: nobody who is let in later has rows for `PerUser` values |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | #10898 repairs all command-line cases at `541bf5126e`; the open page and a merge with `main` are still to be checked |
-| 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | reproducing |
+| 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; cause found: `/api/fetch` checks a root page with another evaluator than the page itself, which leaves out references to instances |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | | | ☐ | ☐ | building on #10891 at `170bb35240`; takes #10953 from `main` when it is merged |
 | 5 | Turn, move and scale |  | | | ☐ | | | ☐ | ☐ | not started; after 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
@@ -93,8 +93,9 @@ after another. Items 1 to 3 can run beside them.
 
 Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
 
-**Files:** expected before the cause is known: `server/src/exec_core/projection.rs`, `roots.rs`, `world.rs` and a new test in
-`server/tests/`. #10932 changes `roots.rs` (`impl WishInputs`) and
+**Files:** `server/src/exec_core.rs`, `server/src/exec_core/columns.rs`, `demand.rs`, `seed.rs`, `projection.rs`, `roots.rs`, `world.rs`,
+`server/src/directory/application/mod.rs`, `server/tests/gesture_delivery.rs`, `server/tests/support/gesture.rs`,
+`docs/common/patterns/compiled.md` and `docs/specs/compiled-row-runtime/05-data-model.md`. #10932 changes `roots.rs` (`impl WishInputs`) and
 `projection.rs`, #10901 changes other places in `roots.rs`, and #10821 changes `projection.rs`.
 
 **Where to look first,** from reading and not from a run: `attach` in `server/src/exec_core/roots.rs` gives a wish an absent
@@ -145,9 +146,10 @@ all three scopes. Instances that are already broken work again without another s
 
 Test patterns: [`cases/3-stored-file`](cases/3-stored-file).
 
-**Files:** expected before the cause is known: `server/src/directory/files.rs`, `server/src/http.rs` (the answer of `/api/fetch`),
-`server/tests/files.rs`, `server/README.md`, `client/src/render/files.ts`, and EFFECT-59 in
-`docs/specs/compiled-row-runtime/10-effects-and-agents.md`. No open pull request is known to change `files.rs`.
+**Files:** `server/src/exec_core.rs`, `http.rs`, `queue/worker.rs`, `directory/engine.rs`, `directory/files.rs`, `directory/mod.rs` and
+`directory/application/bindings.rs`, `server/tests/files.rs`, `server/tests/support/client_server.rs`, `server/README.md`,
+`client/src/render/files.ts` with its test, and EFFECT-59 in `docs/specs/compiled-row-runtime/10-effects-and-agents.md`.
+No open pull request is known to change `directory/files.rs`. Item 1 also changes `exec_core.rs`.
 
 **Where to look first,** from reading and not from a run: `fetch` in that file makes a new `Demand`, releases the view again
 and serves the file only if that succeeds. Every failure there becomes "not found", and nothing in `fetch` loads the reader's
