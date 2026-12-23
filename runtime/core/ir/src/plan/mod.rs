@@ -412,22 +412,12 @@ impl RelationDef {
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
     pub fn session_local(&self, policies: &PlanTable<PolicyId, PolicyDef>) -> bool {
-        let local_floor = |id: Option<PolicyId>| {
-            id.is_none_or(|id| {
-                policies.get(&id).is_some_and(|def| {
-                    def.integrity == IntegrityExpr::None
-                        && def.authorship.is_none()
-                        && def.represented_principal.is_none()
-                        && def.authorized_writers.is_none()
-                        && def.confidentiality.clauses.iter().all(|clause| {
-                            clause
-                                .alternatives
-                                .iter()
-                                .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
-                        })
-                })
-            })
-        };
+        self.session_local_with(|id| policies.get(&id).is_some_and(PolicyDef::session_local))
+    }
+
+    /// Applies `session_local` with the caller's answer for each policy.
+    pub fn session_local_with(&self, local: impl Fn(PolicyId) -> bool) -> bool {
+        let local_floor = |id: Option<PolicyId>| id.is_none_or(&local);
         self.presence()
             || self.scope == Scope::PerSession
                 && self.policies.write_ceiling.is_none()
@@ -820,6 +810,11 @@ pub struct InterfaceDef {
     pub index_reads: PlanMap<QueryId, IndexRead>,
     pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
     pub transformations: PlanMap<FunctionId, Transformation>,
+    /// Field names are local to each record type. Consumers use the names
+    /// to translate a structural subset between independent plans.
+    pub record_names: PlanMap<TypeId, Vec<Text>>,
+    /// Each row contributes an element, including when there are zero rows.
+    pub sequences: PlanKeys<ViewId>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
@@ -871,6 +866,13 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+}
+
+impl MinimumInterface {
+    /// The web presentation also has a query declaration, with no caller argument.
+    pub fn has_member_queries(&self) -> bool {
+        self.queries.values().any(|q| !q.parameters.is_empty())
+    }
 }
 
 impl InterfaceDef {
@@ -1013,6 +1015,11 @@ impl Wire for InterfaceDef {
         } else if self.delegate_mount.is_some() {
             return Err(CodecError::InvalidInteger);
         }
+        if !self.record_names.is_empty() || !self.sequences.is_empty() {
+            writer.tag(0xf2)?;
+            self.record_names.write(writer)?;
+            self.sequences.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1145,6 +1152,14 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.delegate = Some(Wire::read(reader)?);
             interface.delegate_mount = Wire::read(reader)?;
+        }
+        if reader.peek_tag() == Some(0xf2) {
+            reader.tag()?;
+            interface.record_names = Wire::read(reader)?;
+            interface.sequences = Wire::read(reader)?;
+            if interface.record_names.is_empty() && interface.sequences.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
         }
         Ok(interface)
     }

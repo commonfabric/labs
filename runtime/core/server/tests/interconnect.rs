@@ -2296,6 +2296,7 @@ fn a_router_attributes_streams_only_to_a_principal_acting_as_itself() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3554,6 +3555,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     let rep = Delegation::issue(
         &persona_key,
         device_key.did().clone(),
+        Some(key(98).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now_ms.saturating_sub(1_000),
@@ -3565,6 +3567,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
     let reads_for = ReadDelegation::issue(
         &person_key,
         persona_key.did().clone(),
+        Some(key(98).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -3880,6 +3883,7 @@ export const Page = pattern((_s:PatternState<{}>)=>({
     let expired_rep = Delegation::issue(
         &persona_key,
         device_key.did().clone(),
+        Some(key(98).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now_ms.saturating_sub(10_000),

@@ -72,26 +72,32 @@ tagged! {
 }
 
 impl TemplateNode {
-    /// Checks the rendered text and property sinks of this template only.
-    pub fn shows(&self, id: HoleId) -> bool {
-        match self {
-            Self::Hole { hole } => *hole == id,
-            Self::Element {
-                attributes,
-                children,
-                ..
+    /// Collects the holes in the rendered text and property sinks of this
+    /// template only.
+    pub fn shown_holes(&self) -> PlanKeys<HoleId> {
+        let mut holes = Vec::new();
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                Self::Hole { hole } => holes.push(*hole),
+                Self::Element {
+                    attributes,
+                    children,
+                    ..
+                }
+                | Self::Component {
+                    properties: attributes,
+                    children,
+                    ..
+                } => {
+                    holes.extend(attributes.values().filter_map(Attribute::hole));
+                    pending.extend(children);
+                }
+                Self::Fragment { children } => pending.extend(children),
+                _ => {}
             }
-            | Self::Component {
-                properties: attributes,
-                children,
-                ..
-            } => {
-                attributes.values().any(|a| a.hole() == Some(id))
-                    || children.iter().any(|child| child.shows(id))
-            }
-            Self::Fragment { children } => children.iter().any(|child| child.shows(id)),
-            _ => false,
         }
+        holes.into_iter().collect()
     }
 
     /// Reports whether the browser uses native property rules for this node.
@@ -194,31 +200,19 @@ tagged! {
     }
 }
 
-type ReviewedSite<'a> = (
-    &'a EventBinding,
-    &'a PlanTable<Text, Attribute>,
-    Option<&'a PlanTable<Text, Attribute>>,
-);
+/// A reviewed event with the attributes of its control and of the nearest
+/// surface around it in the same template.
+#[derive(Clone, Copy)]
+pub struct ReviewedSite<'a> {
+    pub event: &'a EventBinding,
+    control: &'a PlanTable<Text, Attribute>,
+    surface: Option<&'a PlanTable<Text, Attribute>>,
+}
 
-impl TemplateDef {
-    /// Whether this template participates in gesture routing by hash.
-    pub fn has_reviewed_event(&self) -> bool {
-        self.reviewed_site(None).is_some()
-    }
-
-    /// Returns the event at a reviewed action of this template.
-    pub fn reviewed(&self, node: u32) -> Option<&EventBinding> {
-        self.reviewed_site(Some(node)).map(|(event, _, _)| event)
-    }
-
-    /// Resolves the declaration on the control and its nearest surface in
-    /// this template. The signed plan fixes the values of the constant IDs.
-    pub fn reviewed_action(
-        &self,
-        node: u32,
-        constants: &[Constant],
-    ) -> Option<(&EventBinding, UiContract)> {
-        let (event, control, surface) = self.reviewed_site(Some(node))?;
+impl ReviewedSite<'_> {
+    /// Resolves the declaration on the control and its surface. The signed
+    /// plan fixes the values of the constant IDs.
+    pub fn contract(&self, constants: &[Constant]) -> Option<UiContract> {
         let text = |attributes: &PlanTable<Text, Attribute>, name: &str| {
             let Attribute::Constant { value } = attributes.get(&Text::from(name))? else {
                 return None;
@@ -233,41 +227,85 @@ impl TemplateDef {
             let text = String::from_utf16(&value.to_utf16()).ok()?;
             (!text.trim().is_empty()).then_some(text)
         };
-        let surface = surface?;
-        let contract = UiContract {
-            action: text(control, "data-ui-action")?,
+        let surface = self.surface?;
+        Some(UiContract {
+            action: text(self.control, "data-ui-action")?,
             trusted_pattern: text(surface, "data-ui-pattern")?,
             required_event_integrity: text(surface, "data-ui-event-integrity")?
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect(),
-        };
-        Some((event, contract))
+        })
+    }
+}
+
+impl TemplateDef {
+    /// Whether this template participates in gesture routing by hash.
+    pub fn has_reviewed_event(&self) -> bool {
+        self.reviewed_site(&mut |_, _| true).is_some()
     }
 
-    fn reviewed_site(&self, node: Option<u32>) -> Option<ReviewedSite<'_>> {
+    /// Returns the event at a reviewed action of this template.
+    pub fn reviewed(&self, node: u32) -> Option<&EventBinding> {
+        self.reviewed_site(&mut |id, _| id == node)
+            .map(|site| site.event)
+    }
+
+    /// Returns the event at a reviewed action with its declared contract.
+    pub fn reviewed_action(
+        &self,
+        node: u32,
+        constants: &[Constant],
+    ) -> Option<(&EventBinding, UiContract)> {
+        let site = self.reviewed_site(&mut |id, _| id == node)?;
+        Some((site.event, site.contract(constants)?))
+    }
+
+    /// Lists the reviewed events by node. A valid template numbers each one
+    /// differently.
+    pub fn reviewed_sites(&self) -> PlanTable<u32, ReviewedSite<'_>> {
+        let mut sites = Vec::new();
+        self.reviewed_site(&mut |node, site| {
+            sites.push((node, site));
+            false
+        });
+        sites.into_iter().collect()
+    }
+
+    /// Visits the reviewed events until the test accepts one.
+    fn reviewed_site<'a>(
+        &'a self,
+        accepts: &mut dyn FnMut(u32, ReviewedSite<'a>) -> bool,
+    ) -> Option<ReviewedSite<'a>> {
         let mut pending = vec![(&self.root, None)];
         while let Some((item, mut surface)) = pending.pop() {
             match item {
                 TemplateNode::Element {
                     events,
                     children,
-                    attributes,
+                    attributes: control,
                     ..
                 }
                 | TemplateNode::Component {
                     events,
                     children,
-                    properties: attributes,
+                    properties: control,
                     ..
                 } => {
-                    if attributes.contains_key(&Text::from("data-ui-pattern")) {
-                        surface = Some(attributes);
+                    if control.contains_key(&Text::from("data-ui-pattern")) {
+                        surface = Some(control);
                     }
-                    if let Some(binding) = events.values().find(
-                        |e| matches!(e.target,EventBindingTarget::Reviewed {node:n,..} if node.is_none_or(|id| id == n)),
-                    ) {
-                        return Some((binding, attributes, surface));
+                    for event in events.values() {
+                        let site = ReviewedSite {
+                            event,
+                            control,
+                            surface,
+                        };
+                        if let EventBindingTarget::Reviewed { node, .. } = event.target
+                            && accepts(node, site)
+                        {
+                            return Some(site);
+                        }
                     }
                     pending.extend(children.iter().map(|child| (child, surface)));
                 }
