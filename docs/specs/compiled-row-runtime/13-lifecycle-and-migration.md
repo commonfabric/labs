@@ -224,7 +224,7 @@ that space's queue.
   follow in the mode `auto` installs releases with no rehearsal, which its
   owner chose with the mode.
 - **LIFE-17.** There is no downgrade. An earlier state is reached by
-  recovery. Earlier source is reached by saving its bundle again with a
+  recovery. Earlier source is reached by saving its modules again with a
   lock that extends the present one (LIFE-56). The save is an upgrade like
   any other: it takes the next revision, it keeps every row, and LIFE-12
   checks it. That the space ran a plan with the same hash before is no

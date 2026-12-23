@@ -291,7 +291,11 @@ cf read "$app/count"
 - To return a pattern to its earlier source, save the earlier modules with
   the present lock and `--update-lock`. The save takes the next revision and
   keeps every row. It is checked like any other update. Rows keep their
-  present values. Use `undo` or `recover` to change them back.
+  present values. Use `undo` or `recover` to change them back. Take the
+  modules from version control, because `cf source` serves only the present
+  bundle. Reverse a `--rename` with another one. A name that only the later
+  version had is retired, and declaring it again gives it a new identifier
+  and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,

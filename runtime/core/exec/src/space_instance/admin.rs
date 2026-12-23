@@ -1061,10 +1061,16 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let source = self
-            .installed_source(saved.plan_hash)?
-            .filter(|b| Some(b.bundle_hash) == saved.bundle_id)
-            .ok_or(INVALID)?;
+        // A release and a later save can run one plan from different sources.
+        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
+        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
+            Some(source) => source,
+            None => self
+                .store
+                .source_bundle(saved.plan_hash)?
+                .filter(current)
+                .ok_or(INVALID)?,
+        };
         Ok((saved, source))
     }
 

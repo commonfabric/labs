@@ -13,7 +13,8 @@ pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
 /// Binds publication to the source lineage so a directory writer can find
 /// its projections without loading unrelated plans. A definition without a
-/// lineage cannot establish that directory writes reached the index.
+/// lineage cannot establish that directory writes reached the index. The
+/// store reads the lineage and the hash when another plan takes over.
 fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
     let mut bytes = lineage.0.to_vec();
     bytes.extend(hash.0);
@@ -826,22 +827,39 @@ pub(crate) mod tests {
 
     #[test]
     fn retired_directory_site_forgets_deleted_rows() {
-        rebuild_directory_site(None, false);
+        rebuild_directory_site(None, Between::Writes);
     }
 
     #[test]
     fn retired_directory_site_reindexes_updated_rows() {
-        rebuild_directory_site(Some("replacement"), false);
+        rebuild_directory_site(Some("replacement"), Between::Writes);
     }
 
     #[test]
     fn retired_site_recovers_orphaned_and_changed_members() {
         for replacement in [Some("replacement"), None] {
-            rebuild_directory_site(replacement, true);
+            rebuild_directory_site(replacement, Between::Interrupted);
         }
     }
 
-    fn rebuild_directory_site(replacement: Option<&str>, interrupted: bool) {
+    // LIFE-17. A plan without a search can write rows and never look for the
+    // projections of the plan before it.
+    #[test]
+    fn a_returning_plan_rebuilds_a_site_that_another_plan_did_not_maintain() {
+        for replacement in [Some("replacement"), None] {
+            rebuild_directory_site(replacement, Between::OtherPlan);
+        }
+    }
+
+    /// What reaches the rows between two uses of one site.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Writes,
+        Interrupted,
+        OtherPlan,
+    }
+
+    fn rebuild_directory_site(replacement: Option<&str>, between: Between) {
         use commonfabric_core_store::search::{Access, RowMode, Source, Window};
 
         let dir = tempfile::tempdir().unwrap();
@@ -868,13 +886,20 @@ pub(crate) mod tests {
             ExecSpaceCore::ensure_directory_text(store, &plan, hash).unwrap()
         };
         let index = ensure(&mut store, hash).sites[&plan.header.lineage][&QUERY].index;
-        if interrupted {
-            store.write(|w| w.unpublish_text_site(index)).unwrap();
+        let successor = PlanHash([7; 32]);
+        match between {
+            Between::Writes => {}
+            Between::Interrupted => store.write(|w| w.unpublish_text_site(index)).unwrap(),
+            Between::OtherPlan => store
+                .write(|w| w.advance_instances(&plan, successor))
+                .unwrap(),
         }
         let new = replacement.map(|text| row(1, text));
-        let other = if interrupted {
+        let other = if between == Between::OtherPlan {
+            None
+        } else if between == Between::Interrupted {
             // Bypass retirement to reproduce a stale unpublished projection.
-            ensure(&mut store, PlanHash([7; 32]))
+            Some(ensure(&mut store, successor))
         } else {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
             if let Some(row) = &new {
@@ -882,24 +907,24 @@ pub(crate) mod tests {
             } else {
                 overlay.deletes.push((relation, old.id));
             }
-            ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
-                .unwrap()
+            Some(
+                ExecSpaceCore::directory_text(&mut store, Some(&plan), successor, &overlay)
+                    .unwrap(),
+            )
         };
         store
             .write(|w| {
-                change(
-                    w,
-                    &other.sites[&plan.header.lineage][&QUERY],
-                    Some(&old),
-                    new.as_ref(),
-                )?;
+                if let Some(other) = &other {
+                    let site = &other.sites[&plan.header.lineage][&QUERY];
+                    change(w, site, Some(&old), new.as_ref())?;
+                }
                 match &new {
                     Some(row) => w.upsert(relation, row),
                     None => w.delete(relation, &old.id).map(|_| ()),
                 }
             })
             .unwrap();
-        if !interrupted {
+        if between == Between::Writes {
             store
                 .retain_and_reclaim(binding::Retention {
                     keep_from: 0,
@@ -911,6 +936,9 @@ pub(crate) mod tests {
             assert_eq!(store.wal_bytes().unwrap(), 0);
             let bytes = std::fs::read(store.path()).unwrap();
             assert!(!bytes.windows(token.len()).any(|s| s == token.as_bytes()));
+        }
+        if between == Between::OtherPlan {
+            store.write(|w| w.advance_instances(&plan, hash)).unwrap();
         }
         let rebuilt = ensure(&mut store, hash);
         assert_eq!(rebuilt.sites[&plan.header.lineage][&QUERY].index, index);
