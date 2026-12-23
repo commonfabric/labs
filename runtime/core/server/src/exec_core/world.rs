@@ -857,6 +857,7 @@ impl Worlds {
         if !projection.world.member_unavailable.is_empty()
             || !projection.world.member_queries.is_empty()
             || !projection.world.member_arrays.is_empty()
+            || !projection.world.withheld.is_empty()
         {
             return;
         }

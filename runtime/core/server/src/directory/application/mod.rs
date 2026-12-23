@@ -104,6 +104,8 @@ pub(super) struct Worker {
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
@@ -415,6 +417,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
             held: Default::default(),
+            remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
             homes: Default::default(),

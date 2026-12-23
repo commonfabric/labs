@@ -3,7 +3,7 @@
 use super::*;
 use crate::exec_core::diagnostics;
 use commonfabric_core_exec::availability::{Reason, Unavailable};
-use commonfabric_core_exec::runtime::{ListingOmission, Staged};
+use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_verify::MemberResult;
 
@@ -18,9 +18,18 @@ pub struct Projection {
     pub(crate) occurrence: Id,
 }
 
-/// A member's value, or the label of what withheld it (VIEW-83). The label is
-/// public when the reader may not learn the reason.
-pub type MemberOutcome<T> = Result<T, TimedLabel>;
+/// A member's value, or why its reader gets none.
+pub type MemberOutcome<T> = Result<T, Unreadable>;
+
+/// Why a reader gets no value for a member.
+pub enum Unreadable {
+    /// The label of the reason (VIEW-83). It is public when the reader may
+    /// not learn the reason.
+    Refused(TimedLabel),
+    /// The space whose values an evaluation that can decide a commit may not
+    /// read. This says nothing about the member itself.
+    Withheld(WithheldSource),
+}
 
 /// Moves an export, or the label of its reason, into the reader's dictionary.
 pub(crate) fn transfer_export(
@@ -37,10 +46,12 @@ pub(crate) fn transfer_export(
             labels,
             audience,
         ))?),
-        Err(reason) => {
+        Err(Unreadable::Refused(reason)) => {
             let reason = Datum::new(Value::Undefined, reason);
-            Err(checked(transfer_observing(&reason, source, labels, audience))?.label)
+            let reason = checked(transfer_observing(&reason, source, labels, audience))?;
+            Err(Unreadable::Refused(reason.label))
         }
+        Err(withheld) => Err(withheld),
     })
 }
 
@@ -148,6 +159,7 @@ impl Declaration<'_> {
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         let mut missing = BTreeMap::new();
+        let mut withheld = BTreeMap::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
             let Some(&argument) = self
@@ -160,6 +172,12 @@ impl Declaration<'_> {
             };
             let input = InputId(argument);
             world.member_arrays.remove(&input);
+            if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
+                missing.insert(input, None);
+                world.withheld.input(input, source);
+                withheld.insert(input, source);
+                continue;
+            }
             match projected_member(world, id, interface, export) {
                 Some(value) if !matches!(*value.value, Value::Reason(_)) => {
                     if self.plan.array_type(required).is_some() {
@@ -187,6 +205,9 @@ impl Declaration<'_> {
                         }
                         (None, Some(None)) => {
                             world.query_parameters.remove(&key);
+                            if let Some(&source) = withheld.get(&input) {
+                                world.withheld.parameter(key, source);
+                            }
                         }
                         (None, None) => {}
                     }
@@ -277,8 +298,9 @@ impl Frame {
         Self::project_exports(
             reader,
             site,
-            provider,
+            &provider.plan,
             &self.actor.principal,
+            true,
             labels,
             world,
             session,
@@ -315,13 +337,16 @@ impl Frame {
     }
 
     /// Applies the same interface, occurrence and clearance checks to live
-    /// and cached exports. Each lookup returns a value in the reader's dictionary.
+    /// and cached exports. Each lookup returns a value in the reader's
+    /// dictionary, or why the reader gets none. `sourced` says that window
+    /// reads ask the provider, so an array read only that way is not copied.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_exports(
         reader: &VerifiedPlan,
         site: ReferenceSite,
-        provider: &Declaration,
+        provider: &VerifiedPlan,
         principal: &str,
+        sourced: bool,
         labels: &mut LabelDictionary,
         world: &mut World,
         session: &Session,
@@ -340,7 +365,7 @@ impl Frame {
             audience,
             label,
         } = site;
-        if selected.is_none() && !reader.accepts_slot(interface, &provider.plan) {
+        if selected.is_none() && !reader.accepts_slot(interface, provider) {
             return Err("Mismatched instance".into());
         }
         if !role.can_read() {
@@ -356,7 +381,7 @@ impl Frame {
                 continue;
             }
             let slot = (handle, interface, Some(field));
-            if reader.window_only(interface, field) {
+            if sourced && reader.window_only(interface, field) {
                 windows.push(slot);
                 continue;
             }
@@ -379,7 +404,6 @@ impl Frame {
                 continue;
             }
             let output = provider
-                .plan
                 .interface
                 .outputs
                 .iter()
@@ -390,21 +414,20 @@ impl Frame {
                     .values()
                     .find(|f| f.name.accepts(&required.name));
                 let matched = column.filter(|c| {
-                    reader.accepts_export(required.ty.ty, &provider.plan, c.ty.ty)
-                        || optional_inner.is_some_and(|inner| {
-                            reader.accepts_export(inner, &provider.plan, c.ty.ty)
-                        })
+                    reader.accepts_export(required.ty.ty, provider, c.ty.ty)
+                        || optional_inner
+                            .is_some_and(|inner| reader.accepts_export(inner, provider, c.ty.ty))
                 });
-                if let Some(shape) = reader.field_result(required, &provider.plan) {
+                if let Some(shape) = reader.field_result(required, provider) {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     lookup(&name, &required.ty, Some(&shape), labels)?
                 } else if let Some(column) = matched
                     && reader.array_type(required).is_none()
-                    && !provider.plan.interface.sequences.contains(view)
+                    && !provider.interface.sequences.contains(view)
                 {
                     let wrap_some = optional_inner.is_some()
                         && !matches!(
-                            provider.plan.types[column.ty.ty.0 as usize],
+                            provider.types[column.ty.ty.0 as usize],
                             TypeDef::Optional { .. }
                         );
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
@@ -437,10 +460,12 @@ impl Frame {
                         labels,
                     )? =>
                 {
-                    Err(label.clone())
+                    Err(Unreadable::Refused(label.clone()))
                 }
-                Ok(datum) => Ok(datum),
-                Err(reason) => Err(labels.join_ids(&label, &reason)?),
+                Err(Unreadable::Refused(reason)) => {
+                    Err(Unreadable::Refused(labels.join_ids(&label, &reason)?))
+                }
+                value => value,
             };
             projected.push((slot, value));
         }
@@ -455,7 +480,7 @@ impl Frame {
                 handle,
                 interface,
                 &label,
-                Some(crate::http::web_view(&provider.plan).is_some()),
+                Some(crate::http::web_view(provider).is_some()),
             );
         }
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
@@ -469,10 +494,15 @@ impl Frame {
                     world.member_unavailable.insert(slot, flag(false));
                     world.member_values.insert(slot, value);
                 }
-                Err(reason) => {
+                Err(Unreadable::Refused(reason)) => {
                     let missing = Datum::new(Value::Bool(true), reason);
                     world.member_unavailable.insert(slot, missing);
                     world.member_values.remove(&slot);
+                }
+                Err(Unreadable::Withheld(source)) => {
+                    world.member_unavailable.remove(&slot);
+                    world.member_values.remove(&slot);
+                    world.withheld.member(slot, source);
                 }
             }
         }
@@ -518,11 +548,30 @@ impl Frame {
             .map_err(|_| "Unavailable export".into())
     }
 
+    /// Computes an export, unless this frame has read a withheld member. An
+    /// evaluation can keep results for later exports, so such a read withholds
+    /// every export that follows it. It also explains any failure.
+    pub fn export_member(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        name: &str,
+        shape: Option<&MemberResult>,
+        counters: &mut EvalCounters,
+    ) -> HostResult<MemberOutcome<Projection>> {
+        let outcome = self.compute_member(decl, identity, labels, name, shape, counters);
+        match self.world.withheld.read() {
+            Some(source) => Ok(Err(Unreadable::Withheld(source))),
+            None => outcome,
+        }
+    }
+
     /// Resolve both representations of an array in the provider's dictionary,
     /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
     /// A failed translation must abort the read before anything can be cached.
-    pub fn export_member(
+    fn compute_member(
         &self,
         decl: &Declaration,
         identity: &SpaceIdentity,
@@ -559,7 +608,7 @@ impl Frame {
                 if let Reason::Error { kind, .. } = &unavailable.reason {
                     report_export(decl, view, kind == "Limit");
                 }
-                return Ok(Err(unavailable.label));
+                return Ok(Err(Unreadable::Refused(unavailable.label)));
             }
         };
         checked(commonfabric_core_exec::eval::member::bare_fields(
@@ -611,12 +660,12 @@ impl Frame {
                     };
                     let reason =
                         Unavailable { label, reason }.deliver(self.session.clearance(), labels);
-                    return Ok(Err(reason.label));
+                    return Ok(Err(Unreadable::Refused(reason.label)));
                 }
                 value => checked(value)?,
             };
             if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
-                return Ok(Err(labels.public()));
+                return Ok(Err(Unreadable::Refused(labels.public())));
             }
             return Ok(Ok(Projection {
                 view,
@@ -680,7 +729,7 @@ impl Frame {
             datum.label = labels.intern(certified)?;
         }
         if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
-            return Ok(Err(labels.public()));
+            return Ok(Err(Unreadable::Refused(labels.public())));
         }
         Ok(Ok(Projection {
             view,

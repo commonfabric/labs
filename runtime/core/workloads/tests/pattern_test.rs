@@ -433,6 +433,52 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
     );
 }
 
+#[test]
+fn a_loop_reads_what_its_last_round_assigned() {
+    let main = r##"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = { out: Default<string, ""> };
+const next = (text: string): string | undefined => text === "" ? undefined : text.slice(1);
+const run = (text: string): string => {
+  let rest = next(text);
+  if (rest === undefined) return "nothing";
+  let longest = rest;
+  let out = "";
+  for (const word of ["x", "yyy", "zz"]) {
+    out += rest === undefined ? "-" : rest + ".";
+    rest = rest === undefined ? rest : next(rest);
+    if (word.length > longest.length) longest = word;
+  }
+  let last = next(text);
+  if (last === undefined) return "nothing";
+  for (const letter of ["v", "w"]) {
+    out += last + ",";
+    last = letter;
+  }
+  let mode: "first" | "rest" = "first";
+  for (const letter of ["x", "y", "z"]) {
+    out += mode === "first" ? letter : "," + letter;
+    mode = "rest";
+  }
+  return out + longest;
+};
+const go = handler<{ text: string }, State>(({ text }, s) => { s.out = run(text); });
+export const App = pattern((s: PatternState<State>) => ({ out: s.out, go: go(s) }));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const loops = test("loops", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.go, { text: "" }),
+    ada.sees(app.out, "nothing"),
+    ada.sends(app.go, { text: "ab" }),
+    ada.sees(app.out, "b..-b,v,x,y,zyyy"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),

@@ -947,9 +947,13 @@ legend goes under the board, and the board is scaled, with everything on it, to
 fill the window's width without growing taller than the window.
 
 The board is split into pools, each a set of runners that the same jobs can run
-on, as a band across the board. A pool's heading names it, says what its runners
-are, and says how many of its jobs are queued and running. Under the heading,
-its queue is on the left and its runners are on the right, in boxes:
+on, as a band across the board. The pools are in the order of the kinds of
+runners listed below, and pools of one kind, and the boxes of each pool, in
+alphabetical order of their names, whatever their case, so every page shows its
+pools and boxes in the same order, however long it has been open. A pool's
+heading names it, says what its runners are, and says how many of its jobs are
+queued and running. Under the heading, its queue is on the left and its runners
+are on the right, in boxes:
 
 - A runner whose name is one of its labels, or one of its labels followed by a
   dash and a word, as `ci-mac-01-3` is, and that has another label saying what
@@ -1108,7 +1112,7 @@ ring.
 
 A queued job waits in the pool of the first runner online and in service that
 has every label it asks for, or, when none of those runners is, of the first of
-them.
+them, taking the runners in the order the board lists their pools.
 Failing that, it waits for the larger runner it names, or in the pool of runners
 with its labels, made for it if it asks for a self-hosted runner, so that a job
 that may never be taken can be seen. Any other job waits for GitHub's runners.
@@ -1276,23 +1280,26 @@ line says what is wrong, behind a red dot when the dashboard is not connected to
 the controller (`not connected`), its latest pass failed (`failed`), or runners
 it did not register take the fleet's jobs (`2 rogue runners detected`), and
 behind an orange one when it has lost its stream of GitHub's webhook deliveries
-(`GitHub stream lost`), is in observe-only mode, or has fewer than 1,500
-requests left of its GitHub allowance. Pointing at it says more, one line for
-each of those, or the time of its latest pass and `Success`, then each note that
-pass made, word for word. The dashboard counts as connected while a connection
-to the controller is open and its latest pass ended, by its own clock, within
-the last five minutes, or eleven for a controller that only observes: twice the
-longest two passes can end apart, as a pass starts at most a minute after the
-last, or four minutes while the controller observes, and takes at most 90
-seconds. It opens each connection with a report of its last pass that succeeded,
-which may be long past, so it is when the pass ended that counts, and that
-report changes nothing when its pass ended before the one the server holds. The
-server tells pages on its tick once that time has passed. A connection that
-cannot be opened, or that ends, is opened again on the next tick, and one that
-has carried nothing for as long as the controller may go without reporting is
-ended. A report longer than a mebibyte shows that the stream is not the
-controller's, and ends the connection. An empty `CI_RUNNER_CONTROLLER_STATUS`
-follows no controller, and the status line then says nothing of one.
+(`GitHub stream lost`), is in observe-only mode, has fewer than 1,500 requests
+left of its GitHub allowance, or made notes in its latest pass, which mark
+something amiss, such as a queue count that could not read a repository. The
+line names the notes by the first one's words up to its first colon that a space
+follows, such as `queue count incomplete`. Pointing at it says more, one line
+for each of those, with each note word for word, or the time of its latest pass
+and `Success`. The dashboard counts as connected while a connection to the
+controller is open and its latest pass ended, by its own clock, within the last
+five minutes, or eleven for a controller that only observes: twice the longest
+two passes can end apart, as a pass starts at most a minute after the last, or
+four minutes while the controller observes, and takes at most 90 seconds. It
+opens each connection with a report of its last pass that succeeded, which may
+be long past, so it is when the pass ended that counts, and that report changes
+nothing when its pass ended before the one the server holds. The server tells
+pages on its tick once that time has passed. A connection that cannot be opened,
+or that ends, is opened again on the next tick, and one that has carried nothing
+for as long as the controller may go without reporting is ended. A report longer
+than a mebibyte shows that the stream is not the controller's, and ends the
+connection. An empty `CI_RUNNER_CONTROLLER_STATUS` follows no controller, and
+the status line then says nothing of one.
 
 #### Run colors
 
