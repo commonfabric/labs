@@ -13462,10 +13462,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             range: std::ops::Range<u64>,
             add: bool,
         ) -> HostResult<()> {
-            turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
+            self.edit(shared, turn, |store| {
                 let mut row = store.read(|s| s.scan_relation(relation))?.pop().unwrap();
-                store.write(|w| {
+                Ok(store.write(|w| {
                     for n in range {
                         row.id = [0; 32];
                         row.id[..8].copy_from_slice(&n.to_le_bytes());
@@ -13476,7 +13475,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                         }
                     }
                     Ok(())
-                })?;
+                })?)
+            })
+        }
+
+        /// Changes the store without a commit that a rule could see.
+        fn edit(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            edit: impl FnOnce(&mut Store) -> HostResult<()>,
+        ) -> HostResult<()> {
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                edit(&mut store)?;
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
                 live.application.clear_page();
@@ -13731,14 +13743,15 @@ import {pattern,handler,once,type PatternState,type Default} from "@commonfabric
 interface State {tasks:Default<{text:string}[],[]>; unread:Default<{note:string}[],[]>; saved:Default<{copy:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
 const fill=handler<void,State>((_,s)=>{s.unread.push({note:"note"});});
-const save=handler<{text:string},State>(({text},s)=>{s.saved.push({copy:text});});
+const save=handler<{text:string},State>(({text},s)=>{if(!s.saved.find(row=>row.copy===text))s.saved.push({copy:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),fill:fill(s),send,unread:s.unread.map(row=>row.note),
  tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
 });"#;
         let mut loads = vec![];
-        for size in [20, 200] {
+        // The last space has a row that no load without a session admits.
+        for (size, refused) in [(20, false), (200, false), (20, true)] {
             let dir = tempfile::tempdir()?;
             let policy = super::super::CreationPolicy {
                 default: Some(1),
@@ -13770,6 +13783,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 })?);
                 assert_eq!(sent(&turn)?, events);
             }
+            if refused {
+                space.edit(shared, &mut turn, |store| {
+                    use commonfabric_core_kernel::{Atom, ExchangeUnit, FactoredLabel};
+                    use commonfabric_core_store::labels::LabelStore;
+                    let reader = vec![vec![Atom::User("reader".into())]];
+                    let unit = ExchangeUnit::new(reader, vec![], vec![])?;
+                    let shape = FactoredLabel::new(Default::default(), vec![unit])?;
+                    let class = LabelStore::open(store)?
+                        .write(store, |tx| tx.intern_class_shape(&shape))?;
+                    let unread = space.relation("note");
+                    let mut row = store.read(|s| s.scan_relation(unread))?.pop().unwrap();
+                    row.labels.existence = class;
+                    Ok(store.write(|w| w.upsert(unread, &row))?)
+                })?;
+            }
             // The second event is held. The server sends it later without a
             // session of its writer.
             rows.push(rows_loaded(|| {
@@ -13782,10 +13810,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                         .0)
                 })
             })?);
-            assert_eq!(sent(&turn)?, 2);
+            assert_eq!(sent(&turn)?, if refused { 1 } else { 2 });
             loads.push(rows);
         }
         if !crate::exec_core::cursor::check_loads() {
+            assert!(loads[0].iter().all(|&rows| rows > 0), "{loads:?}");
             assert_eq!(loads[0], loads[1]);
         }
         Ok(())

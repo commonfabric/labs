@@ -7,13 +7,13 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    cfc::Session,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure},
     outbox::idempotency_key,
 };
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeSet;
 
 mod settled;
@@ -459,17 +459,21 @@ impl Live {
         reported.insert(key, failure);
     }
 
-    /// The rows that the trigger query of `rule` reads, and the session of its
-    /// writer. Without a rule, all rows of the instance.
-    fn rule_rows(
+    /// The rows that the trigger query of `rule` reads, and its events. `whole`
+    /// loads all rows of the instance.
+    fn rule_events(
         &self,
+        verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
-        rule: Option<RuleId>,
-    ) -> Option<(Projection, Session)> {
-        let named = rule.and_then(|id| crate::exec_core::cursor::rule(&installed.plan, id));
-        let projected = match peer {
+        rule: RuleId,
+        whole: bool,
+    ) -> Option<(Projection, Result<Vec<issues::Event>, Failure>)> {
+        let named = (!whole)
+            .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
+            .flatten();
+        let mut projected = match peer {
             Some(peer) => {
                 let windows = Default::default();
                 self.projection_of(peer, instance, installed, false, named, &windows, None)
@@ -484,7 +488,15 @@ impl Live {
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
-        Some((projected, caller))
+        let events = issues::trigger(
+            verified,
+            &mut projected.world,
+            &caller,
+            &self.application.identity,
+            rule,
+            &mut projected.labels,
+        );
+        Some((projected, events))
     }
 
     fn evaluate_issues(
@@ -570,8 +582,22 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let rows = self.rule_rows(peer, actor, (instance, installed), Some(id));
-                let Some((mut projected, caller)) = rows else {
+                let time = now() / 1000;
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, events) = rows.as_ref()?;
+                            Some(comparable(plan, id, events, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    }
+                    rows
+                })?;
+                let Some((mut projected, events)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the writer"
                     } else {
@@ -580,32 +606,6 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
-                let events = issues::trigger(
-                    &verified,
-                    &mut projected.world,
-                    &caller,
-                    &self.application.identity,
-                    id,
-                    &mut projected.labels,
-                );
-                if crate::exec_core::cursor::check_loads()
-                    && let Some((mut whole, caller)) =
-                        self.rule_rows(peer, actor, (instance, installed), None)
-                {
-                    let all = issues::trigger(
-                        &verified,
-                        &mut whole.world,
-                        &caller,
-                        &self.application.identity,
-                        id,
-                        &mut whole.labels,
-                    );
-                    assert_eq!(
-                        comparable(plan, id, &events, &projected.labels),
-                        comparable(plan, id, &all, &whole.labels),
-                        "CF_CHECK_LOADS: events of rule {id:?}"
-                    );
-                }
                 let events = match events {
                     Ok(events) => events,
                     Err(Failure::Waiting) => continue,
