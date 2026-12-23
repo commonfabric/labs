@@ -18,7 +18,7 @@ import { committed, reviewRows } from "./members.ts";
 const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
 const planHash =
-  "f80c302b5e162c602e00db15b32e7d8cd3c7bb4f7b73cb5d7421382cd7b5b56d";
+  "11fa9a9c53f2f877d45fbe57834ff960376aa05760563a7cb7a14c9c291d28a2";
 const subscription = 0x7fff_fff0;
 
 function pending(value?: ResultValue) {
