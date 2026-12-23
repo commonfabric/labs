@@ -8,9 +8,9 @@ use std::{
 
 use crate::binding::{Error, Result, WAL_PAGE_BOUND};
 
-use super::lock::sidecar;
+use super::{lock::sidecar, synced::Synced};
 
-const HEADER: usize = 32;
+pub(super) const HEADER: usize = 32;
 const FRAME_HEADER: usize = 24;
 const VERSION: u32 = 3_007_000;
 
@@ -20,7 +20,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     let Some(mut file) = open(path, true)? else {
         return Ok(0);
     };
-    let extent = Extent::read(&mut file)?;
+    let extent = Extent::read(path, &mut file)?;
     scan(&mut file, &extent, true)
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
 /// truncate it before appending frames.
 pub(crate) fn inspect(path: &Path) -> Result<u64> {
     match open(path, false)? {
-        Some(mut file) => settle(&mut file, Extent::read),
+        Some(mut file) => settle(&mut file, |file| Extent::read(path, file)),
         None => Ok(0),
     }
 }
@@ -64,25 +64,38 @@ fn open(path: &Path, write: bool) -> Result<Option<File>> {
     }
 }
 
-/// The header of a WAL, shorter if the file is, and the length of the file.
+/// The header of a WAL, shorter if the file is, the length of the file, and
+/// the record of how much of it was synced.
 struct Extent {
+    synced: Option<Synced>,
     header: Vec<u8>,
     len: u64,
 }
 
 impl Extent {
     /// Leaves the file at its first frame.
-    fn read(file: &mut File) -> Result<Self> {
+    fn read(path: &Path, file: &mut File) -> Result<Self> {
+        // Read the record first. A concurrent writer can then only extend the
+        // WAL past it, or start another with other salts.
+        let synced = Synced::read(path)?;
         file.rewind()?;
         let mut header = Vec::with_capacity(HEADER);
         file.by_ref().take(HEADER as u64).read_to_end(&mut header)?;
         let len = file.metadata()?.len();
-        Ok(Self { header, len })
+        Ok(Self {
+            synced,
+            header,
+            len,
+        })
     }
 }
 
 fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
-    let &Extent { ref header, len } = extent;
+    let &Extent {
+        ref synced,
+        ref header,
+        len,
+    } = extent;
     // A parked reader can find a WAL that a writer has just emptied.
     if len < HEADER as u64 || !repair && header.len() < HEADER {
         if repair && len != 0 {
@@ -93,20 +106,31 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
     }
     let error = |offset| Error::WalCorrupt { offset };
     let header: &[u8; HEADER] = header.as_slice().try_into().map_err(|_| error(0))?;
-    let mut checksum = Checksum {
-        big_endian: match be(&header[..4]) {
-            0 if !repair => return Ok(HEADER as u64),
-            0 => {
+    let synced_end = synced.as_ref().map(|record| record.end(&header[16..24]));
+    let mut checksum = Checksum::new(match be(&header[..4]) {
+        0 => {
+            // The VFS zeroes the magic number to discard a cycle that it never
+            // synced. Damage can zero the salts too, and then the frames show
+            // which cycle the header began.
+            let mut frames = Vec::new();
+            file.read_to_end(&mut frames)?;
+            if synced_end > Some(HEADER as u64)
+                || synced
+                    .as_ref()
+                    .is_some_and(|record| record.has_frame(&frames))
+            {
+                return Err(error(0));
+            }
+            if repair {
                 file.set_len(0)?;
                 file.sync_all()?;
-                return Ok(HEADER as u64);
             }
-            0x377f_0682 => false,
-            0x377f_0683 => true,
-            _ => return Err(error(0)),
-        },
-        words: [0; 2],
-    };
+            return Ok(HEADER as u64);
+        }
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Err(error(0)),
+    });
     checksum.add(&header[..24]);
     let page_size = be(&header[8..12]) as usize;
     if be(&header[4..8]) != VERSION
@@ -128,25 +152,47 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
     let mut reader = BufReader::new(file.by_ref().take(frames * frame_size));
     let mut committed_end = HEADER as u64;
     let mut damaged = None;
+    let mut damaged_commit_ended = false;
     for item in 0..frames {
         let offset = HEADER as u64 + item * frame_size;
         reader.read_exact(&mut frame)?;
         // The VFS can invalidate the entire unsynced suffix with one zero page number.
-        if be(&frame[..4]) == 0 {
+        let stop = be(&frame[..4]) == 0;
+        if stop && synced_end.is_none() {
             break;
         }
         checksum.add(&frame[..8]);
         checksum.add(&frame[FRAME_HEADER..]);
-        if frame[8..16] != header[16..24] || !checksum.matches(&frame[16..24]) {
+        let same_cycle = frame[8..16] == header[16..24];
+        if stop || !same_cycle || !checksum.matches(&frame[16..24]) {
             damaged.get_or_insert(offset);
         }
-        // A later commit marker makes damage in its transaction fatal.
-        if be(&frame[4..8]) != 0 {
-            if let Some(offset) = damaged {
-                return Err(error(offset));
+        let commit = be(&frame[4..8]) != 0;
+        let Some(first) = damaged else {
+            if commit {
+                committed_end = offset + frame_size;
             }
-            committed_end = offset + frame_size;
+            continue;
+        };
+        if synced_end.is_none() {
+            // Without a record, any damaged commit may have been acknowledged.
+            if commit {
+                return Err(error(first));
+            }
+        } else {
+            // A writer syncs each commit before it writes the next, so a frame
+            // after the damaged commit shows that its sync returned. SQLite can
+            // also repeat a commit's last frame to pad a sector, before that
+            // sync. It does so only with `psow=0`, which no server connection
+            // sets, and such a commit is refused.
+            if same_cycle && damaged_commit_ended {
+                return Err(error(first));
+            }
+            damaged_commit_ended |= commit;
         }
+    }
+    if synced_end.is_some_and(|end| committed_end < end) {
+        return Err(error(damaged.unwrap_or(committed_end)));
     }
     // Remove the ignored bytes before a later crash can leave a new frame
     // header above an old payload at the same physical offset.
@@ -158,13 +204,21 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
     Ok(bytes_read)
 }
 
-struct Checksum {
+/// SQLite's cumulative WAL checksum, which the synced record also uses.
+pub(super) struct Checksum {
     big_endian: bool,
     words: [u32; 2],
 }
 
 impl Checksum {
-    fn add(&mut self, bytes: &[u8]) {
+    pub(super) fn new(big_endian: bool) -> Self {
+        Self {
+            big_endian,
+            words: [0; 2],
+        }
+    }
+
+    pub(super) fn add(&mut self, bytes: &[u8]) {
         let (pairs, remainder) = bytes.as_chunks::<8>();
         assert!(remainder.is_empty());
         let word = |bytes: &[u8]| {
@@ -183,7 +237,7 @@ impl Checksum {
         self.words = [a, b];
     }
 
-    fn matches(&self, stored: &[u8]) -> bool {
+    pub(super) fn matches(&self, stored: &[u8]) -> bool {
         self.words == [be(&stored[..4]), be(&stored[4..])]
     }
 }
@@ -340,7 +394,7 @@ mod tests {
             let mut looks = 0;
             let mut wal = open(&path, false).unwrap().unwrap();
             let result = settle(&mut wal, |file| {
-                let extent = Extent::read(file)?;
+                let extent = Extent::read(&path, file)?;
                 looks += 1;
                 if looks == 1 {
                     assert!(extent.len > HEADER as u64);
@@ -384,7 +438,7 @@ mod tests {
         };
         let mut looks = 0;
         let result = settle(&mut wal, |file| {
-            let extent = Extent::read(file)?;
+            let extent = Extent::read(&path, file)?;
             if looks > 0 {
                 invert(places[looks - 1])?;
             }
@@ -399,7 +453,7 @@ mod tests {
         writer.set_len(len + frame).unwrap();
         looks = 0;
         let result = settle(&mut wal, |file| {
-            let extent = Extent::read(file)?;
+            let extent = Extent::read(&path, file)?;
             looks += 1;
             writer.set_len(len)?;
             Ok(extent)
