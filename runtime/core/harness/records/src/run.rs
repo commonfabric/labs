@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::{
     ids::{
-        AttemptId, CallId, Class, Handle, ProfileName, ProviderName, ResponseId, RunId, SessionId,
-        Timestamp, TurnId,
+        AttemptId, CallId, Class, Digest, Handle, ProfileName, ProviderName, ResponseId, RunId,
+        SessionId, Timestamp, TurnId,
     },
     label::Label,
     loop_tools::Ending,
@@ -229,8 +229,8 @@ pub struct CaveatAssessment {
     pub sink: String,
     /// The class of that sink, `action`.
     pub sink_class: String,
-    /// The SHA-256 digest, as hex, of the request's address.
-    pub value_ref: String,
+    /// The SHA-256 digest of the request's address.
+    pub value_ref: Digest,
     /// Why code may discharge it: `stateless`, an action that carries no
     /// cookie, credential, client certificate or body.
     pub purpose: String,

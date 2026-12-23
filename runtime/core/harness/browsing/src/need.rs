@@ -37,8 +37,12 @@ impl Need {
         let text = |name: &str| input[name].as_str().map(without_cards);
         let to = match &input["to"] {
             Value::String(task) if task == "task" => To::Task,
-            Value::Object(site) => To::Site(site.get("site")?.as_str()?.to_owned()),
+            Value::Object(to) => To::Site(to.get("site")?.as_str().filter(|s| site(s))?.to_owned()),
             _ => return None,
+        };
+        let at = match &input["at"] {
+            Value::Null => None,
+            at => Some(at["site"].as_str().filter(|s| site(s))?.to_owned()),
         };
         let need = Self {
             what: text("what")?,
@@ -46,7 +50,7 @@ impl Need {
             schema: masked(&input["schema"]),
             why: text("why")?,
             to,
-            at: input["at"]["site"].as_str().map(str::to_owned),
+            at,
         };
         let whole_date = need.schema["format"] == "date";
         (checked(&need.schema) && !(whole_date && date_part(&need.level).is_some())).then_some(need)
@@ -63,21 +67,42 @@ impl Need {
 }
 
 /// Whether `schema` is one code relies on: it admits no property or item it
-/// does not name, and every string in it states a maximum length or is one
-/// of a list (§13.13.19.13, "The schema").
+/// does not name, every string in it states a maximum length or is one of a
+/// list, and it states nothing [`fits`] does not check beyond a title and a
+/// description (§13.13.19.13, "The schema").
 pub fn checked(schema: &Value) -> bool {
-    match schema["type"].as_str() {
-        Some("boolean" | "number" | "integer") => true,
-        Some("string") => schema["maxLength"].as_u64().is_some() || listed(schema),
-        Some("array") => schema["maxItems"].as_u64().is_some() && checked(&schema["items"]),
-        Some("object") => {
+    let has = |key: &str| schema.get(key).is_some();
+    let (keys, sound): (&[&str], bool) = match schema["type"].as_str() {
+        Some("boolean" | "number" | "integer") => (&[], true),
+        Some("string") => (
+            &["maxLength", "enum", "format"],
+            (schema["maxLength"].is_u64() || !has("maxLength") && listed(schema))
+                && (!has("enum") || listed(schema))
+                && (!has("format") || schema["format"] == "date"),
+        ),
+        Some("array") => (
+            &["maxItems", "items"],
+            schema["maxItems"].is_u64() && checked(&schema["items"]),
+        ),
+        Some("object") => (
+            &["properties", "required", "additionalProperties"],
             schema["additionalProperties"] == json!(false)
                 && schema["properties"]
                     .as_object()
                     .is_some_and(|p| p.values().all(checked))
-        }
-        _ => false,
-    }
+                && (!has("required")
+                    || schema["required"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().all(Value::is_string))),
+        ),
+        _ => return false,
+    };
+    sound
+        && schema.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(k.as_str(), "type" | "title" | "description") || keys.contains(&k.as_str())
+            })
+        })
 }
 
 fn listed(schema: &Value) -> bool {
@@ -261,9 +286,12 @@ fn masked(value: &Value) -> Value {
     match value {
         Value::String(text) => Value::String(without_cards(text)),
         Value::Array(items) => Value::Array(items.iter().map(masked).collect()),
-        Value::Object(fields) => {
-            Value::Object(fields.iter().map(|(k, v)| (k.clone(), masked(v))).collect())
-        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (without_cards(k), masked(v)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -290,7 +318,43 @@ pub(crate) fn date(text: &str) -> bool {
         && digits(5..7)
         && digits(8..10)
         && (1..=12).contains(&number(5..7))
-        && (1..=31).contains(&number(8..10))
+        && (1..=days_in(number(0..4), number(5..7))).contains(&number(8..10))
+}
+
+/// The number of days in `month`, from 1 to 12, of `year`.
+fn days_in(year: u32, month: u32) -> u32 {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    [
+        31,
+        28 + u32::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][month as usize - 1]
+}
+
+/// An `https` site as the host names one: a scheme and a lowercase ASCII
+/// host of dot-separated labels, and nothing else.
+pub(crate) fn site(text: &str) -> bool {
+    text.strip_prefix("https://").is_some_and(|host| {
+        host.len() <= 253
+            && host.contains('.')
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    })
 }
 
 #[cfg(test)]
@@ -319,6 +383,15 @@ mod tests {
             json!({"type": "array", "items": {"type": "boolean"}}),
             json!({"type": "object", "additionalProperties": false,
                    "properties": {"a": {"type": "string"}}}),
+            // Keywords no code checks would state a narrower form than goes.
+            json!({"type": "string", "maxLength": 12, "pattern": "^[0-9]{5}$"}),
+            json!({"type": "string", "maxLength": 12, "format": "email"}),
+            json!({"type": "string", "maxLength": "12"}),
+            json!({"type": "integer", "minimum": 0}),
+            json!({"type": "integer", "enum": [1, 2]}),
+            json!({"type": "array", "maxItems": 2, "minItems": 1, "items": {"type": "boolean"}}),
+            json!({"type": "object", "additionalProperties": false, "required": "a",
+                   "properties": {"a": {"type": "boolean"}}}),
         ] {
             assert_eq!(
                 Need::read(&need(schema.clone(), json!("task"))),
@@ -330,6 +403,43 @@ mod tests {
             Need::read(&need(json!({"type": "boolean"}), json!("everywhere"))),
             None
         );
+        let described = json!({"type": "object", "additionalProperties": false,
+            "title": "Where", "description": "Near work",
+            "required": ["near"], "properties": {"near": {"type": "boolean"}}});
+        assert!(Need::read(&need(described, json!("task"))).is_some());
+    }
+
+    #[test]
+    fn a_need_names_only_an_https_site_as_its_destination_or_source() {
+        let boolean = json!({"type": "boolean"});
+        let site = "https://dentist.example";
+        let mut at = need(boolean.clone(), json!("task"));
+        at["at"] = json!({"site": site});
+        assert_eq!(Need::read(&at).unwrap().at.as_deref(), Some(site));
+        for site in [
+            "http://dentist.example",
+            "https://dentist.example/?q=1",
+            "https://Dentist.example",
+            "dentist.example",
+        ] {
+            assert_eq!(
+                Need::read(&need(boolean.clone(), json!({"site": site}))),
+                None,
+                "{site}"
+            );
+            at["at"] = json!({"site": site});
+            assert_eq!(Need::read(&at), None, "{site}");
+        }
+        at["at"] = json!("https://dentist.example");
+        assert_eq!(Need::read(&at), None);
+    }
+
+    #[test]
+    fn a_need_keeps_no_card_number_in_its_schema_keys() {
+        let schema = json!({"type": "object", "additionalProperties": false,
+            "properties": {"4111 1111 1111 1111": {"type": "boolean"}}});
+        let read = Need::read(&need(schema, json!("task"))).unwrap();
+        assert!(harness_records::cards::numbers_in(&read.value().to_string()).is_empty());
     }
 
     #[test]
@@ -352,8 +462,21 @@ mod tests {
     #[test]
     fn a_string_of_the_date_format_fits_only_as_a_date() {
         let schema = json!({"type": "string", "maxLength": 500, "format": "date"});
-        assert!(fits(&schema, &json!("2027-01-31")));
-        for text in ["Dear Alice, your mail body", "2027-13-01", "2027-1-31"] {
+        for text in ["2027-01-31", "2028-02-29", "2000-02-29", "2027-12-31"] {
+            assert!(fits(&schema, &json!(text)), "{text}");
+        }
+        for text in [
+            "Dear Alice, your mail body",
+            "2027-13-01",
+            "2027-1-31",
+            "2027-00-10",
+            "2027-01-00",
+            "2027-02-29",
+            "2027-02-31",
+            "2027-04-31",
+            "1900-02-29",
+            "+027-01-31",
+        ] {
             assert!(!fits(&schema, &json!(text)), "{text}");
         }
     }

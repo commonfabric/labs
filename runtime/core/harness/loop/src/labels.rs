@@ -366,7 +366,7 @@ pub(crate) fn request_assessments(
                 source: page,
                 sink: "web.fetch".into(),
                 sink_class: "action".into(),
-                value_ref: value_ref.as_str().to_owned(),
+                value_ref: value_ref.clone(),
                 purpose: "stateless".into(),
                 result: "supported".into(),
             }),

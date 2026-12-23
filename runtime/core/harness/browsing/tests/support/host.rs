@@ -56,8 +56,8 @@ pub struct Log {
     pub lacks: Vec<&'static str>,
     /// Whether the host refuses to keep a label with a session.
     pub refuses_keep: bool,
-    /// Whether a session's results carry a record of labels that does not
-    /// decode.
+    /// Whether a session's results, and its entry in a list of sessions,
+    /// carry a record of labels that does not decode.
     pub garbles: bool,
     /// Whether the person never answers a hand-off or a sign-in from
     /// `owner`, which then waits until it is withdrawn.
@@ -355,7 +355,11 @@ impl Scope {
                             kind: s.kind,
                             site: s.bound.clone().or_else(|| site_of_url(&s.url)),
                             away: s.bound.is_some() && site_of_url(&s.url) != s.bound,
-                            labels: s.kept.clone(),
+                            labels: if log.garbles {
+                                vec![vec![9, 9]]
+                            } else {
+                                s.kept.clone()
+                            },
                         })
                         .collect();
                     answer

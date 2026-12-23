@@ -244,9 +244,15 @@ impl State {
             // not exist.
             return refuse(Unreached::Gone);
         }
+        // Each end keeps room for the `Unrelay` that ends the channel, and the
+        // host for the `Channel` that opens it.
+        let opens = Message::Channel { channel: 0 }
+            .encode()
+            .map_or(0, |b| b.len());
         if host_session == from
             || host_member.channels >= limits.max_channels as usize
-            || host_member.unsent.load(Ordering::Relaxed) >= limits.max_unsent_bytes as usize
+            || self.room(host_session, limits) < opens + unrelay_bytes()
+            || self.room(from, limits) < unrelay_bytes()
         {
             return refuse(Unreached::Authority);
         }
@@ -298,15 +304,7 @@ impl State {
             // A session names only the channels it is an end of.
             return Message::Unrelay { channel }.encode();
         };
-        let behind = self
-            .members
-            .get(&to)
-            .map(|m| m.unsent.load(Ordering::Relaxed));
-        if behind.is_none_or(|b| b + bytes.len() > limits.max_unsent_bytes as usize) {
-            self.end(channel, None);
-            return Message::Unrelay { channel }.encode();
-        }
-        if !self.send(to, Message::Relay { channel, bytes }) {
+        if !self.send_within(to, Message::Relay { channel, bytes }, limits) {
             self.end(channel, None);
             return Message::Unrelay { channel }.encode();
         }
@@ -328,14 +326,43 @@ impl State {
         }
     }
 
+    /// The bytes `session` may still be sent: its bound, less what it holds
+    /// unsent and the `Unrelay` each of its channels may yet need.
+    fn room(&self, session: Session, limits: Limits) -> usize {
+        self.members.get(&session).map_or(0, |member| {
+            let held = member.unsent.load(Ordering::Relaxed) + member.channels * unrelay_bytes();
+            (limits.max_unsent_bytes as usize).saturating_sub(held)
+        })
+    }
+
+    /// Sends `message` to `to` where it fits the room `to` has left.
+    fn send_within(&self, to: Session, message: Message, limits: Limits) -> bool {
+        let Some(bytes) = message.encode() else {
+            return false;
+        };
+        bytes.len() <= self.room(to, limits) && self.queue(to, bytes)
+    }
+
     fn send(&self, to: Session, message: Message) -> bool {
-        let (Some(member), Some(bytes)) = (self.members.get(&to), message.encode()) else {
+        message.encode().is_some_and(|bytes| self.queue(to, bytes))
+    }
+
+    fn queue(&self, to: Session, bytes: Vec<u8>) -> bool {
+        let Some(member) = self.members.get(&to) else {
             return false;
         };
         member.unsent.fetch_add(bytes.len(), Ordering::Relaxed);
         let unsent = member.unsent.clone();
         member.send.send(Queued { bytes, unsent }).is_ok()
     }
+}
+
+/// The bytes of the `Unrelay` that ends a channel, which each end of it
+/// keeps room for.
+fn unrelay_bytes() -> usize {
+    Message::Unrelay { channel: 0 }
+        .encode()
+        .map_or(0, |b| b.len())
 }
 
 #[cfg(test)]
@@ -436,6 +463,35 @@ mod tests {
             ),
             Some(Message::Unrelay { channel })
         );
+    }
+
+    #[test]
+    fn what_a_session_is_sent_fits_its_bound_with_the_message_that_ends_each_channel() {
+        let hub = Hub::new(LIMITS);
+        let mut weaver = hub.join([1; 32], [9; 32], HOST_RIGHTS);
+        let agent = hub.join([2; 32], [9; 32], AGENT_RIGHTS);
+        reply(&weaver, Message::Host);
+        let Some(Message::Reached { channel, .. }) = reply(
+            &agent,
+            Message::Reach {
+                request: 1,
+                host: None,
+            },
+        ) else {
+            panic!("no channel");
+        };
+        // The host reads nothing while the agent relays until it is refused.
+        let relayed = |bytes: Vec<u8>| reply(&agent, Message::Relay { channel, bytes });
+        while relayed(vec![7; 10]).is_none() {}
+        assert_eq!(relayed(vec![7]), Some(Message::Unrelay { channel }));
+        let mut held = 0;
+        let mut ended = false;
+        while let Some(message) = pushed(&mut weaver) {
+            held += message.encode().unwrap().len();
+            ended |= message == Message::Unrelay { channel };
+        }
+        assert!(ended, "the host is told the channel ended");
+        assert!(held <= LIMITS.max_unsent_bytes as usize, "{held}");
     }
 
     #[test]

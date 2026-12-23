@@ -5,7 +5,7 @@
 //! therefore refuses a field it does not know, unlike the records and the
 //! protocol's messages.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
+use std::{borrow::Cow, collections::BTreeMap, convert::Infallible, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -528,15 +528,41 @@ pub struct Profile<S = SecretValue> {
 /// with, with the digest of each secret in place of the secret (AH-INV-2).
 pub type SnapshotProfile = Profile<SecretDigest>;
 
-impl<S> ToolEndpoint<S> {
-    /// The endpoint with `convert` applied to its secret.
-    pub fn map_secret<T>(self, convert: impl FnOnce(S) -> T) -> ToolEndpoint<T> {
-        ToolEndpoint {
-            connect: self.connect,
-            secret: convert(self.secret),
-            spaces: self.spaces,
-            caller: self.caller,
-        }
+impl<S> ProviderEntry<S> {
+    /// The entry with `convert` applied to its secret, where it has one, or
+    /// what `convert` failed with.
+    pub fn try_map_secret<T, E>(
+        self,
+        convert: impl FnOnce(S) -> Result<T, E>,
+    ) -> Result<ProviderEntry<T>, E> {
+        Ok(ProviderEntry {
+            name: self.name,
+            source: match self.source {
+                ProviderSource::BuiltIn { provider, settings } => {
+                    ProviderSource::BuiltIn { provider, settings }
+                }
+                ProviderSource::ToolEndpoint(endpoint) => {
+                    let ToolEndpoint {
+                        connect,
+                        secret,
+                        spaces,
+                        caller,
+                    } = endpoint;
+                    ProviderSource::ToolEndpoint(ToolEndpoint {
+                        connect,
+                        secret: convert(secret)?,
+                        spaces,
+                        caller,
+                    })
+                }
+            },
+            trust: self.trust,
+            required: self.required,
+            tools: self.tools,
+            default_label: self.default_label,
+            mediator: self.mediator,
+            destination: self.destination,
+        })
     }
 }
 
@@ -560,22 +586,9 @@ impl<S> Profile<S> {
         let providers = self
             .providers
             .into_iter()
-            .map(|entry| ProviderEntry {
-                name: entry.name,
-                source: match entry.source {
-                    ProviderSource::BuiltIn { provider, settings } => {
-                        ProviderSource::BuiltIn { provider, settings }
-                    }
-                    ProviderSource::ToolEndpoint(endpoint) => {
-                        ProviderSource::ToolEndpoint(endpoint.map_secret(&mut convert))
-                    }
-                },
-                trust: entry.trust,
-                required: entry.required,
-                tools: entry.tools,
-                default_label: entry.default_label,
-                mediator: entry.mediator,
-                destination: entry.destination,
+            .map(|entry| {
+                let Ok(entry) = entry.try_map_secret(|secret| Ok::<_, Infallible>(convert(secret)));
+                entry
             })
             .collect();
         Profile {

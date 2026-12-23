@@ -409,6 +409,7 @@ describe("delegation", () => {
     const person = new SigningKey(new Uint8Array(32).fill(1));
     const device = new SigningKey(new Uint8Array(32).fill(2));
     const agent = new SigningKey(new Uint8Array(32).fill(3));
+    const server = new SigningKey(new Uint8Array(32).fill(4)).did;
     const link = (
       from: SigningKey,
       to: SigningKey,
@@ -417,6 +418,7 @@ describe("delegation", () => {
     ) =>
       issueDelegation(from, {
         delegate: to.did,
+        server,
         kind,
         scope,
         notBefore: 0n,

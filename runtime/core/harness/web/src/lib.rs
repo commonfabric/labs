@@ -104,12 +104,12 @@ async fn fetch(
     // the one that answers.
     let mut followed: Vec<String> = Vec::new();
     for hop in 0..=REDIRECTS {
-        // The request that answers is sent after this, so the time is within
-        // the fetch.
+        let reply = http::get(network, &current, max, want).await?;
+        // The reply has arrived whole, so this is when its bytes were received.
         let received_at = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|_| Error::Network)?;
-        let (mut outcome, value_digest) = match http::get(network, &current, max, want).await? {
+        let (mut outcome, value_digest) = match reply {
             http::Reply::Redirect(location) => {
                 if hop == REDIRECTS {
                     return Err(Error::Redirect);
@@ -354,10 +354,7 @@ impl Provider for Web {
                         effect,
                         concurrent: true,
                         runs_in: RunsIn::Process,
-                        // Repeating a save fetches the address again and keeps
-                        // what it receives under its digest, so the same bytes
-                        // are kept once.
-                        repeatable_for_ms: (effect == ToolEffect::Change).then_some(MAX_MS),
+                        repeatable_for_ms: None,
                         owes: vec![],
                         references: vec![],
                         view_bytes: Some(MAX_BYTES as u64 + 1024),

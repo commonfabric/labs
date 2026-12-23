@@ -2481,6 +2481,22 @@ async fn a_run_takes_over_the_scopes_sessions_holding_account_data_and_written()
 }
 
 #[tokio::test]
+async fn a_run_takes_over_no_session_whose_kept_label_does_not_decode() {
+    let host = StandIn::new(web());
+    let first = Agent::open(&host, "run", &["browser_sessions"]).await;
+    open_shop(&first).await;
+    drop(first);
+    host.log.lock().unwrap().garbles = true;
+    let before = requests(&host);
+    let later = Agent::open(&host, "run", &["browser_sessions"]).await;
+    assert_eq!(sent(&host, before), [("session-list", false)]);
+    let (listed, _) = later
+        .consult("browser_sessions", json!({"action": "list"}), agrees)
+        .await;
+    assert_eq!(listed.view.unwrap().fields.unwrap()["sessions"], json!([]));
+}
+
+#[tokio::test]
 async fn only_a_run_of_a_later_turn_takes_over_a_session_of_this_harness() {
     let host = StandIn::new(web());
     let readings = std::sync::Arc::<harness_browsing::Readings>::default();
@@ -3642,6 +3658,28 @@ async fn a_passage_is_one_sites_and_keeps_its_address_without_a_fragment_or_a_ba
         Value::Null,
         "a page the host reported by its origin alone"
     );
+}
+
+#[tokio::test]
+async fn a_passage_comes_from_the_pages_text_or_title_and_not_its_address() {
+    let host = StandIn::new(web());
+    let main = Agent::open(&host, "run", &["browser_sessions", "ask_agent"]).await;
+    let research = main
+        .beside(&host, "research", &["browse", "browser_passage"])
+        .await;
+    let session = open_read_only(&main, "https://news.example/a?q=rye").await;
+    let held = handle(&main, "research", &session).await;
+    let mut seen = Seen::default();
+    for get in ["title", "url"] {
+        let get = json!({"session": "h", "action": "get", "get": get});
+        seen.shown("browse", &research.read("browse", get, &held).await);
+    }
+    assert_eq!(seen.0[1].view.text, "https://news.example/a?q=rye");
+    let address = research.select(&seen, "q=rye").await;
+    assert_ne!(address.disposition, Disposition::Ok, "{address:?}");
+    let title = research.select(&seen, "Not found").await;
+    assert_eq!(title.disposition, Disposition::Ok, "{title:?}");
+    assert_eq!(raw(&title)["text"], "Not found");
 }
 
 #[tokio::test]

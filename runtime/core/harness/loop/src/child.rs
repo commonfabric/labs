@@ -612,10 +612,6 @@ impl Run {
         }
     }
 
-    /// Starts the child a `delegate` call planned, or takes up the one a
-    /// resumed call started before, carries its run to its terminal state
-    /// in this task, and returns what the child returned as the call's
-    /// outcome (AGENT-42, AGENT-43).
     /// Completes once a message the run has not read arrives, or the run is
     /// canceled, and then sets `child`, the signal of a child that yields to
     /// messages, as the run's own cancel would.
@@ -642,6 +638,10 @@ impl Run {
         }
     }
 
+    /// Starts the child a `delegate` call planned, or takes up the one a
+    /// resumed call started before, carries its run to its terminal state
+    /// in this task, and returns what the child returned as the call's
+    /// outcome (AGENT-42, AGENT-43).
     pub(crate) async fn run_child(
         &mut self,
         prepared: &mut Prepared,

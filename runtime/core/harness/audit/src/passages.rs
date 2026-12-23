@@ -137,7 +137,7 @@ impl Records {
                 continue;
             }
             let read = self.value(raw)?;
-            if !(matches!(read["action"].as_str(), Some("snapshot" | "get"))
+            if !(address::shows_page(&read)
                 && read["site"].is_string()
                 && read["written"].is_boolean()
                 && read["credentialed"].is_boolean())
@@ -246,9 +246,7 @@ impl Records {
                 require(atom == &expected, "BD34: inconsistent observation")?;
                 cited["label"]["integrity"] = json!([atom]);
             }
-            let url = read["url"]
-                .as_str()
-                .filter(|url| !url.is_empty() && site != url);
+            let url = read["url"].as_str().and_then(address::passage_address);
             require(
                 p.get("address").is_some() == url.is_some(),
                 "BD34: inconsistent address",
@@ -443,6 +441,17 @@ mod tests {
     }
 
     #[test]
+    fn a_passage_keeps_the_address_without_its_user_or_fragment() {
+        let cited = collect(vec![
+            read(0, "https://ada:pw@bakery.test/loaves#top", false),
+            selected(1, passage()),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(cited["address"]["url"], "https://bakery.test/loaves");
+    }
+
+    #[test]
     fn a_passage_of_a_page_the_agent_wrote_to_carries_no_observation() {
         let mut written = passage();
         written.as_object_mut().unwrap().remove("observed");
@@ -467,7 +476,7 @@ mod tests {
     fn a_passage_of_the_site_itself_carries_no_address() {
         let mut bare = passage();
         bare.as_object_mut().unwrap().remove("address");
-        for url in [SITE, ""] {
+        for url in [SITE, "", "https://bakery.test#top"] {
             let cited = collect(vec![read(0, url, false), selected(1, bare.clone())])
                 .unwrap()
                 .unwrap();
@@ -539,12 +548,24 @@ mod tests {
         screenshot["body"]["raw"]["outcome"]["raw"]["inline"]["action"] = json!("screenshot");
         let mut other = read(0, "https://bakery.test/loaves", false);
         other["run"] = json!("ses-1-r0");
-        for source in [screenshot, other] {
+        let got = |get: Value| {
+            let mut read = read(0, "https://bakery.test/loaves", false);
+            let raw = &mut read["body"]["raw"]["outcome"]["raw"]["inline"];
+            raw["action"] = json!("get");
+            raw["get"] = get;
+            read
+        };
+        for source in [screenshot, other, got(json!("url")), got(Value::Null)] {
             assert_eq!(
                 collect(vec![source, selected(1, passage())]).unwrap_err(),
                 "BD34: missing source"
             );
         }
+        assert!(
+            collect(vec![got(json!("text")), selected(1, passage())])
+                .unwrap()
+                .is_some()
+        );
         // The title is shown text too.
         let mut titled = passage();
         titled["text"] = json!("Bakery");

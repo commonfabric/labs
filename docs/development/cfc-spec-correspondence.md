@@ -158,7 +158,7 @@ The vocabulary:
      (`runtime/core/harness/loop/src/calls.rs` and `session.rs`);
    - reading runs that browse (`runtime/core/harness/browsing/src/run.rs`);
    - R-card's entry of a card number the person wrote (the same file), with
-     the masking that precedes it (`runtime/core/harness/loop/src/session.rs`).
+     the masking that precedes it (`runtime/core/harness/loop/src/session.rs`);
    - a stored picture's web-page caveats and who observes them, as WF7 and
      WF8 on the anonymous-fetch branch rule them: a stored file takes the
      caveats of each page its fetches read from
@@ -170,8 +170,11 @@ The vocabulary:
      stands for the renderer's mark for the person alone until the kernel
      has `BoundaryContext` and `DisclosureRendered`
      (`runtime/core/kernel/src/decisions/mod.rs`,
-     `runtime/core/server/src/session/lifecycle.rs`). Every other sink, a
-     model's input included, compares them as before, and refuses them.
+     `runtime/core/server/src/session/lifecycle.rs`). Every other sink
+     compares them as before and refuses them, apart from the model of a
+     browsing role, whose ceiling lists a page's caveats under the
+     observation policy of CFC §13.13.19.4
+     (`runtime/core/harness/browsing/src/run.rs`).
 
    The person ruled out a dial: "do not put anything behind experimental
    flags". On rulings still pending they said to "work under that

@@ -3124,7 +3124,7 @@ async fn agent_56_an_anonymous_fetch_goes_out_under_the_public_webs_fixed_ceilin
         matches!(assessed.as_slice(), [a] if a.kind == commonfabric_core_kernel::PROMPT_INFLUENCE
             && a.sink == "web.fetch" && a.purpose == "stateless" && a.result == "supported"
             && a.source == "https://news.example"
-            && a.value_ref == Digest::of(b"https://news.example/b").as_str()),
+            && a.value_ref == Digest::of(b"https://news.example/b")),
         "the influence caveat is discharged on the second request: {assessed:?}"
     );
     assert_eq!(
@@ -4385,6 +4385,31 @@ async fn t_tool_1_a_provider_is_ended_when_its_session_closes_and_not_when_it_is
 }
 
 #[tokio::test]
+async fn t_tool_1_a_session_closed_from_its_log_ends_its_providers() {
+    let world = World::new(profile(), vec![look()]);
+    let named = world.open("one").await;
+    let mut request = world.request("two");
+    request.profile = ProfileChoice::Inline(Box::new(profile()));
+    let inline = world.harness.open(request).await.unwrap().session;
+    for (session, ended) in [(named, 1), (inline, 2)] {
+        world.script.push([says("done")]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "look")])
+            .await;
+        world.harness.forget(&session).await;
+        world.harness.close_stored(&session).await.unwrap();
+        assert_eq!(
+            world.kit.ended.load(std::sync::atomic::Ordering::SeqCst),
+            ended
+        );
+        assert_eq!(
+            world.events(&session).last().map(|event| event.body.kind()),
+            Some(EventKind::SessionClosed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn agent_49_a_session_forgotten_by_its_process_keeps_its_context_for_the_next_turn() {
     let world = World::new(profile(), vec![look()]);
     world
@@ -5314,7 +5339,13 @@ async fn agent_58_a_direct_commands_words_gain_the_task_alternative_and_context_
     said.label = Some(words.clone());
     let mut context = part(PromptRole::Context, "the person's notes");
     context.label = Some(words.clone());
-    world.turn(&session, vec![said, context]).await;
+    let earlier = "the person's earlier notes";
+    let bound = PromptPart {
+        label: Some(words.clone()),
+        evidence: Some(context_evidence(earlier)),
+        ..part(PromptRole::Context, earlier)
+    };
+    world.turn(&session, vec![said, context, bound]).await;
     let parts = world
         .events(&session)
         .into_iter()
@@ -5339,5 +5370,80 @@ async fn agent_58_a_direct_commands_words_gain_the_task_alternative_and_context_
         scope: [("browsingScope".to_string(), session.as_str().to_string())].into(),
     };
     assert_eq!(label(0), vec![vec![person.clone(), task]]);
-    assert_eq!(label(1), vec![vec![person]]);
+    assert_eq!(label(1), vec![vec![person.clone()]]);
+    // Context goes no further for the evidence it holds.
+    assert!(parts[2].raw.as_ref().unwrap().evidence.is_some());
+    assert_eq!(label(2), vec![vec![person]]);
+}
+
+/// The evidence a surface binds for `text` given as context.
+fn context_evidence(text: &str) -> harness_records::PromptEvidence {
+    let mut evidence = evidence("console", text);
+    evidence.influence.0.role = kernel::PromptSlotRole::Context;
+    evidence
+}
+
+#[tokio::test]
+async fn agent_55_only_a_direct_command_reaches_a_mediator_as_a_command() {
+    let seen: Arc<Mutex<Vec<harness_loop::Command>>> = Arc::default();
+    let record = seen.clone();
+    let asks: Asks = Arc::new(move |call| {
+        record.lock().unwrap().extend(call.commands.iter().cloned());
+        vec![harness_loop::ChildRequest {
+            profile: "helper".into(),
+            parts: vec![("Look.".into(), Label::default())],
+            references: Vec::new(),
+            referents: Vec::new(),
+            schema: None,
+            ceiling: Vec::new(),
+            exceeding: Some(harness_records::Exceeding::Run {
+                person: "alice".into(),
+            }),
+        }]
+    });
+    let answers: Answers = Arc::new(|_| outcome("read", Some(Label::default())));
+    let ask = KitTool {
+        descriptor: descriptor("ask", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::Consult(asks, answers),
+    };
+    let mut parent = profile();
+    parent.child_profiles = vec!["helper".into()];
+    let mut helper = profile();
+    helper.working_directory = "/helper".into();
+    let world = World::with(parent, vec![ask], |config| {
+        config.profiles.insert("helper".into(), helper);
+    });
+    world
+        .script
+        .push([calls(&[("ask", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    let text = "the person's notes";
+    world
+        .turn(
+            &session,
+            vec![PromptPart {
+                evidence: Some(context_evidence(text)),
+                ..part(PromptRole::Context, text)
+            }],
+        )
+        .await;
+
+    let events = world.events(&session);
+    let parts = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::TurnStarted(started) => Some(&started.parts),
+            _ => None,
+        })
+        .unwrap();
+    assert!(parts[0].raw.as_ref().unwrap().evidence.is_some());
+    // The accepted context is no command, so the mediator reads none, and
+    // the person it names gave no command for a child to exceed on.
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::ChildStarted(_)))
+    );
 }

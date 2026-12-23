@@ -482,3 +482,63 @@ async fn a_picture_may_be_larger_than_text_but_not_without_bound() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_time_a_reply_is_received_is_after_it_was_sent() {
+    let stub = Stub::new(vec![vec![PUBLIC]]).await;
+    let body = "fresh";
+    let sent = Mutex::new(None);
+    let serve = async {
+        let mut stream = stub.request().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        *sent.lock().unwrap() = Some(OffsetDateTime::now_utc());
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{body}");
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(fetch(&stub, URL.into(), body.len(), None), serve);
+    let received = outcome.unwrap().origin.unwrap().received_at;
+    let received = OffsetDateTime::parse(&received, &Rfc3339).unwrap();
+    assert!(received >= sent.lock().unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn saving_a_picture_is_not_repeatable() {
+    use harness_records::{Profile, SecretDigest, SessionId};
+    let profile: Profile = serde_json::from_str(include_str!(
+        "../../records/examples/Profile.assistant.json"
+    ))
+    .unwrap();
+    let profile = profile.map_secrets(|secret| SecretDigest {
+        digest: Digest::of(secret.value.as_bytes()),
+    });
+    let entry = ProviderEntry {
+        name: "web".into(),
+        source: ProviderSource::BuiltIn {
+            provider: "web".into(),
+            settings: Default::default(),
+        },
+        trust: TrustKind::LabeledByOrigin,
+        required: true,
+        tools: vec![ToolName::new(SAVE_PICTURE).unwrap()],
+        default_label: None,
+        mediator: None,
+        destination: Some(Destination::OpenInternet {}),
+    };
+    let web = Web {
+        active: Default::default(),
+    };
+    let described = web
+        .open(Opening {
+            session: &SessionId::from("ses_1"),
+            profile: &profile,
+            entry: &entry,
+            workspace: "/",
+            parent: None,
+        })
+        .await
+        .unwrap();
+    // A save sent again would fetch the address again and keep what it
+    // received then beside what it kept the first time.
+    assert_eq!(described[0].descriptor.effect, ToolEffect::Change);
+    assert_eq!(described[0].descriptor.repeatable_for_ms, None);
+}

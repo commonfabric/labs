@@ -134,6 +134,40 @@ async fn a_request_after_the_scope_ends_settles_as_ended() {
 }
 
 #[tokio::test]
+async fn a_message_larger_than_a_channel_carries_is_refused_unsent_and_the_channel_stays() {
+    let host = StandIn::new(web());
+    let main = channel(&host, [1; 16]).await;
+    let large = || vec![0; harness_browsing::wire::MAX_MESSAGE];
+    assert_eq!(
+        main.send(ToHost::Receipt(large())).await,
+        Err(Unusable::TooLarge)
+    );
+    let too_large = main
+        .perform(
+            Some("s1"),
+            Operation::Open(Address::Url(String::from_utf8(large()).unwrap())),
+            Sent::default(),
+        )
+        .await;
+    assert_eq!(too_large.status, Status::Failed);
+    let before = host.log.lock().unwrap().requests.len();
+    let opened = main
+        .perform(
+            Some("s1"),
+            Operation::SessionOpen {
+                kind: Kind::ReadOnly,
+                address: Address::Url("https://shop.example/".into()),
+            },
+            Sent::default(),
+        )
+        .await;
+    assert_eq!(opened.status, Status::Ok);
+    let log = host.log.lock().unwrap();
+    assert!(log.receipts.is_empty());
+    assert_eq!(log.requests.len(), before + 1, "only the open went");
+}
+
+#[tokio::test]
 async fn a_host_that_keeps_no_label_or_checks_no_audience_gets_no_request() {
     for lacks in ["keep", "audience", "sessions"] {
         let host = StandIn::new(web());

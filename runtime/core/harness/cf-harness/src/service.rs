@@ -1215,10 +1215,15 @@ impl Service {
     /// for an image of the prompt admit their type and size (AGENT-48,
     /// AGENT-50). The bytes are those that followed the request.
     pub(crate) async fn put_file(
-        &self,
+        self: &Arc<Self>,
         params: FilePutParams,
         bytes: Vec<u8>,
     ) -> Refused<FilePutResult> {
+        // A closed session takes no file, and none while it closes.
+        let slot = self.slot(&params.session);
+        let _lifecycle = slot.lifecycle.lock().await;
+        self.used(&params.session, &slot);
+        self.opened(&params.session).await?;
         if !self.image_bounds(&params.session, &params.media_type, params.bytes)? {
             return Err(caller(
                 Class::invalid(),

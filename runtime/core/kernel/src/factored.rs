@@ -183,7 +183,8 @@ impl FactoredLabel {
 
     /// The label without its clauses of the prompt caveats alone, which
     /// restrict no reader: each sink that reads the value checks them on the
-    /// value's own label (WF8). Every other caveat stays.
+    /// value's own label (WF8). Every other caveat stays, and so does an empty
+    /// clause, which no reader satisfies.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
     pub fn without_caveats(&self) -> Self {
         Self::canonicalize(
@@ -192,10 +193,11 @@ impl FactoredLabel {
                     .confidentiality()
                     .iter()
                     .filter(|clause| {
-                        !clause.iter().all(|atom| {
-                            matches!(atom, Atom::Caveat { kind, .. }
-                                if crate::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
-                        })
+                        clause.is_empty()
+                            || !clause.iter().all(|atom| {
+                                matches!(atom, Atom::Caveat { kind, .. }
+                                    if crate::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+                            })
                     })
                     .cloned()
                     .collect(),
@@ -454,6 +456,22 @@ mod tests {
         let bob = vec![vec![Atom::User("bob".into())]];
         let unit = ExchangeUnit::new(bob, vec![], vec![]).unwrap();
         assert_ne!(first, readers("alice", "bob", 10, vec![unit]));
+    }
+
+    #[test]
+    fn keeps_a_clause_no_reader_satisfies_without_caveats() {
+        let unreadable = Label {
+            confidentiality: vec![vec![]],
+            integrity: vec![],
+        };
+        let reduced = FactoredLabel::new(unreadable.clone(), vec![])
+            .unwrap()
+            .without_caveats();
+        assert_eq!(reduced.confidentiality(), [Vec::<Atom>::new()]);
+        let mut dictionary = LabelDictionary::new();
+        let source = dictionary.intern(unreadable).unwrap();
+        let public = dictionary.public();
+        assert!(!dictionary.can_store_ids(&source, &public).unwrap());
     }
 
     #[test]

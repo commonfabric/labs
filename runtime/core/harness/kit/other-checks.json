@@ -652,7 +652,7 @@
   },
   {
     "id": "AGENT-61",
-    "check": "harness-loop/tests/turn.rs: agent_56 checks that a run holding the person's direct command fetches, that one holding the person's other data does not even where the open internet's configured label admits it, and that the influence caveat's discharge is recorded on the request that left.",
+    "check": "harness-loop/tests/turn.rs: agent_61 checks that a part the loop accepted as a direct command gains its run's fetch release and a context part does not, and agent_56 checks that a run holding the person's direct command fetches, that one holding the person's other data does not even where the open internet's configured label admits it, and that the influence caveat's discharge is recorded on the request that left.",
     "package": "H.11"
   },
   {

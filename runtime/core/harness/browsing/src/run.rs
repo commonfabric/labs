@@ -1019,7 +1019,7 @@ fn fits_formats(schema: &Value, value: &Value) -> bool {
         (Some("string"), Value::String(text)) => match schema["format"].as_str() {
             None => schema["enum"].as_array().is_some_and(|e| e.contains(value)),
             Some("date") => crate::need::date(text),
-            Some("site") => site(text),
+            Some("site") => crate::need::site(text),
             Some("passage") => passage(text),
             Some("node-ref" | "url-ref") => !text.is_empty(),
             Some(_) => false,
@@ -1062,23 +1062,6 @@ fn formatted<'v>(
         }
         _ => {}
     }
-}
-
-/// An `https` site as the host names one: a scheme and a lowercase ASCII
-/// host of dot-separated labels, and nothing else.
-fn site(text: &str) -> bool {
-    text.strip_prefix("https://").is_some_and(|host| {
-        host.len() <= 253
-            && host.contains('.')
-            && host.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-    })
 }
 
 /// A passage reference as `passage.rs` mints one.

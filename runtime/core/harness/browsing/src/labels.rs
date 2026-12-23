@@ -222,19 +222,12 @@ pub fn goes_to(
             destination.push(vec![released(person, site)]);
         }
     }
-    for clause in &label.0.confidentiality {
-        for atom in clause {
-            if matches!(atom, Atom::Caveat { .. }) {
-                destination.push(vec![atom.clone()]);
-            }
-        }
-    }
     let destination = commonfabric_core_kernel::Label {
         confidentiality: destination,
         integrity: Vec::new(),
     };
     // A clause of caveats alone flows anywhere; any other clause must hold
-    // one of the site's alternatives.
+    // one of the site's alternatives, whatever caveats stand beside them.
     label.0.confidentiality.iter().all(|clause| {
         clause
             .iter()
@@ -309,6 +302,24 @@ mod tests {
             Some("https://shop.example"),
             "s",
             false
+        ));
+        // A caveat beside the person's account data releases nothing of it.
+        let mut mixed = account_clause(person, "https://bank.example");
+        mixed.extend(caveats(Some("https://news.example")));
+        let mixed = of(vec![mixed]);
+        assert!(!goes_to(
+            &mixed,
+            person,
+            Some("https://shop.example"),
+            "s",
+            true
+        ));
+        assert!(goes_to(
+            &mixed,
+            person,
+            Some("https://bank.example"),
+            "s",
+            true
         ));
         let mail = of(vec![vec![Atom::User(person.into())]]);
         assert!(!goes_to(

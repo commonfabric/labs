@@ -66,4 +66,5 @@ The runner checks the secret and snapshot against the supplied address. For the
 pending and handle checks it observes HTTP requests through a private Unix
 socket that forwards them to the same address. This lets it check the call ID
 across a restart, the cancellation request and the absence of refused calls. The
-supplied endpoint needs only the five routes of the external tools protocol.
+supplied endpoint needs only the routes of the external tools protocol, which
+`schemas/index.json` lists as `endpoint_requests`.

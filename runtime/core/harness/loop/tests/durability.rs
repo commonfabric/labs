@@ -1742,3 +1742,41 @@ async fn sleep_after_cross_process_restore_preserves_remaining_active_budget_whi
     assert_eq!(failure.limit, Some(LimitName::ElapsedTime));
     assert!(expired.script.seen().is_empty());
 }
+
+#[tokio::test]
+async fn agent_59_a_run_adopted_where_its_turn_was_accepted_keeps_the_digits() {
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let record = seen.clone();
+    let look = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        let cards = call.commands.iter().flat_map(|c| c.cards.clone()).collect();
+        record.lock().unwrap().push(cards);
+        Ok(outcome("looked", Some(Label::default())))
+    });
+    let wait = KitTool {
+        descriptor: descriptor("wait", ToolEffect::Change),
+        label: Some(Label::default()),
+        behavior: Behavior::Hang,
+    };
+    let world = World::new(profile(), vec![wait, look]);
+    world.script.push([calls(&[("wait", json!({}))])]);
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![command("buy the bread, card 4111-1111-1111-1111")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    // The driver stops with the turn in flight, and the same process
+    // carries the run on.
+    tokio::select! {
+        biased;
+        () = world.called(Some("wait")) => {}
+        _ = world.harness.drive(&session) => panic!("the call never ends"),
+    }
+    world.harness.adopt(&session, Canceled::new());
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    world.harness.drive(&session).await.unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), [vec!["4111111111111111"]]);
+}

@@ -14,6 +14,7 @@
 use schemars::{SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
 
+pub mod address;
 pub mod cards;
 pub mod control;
 pub mod event;
@@ -125,7 +126,7 @@ records!(
     Message = 8,
     Request = 8,
     Response = 2,
-    EventFrame = 5,
+    EventFrame = 6,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
@@ -140,7 +141,7 @@ records!(
     TurnMessageParams = 6,
     TurnResult = 1,
     EventsReadParams = 2,
-    EventsReadResult = 5,
+    EventsReadResult = 6,
     EventsFollowParams = 2,
     EventsFollowResult = 1,
     EventsStopParams = 1,

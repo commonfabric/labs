@@ -7,6 +7,7 @@
 //! | `GET /health` | none | `Health` |
 //! | `POST /calls` | `CallRequest` | `ToolOutcome` |
 //! | `GET /calls/{id}` | none | `ToolOutcome` |
+//! | `GET /calls/{id}/attachments/{digest}` | none | the attachment's bytes |
 //! | `DELETE /calls/{id}` | none | none |
 //!
 //! An endpoint that refuses a request returns an `EndpointError`. The
