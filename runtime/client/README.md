@@ -287,6 +287,11 @@ sends and retries. Disconnecting expires unanswered sends. Replies retained
 during recovery can settle after recovery, and a `plan-changed` outcome can
 still reload mounted views in the same space.
 
+The host sends at most `EVENT_WINDOW` events ahead of what the server has read.
+A reply to an event shows that the server has read all events sent before it.
+Later events wait in order. With `recoverEvents`, the transport keeps a journal
+and applies the same limit, so the host hands it every event at once.
+
 Queued deliveries and deferred frames share a limit of 256 messages and a
 default byte budget of two maximum-size CRAB frames. Set
 `maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session

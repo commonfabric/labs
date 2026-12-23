@@ -264,8 +264,12 @@ export class RowSession {
     this.flush();
   }
 
-  /** Stops retry scheduling when the tab releases its connection. */
+  /**
+   * Stops retry scheduling when the tab releases its connection. The server
+   * still runs the events it was sent, so waiting events are sent first.
+   */
   close() {
+    this.#flush(true);
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -297,28 +301,36 @@ export class RowSession {
 
   /** Releases ready retries when a socket drains or a busy deadline arrives. */
   flush() {
+    this.#flush();
+  }
+
+  #flush(last = false) {
     clearTimeout(this.#retry);
     if (this.#paused || this.#connecting) return;
     const now = Date.now();
-    const deadline = this.#store.flush((bytes) => {
-      const sent = this.#peer.send(bytes);
-      if (typeof sent === "boolean") return sent;
-      sent.then((outcome) => this.settle(outcome), (error) => {
-        if (error instanceof RowDisconnected) return;
-        const event = decodeClientMessage(bytes);
-        if (event.kind !== "event") throw error;
-        const { clientEventId } = event;
-        this.#receipts.get(clientEventId)?.reject(error);
-        const saved = this.settle({
-          kind: "rejected",
-          clientEventId,
-          reason: { class: "invalid" },
-        });
-        this.#report(error);
-        return saved;
-      }).catch((error) => this.#report(error));
-      return true;
-    }, now);
+    const deadline = this.#store.flush(
+      (bytes) => {
+        const sent = this.#peer.send(bytes);
+        if (typeof sent === "boolean") return sent;
+        sent.then((outcome) => this.settle(outcome), (error) => {
+          if (error instanceof RowDisconnected) return;
+          const event = decodeClientMessage(bytes);
+          if (event.kind !== "event") throw error;
+          const { clientEventId } = event;
+          this.#receipts.get(clientEventId)?.reject(error);
+          const saved = this.settle({
+            kind: "rejected",
+            clientEventId,
+            reason: { class: "invalid" },
+          });
+          this.#report(error);
+          return saved;
+        }).catch((error) => this.#report(error));
+        return true;
+      },
+      now,
+      last,
+    );
     if (deadline !== undefined) {
       this.#retry = setTimeout(() => this.flush(), Math.max(0, deadline - now));
     }
