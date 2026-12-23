@@ -549,3 +549,74 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
     }
     assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
 }
+
+#[test]
+fn a_byte_conversion_writes_its_options_in_the_call() {
+    let options = "write the options of toBase64 in the call, as constants: \
+                   alphabet: \"base64\" or \"base64url\", omitPadding: true or false";
+    for (body, refusal) in [
+        ("bytes.toBase64({ alphabet: 'base64url' })", None),
+        (
+            "bytes.toBase64({ omitPadding: true, alphabet: 'base64' })",
+            None,
+        ),
+        (
+            "new TextDecoder('UTF-8', { fatal: true }).decode(bytes)",
+            None,
+        ),
+        (
+            "new TextDecoder().decode(new TextEncoder().encode('a'))",
+            None,
+        ),
+        ("bytes.toBase64({ alphabet: 'base32' })", Some(options)),
+        ("bytes.toBase64({ omitPadding: 'yes' })", Some(options)),
+        ("bytes.toBase64({ padding: false })", Some(options)),
+        (
+            "bytes.toBase64({ ...{ omitPadding: true } })",
+            Some(options),
+        ),
+        (
+            "bytes.toBase64({ omitPadding: bytes.length > 3 })",
+            Some(options),
+        ),
+        (
+            "Uint8Array.fromBase64('AA', { lastChunkHandling: 'strict' }).toHex()",
+            Some(
+                "write the options of fromBase64 in the call, as constants: \
+                 alphabet: \"base64\" or \"base64url\"",
+            ),
+        ),
+        (
+            "new TextDecoder('utf-8', { stream: true }).decode(bytes)",
+            Some(
+                "write the options of TextDecoder in the call, as constants: \
+                 fatal: true or false, ignoreBOM: true or false",
+            ),
+        ),
+        (
+            "new TextDecoder('latin1').decode(bytes)",
+            Some("TextDecoder reads \"utf-8\" only"),
+        ),
+        (
+            "new TextEncoder('utf-8').encode('a').toHex()",
+            Some("wrong constructor arity"),
+        ),
+        (
+            "Uint8Array.fromHex(bytes).toHex()",
+            Some("Bytes is not assignable to String"),
+        ),
+        (
+            "new TextDecoder().decode('a')",
+            Some("String is not assignable to Bytes"),
+        ),
+    ] {
+        let source = format!("function read(bytes: Uint8Array): string {{ return {body} }}");
+        match (check(&source), refusal) {
+            (CompileResponse::Analyzed { .. }, None) => {}
+            (CompileResponse::Rejected(ds), Some(refusal)) => {
+                assert_eq!(ds[0].message, refusal, "{body}")
+            }
+            (response, _) => panic!("{body}: {response:?}"),
+        }
+    }
+}

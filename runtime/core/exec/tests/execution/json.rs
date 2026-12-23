@@ -29,16 +29,16 @@ const JSON_PAGE: &str = r#"
 "#;
 
 /// One instance of a compiled pattern whose state fields all hold text.
-struct App {
+pub(super) struct App {
     compiled: Box<CompiledPlan>,
     installed: InstalledPlan,
-    labels: LabelDictionary,
-    world: World,
-    row: RowKey,
+    pub(super) labels: LabelDictionary,
+    pub(super) world: World,
+    pub(super) row: RowKey,
 }
 
 impl App {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let compiled = compile_pattern(source);
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
@@ -85,7 +85,7 @@ impl App {
         }
     }
 
-    fn field(&self, name: &str) -> FieldId {
+    pub(super) fn field(&self, name: &str) -> FieldId {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
 
@@ -95,7 +95,12 @@ impl App {
 
     /// Runs a handler as Alice. Returns the run, and the refusal that `viewer`
     /// receives.
-    fn send(&mut self, handler: &str, event: Value, viewer: &str) -> (Run, Option<Disposition>) {
+    pub(super) fn send(
+        &mut self,
+        handler: &str,
+        event: Value,
+        viewer: &str,
+    ) -> (Run, Option<Disposition>) {
         let handler = self.handler(handler);
         let verified = self.installed.verified();
         let sender = session(&self.labels, "alice", 0);
@@ -128,22 +133,27 @@ impl App {
         (run, outcome)
     }
 
-    fn load(&mut self, source: &str) -> Run {
+    pub(super) fn load(&mut self, source: &str) -> Run {
         let event = Datum::new(text(source), self.labels.public());
         self.send("load", Value::Record([(0, event)].into()), "alice")
             .0
     }
 
     /// The text that a run wrote to a field.
-    fn written(&self, run: &Run, name: &str) -> Value {
+    pub(super) fn written(&self, run: &Run, name: &str) -> Value {
+        (*self.stored(run, name).value).clone()
+    }
+
+    /// The value that a run wrote to a field, with its label.
+    pub(super) fn stored(&self, run: &Run, name: &str) -> Datum {
         let field = self.field(name);
         run.changes
             .iter()
             .find_map(|staged| match &staged.change {
-                Edit::Set(_, id, value) if *id == field => Some((*value.value).clone()),
+                Edit::Set(_, id, value) if *id == field => Some(value.clone()),
                 _ => None,
             })
-            .unwrap()
+            .unwrap_or_else(|| panic!("nothing was written: {:?}", run.result))
     }
 }
 

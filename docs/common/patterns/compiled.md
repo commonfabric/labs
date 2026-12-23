@@ -120,6 +120,48 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Convert bytes and text
+
+Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
+convert that to text if it holds text.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { note: Default<string, "">; size: Default<number, 0> };
+
+const receive = handler<{ body: string }, State>(({ body }, state) => {
+  const bytes = Uint8Array.fromBase64(body, { alphabet: "base64url" });
+  state.note = new TextDecoder().decode(bytes);
+  state.size = bytes.length;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  note: state.note,
+  size: state.size,
+  receive: receive(state),
+}));
+```
+
+`Uint8Array.fromHex`, `bytes.toBase64()`, `bytes.toHex()` and
+`new TextEncoder().encode(text)` are the other conversions. Write the options in
+the call, as constants. `TextDecoder` reads UTF-8 only.
+
+Text that is not base64 or not hexadecimal refuses the event, as text that is
+not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
+and refuses the event instead with `{ fatal: true }`.
+
+One text holds at most 1,048,576 characters. That is 786,432 bytes as base64 and
+524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
+the field receives all of its bytes. For a file that a person picks, use
+`BlobRef`.
+
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |

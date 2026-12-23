@@ -66,6 +66,7 @@ impl Signature<'_, '_> {
             | (Shape::Int, TypeDef::Int)
             | (Shape::Number, TypeDef::Number)
             | (Shape::String, TypeDef::String)
+            | (Shape::Bytes, TypeDef::Bytes)
             | (
                 Shape::Null,
                 TypeDef::FunctionLocal {

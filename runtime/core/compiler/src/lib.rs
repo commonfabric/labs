@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod bundle;
+mod bytes;
 mod checked;
 pub mod emit;
 pub mod explanation;

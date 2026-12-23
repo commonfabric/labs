@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use commonfabric_core_ir::plan::{
-    Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
+    Bytes, Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
 };
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
@@ -80,6 +80,7 @@ fn library_fault(error: Error) -> RunFault {
         Error::Fault(error) => fault(error),
         Error::InvalidOperands => RunFault::InvalidValue,
         Error::UnknownOperation => RunFault::UnknownLibraryOperation,
+        Error::Refused(reason) => RunFault::FailedAssertion(reason.into()),
     }
 }
 
@@ -92,6 +93,7 @@ fn to_data(datum: &Datum) -> Result<Data, RunFault> {
         Value::Int(value) => Data::Scalar(ScalarValue::Int(*value)),
         Value::Number(value) => Data::Scalar(ScalarValue::Number(value.bits())),
         Value::Text(value) => Data::Scalar(ScalarValue::String(value.to_utf16())),
+        Value::Bytes(value) => Data::Bytes(value.0.clone()),
         Value::Array(values) | Value::Set(values) => Data::Array(try_map(values, to_data)?),
         Value::Map(entries) => Data::Array(try_map(entries, |(key, value)| {
             Ok(Data::Array(vec![to_data(key)?, to_data(value)?]))
@@ -113,6 +115,7 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
     let child = |value| from_data(value, label).map(|value| Datum::new(value, label.clone()));
     Ok(match data {
         Data::Null => Value::Null,
+        Data::Bytes(value) => Value::Bytes(Bytes(value)),
         Data::Scalar(ScalarValue::Unit) => Value::Undefined,
         Data::Scalar(ScalarValue::Bool(v)) => Value::Bool(v),
         Data::Scalar(ScalarValue::Int(v)) => Value::Int(v),

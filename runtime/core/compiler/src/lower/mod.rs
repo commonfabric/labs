@@ -14,6 +14,7 @@ use crate::{
 use commonfabric_core_ir::plan::*;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;

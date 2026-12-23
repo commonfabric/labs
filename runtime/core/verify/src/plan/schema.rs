@@ -238,7 +238,8 @@ impl<'a> Schema<'a> {
             let mut library_type = profile::is_scalar(ty)
                 || matches!(
                     ty,
-                    TypeDef::Record { .. }
+                    TypeDef::Bytes
+                        | TypeDef::Record { .. }
                         | TypeDef::Array { .. }
                         | TypeDef::Optional { .. }
                         | TypeDef::FunctionLocal {

@@ -1,13 +1,14 @@
 //! Execution-profile operation names mapped to the shared operation library.
 
 use commonfabric_core_ir::plan::{
-    Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
+    Bytes, Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
 };
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
     collections::{self, Data, Error, Family},
     numeric as ops,
+    profile::{BootstrapLibraryOp, operation},
     value::ScalarValue,
 };
 
@@ -24,6 +25,7 @@ pub enum LibraryOp {
     RegExp(&'static str),
     Collection(Family, &'static str),
     Search(&'static str),
+    Bytes(BootstrapLibraryOp),
 }
 
 impl LibraryOp {
@@ -50,6 +52,11 @@ impl LibraryOp {
                 let decoded = collections::parse_json(&units, fuel, |_, _| Ok(true))
                     .map_err(library_fault)?;
                 from_data(decoded, label)
+            }
+            Self::Bytes(op) => {
+                let data = arguments.iter().map(to_data).collect::<Result<_, _>>()?;
+                let op = operation(op as u32).ok_or(RunFault::UnknownLibraryOperation)?;
+                from_data(op.run(data, None, fuel).map_err(library_fault)?, label)
             }
             Self::Collection(family, op) => {
                 let data = arguments.iter().map(to_data).collect::<Result<_, _>>()?;
@@ -121,6 +128,7 @@ fn library_fault(error: Error) -> RunFault {
         Error::Fault(error) => fault(error),
         Error::InvalidOperands => RunFault::InvalidValue,
         Error::UnknownOperation => RunFault::UnknownLibraryOperation,
+        Error::Refused(reason) => RunFault::FailedAssertion(reason.into()),
     }
 }
 
@@ -133,6 +141,7 @@ fn to_data(datum: &Datum) -> Result<Data, RunFault> {
         Value::Int(value) => Data::Scalar(ScalarValue::Int(*value)),
         Value::Number(value) => Data::Scalar(ScalarValue::Number(value.bits())),
         Value::Text(value) => Data::Scalar(ScalarValue::String(value.to_utf16())),
+        Value::Bytes(value) => Data::Bytes(value.0.clone()),
         Value::Array(values) | Value::Set(values) => {
             Data::Array(values.iter().map(to_data).collect::<Result<_, _>>()?)
         }
@@ -162,6 +171,7 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
     let child = |value| from_data(value, label).map(|value| Datum::new(value, label.clone()));
     Ok(match data {
         Data::Null => Value::Null,
+        Data::Bytes(value) => Value::Bytes(Bytes(value)),
         Data::Scalar(ScalarValue::Unit) => Value::Undefined,
         Data::Scalar(ScalarValue::Bool(v)) => Value::Bool(v),
         Data::Scalar(ScalarValue::Int(v)) => Value::Int(v),
