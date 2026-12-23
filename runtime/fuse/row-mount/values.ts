@@ -3,8 +3,11 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { parseAddressStrict } from "@commonfabric/client/address";
 import {
+  admitsNull,
+  besideNull,
   FrameWriter,
   type InterfaceField,
+  isNull,
   type ResultValue,
   type StructuralType,
 } from "@commonfabric/client/protocol";
@@ -55,6 +58,10 @@ export function visible(
       const tag = value.kind === "enum" ? value.value : value.tag;
       const field = type.fields.find((f) => f.id === tag);
       if (!field) break;
+      if (isNull(field.type)) return null;
+      if (value.kind === "union" && value.value && besideNull(type)) {
+        return visible(value.value, field.type, reference);
+      }
       return value.kind === "union" && value.value
         ? { [field.name]: visible(value.value, field.type, reference) }
         : field.name;
@@ -110,10 +117,18 @@ export function argumentsFor(type: StructuralType, input: unknown) {
         }
         break;
       case "optional":
-        if (v === null) return w.u8(0);
+        if (v === null && !admitsNull(t.element)) return w.u8(0);
         w.u8(26);
         return write(t.element, v);
       case "union": {
+        const unnamed = v === null
+          ? t.fields.find((f) => isNull(f.type))
+          : besideNull(t);
+        if (unnamed) {
+          w.u8(12);
+          w.u32(unnamed.id);
+          return write(unnamed.type, v);
+        }
         const name = typeof v === "string"
           ? v
           : isPlainObject(v) && Object.keys(v).length === 1

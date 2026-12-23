@@ -99,6 +99,38 @@ pub enum Type {
     Opened(Box<Type>),
 }
 
+impl Type {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Scalar(name) if name == "null")
+    }
+
+    /// The case `T` of `T | null`, whose values need no case name to identify
+    /// them. A case without a value of its own is known only by its name.
+    pub fn beside_null(&self) -> Option<&Field> {
+        match self {
+            Self::Union(cases) => match cases.as_slice() {
+                [null, other] | [other, null]
+                    if null.ty.is_null()
+                        && !matches!(&other.ty, Self::Scalar(name) if name == "null" || name == "unit") =>
+                {
+                    Some(other)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `null` is one of the values.
+    pub fn admits_null(&self) -> bool {
+        match self {
+            Self::Union(cases) => cases.iter().any(|case| case.ty.is_null()),
+            Self::Optional(inner) => inner.admits_null(),
+            _ => self.is_null(),
+        }
+    }
+}
+
 fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
     if id == 0 || seq == Some(0) {
         return None;
@@ -932,6 +964,28 @@ fn project(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn null_is_found_beside_a_value_and_behind_absence() {
+        let case = |id: u32, name: &str, ty: &str| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(ty.into()),
+        };
+        let nullable = Type::Union(vec![case(0, "0", "null"), case(1, "1", "string")]);
+        assert_eq!(nullable.beside_null().map(|case| case.id), Some(1));
+        let optional = Type::Optional(Box::new(Type::Optional(Box::new(nullable))));
+        assert!(optional.admits_null());
+        let text = Type::Scalar("string".into());
+        assert!(!Type::Optional(Box::new(text)).admits_null());
+
+        // The name of the second case is its only value.
+        let named = Type::Union(vec![case(0, "0", "null"), case(1, "open", "unit")]);
+        assert!(named.admits_null());
+        assert_eq!(named.beside_null(), None);
+    }
+
     #[test]
     fn instance_contract_round_trip() {
         let ty = Type::Array(Box::new(Type::Optional(Box::new(Type::Instance(83)))));
