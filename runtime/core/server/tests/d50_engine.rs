@@ -225,7 +225,6 @@ fn request(instance: [u8; 32]) -> SubscribeMessage {
         positions: None,
         include_changes: false,
         session_values: vec![],
-        session_values: vec![],
     }
 }
 

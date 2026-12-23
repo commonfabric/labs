@@ -349,7 +349,6 @@ pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
         positions: None,
         include_changes: false,
         session_values: vec![],
-        session_values: vec![],
     }
 }
 
