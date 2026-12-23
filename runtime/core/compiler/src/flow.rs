@@ -213,6 +213,11 @@ fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::L
     })
 }
 
+/// Whether a declared policy keeps a value from some reader, whoever views it.
+pub(crate) fn restricts_readers(policy: &PolicyDef) -> bool {
+    !policy.confidentiality.clauses.is_empty()
+}
+
 pub(crate) fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
     let clauses = labels
         .flat_map(|l| &l.confidentiality)

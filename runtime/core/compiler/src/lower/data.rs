@@ -347,6 +347,18 @@ impl<'a> Lower<'a, '_> {
             })?;
             return self.convert_value(f, converted, ty);
         }
+        // One scalar case, or a union of fewer cases, becomes the union first and
+        // then the optional value.
+        if payload != ty
+            && source != payload
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Union { .. })
+            && !self.variants.contains_key(&payload)
+        {
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_value(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
@@ -364,6 +376,15 @@ impl<'a> Lower<'a, '_> {
             self.type_name(ty),
             self.type_name(v.ty)
         )))
+    }
+
+    /// Whether `ty` is a stored file, which can be absent.
+    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Blob => true,
+            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            _ => false,
+        }
     }
 
     /// Converts a tagged union to the cases that a guard left. `checked` is the
