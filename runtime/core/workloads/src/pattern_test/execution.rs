@@ -534,6 +534,7 @@ impl Runner<'_> {
                 &self.instances[index].plan.verified(),
                 site,
                 &declaration,
+                || source.plan.clone(),
                 &snap.identity,
                 &mut self.labels,
                 None,

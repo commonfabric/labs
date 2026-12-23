@@ -421,7 +421,7 @@ async fn stalled_discovery_obeys_the_connect_timeout() {
     };
     let result = Client::connect_with_config(
         &format!("ws://{}", listener.local_addr().unwrap()),
-        credentials(1),
+        credentials(1, 99),
         Journal(Default::default()),
         None,
         config,
@@ -515,6 +515,7 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
         Delegation::issue(
             &key(from),
             key(to).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             now,
@@ -528,7 +529,7 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
         delegate: PrincipalId(key(2).did().digest()),
         delegation_ids: vec![delegate.id, device.id],
     };
-    let mut auth = credentials(3);
+    let mut auth = credentials(3, 99);
     Arc::get_mut(&mut auth).unwrap().chain = vec![delegate, device];
     (auth, expected)
 }
@@ -765,13 +766,14 @@ export const List = pattern((s:PatternState<State>)=>({
     let device = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         now,
         Some(now + 120_000),
     )
     .unwrap();
-    let mut device_credentials = credentials(3);
+    let mut device_credentials = credentials(3, 99);
     Arc::get_mut(&mut device_credentials)
         .unwrap()
         .chain
@@ -969,7 +971,7 @@ async fn merge_save_and_removal(delegated: bool) {
         let (auth, proof) = delegated_writer();
         (auth, Some(proof))
     } else {
-        (credentials(1), None)
+        (credentials(1, 99), None)
     };
     let mut writer = Client::connect(
         &format!("ws://{}", server.addr),

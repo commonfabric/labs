@@ -1908,6 +1908,7 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
     let grant = ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(1).did().clone()]),
@@ -1948,6 +1949,7 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
     let local = ReadDelegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(7).did().clone()]),

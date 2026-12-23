@@ -229,7 +229,7 @@ struct SessionRow {
 
 struct Instance<'a> {
     source: &'a Pattern,
-    plan: InstalledPlan,
+    plan: std::rc::Rc<InstalledPlan>,
     children: children::Children,
     id: [u8; 32],
     creator: Text,

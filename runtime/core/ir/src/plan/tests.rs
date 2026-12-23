@@ -946,6 +946,73 @@ fn template_events_encode_local_handlers_and_passed_references() {
     }
 }
 
+// The server follows a provider's changes only for plans that read one.
+#[test]
+fn a_plan_that_only_queries_an_instance_reads_its_exports() {
+    let interface = InterfaceId(0);
+    let mut plan = generated_plan(0).executable;
+    let ExportQuery {
+        name, parameters, ..
+    } = plan.interface.queries[&ExportQueryId(0)].clone();
+    let operation = LibraryOpId::member(LibraryOpId::MEMBER_QUERY, ROW, ExportFieldId(0)).unwrap();
+    plan.functions[1].body.instructions.push(Instruction {
+        result: Some(TypeId(6)),
+        operation: Operation::Library {
+            op: operation,
+            arguments: vec![ValueId(0)],
+            regex: None,
+        },
+    });
+    let mut reads = |outputs: bool, parameters: Option<Vec<Parameter>>| {
+        let contract = plan.interface.requires.get_mut(&interface).unwrap();
+        if !outputs {
+            contract.outputs.clear();
+        }
+        contract.queries.clear();
+        if let Some(parameters) = parameters {
+            contract.queries.insert(
+                ExportQueryId(0),
+                ContractQuery {
+                    name: name.clone(),
+                    parameters,
+                    row_type: TypeId(6),
+                },
+            );
+        }
+        plan.reads_member_exports()
+    };
+    assert!(reads(true, None));
+    assert!(!reads(false, None));
+    // A web presentation is a query without a caller argument.
+    assert!(!reads(false, Some(vec![])));
+    assert!(reads(false, Some(parameters)));
+
+    plan.functions[1].body.instructions.pop();
+    assert!(!plan.reads_member_exports());
+}
+
+#[test]
+fn member_operations_name_their_kind_contract_and_field() {
+    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_QUERY {
+        let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();
+        assert_eq!(
+            operation.member_parts(),
+            Some((kind, TypeId(3), ExportFieldId(4095)))
+        );
+    }
+    for (kind, interface, field) in [
+        (LibraryOpId::MEMBER_QUERY + 1, 0, 0),
+        (LibraryOpId::MEMBER_QUERY, 4096, 0),
+        (LibraryOpId::MEMBER_QUERY, 0, 4096),
+    ] {
+        assert_eq!(
+            LibraryOpId::member(kind, TypeId(interface), ExportFieldId(field)),
+            None
+        );
+    }
+    assert_eq!(LibraryOpId::VIEWER_MEMBERS.member_parts(), None);
+}
+
 #[test]
 fn plan_hash_excludes_the_entire_debug_frame() {
     let mut plan = generated_plan(0);

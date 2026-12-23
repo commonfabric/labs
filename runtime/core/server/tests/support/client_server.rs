@@ -18,6 +18,7 @@ pub(super) fn key(n: u8) -> SigningKey {
 
 pub(super) struct Server {
     pub(super) addr: SocketAddr,
+    deployment: u8,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
 }
@@ -63,7 +64,12 @@ impl Server {
                 let _ = done.await;
             },
         ));
-        Self { addr, stop, task }
+        Self {
+            addr,
+            deployment,
+            stop,
+            task,
+        }
     }
 
     pub(super) async fn stop(self) {
@@ -74,7 +80,7 @@ impl Server {
     pub(super) async fn connect(&self, journal: Journal, signer: u8) -> Client {
         Client::connect_with_config(
             &format!("ws://{}", self.addr),
-            credentials(signer),
+            credentials(signer, self.deployment),
             journal,
             None,
             ClientConfig::default(),
@@ -84,11 +90,12 @@ impl Server {
     }
 }
 
-pub(super) fn credentials(signer: u8) -> Arc<Credentials> {
+/// The credentials of `signer` for the server whose key is `deployment`.
+pub(super) fn credentials(signer: u8, deployment: u8) -> Arc<Credentials> {
     Arc::new(Credentials {
         signer: key(signer),
         chain: vec![],
         scope: None,
-        deployment: Some(key(99).did().clone()),
+        deployment: Some(key(deployment).did().clone()),
     })
 }
