@@ -93,21 +93,36 @@ fn sends(plan: &ExecutablePlan, function: FunctionId, rule: RuleId) -> bool {
     markers(plan, [function]).is_none_or(|found| found.contains(&RelationId(rule.0)))
 }
 
-/// Whether `function` does nothing but compute with its operands and read
-/// single rows. A whole list that it read would make its cost for each row grow
-/// with the number of rows in that list.
+/// Whether `function` does nothing but compute with its operands, read single
+/// rows, and make model requests out of these. A whole list that it read would
+/// make its cost for each row grow with the number of rows in that list.
 fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
-    use Operation::{PrincipalOf, Query, RowScan};
-    let functions = reachable(plan, [function])?;
+    use Operation::{PrincipalOf, Query, Request, RowScan};
     let single = |op: &_| match op {
         Query { .. } | RowScan { .. } => false,
-        PrincipalOf { .. } => true,
+        PrincipalOf { .. } | Request { .. } => true,
         op => computes(op),
     };
-    let mut bodies = functions
-        .iter()
-        .map(|id| &plan.functions[id.0 as usize].body);
-    Some(!bodies.any(|body| body.contains_op(|op| !single(op))))
+    // The query of a request reads its lists as sources.
+    let sources = |query: &QueryDef| {
+        !matches!(
+            &query.nodes[..],
+            [QueryNode { operator: Operator::ApplyWithArguments { sources, .. }, .. }]
+                if sources.is_empty()
+        )
+    };
+    for id in reachable(plan, [function])? {
+        let function = plan.functions.get(id.0 as usize)?;
+        for query in &function.effects.reads.queries {
+            if sources(plan.queries.get(query)?) {
+                return Some(false);
+            }
+        }
+        if function.body.contains_op(|op| !single(op)) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Whether every call of `rule` in `block` belongs to the row that the values

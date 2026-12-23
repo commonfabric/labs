@@ -205,6 +205,21 @@ impl Recorder<'_> {
                 self.values(Slot, arguments)?;
                 self.cardinality(Source::Query(query), cardinality)
             }
+            Request {
+                rule,
+                ref arguments,
+                owner,
+            } => {
+                self.values(Slot, arguments)?;
+                if let Some(owner) = owner {
+                    self.observe(Slot, Value(owner))?;
+                }
+                self.observe(Payload, Source::Query(plan.rules[&rule].query))?;
+                self.aspects(
+                    Source::Field(RelationId(rule.0), ExecutablePlan::REPLY),
+                    &[Slot, Payload, Absence],
+                )
+            }
             TextSearch {
                 query,
                 ref arguments,

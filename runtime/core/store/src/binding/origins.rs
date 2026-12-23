@@ -1,7 +1,8 @@
 //! Durable rule provenance and the handoff to the directory's rule queue.
 
 use super::{Result, Store};
-use crate::events::EventTarget;
+use crate::events::{EventTarget, PrincipalId};
+use rusqlite::params;
 
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
@@ -19,14 +20,14 @@ impl Store {
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source','{}'))={}
+                'issue_sources','consume_issue_source','request_causes','{}'))={}
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
         AND (NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='outbox')
           OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='remember_effect_origins'))",
                 due.join("','"),
-                14 + due.len(),
+                15 + due.len(),
             ),
             [],
             |r| r.get::<_, bool>(0),
@@ -108,6 +109,30 @@ impl Store {
                 |r| r.get(0),
             )?
             .pop())
+    }
+
+    /// Records whose event began the chain that led to the requests of the event
+    /// with this random seed. The record is written before the event commits, and
+    /// an ingress number can be given again if it does not. A seed belongs to one
+    /// event, and a later attempt at that event replaces the record.
+    pub fn record_cause(&mut self, event: &[u8; 32], person: PrincipalId) -> Result<()> {
+        self.transact(|db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO request_causes VALUES(?,?)",
+                params![event, person.0],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The person that `record_cause` recorded for the event with this seed.
+    pub fn request_cause(&self, event: &[u8; 32]) -> Result<Option<PrincipalId>> {
+        let person = self.db.query(
+            "SELECT person FROM request_causes WHERE event=?",
+            [event],
+            |r| r.get(0),
+        )?;
+        Ok(person.first().copied().map(PrincipalId))
     }
 
     /// Whether an event that `batch` caused has not been sent.
@@ -269,6 +294,8 @@ const ORIGINS: &str = "
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
+      CREATE TABLE IF NOT EXISTS request_causes(event BLOB PRIMARY KEY, person BLOB NOT NULL) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN

@@ -1,6 +1,7 @@
 //! Evaluates the trigger queries of `once` and `agent` calls, each as the
 //! principal that its events run as. Marker rows and handler writes share the
 //! sequencer transaction.
+use super::super::demand::Reader;
 use super::*;
 use crate::directory::{
     restore::{self, DeferredScan, Holder, IssueWriter},
@@ -8,6 +9,7 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure, Sent},
     outbox::idempotency_key,
@@ -159,13 +161,13 @@ impl Live {
     pub(super) fn stage_issues(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        person: Person<'_>,
         instance: [u8; 32],
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let plan = (&*installed.plan, installed.hash);
-        self.stage_issue_scan(source, peer, instance, plan, overlay)
+        self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
     /// Scans the state that a creation writes. The event of a `once` in the
@@ -174,20 +176,20 @@ impl Live {
     pub(super) fn stage_created_issues(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        person: Person<'_>,
         effects: &Effects,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let Some((instance, plan)) = effects.created() else {
             return Ok(false);
         };
-        self.stage_issue_scan(source, peer, instance, plan, overlay)
+        self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
     fn stage_issue_scan(
         &mut self,
         source: &QueuedEvent,
-        peer: Option<&Peer>,
+        (person, peer): Person<'_>,
         instance: [u8; 32],
         (plan, hash): (&ExecutablePlan, PlanHash),
         overlay: &mut EventOverlay,
@@ -200,15 +202,12 @@ impl Live {
         {
             return Ok(false);
         }
-        let handler = if RuleWriter::new(PrincipalId(source.principal), peer)
-            .session
-            .is_some()
-        {
+        let handler = if RuleWriter::new(person, peer).session.is_some() {
             RESTRICTED_SCAN
         } else {
             ISSUE_SCAN
         };
-        self.stage_internal(source, instance, hash.0, handler, overlay)?;
+        self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
         Ok(true)
     }
 
@@ -310,7 +309,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    admitted.then_some((actor, peer)),
+                    (actor, admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -431,7 +430,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                person,
+                (actor, person),
                 (target, &installed),
                 None,
                 (None, Some(cause.id)),
@@ -518,7 +517,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         self.evaluate_issues(
-            Some((actor, peer)),
+            (actor, Some((actor, peer))),
             (instance, installed),
             view,
             (None, None),
@@ -655,6 +654,9 @@ impl Live {
             .policy
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
+        if let Some(requests) = &projected.requests {
+            requests.wait_over_rate();
+        }
         let sent = issues::trigger(
             verified,
             &mut projected.world,
@@ -680,10 +682,13 @@ impl Live {
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
         let id = Id::from_bytes(instance);
-        let writes = |&creator: &PrincipalId| self.core.role(creator).is_some_and(Role::can_write);
-        let Some(creator) = self.core.instance_creator(id).filter(writes) else {
+        let Some(creator) = self.core.instance_creator(id) else {
             return Ok(None);
         };
+        if !self.core.role(creator).is_some_and(Role::can_write) {
+            self.application.creators.remove(&creator);
+            return Ok(None);
+        }
         if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
             return Ok(None);
         }
@@ -695,10 +700,11 @@ impl Live {
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
-    /// `person` caused the evaluation, and events in the user scope are theirs.
+    /// The event of the person who `began` the chain led to the evaluation. They
+    /// are also the `person` whose own events it sends, unless they may not write.
     fn evaluate_issues(
         mut self,
-        person: Option<Person<'_>>,
+        (began, person): (PrincipalId, Option<Person<'_>>),
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
@@ -836,6 +842,7 @@ impl Live {
                     }
                     continue;
                 };
+                let requests = projected.requests.take();
                 let Sent {
                     events,
                     failed: rows,
@@ -891,6 +898,21 @@ impl Live {
                 }
                 if let Some(count) = attempt {
                     *count -= 1;
+                }
+                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                // Nothing is asked for a creator who has lost access.
+                if !missing.is_empty() && !runner.stopped {
+                    let reader = Reader {
+                        actor,
+                        peer,
+                        consumer: Consumer::Rule(id.0.into()),
+                        cause: Some(began),
+                    };
+                    let (sent, held);
+                    (self, sent, held) =
+                        self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
+                    changed |= sent;
+                    retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
@@ -1204,6 +1226,9 @@ impl Live {
                         if !first {
                             prepared.2.refused_writer = peer.and_then(Peer::provenance);
                         }
+                        if !prepared.1.is_empty() {
+                            store.record_cause(&queued.random_seed, began)?;
+                        }
                         let report = commit(
                             &mut store,
                             &mut self.application.sequencing,
@@ -1291,7 +1316,7 @@ pub(in crate::directory) struct Notice {
 impl Live {
     pub(super) fn stage_internal(
         &mut self,
-        source: &QueuedEvent,
+        (source, principal): (&QueuedEvent, PrincipalId),
         instance: [u8; 32],
         request: [u8; 32],
         handler: u32,
@@ -1303,20 +1328,18 @@ impl Live {
             owning_row: Some(request),
         };
         let time = source.admitted_at_ms;
-        if let Some(Admission::New(next)) = self.application.reserved()?.admit(
-            PrincipalId(source.principal),
-            target,
-            None,
-            time,
-            time,
-        )? {
+        if let Some(Admission::New(next)) = self
+            .application
+            .reserved()?
+            .admit(principal, target, None, time, time)?
+        {
             overlay
                 .rule_firings
                 .push(commonfabric_core_store::sequencer::RuleFiring {
                     source_ingress: source.ingress,
                     rule: handler,
                     ingress: next.ingress(),
-                    principal: source.principal,
+                    principal: principal.0,
                     target: target.encode(),
                 });
         }

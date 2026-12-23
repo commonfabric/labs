@@ -77,7 +77,12 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(!value)
             }
             BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
-                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+                let left = self.arg(frame, *left)?.value;
+                let right = self.arg(frame, *right)?.value;
+                if matches!(*left, Value::Reason(_)) || matches!(*right, Value::Reason(_)) {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                Value::Bool(left == right)
             }
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;
@@ -776,6 +781,26 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             Issue { .. } => {
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                if let Some(owner) = owner {
+                    self.arg(frame, *owner)?;
+                }
+                let query = self.plan.rules[rule].query;
+                let arguments = self.frozen_args(frame, arguments)?;
+                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                // No answer is stored here, so the request is pending. Which
+                // request it is depends on everything that it holds.
+                let mut parts = vec![&asked];
+                while let Some(part) = parts.pop() {
+                    self.operand(&part.label)?;
+                    parts.extend(part.children());
+                }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
             Embedding { sink, text } => {

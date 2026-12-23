@@ -78,13 +78,13 @@ the same pull request.
 
 ## Model calls and lookups
 
-5. [ ] **Model calls over rows.** Accept `generateObject` and `generateText`
-   inside `.map`, with fields of stored rows in the prompt, and accept the
-   response as the event of `once`. EFFECT-28 defines the first and
-   [LANG-65](../specs/compiled-row-runtime/02-pattern-language.md) the second.
-   For the third, EFFECT-19 names a rule as a consumer of a request, and
-   LANG-136 defines the event. One commit enqueues the requests of all rows that
-   lack a response. The response keeps the label of the rows it was made from.
+5. [x] **Model calls over rows.** `generateObject` and `generateText` can stand
+   inside a `.map` over stored rows, with fields of the row in the prompt
+   (EFFECT-28, LANG-150), and the response can be the event of `once`
+   (EFFECT-19, LANG-136). One commit enqueues the requests of the rows that lack
+   a response, up to the call site's rate, and the next interval sends more
+   (EFFECT-29). A request and its response have the label of their row
+   (LABEL-119).
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,

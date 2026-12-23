@@ -135,6 +135,9 @@ pub(crate) struct Peer {
     pub(super) id: SpaceId,
     pub engine: bool,
     router_identity: std::sync::OnceLock<Option<String>>,
+    /// What proves this session's viewer to other servers. It is dropped with
+    /// the session, after which nothing here may use it.
+    evidence: std::sync::OnceLock<Arc<commonfabric_core_abi::peer::ForwardedSession>>,
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
@@ -230,6 +233,7 @@ impl Peer {
                 authority: identity.1,
                 engine,
                 router_identity: std::sync::OnceLock::new(),
+                evidence: std::sync::OnceLock::new(),
                 limits,
                 columns: Default::default(),
                 detached: false,
@@ -439,6 +443,19 @@ impl Peer {
 
     pub(crate) fn mark_routed(&self, router_identity: Option<String>) {
         let _ = self.router_identity.set(router_identity);
+    }
+
+    /// Keeps `evidence` for as long as this session, and lends it to `remote`
+    /// for this viewer's reads. Called before the session dispatches anything.
+    pub(crate) fn lend(
+        &self,
+        remote: &dyn super::remote::RemoteView,
+        evidence: commonfabric_core_abi::peer::ForwardedSession,
+    ) {
+        if let Ok(authority) = self.verified.read_authority() {
+            let evidence = self.evidence.get_or_init(|| Arc::new(evidence));
+            remote.admit(self.session.principal, authority, evidence);
+        }
     }
 
     /// Replaces this session's identifiers with those of the routed session
@@ -2640,6 +2657,7 @@ impl Shared {
                 None,
             ));
         }
+        self.schedule_views(id, live.view_expiry());
         Ok(())
     }
 
@@ -3532,6 +3550,8 @@ impl Shared {
                     if let Some(at) = next
                         && !turn.slot.live.as_ref().unwrap().application.pending
                     {
+                        let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                        let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
                     }
                 }
@@ -3541,7 +3561,8 @@ impl Shared {
                     Some(live) => live.notices()?,
                     None => vec![],
                 };
-                shared.schedule_worker(id, deadline);
+                let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
+                shared.schedule_worker(id, deadline.into_iter().chain(held).min());
                 Ok(Break(notices))
             })
             .await??;
@@ -5037,6 +5058,8 @@ pub(super) enum Publication {
     Releases,
     Home(BTreeSet<SpaceId>),
     Merge,
+    /// The time in seconds. No row, right or plan changed.
+    Clock(i64),
     Space,
     Departed(SpaceId, Vec<(u32, u32)>),
     Private,
@@ -5080,6 +5103,10 @@ impl Live {
 
     pub(super) fn publish_home(&mut self, id: BTreeSet<SpaceId>) -> HostResult<()> {
         self.release(None, true, None, Publication::Home(id))
+    }
+
+    pub(super) fn publish_clock(&mut self, now: i64) -> HostResult<()> {
+        self.release(None, true, None, Publication::Clock(now))
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
@@ -5272,6 +5299,8 @@ impl Live {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
+                        (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
+                        (_, Publication::Clock(_)) => return true,
                         (Some(read), Publication::Application(instance, destination, _)) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.
@@ -5908,7 +5937,10 @@ pub(super) mod tests {
         seed: u8,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
-        let delegated = matches!(case, AuthorityCase::Delegate | AuthorityCase::Revoked);
+        let delegated = matches!(
+            case,
+            AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
+        );
         let owner = SigningKey::from_seed(&[seed; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
         let session = Session {
@@ -5920,7 +5952,11 @@ pub(super) mod tests {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
                 reads: Some(vec![owner.did().clone()]),
-                verbs: Covered::Only(vec![]),
+                verbs: if matches!(case, AuthorityCase::DelegateWriter) {
+                    Covered::All
+                } else {
+                    Covered::Only(vec![])
+                },
                 ..Scope::ALL
             };
             let grant = Delegation::issue(
@@ -14716,7 +14752,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
-        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::Delegate, 5);
+        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::DelegateWriter, 5);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -14853,6 +14889,171 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
             assert!(actors.contains(&creator), "{n}");
             assert!(sent(&turn, true)?.is_empty(), "{n}");
+        }
+        Ok(())
+    }
+
+    /// A row makes an event of the instance due, whose query asks a model and
+    /// whose handler asks a service. Both requests are made as the creator. The
+    /// agent that the answers make due works for the person who added the row, and
+    /// a sender starts none.
+    #[tokio::test]
+    async fn an_answer_starts_an_agent_only_for_the_person_who_began() -> HostResult<()> {
+        for (seed, role) in [(5, Role::Writer), (6, Role::Sender)] {
+            check_agent_after_answers(seed, role).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_agent_after_answers(seed: u8, role: Role) -> HostResult<()> {
+        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+        use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
+        use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
+        use commonfabric_core_store::{
+            labels::{Grant, LabelStore},
+            members::Subject,
+            schema::Value,
+        };
+        struct Service([u8; 32], Arc<Mutex<Vec<u8>>>);
+        impl Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                self.0
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                self.1.lock().unwrap().push(self.0[0]);
+                Reply::Immediate(Ok(br#"{"text":"fruit"}"#.to_vec()))
+            }
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, person, _out_b) = connect_as(&host, AuthorityCase::Direct, seed);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,fetch,generateText,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Task {text:string; topic?:string}
+interface State {tasks:Default<Task[],[]>}
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"fig"});});
+const save=handler<{task:Task;topic:string},State>(({task,topic})=>{
+ task.topic=topic;
+ fetch({method:"POST",url:"/save",body:topic,sink:"save"});
+});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,
+ topics:s.tasks.map(task=>{
+  const topic=generateText({prompt:task.text}).result;
+  return {pending:once(send,topic?{task,topic}:undefined,task.text).pending};
+ }),
+ runs:s.tasks.map(task=>({pending:agent<string>(task.topic?{prompt:task.topic}:undefined).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+
+        let asked = Arc::new(Mutex::new(vec![]));
+        let verified = commonfabric_core_verify::verify_plan(&space.plan)?;
+        let mut registry = Registry::default();
+        let mut grants = vec![];
+        for (n, name) in [(7, "model"), (8, "save")] {
+            let model = name == "model";
+            let mut effects = space.plan.effects.iter();
+            let (&effect, _) = effects.find(|(_, e)| e.sink == name.into()).unwrap();
+            let site = match model {
+                true => {
+                    Site::from_plan(&verified, space.instance, RuleId(effect.0), name)?.call_site
+                }
+                false => SiteId([n; 32]),
+            };
+            registry.register(
+                SinkSpec {
+                    sink_id: [n; 32],
+                    ceiling: vec![],
+                    integrity: vec![],
+                    response_confidentiality: vec![],
+                    repeatable: model,
+                    idempotent: true,
+                    max_retries: 0,
+                    max_response_bytes: 4096,
+                },
+                Service([n; 32], asked.clone()),
+                vec![SinkBinding {
+                    plan: verified.hash(),
+                    effect,
+                    name: name.into(),
+                    site,
+                    grant: [n; 32],
+                    lifetime: std::time::Duration::from_secs(60),
+                    demand_installer: model.then_some(creator.session.principal),
+                }],
+            )?;
+            grants.push(Grant {
+                id: [n; 32],
+                kind: "send".into(),
+                resource: [n; 32],
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &creator.session.principal.0,
+                )),
+                deadline: None,
+            });
+        }
+        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+        space.edit(shared, &mut turn, |store| {
+            store.set_member(Subject::Principal(person.session.principal), Some(role))?;
+            LabelStore::open(store)?.write(store, |tx| {
+                grants
+                    .into_iter()
+                    .try_for_each(|grant| tx.record_grant(grant))
+            })?;
+            Ok(())
+        })?;
+
+        space.submit(shared, &mut turn, 1, &person, "add")?;
+        let (mut suspended, mut next, mut deadline) = (None, None, None);
+        while turn.slot.live.as_ref().unwrap().application.pending {
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut suspended,
+                    std::task::Waker::noop(),
+                    &mut next,
+                    &mut deadline,
+                )
+            })?;
+        }
+        assert_eq!(*asked.lock().unwrap(), [7, 8]);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let sent = |agent: bool| -> HostResult<Vec<Value>> {
+            let mut actors = vec![];
+            for (rule, r) in &space.plan.rules {
+                let call = matches!(
+                    r.principal,
+                    commonfabric_core_ir::plan::RulePrincipal::Writer { .. }
+                );
+                if call && commonfabric_core_exec::firing::personal(&r.principal) == agent {
+                    let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+                    actors.extend(rows.iter().map(|row| row.fields[&7].clone()));
+                }
+            }
+            Ok(actors)
+        };
+        let actor = |peer: &Peer| Value::Bytes(peer.session.principal.0.to_vec());
+        assert_eq!(sent(false)?, [actor(&creator)]);
+        match role {
+            Role::Sender => assert!(sent(true)?.is_empty()),
+            _ => assert_eq!(sent(true)?, [actor(&person)]),
         }
         Ok(())
     }
@@ -15356,6 +15557,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
+        DelegateWriter,
         Narrowed,
         Revoked,
         Independent,

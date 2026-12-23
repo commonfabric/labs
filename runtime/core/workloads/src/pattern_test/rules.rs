@@ -2,14 +2,17 @@
 //! to. The server and this runner share the code that
 //! decides which events a rule sends and what a sent event records.
 use super::{
-    execution::{Cause, owner, partition, refused},
+    execution::{Cause, Snapshot, owner, partition, refused},
     *,
 };
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, CREATOR_LOST_ACCESS, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Event, Failure, Sent},
     outbox::OutboxResponse,
+    requests::Host,
 };
+use commonfabric_core_ir::identity::Id as RowId;
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write};
 use commonfabric_core_server::connectors::{AgentPayload, agent_bytes};
 use commonfabric_core_store::{
@@ -17,11 +20,14 @@ use commonfabric_core_store::{
     events::{EventTarget, PrincipalId},
     labels::LabelStore,
     log::EventOutcome,
-    outbox::{Outbox, Request},
+    outbox::{Outbox, Request, RequestId},
     schema::{RelationKey, Value as Field},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 
 type Id = [u8; 32];
 
@@ -37,10 +43,17 @@ pub(super) struct Rules {
     timed: Map<(usize, Id), Timed>,
     /// The calls with a period, by instance and rule.
     periods: Map<(usize, RuleId), Period>,
+    /// When a cause whose rules have a request over the rate runs them again.
+    asking: Map<Causing, i64>,
+    /// The session whose act led to each request that has no answer.
+    pub(super) causes: Map<RequestId, usize>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
 }
+
+/// The actor and the instance of an act, and the view whose read it was.
+type Causing = (usize, usize, Option<ViewId>);
 
 struct Held {
     rule: RuleId,
@@ -128,13 +141,22 @@ impl Rules {
         self.fired = 0;
     }
 
-    /// The earliest time up to `end` at which a waiting event may be sent.
+    /// The earliest time up to `end` at which a waiting event, or a request over
+    /// the rate, may be sent.
     pub(super) fn next_due(&self, end: i64) -> Option<i64> {
         let held = self.held.values().map(|h| h.due);
         let timed = self.timed.values().map(|t| t.next);
         let periods = self.periods.values().map(|p| p.next);
-        held.chain(timed).chain(periods).filter(|&d| d <= end).min()
+        let asking = self.asking.values().copied();
+        let waiting = held.chain(timed).chain(periods).chain(asking);
+        waiting.filter(|&due| due <= end).min()
     }
+}
+
+/// The place of each stored row among those of its list.
+pub(super) fn row_order(world: &World) -> HashMap<RowId, u64> {
+    let order = world.row_order.range(..);
+    order.map(|(row, (at, _))| (row.id, *at)).collect()
 }
 
 /// An event that a rule sends, as the principal of its call.
@@ -156,6 +178,11 @@ impl Firing {
 
     pub(super) fn relation(&self, plan: &ExecutablePlan) -> RelationKey {
         relation(plan, self.rule)
+    }
+
+    /// Whether the event runs as a person, and not as the instance's creator.
+    pub(super) fn personal(&self, plan: &ExecutablePlan) -> bool {
+        firing::personal(&plan.rules[&self.rule].principal)
     }
 
     /// The label of the error that the call reads where the event is refused.
@@ -368,8 +395,17 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// As `fire`, for the member that a response's request belongs to.
-    pub(super) fn fire_for(&mut self, principal: PrincipalId, index: usize) -> Result<()> {
+    /// As `fire`, for the member whose act led to the request that was answered.
+    /// A request that a view reads belongs to nobody's act.
+    pub(super) fn fire_for(
+        &mut self,
+        request: RequestId,
+        principal: PrincipalId,
+        index: usize,
+    ) -> Result<()> {
+        if let Some(actor) = self.rules.causes.remove(&request) {
+            return self.fire(actor, index, None);
+        }
         let actor = self
             .session_principals
             .iter()
@@ -378,9 +414,15 @@ impl Runner<'_> {
         self.fire(actor, index, None)
     }
 
-    /// Sends the events whose allowance renewed, or whose time came, by the
-    /// current time.
+    /// Sends the events and requests whose allowance renewed, or whose time
+    /// came, by the current time.
     pub(super) fn send_held(&mut self) -> Result<()> {
+        let now = self.time;
+        let asking = self.rules.asking.extract_if(.., |_, due| *due <= now);
+        for (cause, _) in Vec::from_iter(asking) {
+            let rules = caused(&self.instances[cause.1].plan.verified(), cause.2);
+            self.run_rules(cause, &rules, None)?;
+        }
         let mut due: Map<_, BTreeSet<Id>> = Map::new();
         let mut came = vec![];
         for (&(index, marker), timed) in &mut self.rules.timed {
@@ -437,10 +479,11 @@ impl Runner<'_> {
     }
 
     /// Repeats until no rule sends an event. `held` names the events that were
-    /// waiting, whose commit sends only them and what they cause.
+    /// waiting, whose commit sends only them and what they cause. What the answer
+    /// to a request makes due works for the person whose act led to the request.
     fn run_rules(
         &mut self,
-        cause: (usize, usize, Option<ViewId>),
+        cause: Causing,
         rules: &[RuleId],
         held: Option<&BTreeSet<Id>>,
     ) -> Result<()> {
@@ -457,9 +500,13 @@ impl Runner<'_> {
                 self.run_rule(cause, rule, &mut passes, held)?;
             }
             if !passes.advance() {
-                return Ok(());
+                break;
             }
         }
+        for request in self.store.0.ready().map_err(debug)? {
+            self.rules.causes.entry(request).or_insert(cause.0);
+        }
+        Ok(())
     }
 
     /// The session in which the events of a rule that `cause` started run
@@ -479,10 +526,55 @@ impl Runner<'_> {
         sessions.find(is_creator).filter(writes)
     }
 
+    /// Evaluates the query of `rule` and sends the requests that it reads, as
+    /// the `runner` of its events.
+    fn rule_events(
+        &mut self,
+        cause: Causing,
+        runner: Option<usize>,
+        rule: RuleId,
+        snap: &mut Snapshot,
+    ) -> Result<std::result::Result<Sent, Failure>> {
+        let index = cause.1;
+        let mut denied = effects::Refused::new();
+        loop {
+            let host = self.requests(index, denied.clone())?;
+            snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
+            let plan = self.instances[index].plan.verified();
+            let due = Allowance::at(&plan.rules[&rule].budget, self.time).renews_at();
+            let sent = issues::trigger(
+                &plan,
+                &mut snap.world,
+                &snap.session,
+                &snap.identity,
+                rule,
+                &mut self.labels,
+            );
+            // A query that failed sends no request, and neither does one that
+            // no longer has its principal.
+            let (Some(host), Ok(_), Some(actor)) = (host, &sent, runner) else {
+                return Ok(sent);
+            };
+            let consumer = Consumer::Rule(rule.0.into());
+            let asked = self.send_requests(actor, index, consumer, snap, &host)?;
+            let (over, never): (effects::Refused, _) =
+                asked.into_iter().partition(|(_, error)| *error == "Budget");
+            if !over.is_empty() {
+                self.rules.asking.insert(cause, due as i64);
+            }
+            // The rule reads the error of a request that is never sent, and
+            // waits for one over the rate.
+            if never.keys().all(|key| denied.contains_key(key)) {
+                return Ok(sent);
+            }
+            denied.extend(never);
+        }
+    }
+
     /// Runs `rule`, unless it has a period whose time has not come.
     fn run_rule(
         &mut self,
-        cause: (usize, usize, Option<ViewId>),
+        cause: Causing,
         rule: RuleId,
         passes: &mut Passes,
         held: Option<&BTreeSet<Id>>,
@@ -503,7 +595,7 @@ impl Runner<'_> {
     /// Returns false where a later evaluation still has to send an event.
     fn send_events(
         &mut self,
-        (cause, index, view): (usize, usize, Option<ViewId>),
+        by @ (cause, index, view): Causing,
         rule: RuleId,
         passes: &mut Passes,
         held: Option<&BTreeSet<Id>>,
@@ -521,18 +613,12 @@ impl Runner<'_> {
             return Ok(false);
         };
         let mut snap = self.snapshot(actor, index)?;
+        let sent = self.rule_events(by, runner, rule, &mut snap)?;
         let plan = self.instances[index].plan.verified();
         let definition = &plan.rules[&rule];
         let handler = definition.handler;
         let name = call(&plan, rule);
-        let Sent { mut events, failed } = match issues::trigger(
-            &plan,
-            &mut snap.world,
-            &snap.session,
-            &snap.identity,
-            rule,
-            &mut self.labels,
-        ) {
+        let Sent { mut events, failed } = match sent {
             Ok(sent) => sent,
             Err(Failure::Waiting) => return Ok(true),
             // Another member's commit can still send this event.
@@ -564,8 +650,7 @@ impl Runner<'_> {
         }
         // Replies to `agent` runs are given in the order of their requests, so
         // the runs of a list follow its rows.
-        let order = snap.world.row_order.range(..);
-        let order: HashMap<_, _> = order.map(|(row, (at, _))| (row.id, *at)).collect();
+        let order = row_order(&snap.world);
         events.sort_by_key(|event| event.owner.map(|row| order.get(&row).copied()));
         let allowance = Allowance::at(&definition.budget, self.time);
         let usage = allowance.usage(rule, &snap.world, &self.labels);

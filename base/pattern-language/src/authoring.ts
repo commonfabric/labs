@@ -593,7 +593,10 @@ interface DemandOptions {
   /** Repeatability declaration checked against the installation. */
   repeatable?: true;
 
-  /** Duration of one cache bucket, in milliseconds. */
+  /**
+   * Duration of one cache bucket, in milliseconds. The shortest is 60000, one
+   * minute.
+   */
   freshness_interval_ms?: number;
 
   /** Maximum requests per second at this site and label class. */

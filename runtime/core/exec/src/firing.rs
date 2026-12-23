@@ -275,6 +275,7 @@ pub enum Outcome {
 /// Whether a rule's events run as the person whose act caused them (VIEW-90).
 /// The events in the user scope do, and so does the run of an agent, which works
 /// for the person who asked for it. Others run as the creator of the instance.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/165
 pub fn personal(rule: &RulePrincipal) -> bool {
     matches!(
         rule,
