@@ -4,7 +4,10 @@
 use crate::session::DeliveryOrigin;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::{compile::CompilePool, lifecycle::chain::Verified, protocol::call};
@@ -153,6 +156,9 @@ pub(crate) struct Peer {
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
+    /// How many refused events the session has logged. The streams of a
+    /// routed session share one count.
+    refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
 }
 
 pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
@@ -239,6 +245,7 @@ impl Peer {
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
                 rooms: Mutex::default(),
+                refusals_logged: Default::default(),
             }),
             DeliveryQueue {
                 receiver,
@@ -409,6 +416,60 @@ impl Peer {
         let _ = self.router_identity.set(router_identity);
     }
 
+    /// Replaces this session's identifiers with those of the routed session
+    /// it belongs to. Called before the session dispatches anything.
+    pub(crate) fn share_ids(&self, ids: crate::resolve::SessionIds) {
+        let _ = self.refusals_logged.set(ids.refusals_logged());
+        *self.ids.lock().unwrap() = ids;
+    }
+
+    /// Logs the reason class of each refused event in `frame`.
+    pub(super) fn log_refusals(&self, space: &SpaceId, frame: &FrameMessage) {
+        use crate::protocol::Outcome;
+        for reply in &frame.replies {
+            let reason = match &reply.kind {
+                Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
+                Outcome::Receipt(receipt) => match &receipt.disposition {
+                    call::Disposition::Refused { reason } => reason,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            self.log_refusal(space, reason.class());
+        }
+    }
+
+    /// Logs that `space` refused an event, giving the reason class alone:
+    /// neither the event, its target nor its sender. The client controls how
+    /// often this happens, so each session logs a bounded number.
+    fn log_refusal(&self, space: &SpaceId, reason: crate::protocol::ReasonClass) {
+        const MAX_LOGGED: usize = 32;
+        let logged = self
+            .refusals_logged
+            .get_or_init(Default::default)
+            .fetch_add(1, Ordering::Relaxed);
+        if logged >= MAX_LOGGED {
+            return;
+        }
+        let router = match self.router_identity.get() {
+            Some(router) => format!("router={} ", router.as_deref().unwrap_or("unknown")),
+            None => String::new(),
+        };
+        let last = if logged + 1 == MAX_LOGGED {
+            " (the session's later refusals are not logged)"
+        } else {
+            ""
+        };
+        crate::auth::log_error(
+            "Refused event",
+            format!(
+                "{router}space={} reason={}{last}",
+                crate::auth::redacted_space(space),
+                reason.name()
+            ),
+        );
+    }
+
     pub(super) fn is_routed(&self) -> bool {
         self.router_identity.get().is_some()
     }
@@ -564,6 +625,12 @@ impl Peer {
                 .expect("bounded subscription refusal"),
             );
         } else if let Some(bytes) = request.refused() {
+            // The refusal of an event always says it was not found.
+            if let Request::View(ClientMessage::Event(m), _) = request
+                && let Ok(space) = m.space.as_slice().try_into()
+            {
+                self.log_refusal(&space, crate::protocol::ReasonClass::NotFound);
+            }
             self.send(bytes);
         }
     }
@@ -5008,6 +5075,7 @@ impl Live {
         let mut registered = message.clone();
         if let ServerMessage::Frame(frame) = &mut registered {
             frame.normalize_replies();
+            peer.log_refusals(&self.core.space_id(), frame);
         }
         {
             let mut ids = peer.ids.lock().unwrap();
