@@ -11,13 +11,6 @@ identifiers!(u32;
     LibraryOpId,
 );
 
-tagged! {
-    /// Types reserved for transient values in function bodies and signatures.
-    FunctionType {
-        0 => Null,
-    }
-}
-
 record! {
     Function {
         signature: TypeId,

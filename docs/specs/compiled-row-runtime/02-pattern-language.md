@@ -555,7 +555,8 @@ ends.
   a lookup by those values. The value can be a constant, the event or one
   of its fields, a variable, a destructured parameter, a field of a row,
   the caller's principal, or a reference to a row. The field can be
-  optional: a row without it does not match. The handler reads each value
+  optional: a row without it does not match. The field and the value can be
+  `null`, which matches only `null`. The handler reads each value
   once, before the lookup and also when the collection is empty. So a
   value that is read from a removed row fails the event, whatever the
   collection holds. The call is made on the collection itself, a field of
@@ -739,7 +740,8 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. No field, input,
+  children and binds no event handlers for that arm. A child whose value is
+  `null` or absent shows no text. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
@@ -1678,7 +1680,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
   `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
   Each is a finite set of strings, taken from the emoji data of the
-  execution profile's Unicode version (CORE-90), and a class that holds
+  build's Unicode version (CORE-90, CORE-113), and a class that holds
   strings matches the longest of them that matches at the position. A
   match is therefore still bounded as CORE-71 bounds it. A handler tests
   that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.

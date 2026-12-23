@@ -113,10 +113,7 @@ fn empty_collection(
                     relation: id,
                     field,
                 })
-                && matches!(
-                    plan.types[def.ty.ty.0 as usize],
-                    TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. }
-                )
+                && is_plain_scalar(&plan.types, def.ty.ty)
         }))
     .then_some(id)
 }
