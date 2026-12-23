@@ -12726,7 +12726,7 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
-    async fn a_failed_row_keeps_its_own_deferred_key_pinned() -> HostResult<()> {
+    async fn a_deferred_key_whose_row_failed_can_fire_after_the_row_is_mended() -> HostResult<()> {
         check_local_retry(LocalRetry::FailHeld).await
     }
 
@@ -13666,12 +13666,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let markers = core.store().read(|s| s.scan_relation(marker))?;
             assert_eq!(markers.len(), sent, "{n} {name}");
             let mut lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
-            lines.retain(|line| line.starts_with("Rule did not run"));
+            lines.retain(|line| line.starts_with("Rule "));
             assert_eq!(lines.len(), reports, "{n} {name} {lines:?}");
-            assert!(
-                (lines.iter()).all(|line| line.contains("failed: in some rows of its list, it")),
-                "{lines:?}"
-            );
+            let report = |line: &String| {
+                line.starts_with("Rule left out rows of its list for a writer in ")
+                    && line.contains(" failed: for some rows, it ")
+            };
+            assert!(lines.iter().all(report), "{lines:?}");
         }
         Ok(())
     }
@@ -14028,10 +14029,13 @@ const hide=handler<void,State>((_,s)=>{
  for(const task of s.tasks) if(task.text==="X") task.text="withdrawn";
 });
 const show=handler<void,State>((_,s)=>{
- for(const task of s.tasks) if(task.text==="withdrawn"||task.text==="fails") task.text="X";
+ for(const task of s.tasks) if(task.text==="withdrawn") task.text="X";
 });
 const breakX=handler<void,State>((_,s)=>{
  for(const task of s.tasks) if(task.text==="X") task.text="fails";
+});
+const mendX=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="fails") task.text="X";
 });
 const breakSeed=handler<void,State>((_,s)=>{
  for(const task of s.tasks) if(task.text==="seed") task.text="fails";
@@ -14039,7 +14043,7 @@ const breakSeed=handler<void,State>((_,s)=>{
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),breakX:breakX(s),breakSeed:breakSeed(s),send,
+ return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),breakX:breakX(s),mendX:mendX(s),breakSeed:breakSeed(s),send,
  tasks:s.tasks.map(task=>{
  const saved=once(send,{text:task.text},task.text==="fails"?"x".repeat(-1):task.text);
  return {pending:saved.pending};
@@ -14288,17 +14292,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             })?;
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let db = rusqlite::Connection::open(&path)?;
-            // A row that failed can still have the event. The failure of
-            // another row says nothing about it.
             for table in ["issue_sources", "issue_writers"] {
-                assert_eq!(
-                    db.prepare(&format!("SELECT 1 FROM {table} WHERE target=?"))?
-                        .exists([key])?,
-                    matches!(case, LocalRetry::FailHeld)
+                assert!(
+                    !db.prepare(&format!("SELECT 1 FROM {table} WHERE target=?"))?
+                        .exists([key])?
                 );
-            }
-            if matches!(case, LocalRetry::FailHeld) {
-                return Ok(());
             }
             let live = turn.slot.live.as_ref().unwrap();
             assert!(
@@ -14307,7 +14305,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     .read(|s| s.get(markers, key[36..].try_into().unwrap()))?
                     .is_none()
             );
-            submit(&mut turn, 4, &first, "show")?;
+            let restore = match case {
+                LocalRetry::FailHeld => "mendX",
+                _ => "show",
+            };
+            submit(&mut turn, 4, &first, restore)?;
             let live = turn.slot.live.as_ref().unwrap();
             let row = live
                 .core

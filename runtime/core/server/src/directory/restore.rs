@@ -942,10 +942,6 @@ pub(super) struct DeferredScan {
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
     pub targets: std::collections::BTreeSet<Vec<u8>>,
-    /// The row that the call of a target belongs to, where it is inside a
-    /// `map`.
-    #[serde(default)]
-    pub rows: std::collections::BTreeMap<Vec<u8>, [u8; 32]>,
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: std::collections::BTreeSet<u32>,

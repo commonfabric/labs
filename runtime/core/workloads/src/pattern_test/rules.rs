@@ -44,8 +44,6 @@ struct Held {
     actor: usize,
     /// The view whose read caused the event, where no commit did.
     view: Option<ViewId>,
-    /// The row that the call belongs to, where it is inside a `map`.
-    owner: Option<commonfabric_core_ir::identity::Id>,
     due: i64,
 }
 
@@ -399,7 +397,6 @@ impl Runner<'_> {
         };
         for (_, failure) in &failed {
             match failure {
-                Failure::Waiting => {}
                 Failure::Clearance => self.rules.note(format!(
                     "{name} sent no event for a row of its list because {failure}"
                 )),
@@ -413,12 +410,7 @@ impl Runner<'_> {
         if let Some(due) = held {
             let found: BTreeSet<Id> = events.iter().map(|e| *e.marker.as_bytes()).collect();
             self.rules.held.retain(|(at, marker), held| {
-                let failed = failed.iter().any(|(row, _)| held.owner == Some(*row));
-                *at != index
-                    || held.rule != rule
-                    || !due.contains(marker)
-                    || found.contains(marker)
-                    || failed
+                *at != index || held.rule != rule || !due.contains(marker) || found.contains(marker)
             });
         }
         // Replies to `agent` runs are given in the order of their requests, so
@@ -471,7 +463,6 @@ impl Runner<'_> {
                     depth,
                     actor,
                     view,
-                    owner: firing.event.owner,
                     due,
                 });
                 held.due = due;

@@ -10,15 +10,18 @@ struct Step<'q> {
 }
 
 impl Evaluator<'_> {
-    /// Takes each row of a list through `steps`, with a fuel budget of its own.
-    /// `done` gets the row and the label of what was read for it, or the
-    /// refusal with its counters. An error refuses what every row depends on.
+    /// Takes each row of a list through `steps`. `budget` is the fuel of one
+    /// row. The rows of a list that is longer than `rows` share the fuel of
+    /// that many: an equal share depends on how many rows there are, which the
+    /// label of each covers, and not on what another row costs. `done` gets the
+    /// row and the label of what was read for it, or the refusal with its
+    /// counters. An error refuses what every row depends on.
     pub(crate) fn each_row(
         &self,
         query: QueryId,
         steps: &RowSteps,
         labels: &mut LabelDictionary,
-        budget: u64,
+        (budget, rows): (u64, u64),
         counts: &mut EvalCounters,
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
     ) -> Result<(), Refusal> {
@@ -38,25 +41,24 @@ impl Evaluator<'_> {
             row_bytes: 0,
             unavailable: Vec::new(),
         };
-        let skip = read.may_omit(steps.scan);
-        let prepared = read.prepare(query, steps, skip);
+        let prepared = read.prepare(query, steps);
         let prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();
-        let rows = self.world.rows.range(RowKey::start(steps.relation)..);
-        for (key, row) in rows.take_while(|(key, _)| key.relation == steps.relation) {
-            let omitted = &self.world.listing_omissions;
-            if !self.in_scope(key) || omitted.contains_key(&(query, key.clone())) {
-                continue;
-            }
+        let list = || {
+            let list = self.world.rows.range(RowKey::start(steps.relation)..);
+            let list = list.take_while(|(key, _)| key.relation == steps.relation);
+            list.filter(|(key, _)| self.in_scope(key))
+        };
+        let count = (list().count() as u64).max(1);
+        let budget = budget.min(budget.saturating_mul(rows.max(1)) / count);
+        read.budget = budget;
+        for (key, row) in list() {
             read.observation.clone_from(&shared);
             read.shared.clone_from(&shared);
             read.fuel = Fuel::new(budget);
             read.row_bytes = 0;
             *read.counts = EvalCounters::default();
             let scanned = read.charge(1).and_then(|()| read.scan_row(key, row, true));
-            if skip && scanned.is_err() && read.counts.clearance_denied {
-                continue;
-            }
             let result = scanned.and_then(|row| read.steps(row, &prepared));
             match result.map_err(|refusal| read.refused(refusal)) {
                 Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
@@ -69,12 +71,7 @@ impl Evaluator<'_> {
 
 impl<'a> Read<'a, '_> {
     /// Reads what every row depends on.
-    fn prepare(
-        &mut self,
-        id: QueryId,
-        steps: &RowSteps,
-        skip: bool,
-    ) -> Result<Vec<Step<'a>>, Refusal> {
+    fn prepare(&mut self, id: QueryId, steps: &RowSteps) -> Result<Vec<Step<'a>>, Refusal> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
         self.scope_legacy_guards(query, &node_uses(query))?;
@@ -91,7 +88,7 @@ impl<'a> Read<'a, '_> {
                 guarded,
             })
         })?;
-        self.membership(steps.relation, skip)?;
+        self.existence(steps.relation)?;
         Ok(prepared)
     }
 

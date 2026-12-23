@@ -1,10 +1,10 @@
 //! Which rules take the rows of a list one at a time.
+use super::reads::{computes, markers, reachable};
 use commonfabric_core_ir::plan::*;
 
 /// The steps of a trigger query that take each row of a relation on its own.
 pub struct RowSteps {
     pub relation: RelationId,
-    pub(crate) scan: NodeId,
     /// The filters after the scan, in order, and then the step that makes the
     /// call.
     pub(crate) nodes: Vec<NodeId>,
@@ -12,11 +12,10 @@ pub struct RowSteps {
 
 impl RowSteps {
     /// Returns `None` where the event of one row can depend on another row:
-    /// a step looks at several rows, a callback reads a list, or two rows can
-    /// send under the same key.
+    /// a step looks at several rows, a callback reads a list or anything else
+    /// than single rows, or two rows can send under the same key.
     pub fn new(plan: &ExecutablePlan, rule: RuleId) -> Option<Self> {
-        let id = plan.rules.get(&rule)?.query;
-        let query = plan.queries.get(&id)?;
+        let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
         let end = query.output.node.0 as usize;
         let senders = query.dependencies(plan).functions.into_iter();
         let mut senders = senders.filter(|id| sends(plan, *id, rule));
@@ -27,28 +26,24 @@ impl RowSteps {
         let (Some(mut at), None) = (calls.next(), calls.next()) else {
             return None;
         };
-        let body = &plan.functions.get(sender.0 as usize)?.body;
-        let row = ValueId(body.parameters.len().checked_sub(1)? as u32);
-        if !owned(body, &[row], rule) {
+        let function = plan.functions.get(sender.0 as usize)?;
+        let row = ValueId(function.body.parameters.len().checked_sub(1)? as u32);
+        // A function that the callback calls has no row to give to the call.
+        let elsewhere = markers(plan, function.calls.iter().copied())?;
+        if elsewhere.contains(&RelationId(rule.0)) || !owned(&function.body, &[row], rule) {
             return None;
         }
         let mut nodes = Vec::new();
         loop {
             let (from, function, filters) = step(query, at)?;
-            if !(filters || nodes.is_empty()) || reads_a_list(plan, function)? {
+            if !(filters || nodes.is_empty()) || !reads_single_rows(plan, function)? {
                 return None;
             }
             nodes.push(NodeId(at as u32));
             at = from.0 as usize;
             if let Operator::Scan { relation } = query.nodes.get(at)?.operator {
                 nodes.reverse();
-                let scan = NodeId(at as u32);
-                let listing = plan.interface.listing_reads.get(&id);
-                return listing.is_none_or(|edge| *edge == scan).then_some(Self {
-                    relation,
-                    scan,
-                    nodes,
-                });
+                return Some(Self { relation, nodes });
             }
         }
     }
@@ -63,74 +58,66 @@ fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
         Operator::Project {
             from,
             sources,
+            arguments,
             function,
             filter,
             first: false,
             ..
-        } if sources.is_empty() => Some((from.node, *function, *filter)),
+        } if sources.is_empty() && arguments.iter().all(single) => {
+            Some((from.node, *function, *filter))
+        }
         _ => None,
     }
 }
 
-/// Whether `function` or a function that it calls makes the call of `rule`.
-fn sends(plan: &ExecutablePlan, function: FunctionId, rule: RuleId) -> bool {
-    reachable(plan, function).is_none_or(|functions| {
-        functions.iter().any(|function| {
-            let issue = |op: &_| matches!(op, Operation::Issue { rule: r, .. } if *r == rule);
-            function.body.contains_op(issue)
-        })
-    })
-}
-
-/// Whether `function` can read a whole list, so that its cost for each row
-/// grows with the number of rows in that list.
-fn reads_a_list(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
-    use Operation::*;
-    let functions = reachable(plan, function)?;
-    let list = |op: &_| {
-        matches!(
-            op,
-            Query { .. }
-                | QueryRef { .. }
-                | TextSearch { .. }
-                | Nearest { .. }
-                | RowScan { .. }
-                | CollectionRead { .. }
-                | OutputRead { .. }
-        )
-    };
-    Some(
-        functions
-            .iter()
-            .any(|function| function.body.contains_op(list)),
+/// Whether `argument` is one value that is read before the rows.
+fn single(argument: &QueryArgument) -> bool {
+    use QueryArgument::*;
+    matches!(
+        argument,
+        Parameter { .. }
+            | GuardedParameter { .. }
+            | Constant { .. }
+            | Compute { .. }
+            | ComputeWithParameter { .. }
     )
 }
 
-/// `function` with every function that it calls, and those that compute its
-/// model requests. Returns `None` where one of them runs a query over rows.
-fn reachable(plan: &ExecutablePlan, function: FunctionId) -> Option<Vec<&Function>> {
-    let mut pending = vec![function];
-    let mut seen = PlanKeys::new();
-    let mut found = Vec::new();
-    while let Some(id) = pending.pop() {
-        if seen.insert(id) {
-            let function = plan.functions.get(id.0 as usize)?;
-            pending.extend(&function.calls);
-            for query in &function.effects.reads.queries {
-                let [node] = &plan.queries.get(query)?.nodes[..] else {
-                    return None;
-                };
-                match &node.operator {
-                    Operator::ApplyWithArguments {
-                        sources, function, ..
-                    } if sources.is_empty() => pending.push(*function),
-                    _ => return None,
-                }
+/// Whether `function` or a function that it calls makes the call of `rule`.
+fn sends(plan: &ExecutablePlan, function: FunctionId, rule: RuleId) -> bool {
+    markers(plan, [function]).is_none_or(|found| found.contains(&RelationId(rule.0)))
+}
+
+/// Whether `function` does nothing but compute with its operands, read single
+/// rows, and make model requests out of these. A whole list that it read would
+/// make its cost for each row grow with the number of rows in that list.
+fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool> {
+    use Operation::{Query, Request, RowScan};
+    let single = |op: &_| match op {
+        Query { .. } | RowScan { .. } => false,
+        Request { .. } => true,
+        op => computes(op),
+    };
+    // The query of a request reads its lists as sources.
+    let sources = |query: &QueryDef| {
+        !matches!(
+            &query.nodes[..],
+            [QueryNode { operator: Operator::ApplyWithArguments { sources, .. }, .. }]
+                if sources.is_empty()
+        )
+    };
+    for id in reachable(plan, [function])? {
+        let function = plan.functions.get(id.0 as usize)?;
+        for query in &function.effects.reads.queries {
+            if sources(plan.queries.get(query)?) {
+                return Some(false);
             }
-            found.push(function);
+        }
+        if function.body.contains_op(|op| !single(op)) {
+            return Some(false);
         }
     }
-    Some(found)
+    Some(true)
 }
 
 /// Whether every call of `rule` in `block` belongs to the row that the values

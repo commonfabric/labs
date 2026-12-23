@@ -1962,25 +1962,26 @@ impl Read<'_, '_> {
         })
     }
 
-    /// Reads what every row of a scan depends on.
-    fn membership(&mut self, relation: RelationId, skip: bool) -> Result<(), Refusal> {
-        if !skip {
-            return self.existence(relation);
-        }
-        if !self.evaluator.plan().relations[&relation].allow_skip {
-            return Err(Refusal::Refused);
-        }
-        let label = self.evaluator.world.existence.get(&relation);
-        self.observe(label.ok_or(Refusal::Refused)?)
-    }
-
     fn scan(
         &mut self,
         relation: RelationId,
         skip: bool,
         references: bool,
     ) -> Result<Rows, Refusal> {
-        self.membership(relation, skip)?;
+        if skip {
+            if !self.evaluator.plan().relations[&relation].allow_skip {
+                return Err(Refusal::Refused);
+            }
+            self.observe(
+                self.evaluator
+                    .world
+                    .existence
+                    .get(&relation)
+                    .ok_or(Refusal::Refused)?,
+            )?;
+        } else {
+            self.existence(relation)?;
+        }
         if let Some(trace) = &mut self.counts.observations {
             trace.scans.insert(relation);
         }
