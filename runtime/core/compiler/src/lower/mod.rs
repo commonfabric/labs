@@ -248,6 +248,29 @@ pub(crate) fn build(
     if patterns.is_empty() {
         return Ok(None);
     }
+    for pattern in patterns.values() {
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
+                return Err(graph.error(
+                    file,
+                    body.params.span,
+                    "PLAN-14",
+                    format!(
+                        "No instance can supply `{member}`, because it mixes record types. Declare \
+                         one record type with a field that names the kind and optional fields for \
+                         the rest, or one list or query for each record type."
+                    ),
+                ));
+            }
+        }
+    }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
         let root = &patterns[&selected];
