@@ -265,9 +265,16 @@ fn a_case_matches_the_case_with_the_same_tag() {
         provide(&mut provider, "items", &[("items", field(supplied))]);
         let found = [texts, records].map(|ty| resolve(&reader, ty, &provider).is_some());
         assert_eq!(found, [text, record], "{cases:?}");
-        // Both cases fit, but nothing says which record belongs to which.
+        // Two cases that need names are matched whole, so a field that one of
+        // them gained makes them differ.
         assert_eq!(resolve(&reader, several, &provider), None, "{cases:?}");
     }
+    let mut same = fixture();
+    let title = named(&mut same, &[("title", STRING)]);
+    let count = named(&mut same, &[("count", NUMBER)]);
+    let supplied = items(&mut same, &[title, count]);
+    provide(&mut same, "items", &[("items", field(supplied))]);
+    assert!(resolve(&reader, several, &same).is_some());
 }
 
 #[test]
@@ -695,4 +702,92 @@ fn a_query_reads_the_rows_of_an_optional_array() {
     for (reason, change) in refused {
         mutation(&optional_rows(), reason, change);
     }
+}
+
+/// Adds a reference to an instance with this many outputs. Each name ends with
+/// `suffix`.
+fn instance(plan: &mut ExecutablePlan, interface: u32, outputs: u32, suffix: &str) -> TypeId {
+    let interface = InterfaceId(interface);
+    let mut minimum = contract(wants("items", field(STRING)));
+    for id in 1..outputs {
+        let output = wants(&format!("m{id}{suffix}"), field(STRING));
+        minimum.outputs.insert(ExportFieldId(id), output);
+    }
+    plan.interface.requires.insert(interface, minimum);
+    let kind = RefKind::Instance { interface };
+    add(plan, TypeDef::Reference { kind })
+}
+
+/// Adds a record of these named fields.
+fn holder(plan: &mut ExecutablePlan, fields: &[(&str, TypeId)]) -> TypeId {
+    TypeId(named(plan, fields).0 - 1)
+}
+
+#[test]
+fn a_reference_in_many_places_of_a_record_is_compared_once() {
+    let mut plan = fixture();
+    let mut ty = instance(&mut plan, PAGE.0, 400, "");
+    for _ in 0..13 {
+        ty = holder(&mut plan, &[("a", ty), ("b", ty)]);
+    }
+    let plan = verify_plan(&plan).unwrap();
+    assert!(plan.reads_type(ty, &plan, ty));
+}
+
+#[test]
+fn one_budget_covers_all_references_of_a_record() {
+    // The cost of a name grows with its length.
+    let long = "x".repeat(3_200);
+    let reads = |references: u32| {
+        let mut plan = fixture();
+        let names: Vec<_> = (0..references).map(|n| format!("r{n}")).collect();
+        let fields: Vec<_> = (PAGE.0..)
+            .zip(&names)
+            .map(|(id, name)| (name.as_str(), instance(&mut plan, id, 100, &long)))
+            .collect();
+        let ty = holder(&mut plan, &fields);
+        let plan = verify_plan(&plan).unwrap();
+        // Copying the record whole has the same limit.
+        let copies = plan.accepts_export(ty, &plan, ty);
+        assert_eq!(plan.reads_type(ty, &plan, ty), copies);
+        copies
+    };
+    assert!(reads(2));
+    assert!(!reads(20));
+}
+
+#[test]
+fn a_wrapper_does_not_pass_on_a_method_that_takes_an_instance() {
+    let mounts = |takes_instance: bool| {
+        let mut plan = fixture();
+        let mut ty = STRING;
+        if takes_instance {
+            let page = instance(&mut plan, PAGE.0 + 1, 1, "");
+            ty = holder(&mut plan, &[("page", page)]);
+        }
+        let parameter = Parameter {
+            id: ParameterId(0),
+            ty,
+            source: ParameterSource::Caller,
+        };
+        let method = ContractQuery {
+            name: name("find"),
+            parameters: vec![parameter],
+            row_type: STRING,
+        };
+        let mut wrapping = plan.clone();
+        wrapper(wants("items", field(STRING)), &mut wrapping);
+        let minimum = plan
+            .interface
+            .requires
+            .entry(PAGE)
+            .or_insert_with(|| contract(wants("items", field(STRING))));
+        minimum.queries.insert(ExportQueryId(0), method.clone());
+        let minimum = wrapping.interface.requires.get_mut(&PAGE).unwrap();
+        minimum.queries.insert(ExportQueryId(0), method);
+        let reader = verify_plan(&plan).unwrap();
+        reader.accepts_mount(PAGE, &verify_plan(&wrapping).unwrap())
+    };
+    assert!(mounts(false));
+    assert!(!mounts(true));
 }

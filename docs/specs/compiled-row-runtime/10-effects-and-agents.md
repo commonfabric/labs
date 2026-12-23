@@ -137,6 +137,19 @@ firings with no session-event ancestor).
   | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |
   | An egress record, the outbox row not cleared | Clear and deliver |
 
+  The journal gives up the attempts of a request some time after the request
+  has expired (SERVER-48). A restore from a backup that is older than this time
+  can show such a request as one that was not sent. Its time is over, so step 2
+  of EFFECT-11 ends it with a response of kind `error`. It is not sent again. Its
+  answer is lost, and the pattern can make a new request. The deployment's clock
+  decides whether the time is over, in a sweep and after a restore.
+
+  Such a backup can also hold a response whose handler had not run yet. The
+  handler runs after the restore, and a request that it makes is a new one with
+  a new deadline. It is sent, also if the handler had made the same request
+  before the loss. A deployment avoids this by restoring no backup that is older
+  than the time it sets.
+
 - **EFFECT-13.** A connector that fails or throws is an outcome. It is
   recorded for the attempt, and the sink's retry policy decides whether a new
   attempt is reserved.
@@ -226,11 +239,12 @@ declares one.
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
   pauses.
-- **EFFECT-27.** A call site can declare a freshness interval. The key then
-  includes the time divided by the interval, and that bucket is an input of
-  the view. When the bucket changes while the value has a consumer, the rule
-  fires again. With no declared interval a response is reused until it is
-  removed by retention.
+- **EFFECT-27.** A call site can declare a freshness interval of at least one
+  minute. The key then includes the time divided by the interval, and that
+  bucket is an input of the view. When the bucket changes while the value has
+  a consumer, the rule fires again. An installed plan can state a shorter
+  interval, which counts as one minute. With no declared interval a response
+  is reused until it is removed by retention.
 - **EFFECT-28.** A request applied per row, as in a `map` over a list, is
   one rule over the collection of request values. One firing enqueues the
   requests of every row that lacks a response, in one commit. No instance and
@@ -338,7 +352,7 @@ leaves from a handler's commit.
   profile's name, whether progress is asked for, the result's type, the
   ceiling, and the requester, which is the firing's acting principal. Each
   part carries the firing's confidentiality (VIEW-68) and retains its own
-  authorship (AGENT-50). The connector writes the request as a row of the
+  integrity (AGENT-50). The connector writes the request as a row of the
   `HarnessRequests` instance of the space the call is in (EFFECT-55).
   The request, what the run reads through its inputs, the progress, and
   the result are all rows of that space. The
@@ -365,11 +379,13 @@ leaves from a handler's commit.
   progress carry the label of what the run read. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
-  fails the run before its first model request. A part of the prompt is the
-  requester's direct command only where its value carries the requester's
-  authorship unchanged (LABEL-108). Every other part is context, including
-  one that an agent wrote for the requester (LABEL-112), and a run
-  with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
+  fails the run before its first model request. No part of the prompt is a
+  direct command: a label's authorship states who wrote a value and not what
+  it was written for. A part whose label names another person or an outside
+  source is quoted material. Every other part is context, including one the
+  requester wrote and one an agent wrote for them (LABEL-108, LABEL-112). The
+  request gives its run no authority to change anything
+  ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no
   harness holds the requester's chain, the request waits and the call reads as
@@ -541,7 +557,8 @@ and the server treats its events as it treats any session's.
   outbox request and inserts it once by request ID in a local instance of
   the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
   A prompt taken directly from a person's authenticated event keeps that
-  person's authorship. Generated text gains no such witness.
+  person's authorship. Generated text gains no such witness. Neither is a
+  direct command to the run (RUN-15).
   The row's `requester` is the outbox principal in both cases. Workers
   follow `requests` in a session for the requester (RUN-15). A configured
   signing key can `claim` a pending row or one whose lease has expired.
@@ -771,12 +788,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   with no view open: one request row is written with Ana as its requester. A
   harness that holds Ana's chain claims it, and one that holds only Ben's does
   not. The run's result is the call's value for every reader who may read it.
-  The task's text, which Ana authored, is a direct command, and a changing
-  call the run makes on it commits with Ana as the acting principal and the
-  harness's key as the delegate. With the same words composed into one string
-  with other text, the run's changing call is refused and its result is still
-  written. Ben marks Ana's task ready: the run is Ben's, Ana's text is context
-  to it, and it changes nothing. Editing the text starts no second run, and
+  The task's text, which Ana authored, is context, and so are the same words
+  composed into one string with other text. A changing call the run makes on
+  either is refused, and its result is still written. Ben marks Ana's task
+  ready: the run is Ben's, Ana's text is quoted material to it, and it
+  changes nothing. Editing the text starts no second run, and
   changing the key starts one. With no harness holding the requester's chain,
   the call reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a

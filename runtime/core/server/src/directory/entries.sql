@@ -1,3 +1,4 @@
+PRAGMA secure_delete=ON;
 PRAGMA wal_autocheckpoint=0;
 PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS origin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL);

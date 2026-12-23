@@ -2655,6 +2655,7 @@ impl Shared {
                 None,
             ));
         }
+        self.schedule_views(id, live.view_expiry());
         Ok(())
     }
 
@@ -5044,6 +5045,8 @@ pub(super) enum Publication {
     Releases,
     Home(BTreeSet<SpaceId>),
     Merge,
+    /// The time in seconds. No row, right or plan changed.
+    Clock(i64),
     Space,
     Departed(SpaceId, Vec<(u32, u32)>),
     Private,
@@ -5087,6 +5090,10 @@ impl Live {
 
     pub(super) fn publish_home(&mut self, id: BTreeSet<SpaceId>) -> HostResult<()> {
         self.release(None, true, None, Publication::Home(id))
+    }
+
+    pub(super) fn publish_clock(&mut self, now: i64) -> HostResult<()> {
+        self.release(None, true, None, Publication::Clock(now))
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
@@ -5279,6 +5286,8 @@ impl Live {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
+                        (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
+                        (_, Publication::Clock(_)) => return true,
                         (Some(read), Publication::Application(instance, destination, _)) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.

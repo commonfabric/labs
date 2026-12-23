@@ -29,6 +29,9 @@ pub(super) struct Restore {
     plane_counts: BTreeMap<String, u64>,
     /// How many of each of [`ROWS`] the entries must hold.
     rows: BTreeMap<String, u64>,
+    /// The entries may lack the attempts of requests that had ended and expired
+    /// by this time. A sweep removes them (SERVER-48).
+    swept: i64,
     /// The lists that an earlier version kept in place of `rows`. Reading a
     /// checkpoint turns them into counts.
     #[serde(skip_serializing)]
@@ -232,7 +235,7 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool, opening: bool) -> Ho
 /// have lost was perhaps sent, so its request must not go out again (SERVER-49).
 fn recount(path: &Path, store: &binding::Store) -> HostResult<()> {
     let mut state = checkpoint_state(path)?;
-    let held = outbox::count_attempts(store)?;
+    let held = outbox::count_attempts(store, state.swept)?;
     if !path.with_extension("entries").try_exists()? && state.rows.is_empty() && held == [0, 0] {
         return Ok(());
     }
@@ -242,7 +245,7 @@ fn recount(path: &Path, store: &binding::Store) -> HostResult<()> {
         (ENDED, counted(ENDED).max(held[1])),
     ];
     if lacks_attempts(path, expected)? {
-        record_all(path, store)?;
+        record_all(path, store, state.swept)?;
         if lacks_attempts(path, expected)? {
             return Err(
                 "The restore journal lost records of effect attempts. The space opens after a \
@@ -270,11 +273,89 @@ fn lacks_attempts(path: &Path, expected: [(&str, u64); 2]) -> HostResult<bool> {
     Ok(false)
 }
 
-fn record_all(path: &Path, store: &binding::Store) -> HostResult<()> {
-    for (id, number) in outbox::attempts(store)? {
+fn record_all(path: &Path, store: &binding::Store, over: i64) -> HostResult<()> {
+    for (id, number) in outbox::attempts(store, over)? {
         record(path, store, id, number)?;
     }
     Ok(())
+}
+
+/// What a sweep removes at once, so that the space does not wait long for it.
+const SWEPT_REQUESTS: usize = 100;
+const SWEPT_BYTES: u64 = 4 << 20;
+
+/// Removes the attempts of the requests that had ended and expired by `before`,
+/// to give the space on disk back (SERVER-48). If a restore puts such a request
+/// back as one that was not sent, its time is over, so it ends as expired and
+/// does not go out again. Returns whether more are left.
+pub(crate) fn sweep(outbox: &Outbox, before: i64) -> HostResult<bool> {
+    let path = journal(outbox)?;
+    if !path.with_extension("entries").try_exists()? {
+        return Ok(false);
+    }
+    let mut log = entries(&path)?;
+    let (old, more) = old_requests(&log, outbox.store(), before)?;
+    if old.is_empty() {
+        return Ok(false);
+    }
+    let mut state = checkpoint_state(&path)?;
+    let tx = log.transaction()?;
+    for id in &old {
+        let removed: [u64; 2] = tx.query_row(
+            "SELECT count(DISTINCT attempt),sum(terminal) FROM dispatch WHERE id=?",
+            [id],
+            |r| Ok([r.get(0)?, r.get(1)?]),
+        )?;
+        for (kind, removed) in [ATTEMPT, ENDED].into_iter().zip(removed) {
+            let counted = state.rows.entry(kind.to_owned()).or_default();
+            *counted = counted.saturating_sub(removed);
+        }
+        tx.execute("DELETE FROM dispatch WHERE id=?", [id])?;
+    }
+    state.swept = state.swept.max(before);
+    // The checkpoint goes first. After a stop between the two, the entries
+    // hold more than it counts, which is no loss.
+    save(&path, &state)?;
+    tx.commit()?;
+    Ok(more)
+}
+
+/// Finds the first requests that a sweep removes, and whether it may leave some.
+fn old_requests(
+    log: &Connection,
+    store: &binding::Store,
+    before: i64,
+) -> HostResult<(BTreeSet<Vec<u8>>, bool)> {
+    let mut old = BTreeSet::new();
+    let mut bytes = 0;
+    // The length of a record is known without reading the record.
+    let mut size = log.prepare("SELECT sum(length(record)) FROM dispatch WHERE id=?")?;
+    let mut query = log.prepare("SELECT id FROM dispatch ORDER BY rowid")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: Vec<u8> = row.get(0)?;
+        if old.contains(&id) {
+            continue;
+        }
+        let Some([made, expires]) = outbox::ended(store, rmp_serde::from_slice(&id)?)? else {
+            continue;
+        };
+        // The rows follow the order of the attempts, since an end takes the
+        // place of its reservation. Those after this one expire later still.
+        // Where a repair has changed the order, a later sweep finds the rest.
+        if made >= before {
+            break;
+        }
+        if expires <= before {
+            if old.len() == SWEPT_REQUESTS || bytes >= SWEPT_BYTES {
+                return Ok((old, true));
+            }
+            // Later attempts of the request can lie past the end of this batch.
+            bytes += size.query_row([&id], |r| r.get::<_, u64>(0))?;
+            old.insert(id);
+        }
+    }
+    Ok((old, false))
 }
 
 /// Writes one attempt to the entries and returns the kind of each new row.
@@ -332,9 +413,9 @@ fn attempts(log: &Connection, id: RequestId) -> HostResult<Vec<Attempt>> {
 }
 
 // SERVER-48. Keep the entries, which grow by a row at a time, separate from the
-// directory checkpoint, which is replaced as a whole. Only the end of an effect
-// attempt replaces a row. Each row names its original space ingress, even after
-// a restore.
+// directory checkpoint, which is replaced as a whole. The end of an effect
+// attempt replaces a row, and a sweep removes the rows of old requests. Each
+// row names its original space ingress, even after a restore.
 use commonfabric_core_store::log::EventOutcome;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -347,6 +428,11 @@ fn entries(path: &Path) -> HostResult<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     let db = Connection::open(path.with_extension("entries"))?;
+    // What a sweep removes goes back to the disk. SQLite takes this for an
+    // empty file only, and in another it would write a page at each open.
+    if db.query_row("PRAGMA page_count", [], |r| r.get::<_, u64>(0))? == 0 {
+        db.execute_batch("PRAGMA auto_vacuum=FULL")?;
+    }
     db.execute_batch(include_str!("entries.sql"))?;
     Ok(db)
 }
@@ -665,7 +751,7 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
 }
 
 /// The entries can be one commit ahead of the checkpoint. A smaller number of
-/// rows shows a loss, so a count never falls here.
+/// rows shows a loss, so a count falls only by what a sweep removes.
 fn raise_counts(log: &Connection, state: &mut Restore) -> HostResult<()> {
     for (kind, rows) in ROWS {
         let expected = state.rows.entry(kind.to_owned()).or_default();
@@ -1684,7 +1770,7 @@ impl super::Directory {
             capture(current, instance)?;
             // The active space can hold the only record of what was sent, also
             // when the journal agrees with its count: both files can be old.
-            record_all(&path, current)?;
+            record_all(&path, current, state.swept)?;
         }
         let log = entries(&path)?;
         if let Some(origin) = log
@@ -1802,6 +1888,20 @@ impl super::Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_journal_gives_space_back_and_opening_it_again_writes_nothing() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space");
+        drop(entries(&path)?);
+        let file = path.with_extension("entries");
+        let made = std::fs::read(&file)?;
+        let log = entries(&path)?;
+        let full: u32 = log.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        assert_eq!(full, 1);
+        assert_eq!(std::fs::read(&file)?, made);
+        Ok(())
+    }
 
     /// Each start asks the catalog, which the first start fills from the
     /// journal of the deleted space and the last one builds again.
