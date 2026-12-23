@@ -391,11 +391,13 @@ impl Runner<'_> {
         passes: &mut Passes,
         held: Option<&BTreeSet<Id>>,
     ) -> Result<()> {
-        let plan = self.instances[index].plan.verified();
-        let definition = &plan.rules[&rule];
-        let runner = self.runner(cause, index, &definition.principal);
+        let principal = &self.instances[index].plan.verified().rules[&rule].principal;
+        let personal = firing::personal(principal);
+        let runner = self.runner(cause, index, principal);
         let actor = runner.unwrap_or(cause);
         let mut snap = self.snapshot(actor, index)?;
+        let plan = self.instances[index].plan.verified();
+        let definition = &plan.rules[&rule];
         let handler = definition.handler;
         let name = call(&plan, rule);
         let Sent { mut events, failed } = match issues::trigger(
@@ -458,7 +460,6 @@ impl Runner<'_> {
                 depth,
                 used: Default::default(),
             };
-            let personal = firing::personal(&definition.principal);
             if waiting.is_some_and(|held| {
                 personal && self.session_principals[held.actor] != self.session_principals[cause]
             }) || excluded
