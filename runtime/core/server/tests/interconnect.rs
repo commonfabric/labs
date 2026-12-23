@@ -403,9 +403,15 @@ impl Host {
     }
 
     async fn stop(self) {
+        self.leave().await;
+    }
+
+    /// Stops the host and returns what it served.
+    async fn leave(self) -> tempfile::TempDir {
         drop(self.sessions);
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
+        self.dir
     }
 
     /// A router's client configuration: TLS 1.3, `cf-crrt/1`, AES-256-GCM
@@ -1675,6 +1681,8 @@ enum Return {
     SameRoot,
     /// The host keeps the home under its own root, and nothing mounts it.
     OwnRoot,
+    /// As `OwnRoot`, while the host is stopped.
+    WhileStopped,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1692,28 +1700,34 @@ async fn a_home_that_returns_under_the_root_of_its_host_brings_its_revocations()
     move_home(Return::OwnRoot).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_returns_while_its_host_is_stopped_brings_its_revocations() {
+    move_home(Return::WhileStopped).await;
+}
+
 /// T-IDENT-6. The home of principal 1 moves to another host, which records the
-/// revocation of an agent's link, and back to the first, which runs all along.
+/// revocation of an agent's link, and back to the first.
 async fn move_home(how: Return) {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
     use commonfabric_core_identity::{Revocation, Target as Revoked};
 
-    let host = Host::start().await;
+    let mut host = Host::start().await;
     host.serving().await;
     let mounts = tempfile::tempdir().unwrap();
     let (first, second) = (mounts.path().join("first"), mounts.path().join("second"));
     fs::create_dir_all(&first).unwrap();
     fs::create_dir_all(&second).unwrap();
     let home = space(1);
-    let mount = || host.spaces.mount_space(home.as_str(), first.clone());
-    if how != Return::OwnRoot {
-        mount().await.unwrap();
+    let mounted = matches!(how, Return::Remounted | Return::SameRoot);
+    if mounted {
+        let mount = host.spaces.mount_space(home.as_str(), first.clone());
+        mount.await.unwrap();
     }
     for n in [1, 10] {
         host.gate.open(space(n).as_str(), 1);
     }
-    let (_endpoint, connection) = host.router().await;
+    let (mut _endpoint, mut connection) = host.router().await;
     let mut owner = Route::open(&connection, 1, 1, 1).await;
     let at_home = (id(1), created(&mut owner, 1).await);
     let mut other = Route::open(&connection, 1, 10, 1).await;
@@ -1746,10 +1760,10 @@ async fn move_home(how: Return) {
         host.spaces.unmount_space(home.as_str()).await.unwrap();
     }
     let own_root = host.dir.path().join("directory");
-    if how == Return::OwnRoot {
-        copy_into(&own_root, &second, &host.own_files(1));
-    } else {
+    if mounted {
         replace_with(&first, &second);
+    } else {
+        copy_into(&own_root, &second, &host.own_files(1));
     }
     let next = Host::start().await;
     next.serving().await;
@@ -1779,17 +1793,31 @@ async fn move_home(how: Return) {
     next.spaces.evict_space(home.as_str()).await.unwrap();
     next.stop().await;
 
-    if how == Return::OwnRoot {
-        fs::remove_dir_all(&host.own_files(1)[1]).unwrap();
-        copy(&second, &own_root);
-    } else {
+    if mounted {
         replace_with(&second, &first);
-        mount().await.unwrap();
+        let mount = host.spaces.mount_space(home.as_str(), first.clone());
+        mount.await.unwrap();
         // The agent sends nothing. The host ends its session by itself.
         let ended = timeout(socket::LIMIT, async {
             while let Some(HostMsg::Crab(_)) = agents.next().await {}
         });
         assert!(ended.await.is_ok(), "The agent's session stays open");
+    } else {
+        let data = host.own_files(1)[1].clone();
+        let bring_back = || {
+            fs::remove_dir_all(&data).unwrap();
+            copy(&second, &own_root);
+        };
+        if how == Return::WhileStopped {
+            let dir = host.leave().await;
+            bring_back();
+            host = Host::serve(dir).await;
+            host.serving().await;
+            host.gate.open(space(10).as_str(), 1);
+            (_endpoint, connection) = host.router().await;
+        } else {
+            bring_back();
+        }
     }
     host.gate.open(home.as_str(), 3);
     let used = reads(&mut agents, elsewhere, 4).await;
@@ -1797,7 +1825,9 @@ async fn move_home(how: Return) {
     let admitted = reads(&mut again, elsewhere, 3).await;
     assert_eq!((used, admitted), (false, false));
     // The home's other delegation holds, in the open session and in a new one.
-    assert!(reads(&mut devices, elsewhere, 4).await);
+    if how != Return::WhileStopped {
+        assert!(reads(&mut devices, elsewhere, 4).await);
+    }
     let mut devices = delegated(&host, &connection, 5, &device, 10).await;
     assert!(reads(&mut devices, elsewhere, 3).await);
     host.stop().await;

@@ -903,9 +903,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
-    /// Spaces evicted or unmounted since this host last read the revocations
-    /// in their files.
-    unread: Mutex<BTreeSet<SpaceId>>,
+    /// Spaces whose files this process has read for revocations and kept
+    /// since. Empty at a start, for the files can have changed before it.
+    revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// The peer streams that read each space.
@@ -1199,7 +1199,7 @@ impl Directory {
             failed_effects: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
-            unread: Default::default(),
+            revocations_read: Default::default(),
             weak: weak.clone(),
             gate,
             remote,
@@ -1406,6 +1406,7 @@ fn reconcile(
                 }
                 let journal = layout::locate(&root.join("restore"), id)?;
                 catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                shared.revocations_read.lock().unwrap().insert(id);
                 deadlines.extend(
                     live.application
                         .issue_deadlines
@@ -1726,8 +1727,9 @@ impl Shared {
         self.effects.select(id)
     }
 
-    /// Whether this host answers for the revocations of `id`'s home. After an
-    /// eviction the answer first puts those in the home's files on record.
+    /// Whether this host answers for the revocations of `id`'s home. The first
+    /// answer after a start, an eviction or an unmount puts the revocations in
+    /// the home's files on record.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
@@ -1737,14 +1739,18 @@ impl Shared {
         {
             return false;
         }
-        if self.unread.lock().unwrap().contains(&id) {
+        if !self.revocations_read.lock().unwrap().contains(&id) {
             let indexed = super::restore::recorded_revocations(&root, id)
                 .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
             if let Err(error) = indexed {
                 crate::auth::log_error("Cannot read the revocations of a home", error);
                 return false;
             }
-            self.unread.lock().unwrap().remove(&id);
+            let mut read = self.revocations_read.lock().unwrap();
+            // An unmount does not wait for this permit.
+            if self.space_root(id) == root {
+                read.insert(id);
+            }
         }
         !self.fenced(id)
     }
@@ -2604,7 +2610,7 @@ impl Shared {
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
-            self.unread.lock().unwrap().remove(&id);
+            self.revocations_read.lock().unwrap().insert(id);
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
@@ -2639,7 +2645,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
-        self.unread.lock().unwrap().insert(id);
+        self.revocations_read.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -2663,7 +2669,7 @@ impl Shared {
 
     fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
-        self.unread.lock().unwrap().insert(id);
+        self.revocations_read.lock().unwrap().remove(&id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {

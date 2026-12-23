@@ -634,8 +634,9 @@ social space, and a profile exists so that it does not.
   days, which a server accepts by default, ends in the same way, and a new
   one is refused before and after a restart. A longer delegation is refused.
   The home space moves to another host, which records a revocation, and back
-  to the first, which kept running: the agent's idle session there ends, and
-  a new one is refused.
+  to the first. If the first host kept running, the agent's idle session
+  there ends. A new session is refused, also if the first host was stopped
+  when the home space returned.
   A delegation that expires while its session is open stops at the first use
   after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
