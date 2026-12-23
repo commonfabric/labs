@@ -230,6 +230,8 @@ struct Case {
     name: &'static str,
     body: String,
     ui: String,
+    /// The list's template. A nested list follows the one that contains it.
+    view: &'static str,
     /// The first value of each row, for six items and five parts.
     shown: &'static [&'static str],
 }
@@ -241,6 +243,7 @@ fn cases() -> Vec<Case> {
         name,
         body: body.into(),
         ui: format!("<ul>{{{rows}}}</ul>"),
+        view: "/list/0",
         shown,
     };
     vec![
@@ -299,12 +302,14 @@ fn cases() -> Vec<Case> {
             name: "a list in another list",
             body: NAMED.into(),
             ui: format!("{{s.groups.map(g => <ul>{{s.items.map(r => <li>{{{USE}}}</li>)}}</ul>)}}"),
+            view: "/list/1",
             shown: JOINED,
         },
         Case {
             name: "a list under a condition",
             body: NAMED.into(),
             ui: format!("{{s.open ? <ul>{{s.items.map(r => <li>{{{USE}}}</li>)}}</ul> : null}}"),
+            view: "/list/0",
             shown: JOINED,
         },
     ]
@@ -314,7 +319,8 @@ fn shown(row: &Datum) -> String {
     let Value::Record(fields) = &*row.value else {
         panic!("{row:?}")
     };
-    match unwrap_present((*fields[&0].value).clone()) {
+    let (_, first) = fields.iter().next().unwrap();
+    match unwrap_present((*first.value).clone()) {
         Value::Number(value) => f64::from_bits(value.bits()).to_string(),
         value => panic!("{value:?}"),
     }
@@ -325,7 +331,7 @@ fn a_row_costs_the_same_however_much_work_its_shared_value_took() {
     for case in cases() {
         let per_rows = |parts| {
             let fuel = |items| {
-                let mut list = board(&case.body, &case.ui, "/list/0");
+                let mut list = board(&case.body, &case.ui, case.view);
                 list.fill(items, parts);
                 list.fuel()
             };
@@ -340,7 +346,7 @@ fn a_row_costs_the_same_however_much_work_its_shared_value_took() {
 fn shared_values_and_their_labels_match_a_calculation_per_row() {
     for case in cases() {
         for items in [0, 6] {
-            let mut list = board(&case.body, &case.ui, "/list/0");
+            let mut list = board(&case.body, &case.ui, case.view);
             list.fill(items, 5);
             let private = list.label_parts("alice");
             let public = list.app.labels.public();
@@ -438,7 +444,7 @@ fn a_conditional_find_compares_each_item_with_a_shared_value() {
             let [amount] = &list.rows()[..] else {
                 panic!("one output")
             };
-            assert_eq!(*amount.value, number(30.));
+            assert_eq!(shown(amount), "30");
             list.fuel()
         };
         fuel(24) - fuel(8)
@@ -476,7 +482,8 @@ fn counts_per_group(items: u32, body: &str) -> Vec<String> {
     }
     let mut counts = EvalCounters::default();
     let output = app.query_with_budget(list.query, &mut counts, 50_000_000);
-    let rows = output.unwrap().rows;
+    let limit = counts.limit;
+    let rows = output.unwrap_or_else(|e| panic!("{e:?}: {limit:?}")).rows;
     rows.iter().map(|row| shown(&row.record)).collect()
 }
 
