@@ -486,7 +486,7 @@ describe("Shipped row shell", () => {
         expect(requests).toBe(2);
         expect(await page.getByText("Altered build running").count()).toBe(0);
       });
-    }, install);
+    }, install, true);
   });
 
   for (
