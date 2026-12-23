@@ -13011,6 +13011,75 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[tokio::test]
+    async fn a_rule_loads_only_the_lists_that_it_reads() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; unread:Default<{note:string}[],[]>; saved:Default<{copy:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const fill=handler<void,State>((_,s)=>{s.unread.push({note:"note"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({copy:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),fill:fill(s),send,unread:s.unread.map(row=>row.note),
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let mut loads = vec![];
+        for size in [20, 200] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |plan| {
+                for rule in plan.rules.values_mut() {
+                    rule.budget.effects = 1;
+                }
+            })
+            .await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let start = crate::lifecycle::now();
+            turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+            space.submit(shared, &mut turn, 1, &first, "fill")?;
+            space.copies(shared, &mut turn, space.relation("note"), 0..size, true)?;
+            let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+            let sent = |turn: &Turn| -> HostResult<usize> {
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                Ok(core.store().read(|s| s.scan_relation(marker))?.len())
+            };
+            let mut rows = vec![];
+            for (n, events) in [(2, 1), (3, 1)] {
+                rows.push(rows_loaded(|| {
+                    space.submit(shared, &mut turn, n, &first, "add")
+                })?);
+                assert_eq!(sent(&turn)?, events);
+            }
+            // The second event is held. The server sends it later without a
+            // session of its writer.
+            rows.push(rows_loaded(|| {
+                turn.slot.update(|mut live| {
+                    let deadlines = &live.application.issue_deadlines;
+                    let (&ingress, &at) = deadlines.first_key_value().unwrap();
+                    live.application.issue_time = Some(at);
+                    Ok(live
+                        .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                        .0)
+                })
+            })?);
+            assert_eq!(sent(&turn)?, 2);
+            loads.push(rows);
+        }
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(loads[0], loads[1]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_rule_over_its_bound_waits_for_a_change_to_its_rows() -> HostResult<()> {
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;

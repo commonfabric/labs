@@ -572,6 +572,24 @@ pub(crate) fn handler(
     })
 }
 
+/// The relations that the trigger query of `rule` reads, with the markers of
+/// the calls that it reaches. One of them is the marker relation of `rule`.
+pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
+    let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
+    let mut relations = sources(plan, &query.inputs)?;
+    relations.extend(markers(plan, query.dependencies(plan).1)?);
+    relations.insert(RelationId(rule.0));
+    Some(Named {
+        posting_query: None,
+        seeks: BTreeSet::new(),
+        relations,
+        windows: BTreeMap::new(),
+        search: None,
+        appends: BTreeSet::new(),
+        evaluates: false,
+    })
+}
+
 /// The relations whose one row for each scope holds the plan's inputs, as the
 /// lock names them: the root each is named under, and its number in the lock.
 pub(crate) fn singletons<'a>(
@@ -998,12 +1016,12 @@ fn scanned(
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
 /// so the projection has to load that row to decide.
-pub(crate) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
+pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
             admits_class(id, resolved_class(store, id), |label| {
-                peer.verified.admits_label(label)
+                peer.is_none_or(|p| p.verified.admits_label(label))
             })
         })
 }
