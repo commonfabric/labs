@@ -658,6 +658,30 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
 }
 
+/// A projection looks classes up in the table while the store adds others.
+#[test]
+fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("shapes")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut add = |labels: &mut LabelStore, name| {
+        labels
+            .write(&mut store, |tx| tx.intern_class(private(name)))
+            .unwrap()
+    };
+    let ada = add(&mut labels, "ada");
+    let before = labels.shapes();
+    let bob = add(&mut labels, "bob");
+    let after = labels.shapes();
+    let shape = |id| labels.class_shape(id).unwrap();
+    assert_eq!(before.get(shape(ada)), Some(&ada));
+    assert_eq!(before.get(shape(bob)), None);
+    for id in [ada, bob] {
+        assert_eq!(after.get(shape(id)), Some(&id));
+        assert_eq!(labels.find_class(shape(id)), Some(id));
+    }
+}
+
 #[test]
 fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both() {
     let directory = tempfile::tempdir().unwrap();
@@ -1943,6 +1967,32 @@ fn policy_updates_compare_the_latest_staged_and_committed_declarations() {
         assert_eq!(labels.position(), position);
     }
     assert_eq!(labels.policies()[&key], policy(Some("alice")));
+}
+
+#[test]
+fn a_writer_floor_can_rise_from_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("floor")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let key = (LINEAGE, PolicyId(1));
+    let floor = |kind, who: &str| PolicyDef {
+        integrity: IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Principal { value: who.into() }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        },
+        ..policy(None)
+    };
+    let either = floor(atom_kind::AUTHORED_FOR, "alice");
+    let direct = floor(atom_kind::AUTHORED_BY, "alice");
+    let mut record = |policy| labels.write(&mut store, |tx| tx.record_policy(key, policy));
+    record(either.clone()).unwrap();
+    assert!(record(floor(atom_kind::AUTHORED_BY, "bob")).is_err());
+    record(direct).unwrap();
+    assert!(record(either).is_err());
 }
 
 #[test]
