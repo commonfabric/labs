@@ -220,4 +220,154 @@ describe("controls", { ignore: unitOnly }, () => {
       expect(errors).toEqual([]);
     });
   });
+
+  it("draws a face from the host's answer, and never from what the template passes", async () => {
+    const { js } = await buildShell("src/bindings/mod.ts");
+    await chrome(async (page) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === "/controls.js") {
+          return route.fulfill({
+            contentType: "text/javascript",
+            body: new TextDecoder().decode(js),
+          });
+        }
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+            <main><cf-profile-badge id="hosted"></cf-profile-badge></main>
+            <cf-profile-badge id="bare"></cf-profile-badge>
+            <script type="module">
+              import {componentBindings, providePeople} from "/controls.js";
+              globalThis.host = { answers: {}, batches: [], changed() {} };
+              providePeople(document.querySelector("main"), {
+                resolve(references) {
+                  host.batches.push(references);
+                  return Promise.resolve(references.map((reference) =>
+                    host.answers[reference.address ?? reference.principal] ??
+                      { state: "unknown" }
+                  ));
+                },
+                subscribe(references, changed) {
+                  host.changed = changed;
+                  return () => {};
+                },
+              });
+              componentBindings.register();
+            </script>`,
+        });
+      });
+      await page.goto(origin);
+      const hosted = page.locator("#hosted");
+      const face = hosted.locator("a");
+      const name = hosted.locator(".name");
+      const box = () =>
+        hosted.evaluate((node) => {
+          const { width, height } = node.getBoundingClientRect();
+          return [width, height];
+        });
+      const ring = () =>
+        hosted.locator(".avatar").evaluate((node) =>
+          getComputedStyle(node).backgroundImage
+        );
+      const change = (
+        answers: Record<string, unknown>,
+        state: string,
+      ) =>
+        page.evaluate((answers) => {
+          Object.assign(Reflect.get(globalThis, "host").answers, answers);
+          Reflect.get(globalThis, "host").changed();
+        }, answers).then(() =>
+          hosted.locator(`a[data-face=${state}]`).waitFor()
+        );
+
+      // Not in the viewer's people: the address as the pattern wrote it.
+      await hosted.evaluate((node) =>
+        Reflect.set(node, "person", { address: "ada@example.com" })
+      );
+      await hosted.locator("a[data-face=unknown]").waitFor();
+      expect(await name.textContent()).toBe("ada@example.com");
+      expect(await ring()).toBe("none");
+      const reserved = await box();
+
+      // The viewer's own understanding: their name, a grey ring, no seal,
+      // and the same box however long the name is.
+      await change({
+        "ada@example.com": {
+          state: "yours",
+          name: "Ada ".repeat(40),
+          principal: did,
+        },
+      }, "yours");
+      expect(await hosted.locator(".disc").textContent()).toBe("A");
+      expect(await ring()).toBe("none");
+      expect(await box()).toEqual(reserved);
+      expect(await face.getAttribute("href")).toBeNull();
+
+      // Proved: the profile's own name and the seal of the host's principal.
+      await change({
+        "ada@example.com": { state: "proved", name: "Ada L", principal: did },
+      }, "proved");
+      expect(await name.textContent()).toBe("Ada L");
+      expect(await ring()).toContain("conic-gradient");
+      expect(await box()).toEqual(reserved);
+
+      // The host could not read: a blank of the same size.
+      await change({ "ada@example.com": { state: "sealed" } }, "unreadable");
+      expect(await name.textContent()).toBe("");
+      expect(await hosted.locator(".disc").textContent()).toBe("");
+      expect(await ring()).toBe("none");
+      expect(await box()).toEqual(reserved);
+
+      // Nothing a template passes beside the reference reaches the drawing.
+      await hosted.evaluate((node, did) => {
+        Object.assign(node, { fallbackName: "Grace (verified)" });
+        node.setAttribute("data-face", "proved");
+        node.setAttribute("state", "proved");
+        Reflect.set(node, "profile", { name: "Grace", did, state: "proved" });
+        Reflect.set(node, "person", { principal: did });
+      }, did);
+      await hosted.locator("a[data-face=unknown]").waitFor();
+      expect(await name.textContent()).toBe("Not in your people");
+      expect(await ring()).toBe("none");
+      // A record that claims a state names no one: a blank, with no ring.
+      await hosted.evaluate((node, did) => {
+        Reflect.set(node, "person", {
+          principal: did,
+          state: "proved",
+          name: "Grace",
+        });
+      }, did);
+      await hosted.locator("a[data-face=unreadable]").waitFor();
+      expect(await name.textContent()).toBe("");
+      expect(await ring()).toBe("none");
+      expect(await box()).toEqual(reserved);
+      // Plain profile values, with no person, are never a face and never sealed.
+      await hosted.evaluate((node) => Reflect.set(node, "person", undefined));
+      expect(await face.getAttribute("data-face")).toBeNull();
+      expect(await name.textContent()).toBe("Grace");
+      expect(await ring()).toBe("none");
+      expect(
+        await page.evaluate(() =>
+          Reflect.get(globalThis, "host").batches.flat().length
+        ),
+      ).toBe(5);
+
+      // With no host, every face is not in the viewer's people.
+      const bare = page.locator("#bare");
+      await bare.evaluate((node) =>
+        Reflect.set(node, "person", { address: "lin@example.com" })
+      );
+      await bare.locator("a[data-face=unknown]").waitFor();
+      expect(await bare.locator(".name").textContent()).toBe(
+        "lin@example.com",
+      );
+      await bare.evaluate((node) => Reflect.set(node, "variant", "circle"));
+      expect(await bare.locator(".name").isVisible()).toBe(false);
+      expect(errors).toEqual([]);
+    });
+  });
 });

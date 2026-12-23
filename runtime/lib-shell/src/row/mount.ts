@@ -30,6 +30,10 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
+import {
+  type PeopleProvider,
+  providePeople,
+} from "../../../client/src/bindings/people.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
@@ -38,7 +42,12 @@ import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
-export type { HostTheme };
+export type { HostTheme, PeopleProvider };
+export type {
+  PersonAnswer,
+  PersonReference,
+  PersonState,
+} from "../../../client/src/bindings/people.ts";
 
 /** Only local review refusals and public handler text carry displayable detail. */
 export function refusalMessage(reason: Reason): string {
@@ -59,6 +68,13 @@ type MountCallbacks =
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
     theme?: HostTheme;
+    /**
+     * Says who a person reference is to this viewer. A face a pattern draws
+     * (`cf-profile-badge`) asks it, in batches, and asks again when it
+     * announces a change. The answers stay in the face: no pattern reads
+     * them. Without one, every face draws as not in the viewer's people.
+     */
+    people?: PeopleProvider;
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
@@ -192,6 +208,7 @@ export async function mountPattern(
       }
     };
     setTheme(callbacks.theme);
+    providePeople(provider, callbacks.people);
     let recovery: Promise<void> | undefined;
     const host = new RowClientHost({
       document,

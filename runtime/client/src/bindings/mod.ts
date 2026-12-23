@@ -232,6 +232,14 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
   );
 }
 
+export {
+  type PeopleProvider,
+  type PersonAnswer,
+  type PersonReference,
+  type PersonState,
+  providePeople,
+} from "./people.ts";
+
 /**
  * Property and event reads for compiled templates. The renderer owns the
  * template's event listeners and disposes each returned value handle.
@@ -250,6 +258,7 @@ export const componentBindings: ComponentBindingRegistry = {
         if (property === "profile" || property === "$profile") {
           return control(element, "profile", undefined);
         }
+        if (property === "person") return control(element, "person", undefined);
         break;
       case "cf-cell-link":
         if (property === "$cell" || property === "cell") {

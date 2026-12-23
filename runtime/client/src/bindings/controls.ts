@@ -6,6 +6,15 @@ import { forwardActivation } from "@commonfabric/ui-handles";
 import { parseAddressStrict, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { safeUrl, scalarText } from "../render/sinks.ts";
+import {
+  type Face,
+  face,
+  notInYourPeople,
+  peopleFor,
+  type PersonAnswer,
+  type PersonReference,
+  personReference,
+} from "./people.ts";
 
 /** Reads plain field values without invoking an accessor or coercing an object. */
 function field(value: unknown, key: string): string {
@@ -318,12 +327,24 @@ export function registerRowControls() {
     }
   }
 
-  /** A profile display. Plain row values carry no identity verification. */
+  /**
+   * A person's face. Given `person`, a reference to a person
+   * (`{ principal }` or `{ address }`), it asks the embedding host who that
+   * is and draws the host's answer: a proved profile with its identity seal,
+   * the viewer's own understanding, or not in the viewer's people. No other
+   * property takes part in that drawing. Without `person` it is a plain
+   * profile display, whose row values carry no identity verification and
+   * never a seal.
+   */
   class ProfileBadge extends Control {
     readonly #badge = document.createElement("a");
     readonly #avatar = document.createElement("span");
     readonly #name = document.createElement("span");
     #profile: unknown;
+    #person: unknown;
+    #followed = "";
+    #unfollow: (() => void) | undefined;
+    #answer: PersonAnswer | undefined;
 
     /** Constructs an instance with a slot for template-supplied content. */
     constructor() {
@@ -337,6 +358,26 @@ export function registerRowControls() {
         :host([variant=hero]) a { flex-direction:column; font-size:1.35em;
           background:none; font-weight:600 }
         :host([variant=hero]) .avatar { width:3.5em; height:3.5em }
+        /* A face reserves its whole box before the host answers, and a long
+           name is cut, so layout says nothing of the viewer's private name. */
+        a[data-face] { padding:0; background:none; gap:.5em; width:11em;
+          height:2em; flex:none; flex-direction:row; font-size:1em;
+          font-weight:inherit; overflow:hidden }
+        :host([variant=circle]) a[data-face] { width:2em }
+        a[data-face] .avatar { display:grid; flex:none; box-sizing:border-box;
+          width:2em; height:2em; padding:.16em; background:var(--ring,none) }
+        a[data-face] .disc { display:grid; place-items:center; width:100%;
+          height:100%; border-radius:50%; overflow:hidden; color:#fff;
+          background:#555b63; font-size:.8em; font-weight:600 }
+        a[data-face] .name { display:block; flex:1; min-width:0;
+          overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+        :host([variant=circle]) a[data-face] .name { display:none }
+        a[data-face=unknown] .avatar { padding:0; border:.1em dashed #8a9099 }
+        a[data-face=unknown] .disc, a[data-face=pending] .disc,
+        a[data-face=unreadable] .disc { background:none }
+        a[data-face=unknown] .name { color:#6b7280 }
+        a[data-face=pending] .avatar, a[data-face=unreadable] .avatar {
+          background:#8881 }
       `);
       this.#avatar.className = "avatar";
       this.#name.className = "name";
@@ -351,6 +392,71 @@ export function registerRowControls() {
     set profile(value: unknown) {
       this.#profile = value;
       if (this.isConnected) this.render();
+    }
+
+    /** Who the face is of: a principal, or an address as written. */
+    get person() {
+      return this.#person;
+    }
+    set person(value: unknown) {
+      this.#person = value;
+      if (this.isConnected) this.render();
+    }
+
+    /** Stops following the host's answer while out of the page. */
+    disconnectedCallback() {
+      this.#follow(undefined);
+    }
+
+    /** Follows the host's answer for `reference`, once per reference. */
+    #follow(reference: PersonReference | undefined) {
+      const key = reference ? JSON.stringify(reference) : "";
+      if (key === this.#followed) return;
+      this.#unfollow?.();
+      this.#unfollow = undefined;
+      this.#followed = key;
+      this.#answer = undefined;
+      if (!reference) return;
+      const people = peopleFor(this);
+      if (!people) {
+        this.#answer = notInYourPeople;
+        return;
+      }
+      this.#unfollow = people.watch(reference, (answer) => {
+        this.#answer = answer;
+        if (this.isConnected && this.#followed === key) this.#draw(reference);
+      });
+    }
+
+    #blank() {
+      this.#show(face({ address: "" }, { state: "unreadable" }));
+    }
+
+    /** Draws the host's answer. Only `variant` and `size` come from the template. */
+    #draw(reference: PersonReference) {
+      this.#show(face(reference, this.#answer));
+    }
+
+    #show(drawn: Face) {
+      this.#badge.dataset.face = drawn.state;
+      this.#badge.removeAttribute("href");
+      this.#badge.title = drawn.title;
+      if (drawn.title) this.#badge.setAttribute("aria-label", drawn.title);
+      else this.#badge.removeAttribute("aria-label");
+      this.#name.textContent = drawn.name;
+      this.#avatar.style.setProperty("--ring", drawn.ring || "none");
+      const disc = document.createElement("span");
+      disc.className = "disc";
+      disc.textContent = drawn.initial;
+      if (drawn.picture) {
+        const image = document.createElement("img");
+        image.alt = "";
+        image.referrerPolicy = "no-referrer";
+        image.onerror = () => image.replaceWith(drawn.initial);
+        image.src = drawn.picture;
+        disc.replaceChildren(image);
+      }
+      this.#avatar.replaceChildren(disc);
     }
 
     /** Label when a profile has no name. */
@@ -373,6 +479,17 @@ export function registerRowControls() {
     /** @inheritDoc */
     render() {
       const profile = this.profile;
+      if (this.#person !== undefined) {
+        // A value that names no one is drawn as a blank, never as a profile.
+        const reference = personReference(this.#person);
+        this.#follow(reference);
+        if (reference) this.#draw(reference);
+        else this.#blank();
+        return;
+      }
+      this.#follow(undefined);
+      delete this.#badge.dataset.face;
+      this.#avatar.style.removeProperty("--ring");
       const did = field(profile, "did");
       const name = field(profile, "name") || scalarText(profile) ||
         this.fallbackName || did || "Unknown";

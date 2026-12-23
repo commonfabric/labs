@@ -898,6 +898,7 @@ pub fn language() -> Table {
             vec![
                 ("$profile", "?CellLike<any>"),
                 ("profile", "?CellLike<any>"),
+                ("person", "?PersonReference"),
                 (
                     "size",
                     r#"?"xs" | "sm" | "md" | "lg" | "xl" | CellLike<string>"#,

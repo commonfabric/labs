@@ -118,6 +118,7 @@ export declare namespace JSX {
       | "cf-heading"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-profile-badge"
       | "cf-map"
       | "cf-resizable-handle"
       | "cf-resizable-panel"
@@ -167,6 +168,11 @@ export declare namespace JSX {
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
     "cf-principal": { value: Principal };
+    // A face of a person the pattern names and does not hold. The viewer's
+    // host says who that is, and the answer stays inside the face.
+    "cf-profile-badge": NativeIntrinsic["cf-profile-badge"] & {
+      person?: { principal: Principal } | { address: string };
+    };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;
     };

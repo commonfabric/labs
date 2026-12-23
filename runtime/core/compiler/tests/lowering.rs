@@ -4785,6 +4785,48 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn a_face_takes_a_reference_to_a_person_and_nothing_else() {
+    let source = |person: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+interface Guest {{id:number;email:string}}
+interface State {{email:string;guests:Guest[]}}
+export default pattern((s:PatternState<State>,ctx)=>({{[UI]:<div>
+<cf-profile-badge person={{{person}}} variant="chip"/>
+{{s.guests.map(g=><cf-profile-badge person={{{{address:g.email}}}} variant="circle"/>)}}
+</div>}}));"#
+        ))
+    };
+    use commonfabric_core_ir::plan::SinkClass;
+    for person in ["{address:s.email}", "{principal:ctx.viewer}"] {
+        let (_, plan) = accepted(&source(person));
+        // The reference is a property of the face, checked as any other.
+        assert_eq!(
+            plan.templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .filter(
+                    |h| matches!(&h.sink, SinkClass::ComponentProperty { property }
+                    if property.index_key() == b"person")
+                )
+                .count(),
+            2
+        );
+        verify_plan(&plan).unwrap();
+    }
+    // A name, a flag or a principal written as text is not a reference.
+    for person in [
+        "s.email",
+        "{address:s.email,name:s.email}",
+        "{principal:s.email}",
+        "{address:s.email,proved:true}",
+        "{name:s.email}",
+    ] {
+        refused(&source(person), "Type error");
+    }
+}
+
+#[test]
 fn native_events_send_only_what_a_person_entered() {
     let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
 interface State {shared:string}

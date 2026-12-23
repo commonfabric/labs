@@ -24,6 +24,9 @@ describe("controls", () => {
       ["cf-copy-button", "text", "text", "one", ""],
       ["cf-profile-badge", "profile", "profile", { name: "Ada" }, undefined],
       ["cf-profile-badge", "$profile", "profile", "Grace", undefined],
+      ["cf-profile-badge", "person", "person", {
+        address: "ada@example.com",
+      }, undefined],
       ["cf-cell-link", "$cell", "cell", { handle }, undefined],
       ["cf-cell-link", "link", "link", base + "/~root", undefined],
     ] as const;

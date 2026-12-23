@@ -205,7 +205,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   [
     "cf-profile-badge",
-    "fallbackName noNavigate profile showName size variant".split(" "),
+    "fallbackName noNavigate person profile showName size variant".split(" "),
   ],
   ["cf-render", "cell variant".split(" ")],
   ["cf-resizable-handle", ["withHandle"]],
@@ -469,7 +469,8 @@ function propertyWriter(
     component && (
       (element.localName === "cf-cell-link" && property === "$cell") ||
       (element.localName === "cf-profile-badge" &&
-        (property === "profile" || property === "$profile"))
+        (property === "profile" || property === "$profile" ||
+          property === "person"))
     )
   ) {
     const binding = registry?.bindProperty?.(element, property);

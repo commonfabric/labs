@@ -637,6 +637,26 @@ impl<'a> Checker<'a, '_> {
                                     fields.values().all(|field| field.ty.wide() == T::String)
                                 })
                         }
+                        // A person is named by a principal or by an address as
+                        // written, and by nothing else: the viewer's host says
+                        // who that is, inside the face.
+                        Some(&"PersonReference") => {
+                            let names = |t: &T| {
+                                t.fields().is_some_and(|fields| {
+                                    fields.len() == 1
+                                        && (fields
+                                            .get("principal")
+                                            .is_some_and(|f| f.ty.present() == T::Principal)
+                                            || fields
+                                                .get("address")
+                                                .is_some_and(|f| f.ty.wide() == T::String))
+                                })
+                            };
+                            match actual.present() {
+                                T::Union(items) => items.iter().all(names),
+                                one => names(&one),
+                            }
+                        }
                         Some(&"CellLike<any>") if tag == "cf-profile-badge" => {
                             matches!(
                                 actual.present(),

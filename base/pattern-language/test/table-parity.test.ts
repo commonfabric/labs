@@ -429,6 +429,7 @@ describe("T-LANG-20", () => {
         "element": "CFProfileBadge",
         "attributes": {
           ...expected.components["cf-profile-badge"].attributes,
+          "person": "?PersonReference",
           "profile": "?CellLike<any>",
           "showName": "?boolean",
         },
