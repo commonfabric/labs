@@ -2,7 +2,7 @@
 //! `agent` compile to. The server and this runner share the code that
 //! decides which events a rule sends and what a sent event records.
 use super::{
-    execution::{Cause, owner, partition, refused},
+    execution::{Cause, Snapshot, owner, partition, refused},
     *,
 };
 use commonfabric_core_exec::{
@@ -11,9 +11,12 @@ use commonfabric_core_exec::{
     outbox::OutboxResponse,
 };
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write};
-use commonfabric_core_server::connectors::{AgentPayload, agent_bytes};
+use commonfabric_core_server::{
+    connectors::{AgentPayload, agent_bytes},
+    due::{self, Step},
+};
 use commonfabric_core_store::{
-    binding::Row as Stored,
+    binding::{DueEvent, Row as Stored},
     events::{EventTarget, PrincipalId},
     labels::LabelStore,
     log::EventOutcome,
@@ -33,6 +36,8 @@ const FIRINGS_PER_STEP: usize = 10_000;
 pub(super) struct Rules {
     /// Events over their rule's allowance, by instance and marker.
     held: Map<(usize, Id), Held>,
+    /// Events that are sent at a time, by instance and marker.
+    timed: Map<(usize, Id), Timed>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
@@ -45,6 +50,19 @@ struct Held {
     /// The view whose read caused the event, where no commit did.
     view: Option<ViewId>,
     due: i64,
+}
+
+/// An event that is sent at a time, for the member who last changed it.
+struct Timed {
+    event: DueEvent,
+    actor: usize,
+    /// The view whose read caused the event, where no commit did.
+    view: Option<ViewId>,
+    /// Joins the labels of the event at each time it has had.
+    label: TimedLabel,
+    /// When it is tried next. An event that cannot be sent at its time is tried
+    /// again after a later commit.
+    next: i64,
 }
 
 impl Rules {
@@ -68,13 +86,11 @@ impl Rules {
         self.fired = 0;
     }
 
-    /// The earliest time up to `end` at which a held event may be sent.
+    /// The earliest time up to `end` at which a waiting event may be sent.
     pub(super) fn next_due(&self, end: i64) -> Option<i64> {
-        self.held
-            .values()
-            .map(|h| h.due)
-            .filter(|&d| d <= end)
-            .min()
+        let held = self.held.values().map(|h| h.due);
+        let timed = self.timed.values().map(|t| t.next);
+        held.chain(timed).filter(|&d| d <= end).min()
     }
 }
 
@@ -162,6 +178,13 @@ fn relation(plan: &ExecutablePlan, rule: RuleId) -> RelationKey {
     RelationKey {
         lineage: plan.header.lineage,
         relation: RelationId(rule.0),
+    }
+}
+
+fn scope(plan: &ExecutablePlan, rule: RuleId) -> Option<Scope> {
+    match plan.rules.get(&rule)?.principal {
+        RulePrincipal::Writer { scope, .. } => Some(scope),
+        _ => None,
     }
 }
 
@@ -312,9 +335,17 @@ impl Runner<'_> {
         self.fire(actor, index, None)
     }
 
-    /// Sends the events whose allowance renewed by the current time.
+    /// Sends the events whose allowance renewed, or whose time came, by the
+    /// current time.
     pub(super) fn send_held(&mut self) -> Result<()> {
         let mut due: Map<_, BTreeSet<Id>> = Map::new();
+        for (&(index, marker), timed) in &mut self.rules.timed {
+            if timed.next <= self.time {
+                timed.next = i64::MAX;
+                let cause = (timed.actor, index, timed.view);
+                due.entry(cause).or_default().insert(marker);
+            }
+        }
         for (&(index, marker), held) in &self.rules.held {
             if held.due <= self.time {
                 let cause = (held.actor, index, held.view);
@@ -327,8 +358,10 @@ impl Runner<'_> {
             // whose rule cannot run now stays held for its member, and so do
             // the events of the other members.
             markers.retain(|&marker| {
-                let held = self.rules.held.get_mut(&(index, marker));
-                held.map(|held| held.due = i64::MAX).is_some()
+                let key = (index, marker);
+                let held = self.rules.held.get_mut(&key);
+                let held = held.map(|held| held.due = i64::MAX).is_some();
+                held || self.rules.timed.contains_key(&key)
             });
             if markers.is_empty() {
                 continue;
@@ -413,11 +446,15 @@ impl Runner<'_> {
         let allowed = !plan.interface.trusted_actions.contains_key(&handler)
             && !plan.interface.reviewed_writers.contains(&handler);
         let relation = relation(&plan, rule);
-        for event in events {
+        self.withdraw_timed((actor, index), rule, &events, &snap)?;
+        for mut event in events {
             let marker = *event.marker.as_bytes();
+            if !self.time_came((actor, index, view), rule, &mut event)? {
+                continue;
+            }
             let excluded = held.is_some_and(|due| passes.excludes(marker, due.contains(&marker)));
             let waiting = self.rules.held.get(&(index, marker));
-            let depth = waiting.map_or(passes.depth(), |held| held.depth);
+            let depth = waiting.map_or(passes.depth().max(1), |held| held.depth);
             let firing = Firing {
                 rule,
                 event,
@@ -458,6 +495,7 @@ impl Runner<'_> {
             }
             *used += 1;
             self.rules.held.remove(&(index, marker));
+            self.rules.timed.remove(&(index, marker));
             self.rules.fired += 1;
             if self.rules.fired > FIRINGS_PER_STEP {
                 return Err(format!(
@@ -491,6 +529,126 @@ impl Runner<'_> {
             self.record_refusal(actor, index, &firing, reason)?;
         }
         Ok(())
+    }
+
+    /// Forgets the timed events of `rule` that `actor` could have seen and that
+    /// the trigger query no longer returns.
+    fn withdraw_timed(
+        &mut self,
+        (actor, index): (usize, usize),
+        rule: RuleId,
+        events: &[Event],
+        snap: &Snapshot,
+    ) -> Result<()> {
+        let person = self.session_principals[actor];
+        let shared = scope(&self.instances[index].plan.verified(), rule) == Some(Scope::PerSpace);
+        let mut recorded = vec![];
+        let mut hidden = BTreeSet::new();
+        for (&(at, marker), timed) in &self.rules.timed {
+            if at != index || timed.event.rule != rule.0 {
+                continue;
+            }
+            let visible = self.session_principals[timed.actor] == person
+                || shared
+                    && self
+                        .labels
+                        .can_access_id(snap.session.clearance(), &timed.label)
+                        .map_err(debug)?;
+            if !visible {
+                hidden.insert(marker);
+            }
+            recorded.push(timed.event.clone());
+        }
+        let marker = |due: &DueEvent| due.target.owning_row.unwrap_or_default();
+        let returned: BTreeSet<Id> = events.iter().map(|e| *e.marker.as_bytes()).collect();
+        let gone = due::withdrawn(
+            &recorded,
+            |due| returned.contains(&marker(due)),
+            |due| !hidden.contains(&marker(due)),
+        );
+        for due in gone {
+            self.rules.timed.remove(&(index, marker(due)));
+            self.rules.held.remove(&(index, marker(due)));
+        }
+        Ok(())
+    }
+
+    /// Whether `event` may be sent now for `actor`. An event with a later time
+    /// is recorded for the member who last changed the event or its time.
+    fn time_came(
+        &mut self,
+        (actor, index, view): (usize, usize, Option<ViewId>),
+        rule: RuleId,
+        event: &mut Event,
+    ) -> Result<bool> {
+        let Some(at) = event.at else { return Ok(true) };
+        let key = (index, *event.marker.as_bytes());
+        let instance = &self.instances[index];
+        let plan = instance.plan.verified();
+        let handler = plan.rules[&rule].handler;
+        let target = EventTarget {
+            instance: instance.id,
+            handler: handler.0,
+            owning_row: Some(key.1),
+        };
+        let sent = self
+            .store
+            .reader()
+            .map_err(debug)?
+            .read(|s| s.get(relation(&plan, rule), &key.1))
+            .map_err(debug)?;
+        if sent.is_some() {
+            return Ok(false);
+        }
+        let digest = due::digest(&plan, handler, at, &event.value).map_err(|e| e.to_string())?;
+        let recorded = self.rules.timed.get_mut(&key);
+        let step = due::step(
+            self.time,
+            Some(at),
+            digest,
+            recorded.as_ref().map(|t| &t.event),
+        );
+        let mut label = event.value.label.clone();
+        let mut own = true;
+        if let Some(timed) = recorded {
+            label = self.labels.join_ids(&timed.label, &label).map_err(debug)?;
+            timed.label = label.clone();
+            own = self.session_principals[timed.actor] == self.session_principals[actor];
+            if step == Step::SendAsRecorded && !own {
+                // The next wait sends it for the member that it is recorded for.
+                timed.next = timed.next.min(self.time);
+            }
+        }
+        let send = match step {
+            Step::Keep => return Ok(false),
+            Step::SendAsRecorded => own,
+            // The record stays until the event is sent, so an event over its
+            // allowance keeps the member who last changed it.
+            Step::Send | Step::Record => {
+                self.rules.held.remove(&key);
+                let event = DueEvent {
+                    target,
+                    rule: rule.0,
+                    at,
+                    digest,
+                    class: 0,
+                    writer: vec![],
+                    refused: false,
+                };
+                let send = step == Step::Send;
+                let timed = Timed {
+                    event,
+                    actor,
+                    view,
+                    label: label.clone(),
+                    next: if send { i64::MAX } else { at },
+                };
+                self.rules.timed.insert(key, timed);
+                send
+            }
+        };
+        event.value.label = label;
+        Ok(send)
     }
 
     /// A refused event keeps its key, so it is not sent again.

@@ -1205,3 +1205,94 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert!(failure.detail.contains(expected), "{report}");
     }
 }
+
+/// A reminder for each task at the time it is due. `told` has the user scope,
+/// so it shows whose event ran. `EVENT` stands for the event of the call.
+const TASKS: &str = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+interface Task { title: string; who: string; due?: number }
+type State = { tasks: Default<Task[], []>; notes: Default<{ text: string }[], []>; told: PerUser<Default<string, "">> };
+const add = handler<{ title: string; who: string; due?: number }, State>(({ title, who, due }, s) => { s.tasks.push({ title, who, due }); });
+const move = handler<{ due?: number }, State>(({ due }, s) => { for (const task of s.tasks) task.due = due; });
+const assign = handler<{ who: string }, State>(({ who }, s) => { for (const task of s.tasks) task.who = who; });
+const clear = handler<{}, State>((_, s) => { for (const task of s.tasks.filter(task => task.title !== "")) s.tasks.remove(task); });
+const note = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+const remind = handler<{ task: Task }, State>(({ task }, s) => { s.told = s.told + task.who; });
+const name = handler<{ who: string }, State>(({ who }, s) => { s.told = s.told + who; });
+export default pattern((s: PatternState<State>) => {
+  const remindTask = remind(s);
+  const nameTask = name(s);
+  return { add: add(s), move: move(s), assign: assign(s), clear: clear(s), note: note(s), remindTask, nameTask,
+    told: s.told, sent: s.tasks.map(task => once(EVENT, { at: task.due })) };
+});"#;
+
+/// Runs `steps` with a task that Ada set for a minute after the start.
+fn task_test(event: &str, steps: &str) {
+    let tests = format!(
+        r#"import {{test, wait}} from "@commonfabric/pattern-language/test";
+import Tasks from "./main.tsx";
+export const tasks = test("tasks", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Tasks({{}});
+  return [
+    ada.sends(app.add, {{ title: "bake", who: "Cy", due: start + 60_000 }}),
+    ada.sees(app.sent, [{{ pending: true }}]),
+    {steps},
+  ];
+}});"#
+    );
+    // The clock of a test starts at a fixed time.
+    let tests = tests.replace("start", "1_700_000_000_000");
+    let report = list_test(&TASKS.replace("EVENT", event), &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{steps}: {report}");
+}
+
+#[test]
+fn an_event_with_a_time_is_sent_once_at_that_time() {
+    for steps in [
+        // Its own time, and no second time.
+        r#"wait(59_999), ada.sees(app.told, ""), wait(1), ada.sees(app.told, "Cy"),
+    ada.sees(app.sent, [{ pending: false }]), wait({ hours: 1 }), ada.sees(app.told, "Cy"),
+    ada.sends(app.move, { due: start + 7_200_000 }), wait({ hours: 3 }), ada.sees(app.told, "Cy")"#,
+        // A later time replaces it.
+        r#"ada.sends(app.move, { due: start + 90_000 }), wait(60_000), ada.sees(app.told, ""),
+    wait(30_000), ada.sees(app.told, "Cy")"#,
+        // A time that has passed sends it at once.
+        r#"ada.sends(app.move, { due: start - 1 }), ada.sees(app.told, "Cy")"#,
+        // Without a time or a task it is not sent.
+        r#"ada.sends(app.move, {}), wait({ hours: 1 }), ada.sees(app.told, "")"#,
+        r#"ada.sends(app.clear, {}), wait({ hours: 1 }), ada.sees(app.told, "")"#,
+        // It reads the task as it is at that time.
+        r#"ada.sends(app.assign, { who: "Di" }), wait(60_000), ada.sees(app.told, "Di")"#,
+    ] {
+        task_test("remindTask, { task }", steps);
+    }
+}
+
+#[test]
+fn an_event_with_a_time_runs_as_the_person_who_last_changed_it() {
+    let (row, value) = ("remindTask, { task }", "nameTask, { who: task.who }");
+    let ada = |who| format!(r#"wait(60_000), ada.sees(app.told, "{who}"), ben.sees(app.told, "")"#);
+    let ben = |who| format!(r#"wait(60_000), ben.sees(app.told, "{who}"), ada.sees(app.told, "")"#);
+    let assign = r#"ben.sends(app.assign, { who: "Di" })"#;
+    let note = r#"ben.sends(app.note, { text: "hot" })"#;
+    let (away, back) = (
+        "ben.sends(app.move, {})",
+        "ben.sends(app.move, { due: start + 60_000 })",
+    );
+    for (event, change, runs) in [
+        // Another person's commit changes neither the event nor its time.
+        (row, note.to_string(), ada("Cy")),
+        (
+            row,
+            "ben.sends(app.move, { due: start + 30_000 })".into(),
+            ben("Cy"),
+        ),
+        (row, format!("{away}, {back}"), ben("Cy")),
+        // The event refers to the task, and what the task holds is not part of it.
+        (row, assign.into(), ada("Di")),
+        (value, assign.into(), ben("Di")),
+    ] {
+        task_test(event, &format!("{change}, {runs}"));
+    }
+}

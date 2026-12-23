@@ -1,8 +1,8 @@
 //! What an evaluation of a trigger query does to the events that are sent at a
 //! time (VIEW-71). The server and `cf test` share these decisions.
 
-use commonfabric_core_exec::{Datum, Refusal, client::encode_field};
-use commonfabric_core_ir::plan::{ExecutablePlan, TypeId};
+use commonfabric_core_exec::{Datum, Value, client::encode_field};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, TypeDef};
 use commonfabric_core_store::binding::DueEvent;
 use sha2::{Digest, Sha256};
 
@@ -48,14 +48,32 @@ pub fn withdrawn<'a>(
         .filter(move |due| !returned(due) && visible(due))
 }
 
-/// Identifies an event of type `ty` and its time. A reference counts as the
+/// Identifies an event for `handler` and its time. A reference counts as the
 /// row it names and not as what that row holds (LANG-145).
-pub fn digest(plan: &ExecutablePlan, ty: TypeId, at: i64, event: &Datum) -> HostResult<[u8; 32]> {
-    let value = encode_field(plan, ty, event)
-        .map_err(|refusal: Refusal| format!("Invalid event for a time: {refusal:?}"))?;
+pub fn digest(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    at: i64,
+    event: &Datum,
+) -> HostResult<[u8; 32]> {
+    let ty = plan.handlers[&handler].argument_row_type;
+    let (TypeDef::Row { fields }, Value::Record(values)) =
+        (&plan.types[ty.0 as usize], &*event.value)
+    else {
+        return Err("Invalid event for a time".into());
+    };
     let mut hash = Sha256::new();
     hash.update(at.to_be_bytes());
-    hash.update(rmp_serde::to_vec(&value)?);
+    for (id, field) in fields {
+        let value = values
+            .get(&id.0)
+            .filter(|v| !matches!(*v.value, Value::Undefined));
+        let value = value
+            .map(|value| encode_field(plan, field.ty, value))
+            .transpose()
+            .map_err(|refusal| format!("Invalid field in an event for a time: {refusal:?}"))?;
+        hash.update(rmp_serde::to_vec(&(id.0, value))?);
+    }
     Ok(hash.finalize().into())
 }
 
