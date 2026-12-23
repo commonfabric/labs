@@ -915,6 +915,7 @@ impl BrowserBindings {
                         id,
                         interface,
                         &mut mark,
+                        demand.is_some(),
                     )?
                 } else {
                     None
@@ -1236,7 +1237,16 @@ pub(super) fn resolve_external_handles(
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
-                    external, homes, verified, world, session, labels, id, interface, &mut mark,
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                    targets_read.is_some(),
                 )?,
                 None => None,
             };

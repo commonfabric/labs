@@ -216,12 +216,30 @@ pub fn result(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     let result = window_result(shape, output, floor, labels, remaining, None)?;
-    if shape.wrap {
-        let label = result.label.clone();
-        Ok(Datum::new(Value::Some(result), label))
-    } else {
-        Ok(result)
+    Ok(wrap(shape, result))
+}
+
+/// Converts the column of a singleton export that another host evaluated.
+/// A sequence needs the provider's rows.
+pub fn column(
+    shape: &MemberResult,
+    value: &Datum,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<Datum, Refusal> {
+    if shape.sequence {
+        return Err(Refusal::InvalidInput);
     }
+    let value = translate(value, &shape.value, labels, remaining)?;
+    Ok(wrap(shape, value))
+}
+
+fn wrap(shape: &MemberResult, value: Datum) -> Datum {
+    if !shape.wrap {
+        return value;
+    }
+    let label = value.label.clone();
+    Datum::new(Value::Some(value), label)
 }
 
 fn window_result(
@@ -345,6 +363,11 @@ impl QuerySource {
             audience,
             indexes: Default::default(),
         }
+    }
+
+    /// Returns the space of the first withheld member this source has read.
+    pub(crate) fn withheld_read(&self) -> Option<crate::runtime::WithheldSource> {
+        self.world.withheld.read()
     }
 
     pub(crate) fn call(

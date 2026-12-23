@@ -1455,6 +1455,7 @@ impl Read<'_, '_> {
                 ),
             ),
             Operator::Input { input, arguments } => {
+                self.evaluator.world.withheld.read_input(input);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
@@ -3187,6 +3188,8 @@ impl Evaluator<'_> {
         caller: &mut std::slice::Iter<'_, Datum>,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Datum>, Refusal> {
+        // A wish must not stand in for a value the host withholds.
+        self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
