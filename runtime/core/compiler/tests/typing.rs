@@ -1312,6 +1312,14 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
             "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
             None,
         ),
+        (
+            "const r = decode<[string, number]>(x); return r.status === 'rejected' ? r.reason : r.value[0]",
+            None,
+        ),
+        (
+            "const r = decode<{ at: 'home' } | { at: 'work'; floor: number }>(x); return r.status === 'rejected' ? r.reason : r.value.at",
+            None,
+        ),
         ("return JSON.stringify(x)", None),
         (
             "return decode(x)",

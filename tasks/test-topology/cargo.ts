@@ -275,6 +275,24 @@ function cargoChecks(built: Built): Check[] {
       ],
       ".",
     ),
+    // The client's browser tests build a package outside the workspace, whose
+    // own lockfile has to follow the dependencies of the crates it uses.
+    inCore(
+      "review-lockfile",
+      "gate",
+      [
+        "cargo",
+        "tree",
+        "--locked",
+        "--depth=0",
+        "--manifest-path=../client/integration/native/Cargo.toml",
+      ],
+      [
+        `${CORE}/**/Cargo.toml`,
+        "runtime/client/integration/native/",
+        "runtime/client/src/trusted/native/Cargo.toml",
+      ],
+    ),
     inCore(
       "check-row-patterns",
       "gate",
