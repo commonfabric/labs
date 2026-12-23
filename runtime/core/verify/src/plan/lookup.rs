@@ -323,7 +323,12 @@ fn equality(
 ) -> Option<Equality> {
     let body = &plan.functions.get(function.0 as usize)?.body;
     let n = body.parameters.len();
-    if n != args.len() + 1 || n > 2 || body.instructions.len() > 7 {
+    // A shared value is only calculated once a row reaches the projection.
+    if n != args.len() + 1
+        || n > 2
+        || body.instructions.len() > 7
+        || matches!(args, [QueryArgument::Shared { .. }])
+    {
         return None;
     }
     let (last, prefix) = body.instructions.split_last()?;

@@ -108,6 +108,9 @@ membership command cannot provision an outbox grant.
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is
 that much smaller than the limit. A larger response fails the request.
+A response is delivered as one event, so the limit itself has a maximum of
+about 9 MiB. The server does not start with a larger one, and names the
+largest.
 
 Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
