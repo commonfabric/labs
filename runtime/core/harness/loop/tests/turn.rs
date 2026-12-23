@@ -744,6 +744,7 @@ async fn agent_16_a_refused_result_says_what_does_not_match_and_not_what_was_sub
         }
     );
     let text = &outcome.view.as_ref().unwrap().text;
+    assert!(text.starts_with("invalid_result: "), "{text}");
     assert!(
         text.contains("/loaves: is not of the type `integer`"),
         "{text}"
@@ -757,6 +758,30 @@ async fn agent_16_a_refused_result_says_what_does_not_match_and_not_what_was_sub
             ..
         } if result == json!({ "loaves": 40 })
     ));
+}
+
+#[tokio::test]
+async fn agent_16_a_model_is_told_that_a_result_ends_the_run_where_nothing_else_does() {
+    let ends = "an accepted submission ends the run after this turn";
+    let finishing = submitting_or_finishing(submitting().owes);
+    for (profile, told) in [(submitting(), true), (finishing, false)] {
+        let world = World::new(profile, vec![]);
+        world.script.push([
+            calls(&[("submit_result", json!({ "result": 7 }))]),
+            says("done"),
+        ]);
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "count")])
+            .await;
+
+        let seen = world.script.seen();
+        assert_eq!(seen[0].shown.contains(ends), told, "{}", seen[0].shown);
+        // The statement is true: the model is asked again only where it has
+        // `finish` to call.
+        assert_eq!(seen.len() == 1, told);
+    }
 }
 
 async fn check_answer(schema: Value) {

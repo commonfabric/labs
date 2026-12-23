@@ -2136,7 +2136,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
     };
     let mut seen = BTreeSet::new();
     for tool in LoopTool::ALL {
-        let descriptor = tool.descriptor();
+        let descriptor = tool.descriptor(&LoopTool::ALL);
         assert_eq!(descriptor.name.as_str(), tool.name());
         assert_eq!(LoopTool::named(tool.name()), Some(tool));
         assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
@@ -2168,7 +2168,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
         .map(|ending| serde_json::to_value(ending).unwrap())
         .collect();
     assert_eq!(
-        LoopTool::Finish.descriptor().input_schema["properties"]["how"]["enum"],
+        LoopTool::Finish.descriptor(&[]).input_schema["properties"]["how"]["enum"],
         Value::Array(endings)
     );
 }

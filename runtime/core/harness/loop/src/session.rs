@@ -2033,7 +2033,7 @@ fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
         .into_iter()
         .filter(|tool| profile.loop_tools.contains(tool))
         .map(|tool| Tool {
-            descriptor: tool.descriptor(),
+            descriptor: tool.descriptor(&profile.loop_tools),
             source: Source::Loop(tool),
             offered: true,
         })

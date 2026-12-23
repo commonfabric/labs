@@ -226,10 +226,12 @@ of a session of its own (AGENT-39).
   says which: a model that gives up has not failed the harness. `submit_result`
   takes any value as the result, and the loop checks it against the schema the
   run owes. A result that does not match is a failure the model can correct
-  (AGENT-14). The failure names each place that does not match and what the
-  schema wants there, and holds nothing of the submitted value. When a profile offers `submit_result` without `finish`, an
+  (AGENT-14). The failure begins with `invalid_result`, names each place that
+  does not match and what the schema wants there, and holds nothing of the
+  submitted value. When a profile offers `submit_result` without `finish`, an
   accepted submission completes the run once the step ends, the run owes
-  nothing else, and no caller message is waiting (AGENT-11).
+  nothing else, and no caller message is waiting (AGENT-11). The description of
+  `submit_result` then says so to the model.
   `report_progress` takes a message. `delegate` takes a goal, the name of a
   child profile, and the handles the child is to hold (AGENT-40).
   The schema of each input is in the records crate. `finish`, `submit_result`,

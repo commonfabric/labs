@@ -268,10 +268,10 @@ pub struct Snapshot {
 impl Snapshot {
     /// Configured local reads do not contribute a writing sink.
     pub fn loop_read(&self, name: &str) -> bool {
-        self.profile
-            .loop_tools
-            .iter()
-            .any(|tool| tool.name() == name && tool.descriptor().effect == crate::ToolEffect::Read)
+        let offered = &self.profile.loop_tools;
+        offered.iter().any(|tool| {
+            tool.name() == name && tool.descriptor(offered).effect == crate::ToolEffect::Read
+        })
     }
 
     /// The catalog row from the provider whose entry lists this name.

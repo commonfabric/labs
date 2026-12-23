@@ -49,7 +49,8 @@ const TURN_ENDED: &str = "The turn has ended.";
 const OVERTAKEN: &str =
     "The turn did not end, because a message of the caller arrived first. The message follows.";
 const RESULT_ACCEPTED: &str = "The result was accepted.";
-const RESULT_REFUSED: &str = "The result does not match the schema of the result this run owes:";
+const RESULT_REFUSED: &str =
+    "invalid_result: The result does not match the schema of the result this run owes:";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
 

@@ -182,6 +182,50 @@ async fn agent_39_a_child_shares_no_provider_instance_and_works_in_its_profiles_
 }
 
 #[tokio::test]
+async fn agent_16_a_child_reads_what_its_own_tools_do_and_not_what_its_parents_do() {
+    let ends = "an accepted submission ends the run after this turn";
+    let owes = || {
+        vec![ProfileOwed::Result {
+            schema: json!({ "type": "integer" }).into(),
+            shown: None,
+        }]
+    };
+    let submit = || calls(&[("submit_result", json!({ "result": 7 }))]);
+    for (parents, childs) in [
+        (vec![LoopTool::Finish], vec![]),
+        (vec![], vec![LoopTool::Finish]),
+    ] {
+        let mut parent = parent();
+        parent.loop_tools = [&parents[..], &[LoopTool::SubmitResult, LoopTool::Delegate]].concat();
+        parent.owes = owes();
+        let mut helper = helper(&["peek"]);
+        helper.loop_tools = [&childs[..], &[LoopTool::SubmitResult]].concat();
+        helper.owes = owes();
+        let world = world(parent, helper, kit_tools());
+        world.script.push([delegate("count the files"), submit()]);
+        world
+            .script
+            .push(childs.iter().map(|_| says("counted")).collect::<Vec<_>>());
+        world.script.push([submit()]);
+        world
+            .script
+            .push(parents.iter().map(|_| says("done")).collect::<Vec<_>>());
+        let session = world.open("one").await;
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+        let child = child_requests(&world);
+        assert_eq!(child[0].shown.contains(ends), childs.is_empty());
+        let seen = world.script.seen();
+        let first = seen.iter().find(|seen| seen.session == session).unwrap();
+        assert_eq!(first.shown.contains(ends), parents.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn t_agent_10_a_child_changes_under_its_parents_evidence_and_names_the_delegate_call() {
     let world = world(parent(), helper(&["change"]), kit_tools());
     world.script.push([

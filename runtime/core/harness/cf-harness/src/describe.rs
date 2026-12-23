@@ -48,7 +48,7 @@ pub fn capabilities() -> CapabilityDescription {
         methods: METHODS.iter().map(|method| method.name.into()).collect(),
         loop_tools: LoopTool::ALL
             .into_iter()
-            .map(|tool| tool.descriptor().name)
+            .map(|tool| tool.descriptor(&[]).name)
             .collect(),
         // The provider of tool endpoints is selected by an entry that names
         // an endpoint, and each other one by its name.
