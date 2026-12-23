@@ -212,6 +212,45 @@ about two thirds of it, and a field that you do not declare counts as well. Ask
 a service for small pages, or for only the fields that you use, if it can send
 more.
 
+One item that does not match refuses the whole text. To keep the others, declare
+the items as `unknown` and check each one with `decode`. Nothing else can be
+done with an `unknown` value, except to write it with `JSON.stringify` or, if it
+can be absent, to compare it with `undefined`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Order = { id: string; loaves: number };
+type State = { loaves: Default<number, 0>; problems: Default<string, ""> };
+
+const receive = handler<{ text: string }, State>(({ text }, state) => {
+  const page: { items: unknown[]; next?: string } = JSON.parse(text);
+  for (const item of page.items) {
+    const order = decode<Order>(item);
+    if (order.status === "fulfilled") state.loaves += order.value.loaves;
+    else state.problems += order.reason + "\n";
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  loaves: state.loaves,
+  problems: state.problems,
+  receive: receive(state),
+}));
+```
+
+One event can check and store about 2,900 items with 3 short fields each, or
+about 700 with 20. Text outside ASCII costs more. Of items in Japanese, about
+half as many fit. If a service can send more, ask it for smaller pages and send
+one event for each.
+
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.

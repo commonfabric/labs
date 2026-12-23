@@ -213,6 +213,7 @@ pub fn language() -> Table {
         ("exchangeRule", "function", &[1][..]),
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
+        ("decode", "function", &[1][..]),
         ("hasError", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),

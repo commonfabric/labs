@@ -14,6 +14,13 @@ impl<'a> Checker<'a, '_> {
                         continue;
                     };
                     let value = self.expr(x, None)?.present();
+                    let mut inner = &value;
+                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+                        inner = item;
+                    }
+                    if *inner == T::Opaque {
+                        return Err(self.error(x.span(), UNKNOWN));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
