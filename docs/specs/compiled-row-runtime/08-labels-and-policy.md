@@ -308,9 +308,9 @@ Checks run in four places:
   chose which values the row holds. A value keeps the integrity it had: a
   field a person authored keeps that authorship where a firing passes it on
   unchanged (LABEL-116), and text that a handler composes has the integrity
-  of the handler's plan and no person's. A connector's response and a tool call the
-  engine makes for a model follow the same rule. A request to an agent
-  harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
+  of the handler's plan and no person's. A connector's response and a tool
+  call the engine makes for a model follow the same rule. A request to an
+  agent harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
@@ -407,17 +407,20 @@ the meaning. In summary:
   return, and a failed assertion are therefore all covered.
 - **LABEL-116.** A value that a function passes on unchanged keeps its
   integrity, however it was chosen (§8.4.3). This holds for an element read
-  by its position, a value of a `Map`, the result of an arm or of a loop, an
-  argument and a result of a call, and a value held in a local. What led to
-  the choice adds its confidentiality and takes no integrity away (§8.9.2):
-  the condition, the position, and the branch label. A text that Ada wrote
-  is therefore Ada's wherever a pattern shows it, stores it from a firing
-  (LABEL-108), or sends it. The value's integrity does not state who made
-  the choice. A value that an operation computes, from one operand or from
-  several, is a new value. It has only the integrity that all operands and
-  the branch label share and that LABEL-15 lets survive a computation. A
-  constant chosen by a condition has no author either, also where a person
-  wrote what the condition reads.
+  by its position, a value of a `Map`, the result of an arm or of a loop,
+  an argument and a result of a call, and a value held in a local. What led
+  to the choice adds its confidentiality and takes no integrity away
+  (§8.9.2): the condition, the position, and the branch label. A text that
+  Ada wrote is therefore Ada's wherever a pattern shows it, stores it from
+  a firing (LABEL-108), or sends it. The value's integrity does not state
+  who made the choice. Evidence that an endorsed operation produced the
+  value (§8.7.2) covers what the operation read, so the value loses it
+  where a module policy governs what led to the choice (§3.8.4). A value
+  that an operation computes, from one operand or from several, is a new
+  value. It has only the integrity that all operands and the branch label
+  share and that LABEL-15 lets survive a computation. A constant chosen by
+  a condition has no author either, also where a person wrote what the
+  condition reads.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -1151,7 +1154,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   or a model's result. A URL that holds a field above the release ceiling is
   refused whatever its link's text shows. An inside link whose reference was
   taken from a list the viewer may not read is refused though its target is
-  public. No request leaves the client for any of these before an activation.
+  public. A view can choose between URLs that a person typed. The link is
+  refused where the viewer alone may read what the choice depends on. No
+  request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is

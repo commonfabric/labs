@@ -742,7 +742,7 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
                 for (field, value) in &mut row.fields {
-                    let label = self.with_branch(value.clone())?.label;
+                    let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
                     self.charge(1)?;
                     self.admit(

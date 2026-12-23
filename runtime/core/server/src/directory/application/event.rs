@@ -3218,8 +3218,9 @@ impl Execution<'_> {
                 return Ok(id);
             }
             // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. Stage the executor's
-            // exact label with the row and the consumed gesture.
+            // evidence or a role's confidentiality, and a firing can store
+            // another person's text. Stage the executor's exact label with
+            // the row and the consumed gesture.
             let reviewed = claim.is_some()
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
@@ -3230,7 +3231,7 @@ impl Execution<'_> {
                     && !shape.integrity().iter().any(|atom| match atom {
                         IntegrityAtom::ExternalIngest(_) => true,
                         IntegrityAtom::PolicyCertified { enforcer: None, .. } => reviewed,
-                        _ => false,
+                        atom => atom.is_authorship(),
                     })
             {
                 return Err(ReasonClass::Policy);

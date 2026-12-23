@@ -2628,6 +2628,29 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 
     #[test]
+    fn t_label_42_a_view_can_choose_between_typed_links() {
+        for (write, destination) in [
+            (
+                "s.bookmark=e.value;",
+                r#"<a href={s.flag ? "" : s.bookmark}>Bookmark</a>"#,
+            ),
+            (
+                r#"s.bookmarks.push({url:e.value,label:"Saved"});"#,
+                r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
+            ),
+        ] {
+            check_link_copy(write, destination, false, LinkOutcome::Direct);
+        }
+        // The link would tell its destination what the condition read.
+        check_link_copy(
+            "s.bookmark=e.value;",
+            r#"<a href={s.hidden ? "" : s.bookmark}>Bookmark</a>"#,
+            false,
+            LinkOutcome::Withheld,
+        );
+    }
+
+    #[test]
     fn t_label_42_exported_control_and_early_return_are_withheld() {
         let link = "<a href={s.bookmark}>Bookmark</a>";
         check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Withheld);
@@ -2666,7 +2689,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
         use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
         let source = r#"
-import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal,type Confidential,type PerUser} from '@commonfabric/pattern-language';
 type State = {
  flag:Default<boolean,false>; secret:Default<string,"secret">; bookmark:string; composed:string; selected:string;
  attested:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
@@ -2674,6 +2697,7 @@ type State = {
  authField:AuthoredByCurrentUser<string>;
  required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
  bookmarks:Default<{url:string;label:string}[],[]>;
+ hidden:PerUser<Confidential<Default<boolean,false>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>>;
 };
 const save=handler<{value:string},State>((e,s)=>{
  WRITE

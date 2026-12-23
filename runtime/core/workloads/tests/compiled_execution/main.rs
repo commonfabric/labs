@@ -4580,11 +4580,21 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     }
 }
 
+/// Who may read a text that an event holds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Readers {
+    Everyone,
+    /// Only Carol, by the label of the event that holds the text.
+    CarolByEvent,
+    /// Only Carol, by the text's own label.
+    Carol,
+}
+
 /// Returns the texts that the events of a rule hold, each with its authors and
-/// with whether only Carol may read it. `form` writes the text to send as
+/// with who may read it. `form` writes the text to send as
 /// `<<text>>`. Alice wrote the first task's text, Bob the second one's, and
 /// Carol what the conditions read, which is private to Carol.
-fn sent_texts(helper: &str, form: &str) -> BTreeSet<(String, String, bool)> {
+fn sent_texts(helper: &str, form: &str) -> BTreeSet<(String, String, Readers)> {
     use commonfabric_core_exec::issues::Candidates;
     let form = form
         .replace("<<", "once(send,{text:")
@@ -4633,9 +4643,13 @@ export const Work=pattern((s:PatternState<State>)=>{{
     let mut found = BTreeSet::new();
     while let Some((datum, private_outside)) = pending.pop() {
         let label = app.labels.resolve(&datum.label).unwrap();
-        // What a record holds has the confidentiality of the record as well.
-        let private = private_outside || label.confidentiality() == private;
+        let own = label.confidentiality() == private;
         if let Value::Text(body) = &*datum.value {
+            let readers = match (own, private_outside) {
+                (true, _) => Readers::Carol,
+                (false, true) => Readers::CarolByEvent,
+                (false, false) => Readers::Everyone,
+            };
             let authors: Vec<_> = label
                 .integrity()
                 .iter()
@@ -4647,7 +4661,7 @@ export const Work=pattern((s:PatternState<State>)=>{{
             found.insert((
                 String::from_utf16(&body.to_utf16()).unwrap(),
                 authors.join(","),
-                private,
+                readers,
             ));
         }
         let inner = match &*datum.value {
@@ -4656,7 +4670,7 @@ export const Work=pattern((s:PatternState<State>)=>{{
             Value::Some(inner) | Value::Union { payload: inner, .. } => vec![inner],
             _ => vec![],
         };
-        pending.extend(inner.into_iter().map(|datum| (datum, private)));
+        pending.extend(inner.into_iter().map(|datum| (datum, own || private_outside)));
     }
     found
 }
@@ -4666,64 +4680,92 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let (first, last) = (("go", "alice"), ("stop", "bob"));
     let both = [first, last];
     let (first, last, both) = (&[first][..], &[last][..], &both[..]);
-    for (helper, form, expected) in [
-        ("", "s.tasks.map(t=><<t.text>>)", both),
-        ("", "<<s.tasks.at(0)?.text??'none'>>", first),
-        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both),
-        ("", "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)", both),
-        ("", "s.tasks.map(t=><<t.note??t.text>>)", both),
-        ("", "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)", both),
-        ("", "<<s.tasks.find(t=>t.ready)?.text??'none'>>", first),
+    use Readers::{Carol, CarolByEvent, Everyone};
+    for (helper, form, expected, readers) in [
+        ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
+        ("", "<<s.tasks.at(0)?.text??'none'>>", first, Everyone),
+        (
+            "",
+            "<<s.tasks.at(s.tasks.filter(t=>t.ready).length-1)?.text??'none'>>",
+            last,
+            Carol,
+        ),
+        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
+        ("", "s.tasks.map(t=><<!t.ready?'none':t.text>>)", both, Carol),
+        ("", "s.tasks.map(t=><<(t.ready&&t.text)||'none'>>)", both, Carol),
+        ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
+        // The condition decides whether there is an event, not its text.
+        (
+            "",
+            "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)",
+            both,
+            CarolByEvent,
+        ),
+        ("", "<<s.tasks.find(t=>t.ready)?.text??'none'>>", first, Carol),
         (
             "",
             "<<s.tasks.reduce((a,t)=>t.ready?t.text:a,'none')>>",
             last,
+            Carol,
         ),
         (
             "const pick=(t:Task)=>t.text;",
             "s.tasks.map(t=><<pick(t)>>)",
             both,
+            Everyone,
         ),
         (
             "const pick=(t:Task)=>{switch(t.kind){case 'a':return t.text;default:return 'none';}};",
             "s.tasks.map(t=><<pick(t)>>)",
             both,
+            Carol,
         ),
         (
             "const pick=(ts:Task[])=>{let last='none';for(const t of ts){if(t.ready)last=t.text;}return last;};",
             "<<pick(s.tasks)>>",
             last,
+            Carol,
         ),
         (
             "const pick=(ts:Task[])=>{for(const t of ts){if(t.ready)return t.text;}return 'none';};",
             "<<pick(s.tasks)>>",
             first,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);return m.get('go')??'none';};",
+            "<<pick(s.tasks)>>",
+            first,
+            Everyone,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);const n=ts.filter(t=>t.ready).length;return m.get(n>1?'stop':'go')??'none';};",
+            "<<pick(s.tasks)>>",
+            last,
+            Carol,
         ),
     ] {
         let mut found = sent_texts(helper, form);
         found.retain(|(_, authors, _)| !authors.is_empty());
-        // Who may read a text depends on what a condition read.
-        let guarded = [helper, form]
-            .iter()
-            .any(|t| t.contains("t.ready") || t.contains("switch"));
         let expected = expected.iter();
-        let expected = expected.map(|&(text, author)| (text.into(), author.into(), guarded));
+        let expected = expected.map(|&(text, author)| (text.into(), author.into(), readers));
         assert_eq!(found, expected.collect(), "{helper} {form}");
     }
 }
 
 #[test]
 fn a_text_that_a_rule_composes_has_no_author() {
-    for (form, expected, private) in [
-        ("s.tasks.map(t=><<t.text+'!'>>)", "go!", false),
-        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on", false),
-        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO", false),
+    use Readers::{Carol, Everyone};
+    for (form, expected, readers) in [
+        ("s.tasks.map(t=><<t.text+'!'>>)", "go!", Everyone),
+        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on", Everyone),
+        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO", Everyone),
         // Carol decided it and did not write it.
-        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", true),
+        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", Carol),
     ] {
         let found = sent_texts("", form);
         assert!(
-            found.contains(&(expected.into(), String::new(), private)),
+            found.contains(&(expected.into(), String::new(), readers)),
             "{form} {found:?}"
         );
         assert!(
