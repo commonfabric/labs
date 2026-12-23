@@ -14,6 +14,8 @@ pub enum Translation {
     // The keys are copied. Only the values can hold fields to select.
     Map(Box<Self>),
     Record(Vec<MemberColumn>),
+    /// The translation of each case. Both sides give a case the same tag.
+    Union(PlanTable<u32, Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +33,7 @@ impl Translation {
         match self {
             Self::Copy => true,
             Self::Array(value) => value.direct(),
+            Self::Union(cases) => cases.values().all(Self::direct),
             Self::Optional(_) | Self::OptionalColumn(_) | Self::Map(_) | Self::Record(_) => false,
         }
     }
@@ -465,11 +468,20 @@ impl<'a> Match<'a> {
                 },
                 _,
             ) => self.copy(to, from),
-            // A plan does not state the tag of a case, so a field added to one
-            // case could make it match another. The union is matched whole.
+            // The type of a plain case tells it from the others, as `null` from
+            // a record. A plan does not state the tag of a case, so with a
+            // second record a field added to one could make it match the other.
+            // Such a union is matched whole.
             (TypeDef::Union { cases: a }, TypeDef::Union { cases: b }) => {
-                for (&a, &b) in a.values().zip(b.values()) {
-                    self.translate(a, b, depth + 1)?;
+                if !a.keys().eq(b.keys()) {
+                    return None;
+                }
+                let mut cases = PlanTable::new();
+                for ((&tag, &a), &b) in a.iter().zip(b.values()) {
+                    cases.insert(tag, self.translate(a, b, depth + 1)?);
+                }
+                if cases.values().filter(|case| !case.direct()).count() == 1 {
+                    return Some(Translation::Union(cases));
                 }
                 self.copy(to, from)
             }

@@ -28,10 +28,12 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
-    fn source(list: &str) -> String {
+    fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, principalOf, type Default, type PatternState}} from "@commonfabric/pattern-language";
+import {{handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
+{functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
@@ -42,7 +44,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list`, an expression over the state `s` and the verb `send`.
     pub fn new(list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(list));
+        Self::with_functions("", list)
+    }
+
+    /// Compiles `list` with functions that it can call.
+    pub fn with_functions(functions: &str, list: &str) -> Self {
+        let compiled = compile_pattern(&Self::source(functions, list));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -158,6 +165,31 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             (direct, expected) => panic!("{:?} {:?}", direct.as_ref().err(), expected.err()),
         }
         direct
+    }
+
+    /// Reads the list as a view does, where a failed row fails by itself. In a
+    /// pattern with a user interface this is the list that it renders.
+    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let query = self.plan.views.values().last().unwrap().query;
+        Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .available_query(
+            query,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        )
     }
 
     /// Checks that `value` has every label that `expected` has.
@@ -473,6 +505,41 @@ fn a_fault_in_one_row_refuses_the_list() {
     let list = r#"{ list: s.tasks.map((t) => ({ v: "x".repeat(t.text === "a" ? -1 : 1) })) }"#;
     assert!(with_secret(list, "a").list().is_err());
     assert_eq!(with_secret(list, "z").seen().len(), 3);
+}
+
+#[test]
+fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
+    // The private text decides whether the second row fails.
+    let list = r#"{ list: s.tasks.map((t) => ({ v: "x".repeat(t.text === "a" ? -1 : 1) })) }"#;
+    let mut shown = Vec::new();
+    for secret in ["a", "z"] {
+        let mut tasks = with_secret(list, secret);
+        let public = tasks.labels.public();
+        let rows = tasks.view().unwrap().rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].record.reason().is_some(), secret == "a");
+        assert_ne!(rows[1].record.label, public);
+        shown.push([0, 2, 3].map(|i| {
+            let record = &rows[i].record;
+            assert!(record.reason().is_none() && record.label == public);
+            let mut text = String::new();
+            show(record, &public, &mut text);
+            (rows[i].id, text)
+        }));
+    }
+    assert_eq!(shown[0], shown[1]);
+}
+
+#[test]
+fn a_view_that_a_row_ends_covers_the_rows_before_it() {
+    // The last row fails for a public reason, after the private text was read.
+    let list = r#"{ list: s.tasks.filter((t) => t.text !== "z" && "x".repeat(t.rank === 4 ? -1 : 1) === "x").map((t) => ({ v: t.rank })) }"#;
+    let mut tasks = with_secret(list, "a");
+    let public = tasks.labels.public();
+    let Err(unavailable) = tasks.view() else {
+        panic!("a failed filter has no result")
+    };
+    assert_ne!(unavailable.label, public);
 }
 
 #[test]

@@ -77,6 +77,7 @@ impl LocalCollection {
         let capacity = match &*datum.value {
             Value::Array(items) | Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
+            Value::Reason(_) => 0,
             _ => unreachable!(),
         };
         Self {
@@ -341,6 +342,43 @@ impl Datum {
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
+
+    /// Joins the labels of this value and of every value that it holds.
+    pub fn joined_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
+        let mut label = self.label.clone();
+        let mut parts: Vec<_> = self.children().collect();
+        while let Some(part) = parts.pop() {
+            label = labels.join_ids(&label, &part.label)?;
+            parts.extend(part.children());
+        }
+        Ok(label)
+    }
+
+    /// Whether this value is a failed computation, which a view goes on
+    /// without (VIEW-79). No other reason is a failure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    }
+
+    /// Whether this value or one that it holds is a failed computation.
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed() || self.children().any(Self::has_failure)
+    }
+
+    /// Gives the first-ranked reason that this value, or one that it holds, is
+    /// unavailable (VIEW-80).
+    pub fn reason(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason) => Some(reason),
+            _ => self
+                .children()
+                .filter_map(Self::reason)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority()),
+        }
+    }
 }
 
 impl Value {
@@ -492,6 +530,16 @@ impl Value {
                 VALUE_ACCOUNTED_BYTES.saturating_add(payload.value.key_allocation_bytes())
             }
             value => value.allocation_bytes(),
+        }
+    }
+
+    /// Whether the value is `NaN`, also as a case of a union. It has a key, but
+    /// `===` holds for no value beside it, not even for another `NaN`.
+    pub(super) fn is_nan(&self) -> bool {
+        match self.key_payload() {
+            Self::Number(n) => f64::from_bits(n.bits()).is_nan(),
+            Self::Union { payload, .. } => payload.value.is_nan(),
+            _ => false,
         }
     }
 

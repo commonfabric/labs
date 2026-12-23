@@ -333,7 +333,9 @@ that holds its plan's hash and its owner.
   the reader's type too. The cases of a tagged union are compared in the
   order the source declares them. A plan does not state their tags, so the
   check does not find a source that renames a tag, or that reorders cases
-  whose fields have the same types. No registry
+  whose fields have the same types. Where a union has one record and its
+  other cases are plain values, such as `null`, the fields of that record
+  are matched by name. No registry
   of field identifiers is shared between patterns. The binding stores the map
   from each of the reader's field identifiers to the source's, and from
   then on the two agree by identifier, so a rename that either lock
