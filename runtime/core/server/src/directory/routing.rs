@@ -12258,7 +12258,7 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(5),
+                default: Some(4),
                 ..Default::default()
             },
         )?;
@@ -12436,6 +12436,9 @@ export default pattern((s: PatternState<State>) => {{
             assert_eq!(check(&other, None, &both, lock_mode).await?, refused);
         }
         // A room starts with the source, the lock and the plan of another space.
+        // A space that has the pattern does not start it again.
+        let (_, room) = send(&space, None, &both, LockMode::Check, true, true).await?;
+        assert_eq!(room, Some(SaveResult::Refused));
         let (_, room) = send(&other, None, &swapped, LockMode::Check, true, true).await?;
         assert!(
             matches!(room, Some(SaveResult::Mismatch { .. })),
@@ -12458,19 +12461,15 @@ export default pattern((s: PatternState<State>) => {{
         let same = check(&single, None, &edited_single, LockMode::Check).await?;
         assert_eq!(same.as_ref(), Ok(&single.1));
 
-        // A stored source that does not compile shows no names. Then only a
-        // single request keeps its number.
-        let several = install_with(&both, "export default 1;")?;
-        assert_eq!(
-            check(&several, None, &both, LockMode::Update).await?,
-            refused
-        );
-        let one = install_with(&source(FIRST, "first.pending"), "export default 1;")?;
-        let updated = check(&one, None, &edited_single, LockMode::Update).await?;
-        assert_eq!(
-            updated.unwrap().relations.active["entry#default/const:first/once:say"],
-            one.1.relations.active["entry#default/request/0"]
-        );
+        // A stored source that does not compile shows no names, so the author
+        // decides, also about a single request.
+        let unnamed = install_with(&edited_single, "export default 1;")?;
+        for lock_mode in [LockMode::Check, LockMode::Update] {
+            assert_eq!(
+                check(&unnamed, None, &edited_single, lock_mode).await?,
+                refused
+            );
+        }
 
         let named = |updated: &PlanLock| {
             let old = &space.1.relations.active;

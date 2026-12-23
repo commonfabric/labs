@@ -284,18 +284,27 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
     assert!(message.contains("/request/0"), "{message}");
 }
 
+/// The lock does not show which request had the number, also if there is one.
 #[test]
-fn the_only_request_continues_the_only_number() {
-    let source = requests(&[FIRST]);
-    let named = first(&source).updated_lock;
-    let old = numbered(&named, &[(FIRST_SITE, "/request/0")]);
-    let checked = compiled(compile(&source, Some(&old), LockMode::Check));
-    assert_eq!(checked.updated_lock, old);
-    assert_eq!(update(&source, &old), named);
-
-    // A dialog has another kind of number, so it does not continue one of `once`.
-    let dialog = requests(&[r#"const tax = llmDialog({system: "tax"});"#]);
-    refused(compile(&dialog, Some(&old), LockMode::Update), "PLAN-11");
+fn a_number_goes_to_no_request_without_the_source_of_the_lock() {
+    let base = first(&requests(&[FIRST])).updated_lock;
+    let old = numbered(&base, &[(FIRST_SITE, "/request/0")]);
+    for source in [FIRST, SECOND] {
+        for lock_mode in [LockMode::Check, LockMode::Update] {
+            refused(
+                compile(&requests(&[source]), Some(&old), lock_mode),
+                "PLAN-11",
+            );
+        }
+    }
+    let [from, to] = ["/request/0", FIRST_SITE].map(|site| format!("entry#default{site}"));
+    let decision = Edits {
+        renames: vec![(from, to)],
+        ..Default::default()
+    };
+    let edits = [("relations", decision)];
+    let named = compile_with(&requests(&[FIRST]), Some(&old), LockMode::Update, &edits);
+    assert_eq!(compiled(named).updated_lock, base);
 }
 
 /// A pattern with `body`, which declares what `shown` reads.
@@ -396,6 +405,34 @@ fn a_reference_has_the_name_that_the_source_gives_it() {
     let message = refused(response, "PLAN-11");
     assert!(message.contains("slot:Right"), "{message}");
 
+    // A row and the state can have a reference in the same field.
+    let rooms = |list: &str, shown: &str| {
+        notes(&[], &format!("{{{list}.map((room) => {shown})}}")).replace(
+            "type State = {",
+            "interface Room {left: Editor}\ntype State = {rooms: Default<Room[], []>; ",
+        )
+    };
+    let base = first(&rooms("s.rooms", "<room.left/>")).updated_lock;
+    let site = "/map:rooms/slot:room.left";
+    assert_eq!(numbers(&base, site).len(), 1, "{base:?}");
+    let response = compile(
+        &rooms("s.rooms", "<s.left/>"),
+        Some(&base),
+        LockMode::Update,
+    );
+    let message = refused(response, "PLAN-11");
+    assert!(message.contains("map:rooms/slot:left"), "{message}");
+    // Each of these lists has the rows of `rooms`.
+    for list in [
+        "Array.from(s.rooms)",
+        "[...s.rooms]",
+        "s.rooms.filter((room) => s.log === \"\")",
+        "(s.log === \"\" ? s.rooms : [])",
+    ] {
+        let lock = first(&rooms(list, "<room.left/>")).updated_lock;
+        assert_eq!(numbers(&lock, site), numbers(&base, site), "{list}");
+    }
+
     let either = "const child = (s.log === \"\" ? s.left : s.right)({});";
     let response = compile(&notes(&[either], "{child.title}"), None, LockMode::Init);
     let message = refused(response, "PLAN-12");
@@ -419,15 +456,6 @@ fn the_name_of_the_state_does_not_matter() {
     assert_ne!(renamed, source);
     let same = compiled(compile(&renamed, Some(&base), LockMode::Check));
     assert_eq!(same.updated_lock, base);
-}
-
-#[test]
-fn a_lock_with_other_named_requests_gives_no_number_to_a_new_one() {
-    let base = first(&requests(&[FIRST, SECOND])).updated_lock;
-    let old = numbered(&base, &[(FIRST_SITE, "/request/0")]);
-    let response = compile(&requests(&[THIRD]), Some(&old), LockMode::Update);
-    let message = refused(response, "PLAN-11");
-    assert!(message.contains("/request/0"), "{message}");
 }
 
 #[test]

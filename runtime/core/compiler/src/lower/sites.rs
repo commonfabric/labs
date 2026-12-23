@@ -19,36 +19,6 @@ pub(super) struct Site {
     pub target: String,
 }
 
-/// What a lock shows about a request. A request does not continue one of
-/// another group. The lock does not show which operation of `Other` it is.
-#[derive(PartialEq, Eq)]
-enum Request {
-    Agent,
-    Dialog,
-    Other,
-}
-
-impl Request {
-    fn of(target: &str) -> Self {
-        match target {
-            "agent" => Self::Agent,
-            "llmDialog" => Self::Dialog,
-            _ => Self::Other,
-        }
-    }
-
-    fn locked(lock: &crate::PlanLock, path: &str) -> Self {
-        let policy = format!("{path}:MaxConfidentiality");
-        if lock.policies.active.contains_key(&policy) {
-            Self::Agent
-        } else if lock.handlers.active.contains_key(&format!("{path}/append")) {
-            Self::Dialog
-        } else {
-            Self::Other
-        }
-    }
-}
-
 /// The parameter that holds the state in a pattern body. A name leaves it out,
 /// so that its spelling does not matter.
 pub(super) fn state(params: &FormalParameters) -> Option<SymbolId> {
@@ -56,62 +26,79 @@ pub(super) fn state(params: &FormalParameters) -> Option<SymbolId> {
     id.symbol_id.get()
 }
 
-/// The name that an expression is about, such as `tasks` for `s.tasks`. With
-/// `follow` this is the handler that a constant such as `save(s)` binds.
-/// Otherwise it is the collection at the start of a chain such as
-/// `s.tasks.filter(open)`.
+/// The name that an expression is about, such as `tasks` for `s.tasks` and for
+/// `s.tasks.filter(open)`. An expression that chooses or joins has the names of
+/// all its sources. The state itself has no name.
 fn last_name<'a>(
     graph: &Graph<'a, '_>,
     file: &str,
     state: Option<SymbolId>,
     expr: &'a Expression<'a>,
-    follow: bool,
 ) -> Option<String> {
-    let mut expr = expr.get_inner_expression();
-    for _ in 0..64 {
-        expr = match expr {
-            Expression::Identifier(id) => {
-                let init = graph
-                    .symbol(file, id)
-                    .and_then(|key| graph.initializer(&key))
-                    .filter(|init| follow && matches!(init, Expression::CallExpression(_)));
-                let Some(init) = init else {
-                    return Some(id.name.to_string());
-                };
-                init
-            }
-            Expression::StaticMemberExpression(member) => {
-                let mut names = vec![member.property.name.as_str()];
-                let mut object = member.object.get_inner_expression();
-                while let Expression::StaticMemberExpression(member) = object {
-                    names.push(member.property.name.as_str());
-                    object = member.object.get_inner_expression();
-                }
-                if let Expression::Identifier(id) = object
-                    && graph
-                        .symbol(file, id)
-                        .is_none_or(|(_, id)| Some(id) != state)
-                {
-                    names.push(id.name.as_str());
-                }
-                names.reverse();
-                return Some(names.join("."));
-            }
-            Expression::CallExpression(call) => match call.callee.get_inner_expression() {
-                Expression::StaticMemberExpression(member) if !follow => {
-                    member.object.get_inner_expression()
-                }
-                callee if follow => return last_name(graph, file, state, callee, false),
-                _ => call
-                    .arguments
-                    .first()?
-                    .as_expression()?
-                    .get_inner_expression(),
-            },
-            _ => return None,
+    let name = |expr| last_name(graph, file, state, expr);
+    let all = |names: Vec<String>| (!names.is_empty()).then(|| names.join(","));
+    let both = |a, b| all([a, b].into_iter().filter_map(name).collect());
+    let symbol = |id| graph.symbol(file, id).map(|(_, symbol)| symbol);
+    let expr = expr.get_inner_expression();
+    if let Some(member) = expr.get_member_expr() {
+        let object = name(member.object());
+        let Some(property) = member.static_property_name() else {
+            return object;
         };
+        return Some(match object {
+            Some(object) => format!("{object}.{property}"),
+            None => property.to_string(),
+        });
     }
-    None
+    let call = match expr {
+        Expression::Identifier(id) => {
+            let own = symbol(id).is_some_and(|id| Some(id) == state);
+            return (!own).then(|| id.name.to_string());
+        }
+        Expression::ConditionalExpression(e) => return both(&e.consequent, &e.alternate),
+        Expression::LogicalExpression(e) => return both(&e.left, &e.right),
+        Expression::ArrayExpression(array) => {
+            let spreads = array.elements.iter().filter_map(|element| match element {
+                ArrayExpressionElement::SpreadElement(spread) => name(&spread.argument),
+                _ => None,
+            });
+            return all(spreads.collect());
+        }
+        Expression::CallExpression(call) => call,
+        _ => return None,
+    };
+    // A method is about its object. A function, such as one of `Array`, is about
+    // its first argument.
+    let object = call.callee.get_member_expr().map(|member| member.object());
+    let object = object.filter(|object| {
+        !matches!(object.get_inner_expression(), Expression::Identifier(id) if symbol(id).is_none())
+    });
+    name(match object {
+        Some(object) => object,
+        None => call.arguments.first()?.as_expression()?,
+    })
+}
+
+/// The name of the handler that a verb runs, such as `save` for a constant that
+/// binds `save(s)`.
+fn handler_name<'a>(
+    graph: &Graph<'a, '_>,
+    file: &str,
+    state: Option<SymbolId>,
+    verb: &'a Expression<'a>,
+) -> Option<String> {
+    let verb = verb.get_inner_expression();
+    let bound = match verb {
+        Expression::Identifier(id) => graph
+            .symbol(file, id)
+            .and_then(|key| graph.initializer(&key)),
+        verb => Some(verb),
+    };
+    let handler = match bound {
+        Some(Expression::CallExpression(call)) => &call.callee,
+        _ => verb,
+    };
+    last_name(graph, file, state, handler)
 }
 
 /// What a request calls. Only `once` names a handler.
@@ -125,7 +112,7 @@ pub(super) fn request_target<'a>(
     let handler = (operation == "once")
         .then(|| call.arguments.first()?.as_expression())
         .flatten()
-        .and_then(|handler| last_name(graph, file, state, handler, true));
+        .and_then(|verb| handler_name(graph, file, state, verb));
     match handler {
         Some(handler) => format!("{operation}:{handler}"),
         None => operation.into(),
@@ -155,7 +142,7 @@ pub(super) fn reference_target(
         }
         None => calls
             .find(|(_, (_, ty, _))| matches!(ty, Ty::Pattern(..)))
-            .and_then(|(_, (call, _, _))| last_name(graph, file, state, &call.callee, false)),
+            .and_then(|(_, (call, _, _))| last_name(graph, file, state, &call.callee)),
     };
     let kind = if slot.is_some() { "slot" } else { "call" };
     match name {
@@ -227,7 +214,7 @@ fn place(
             && let Some(member) = call.callee.as_member_expression()
             && start >= member.span().end
         {
-            let name = last_name(graph, file, state, member.object(), false);
+            let name = last_name(graph, file, state, member.object());
             parts.push((*from, format!("/map:{}", name.unwrap_or_default())));
         }
     }
@@ -245,23 +232,6 @@ fn place(
     Ok(parts.into_iter().map(|(_, name)| name).collect())
 }
 
-/// Returns true if the lock names a site of this kind in the pattern. The lock
-/// was then made from a source whose sites have names.
-fn names_some(lock: &crate::PlanLock, root: &str, prefix: &str) -> bool {
-    let kind = prefix.trim_start_matches('/');
-    let start = format!("{root}/");
-    let mut paths = lock.derived_sites.active.keys();
-    paths.any(|path| {
-        path.starts_with(&start)
-            && !crate::lock::is_numbered(path)
-            && if prefix == REQUEST {
-                lock.relations.active.contains_key(path)
-            } else {
-                path.rsplit('/').next().is_some_and(|n| n.starts_with(kind))
-            }
-    })
-}
-
 /// Returns the path of each site in the lock. A path has the place of the site
 /// and what the site calls, so no other site changes it.
 ///
@@ -277,27 +247,8 @@ pub(super) fn paths(
     sites: &[Site],
     decl: &mut Declarations,
 ) -> Result<Vec<String>> {
-    let request = graph.request;
-    let numbers = |prefix: &str| {
-        let locked = request
-            .lock
-            .iter()
-            .flat_map(|l| l.derived_sites.active.keys());
-        let start = format!("{root}{prefix}");
-        locked
-            .filter(|path| {
-                path.strip_prefix(&start)
-                    .is_some_and(|n| n.parse::<u32>().is_ok())
-            })
-            .cloned()
-            .collect::<Set<_>>()
-    };
-    let mut locked = Map::new();
     let mut names = Vec::new();
     for site in sites {
-        locked
-            .entry(site.prefix)
-            .or_insert_with(|| numbers(site.prefix));
         let place = place(graph, file, state, body, site.start)?;
         names.push(format!("{root}{place}/{}", site.target));
     }
@@ -305,27 +256,18 @@ pub(super) fn paths(
     for name in &names {
         *uses.entry(name).or_default() += 1;
     }
+    let mode = graph.request.lock_mode;
+    let locked = |path: &String| {
+        let lock = graph.request.lock.as_ref();
+        lock.is_some_and(|lock| lock.derived_sites.active.contains_key(path))
+    };
     let mut paths = Vec::new();
     for (site, name) in sites.iter().zip(&names) {
-        let numbered = &locked[site.prefix];
-        let of_kind = sites.iter().filter(|s| s.prefix == site.prefix).count();
-        let old = match request.lock_mode {
-            LockMode::Stored | LockMode::NameSites => {
-                Some(format!("{root}{}{}", site.prefix, site.number))
-                    .filter(|path| numbered.contains(path))
-            }
-            LockMode::Check | LockMode::Update if of_kind == 1 && numbered.len() == 1 => {
-                numbered.first().cloned().filter(|path| {
-                    request.lock.as_ref().is_some_and(|lock| {
-                        let same = Request::locked(lock, path) == Request::of(&site.target);
-                        (site.prefix != REQUEST || same) && !names_some(lock, root, site.prefix)
-                    })
-                })
-            }
-            _ => None,
-        };
-        let named = |lock: &crate::PlanLock| lock.derived_sites.active.contains_key(name);
-        let old = old.filter(|_| !request.lock.as_ref().is_some_and(named));
+        // Only the source that the lock was made from shows which site a number
+        // stands for. In the other modes, a number is a removed site.
+        let old = matches!(mode, LockMode::Stored | LockMode::NameSites)
+            .then(|| format!("{root}{}{}", site.prefix, site.number))
+            .filter(|path| locked(path) && !locked(name));
         if uses[name] > 1 && old.is_none() {
             return Err(graph.error(
                 file,
@@ -335,15 +277,13 @@ pub(super) fn paths(
                  one a constant with its own name.",
             ));
         }
-        let Some(old) = old else {
-            paths.push(name.clone());
-            continue;
-        };
-        let update = request.lock_mode == LockMode::Update;
-        if update || (request.lock_mode == LockMode::NameSites && uses[name] == 1) {
+        if let Some(old) = &old
+            && mode == LockMode::NameSites
+            && uses[name] == 1
+        {
             decl.renames.push((old.clone(), name.clone()));
         }
-        paths.push(if update { name.clone() } else { old });
+        paths.push(old.unwrap_or_else(|| name.clone()));
     }
     Ok(paths)
 }

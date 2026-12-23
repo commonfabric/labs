@@ -698,13 +698,11 @@ pub(super) fn declarations<'a>(
                 // Only a dialog has an input for its response. A lock that lists
                 // one for another request keeps it while the request is there.
                 let response = format!("response:{path}");
-                let renamed = decl.renames.iter().find(|(_, to)| *to == path);
-                let locked = renamed.map(|(from, _)| format!("response:{from}"));
                 if name == "llmDialog"
-                    || req.lock.as_ref().is_some_and(|lock| {
-                        let locked = locked.as_ref().unwrap_or(&response);
-                        lock.exports.active.contains_key(locked)
-                    })
+                    || req
+                        .lock
+                        .as_ref()
+                        .is_some_and(|lock| lock.exports.active.contains_key(&response))
                 {
                     decl.exports.push(response);
                 }

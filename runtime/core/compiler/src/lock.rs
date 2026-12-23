@@ -114,8 +114,8 @@ pub struct Declarations {
     pub exports: Vec<String>,
     pub policies: Vec<String>,
 
-    /// The sites that the lock numbers by their order, with their names. A
-    /// rename applies to everything that the site declares.
+    /// The sites that the lock numbers by their order, with their names, for
+    /// `NameSites`. A rename applies to everything that the site declares.
     pub renames: Vec<(String, String)>,
 }
 
@@ -481,12 +481,8 @@ impl PlanLock {
 
     /// Gives sites other names. The identifiers of everything that a site
     /// declares stay the same.
-    pub(crate) fn rename_sites(
-        &mut self,
-        renames: &[(String, String)],
-    ) -> Vec<(String, String, String, u32)> {
-        let mut done = Vec::new();
-        for (section, scope) in self.sections() {
+    pub(crate) fn rename_sites(&mut self, renames: &[(String, String)]) {
+        for (_, scope) in self.sections() {
             for (from, to) in renames {
                 let names: Vec<_> = scope
                     .active
@@ -495,12 +491,10 @@ impl PlanLock {
                     .collect();
                 for (name, new, id) in names {
                     scope.active.remove(&name);
-                    scope.active.insert(new.clone(), id);
-                    done.push((section.into(), name, new, id));
+                    scope.active.insert(new, id);
                 }
             }
         }
-        done
     }
 }
 
@@ -604,22 +598,10 @@ impl LockMode {
         };
         require(lock.lineage == lineage, "lineage mismatch")?;
         let reserved = lock.normalize()?;
-        let mut diff = Diff::default();
-        if !self.keeps_numbers() {
-            // The author's own decision about a site comes first.
-            let decided = |name: &String| {
-                edits.values().any(|e| {
-                    e.retire.contains(name) || e.renames.iter().any(|(from, _)| from == name)
-                })
-            };
-            let mut renames = declarations.renames.clone();
-            renames.retain(|(from, _)| !decided(from));
-            diff.renamed = lock.rename_sites(&renames);
-        }
         let mut state = Reconcile {
             lineage,
             reserved,
-            diff,
+            diff: Diff::default(),
             mode: self,
             edits: site_edits(edits, &mut lock, declarations),
         };
