@@ -340,9 +340,23 @@ pub(super) fn open<'a>(
             )
             .map_err(debug)?,
             Setup::Standalone(space) => {
+                // A caller cannot supply an input that reads another
+                // instance's member, or the row that a handler captures.
                 let derived = source.names[&ScopeName::Export]
                     .iter()
-                    .filter_map(|(path, &id)| path.starts_with("member:").then_some(InputId(id)))
+                    .filter(|&(path, id)| {
+                        path.starts_with("member:")
+                            || path.starts_with("capture:")
+                                && root.inputs.get(&InputId(*id)).is_some_and(|input| {
+                                    matches!(
+                                        root.types[input.ty.0 as usize],
+                                        TypeDef::Reference {
+                                            kind: RefKind::RowRef { .. }
+                                        }
+                                    )
+                                })
+                    })
+                    .map(|(_, &id)| InputId(id))
                     .collect();
                 let view = space
                     .instantiate_resolved(

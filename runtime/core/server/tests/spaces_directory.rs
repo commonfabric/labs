@@ -66,6 +66,7 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         Delegation::issue(
             &key(issuer),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -150,6 +151,88 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         Control::Refused { .. }
     ));
     server.stop().await;
+}
+
+/// T-IDENT-18.
+#[tokio::test]
+async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Server::configured(first.path(), 99, SessionConfig::default()).await;
+    let b = Server::configured(second.path(), 98, SessionConfig::default()).await;
+    let start = now() / 1000 * 1000;
+    let link = |server| {
+        Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(key(server).did().clone()),
+            Kind::Represents,
+            Scope::ALL,
+            start,
+            Some(start + 86_400_000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let grant = link(99);
+    let saved = genesis(1, 1, start);
+    let enroll = |addr| {
+        open_enrolled(
+            addr,
+            2,
+            vec![grant.clone()],
+            None,
+            vec![],
+            vec!["base".into()],
+            Some(saved.clone()),
+        )
+    };
+    assert!(matches!(enroll(a.addr).await.1, Control::Welcome { .. }));
+    let mut owner = a.connect(1).await;
+    let home = (id(1), create(&mut owner, &saved).await);
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Delegate(key(2).did().clone()),
+    )
+    .unwrap();
+    let args = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(proof.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        invoke(
+            &mut owner,
+            event(home, 7, SpaceVerbId::RevokeDelegation, args, None)
+        )
+        .await
+        .outcomes[0]
+            .kind,
+        Outcome::Committed { .. }
+    ));
+    assert!(matches!(enroll(a.addr).await.1, Control::Refused { .. }));
+    // The person has never used the second server. The genesis makes no home
+    // there for a delegation that names the first.
+    assert!(matches!(enroll(b.addr).await.1, Control::Refused { .. }));
+    assert!(matches!(
+        b.open(2, vec![link(98)]).await.1,
+        Control::Refused { .. }
+    ));
+    // It also opens no session once the person has a home there, where a
+    // delegation that names the second server does.
+    let mut owner = b.connect(1).await;
+    create(&mut owner, &saved).await;
+    assert!(matches!(enroll(b.addr).await.1, Control::Refused { .. }));
+    assert!(matches!(
+        b.open(2, vec![grant.clone()]).await.1,
+        Control::Refused { .. }
+    ));
+    assert!(matches!(
+        b.open(2, vec![link(98)]).await.1,
+        Control::Welcome { .. }
+    ));
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test]
@@ -691,6 +774,7 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
