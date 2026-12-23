@@ -154,6 +154,9 @@ held to the same standard.
 - [`plans/`](plans/README.md) — pending implementation plans
 - [Write a compiled pattern](common/patterns/compiled.md) — guided example
   from an entry module through installation and update
+- [Updating patterns and updating the runtime](common/concepts/updating-patterns-and-the-runtime.md) — who is
+  responsible for an update, who is asked, and what a runtime change does about
+  patterns that are already installed
 - [`history/`](history/README.md) — archived point-in-time records (see
   above), listed in [`history/INDEX.md`](history/INDEX.md)
 - [`check.md`](check.md) — how the TypeScript code blocks embedded in these

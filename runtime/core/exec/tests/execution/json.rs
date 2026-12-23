@@ -5,6 +5,8 @@ use super::*;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_oplib::Fuel;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
 use commonfabric_core_verify::InstalledPlan;
 
@@ -314,7 +316,9 @@ fn stringified(body: &str, source: &str) -> Value {
 /// Runs a handler whose body is `body`, for one event text.
 fn handled(body: &str, source: &str) -> (App, Run) {
     let pattern = r#"
-        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        interface Line { id: string; note?: string }
+        type Order = { id: string; note?: string | null };
         type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
         type Mark = Shape | { kind: "bent"; name: string };
         type State = { out: Default<string, ""> };
@@ -426,6 +430,288 @@ fn json_keeps_null_apart_from_a_missing_field() {
 }
 
 #[test]
+fn decode_gives_a_value_or_a_reason_for_each_item() {
+    let body = r#"
+        const page: { items: unknown[]; next?: string } = JSON.parse(text);
+        const read = (item: unknown): string => {
+            const order = decode<Order>(item);
+            if (order.status === "rejected") return order.reason;
+            return order.value.id + (order.value.note === null ? " null" : order.value.note ?? " absent");
+        };
+        s.out = page.items.map((item) => read(item)).join("; ") + (page.next ?? "");
+    "#;
+    assert_eq!(
+        stringified(
+            body,
+            r#"{"next":".","items":[{"note":null,"id":"a","x":[1]},{"id":1},{"id":"b"},null,[],{"id":"c","note":"!"}]}"#,
+        ),
+        text(
+            "a null; decode at id: expected a string, found a number; b absent; \
+             decode: expected an object, found null; decode: expected an object, found an array; c!."
+        ),
+    );
+    // An item of a row type is a plain record.
+    let body = r#"
+        const item: unknown = JSON.parse(text);
+        const line = decode<Line>(item);
+        s.out = line.status === "fulfilled" ? JSON.stringify(line.value) : line.reason;
+    "#;
+    assert_eq!(stringified(body, r#"{"id":"a"}"#), text(r#"{"id":"a"}"#));
+    assert_eq!(
+        stringified(body, r#"{"id":"a","note":null}"#),
+        text("decode at note: expected a string, found null")
+    );
+    // An unknown value keeps its contents.
+    let item = r#"{"a":[null,true,-1.5,"\ud800\n\u00e9"],"b":{}}"#;
+    let body = "const x: unknown = JSON.parse(text); s.out = JSON.stringify(x);";
+    assert_eq!(
+        stringified(body, item),
+        text(&item.replace(r"\u00e9", "\u{e9}"))
+    );
+    // Equal values have the same text at every place in a type.
+    let item = r#"{"b":[1.0,{"d":1,"c":-0}],"a":0,"a":"x"}"#;
+    let kept = r#"{"a":"x","b":[1,{"c":0,"d":1}]}"#;
+    for (ty, source, written) in [
+        ("unknown", "ITEM", "ITEM"),
+        ("unknown[]", "[ITEM, null]", "[ITEM,null]"),
+        (
+            "{ items: unknown[] | null }",
+            r#"{"items":[1],"\u0069tems":[ITEM]}"#,
+            r#"{"items":[ITEM]}"#,
+        ),
+        (
+            "{ items: unknown[] | null }",
+            r#"{"items":null}"#,
+            r#"{"items":null}"#,
+        ),
+        (
+            "{ pair?: [number, unknown] }",
+            r#"{"pair":[1, ITEM]}"#,
+            r#"{"pair":[1,ITEM]}"#,
+        ),
+        (
+            "{ kind: 'a'; item: unknown } | { kind: 'b' }",
+            r#"{"item":ITEM,"kind":"a"}"#,
+            r#"{"item":ITEM,"kind":"a"}"#,
+        ),
+    ] {
+        let body = format!("const x: {ty} = JSON.parse(text); s.out = JSON.stringify(x);");
+        assert_eq!(
+            stringified(&body, &source.replace("ITEM", item)),
+            text(&written.replace("ITEM", kept)),
+            "{ty}"
+        );
+    }
+    // The outer value still has to match.
+    let body = "const x: { item: unknown } = JSON.parse(text); s.out = JSON.stringify(x);";
+    let (_, run) = handled(body, "{}");
+    assert_eq!(
+        run.result.unwrap_err().fault,
+        RunFault::FailedAssertion("JSON.parse at item: expected a value, found nothing".into())
+    );
+}
+
+#[test]
+fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
+    let mut app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const order = (text: string) => {
+            const item: unknown = JSON.parse(text);
+            return decode<{ id: string; lines: (number | null)[] }>(item);
+        };
+        const copy = (text: string): string => {
+            const page: { items: unknown[]; next?: unknown } = JSON.parse(text);
+            return `${JSON.stringify(page)}${page.items.length > 1}${page.next === undefined}`;
+        };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const read = order(text);
+            s.out = read.status === "fulfilled" ? read.value.id : copy(text) + read.reason;
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    fn labels(datum: &Datum, found: &mut Vec<TimedLabel>) {
+        found.push(datum.label.clone());
+        match &*datum.value {
+            Value::Union { payload, .. } => labels(payload, found),
+            Value::Record(fields) => fields.values().for_each(|field| labels(field, found)),
+            Value::Array(items) => items.iter().for_each(|item| labels(item, found)),
+            _ => {}
+        }
+    }
+    // The union, its record, the status, and the value with its parts or the
+    // reason. An element that can be `null` is a union with a part of its own.
+    for (source, parts, copied) in [
+        (r#"{"id":"a","lines":[1,null]}"#, 10, false),
+        (r#"{"id":1,"items":[{"b":1,"a":-0},null]}"#, 4, true),
+        (r#"{"items":[],"next":null}"#, 4, true),
+        ("[", 0, false),
+    ] {
+        let results = app.compare_executors(source);
+        let mut found = vec![];
+        for result in results.iter().flatten() {
+            if matches!(&*result.value, Value::Union { .. }) {
+                labels(result, &mut found);
+            }
+        }
+        assert_eq!(found.len(), parts, "{source}");
+        for label in found {
+            let label = app.labels.resolve(&label).unwrap();
+            assert_eq!(
+                label.confidentiality(),
+                &[vec![Atom::User("alice".into())]],
+                "{source}"
+            );
+        }
+        let texts = results.iter().flatten();
+        let texts = texts.filter(|result| matches!(&*result.value, Value::Text(_)));
+        assert_eq!(texts.count(), usize::from(copied), "{source}");
+    }
+}
+
+/// `JSON.parse` writes the text of such a value, so its bytes are UTF-8.
+#[test]
+fn a_value_of_other_bytes_than_utf_8_is_no_json() {
+    let app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const read = decode<string>(JSON.parse(text) as unknown);
+            s.out = read.status;
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+        "#,
+    );
+    let plan = app.installed.verified().executable();
+    let text = |ty: &TypeId| plan.types[ty.0 as usize] == TypeDef::String;
+    let shape = |c: &Constant| matches!(c, Constant::Json { ty, .. } if text(ty));
+    let shape = ConstantId(plan.constants.iter().position(shape).unwrap() as u32);
+    let decode = |bytes: &[u8]| {
+        let item = commonfabric_core_ir::plan::Bytes(bytes.to_vec());
+        plan.decode_json(shape, &item, &mut Fuel::new(10_000))
+    };
+    assert_eq!(
+        decode(br#""a""#).unwrap(),
+        Literal::String { value: "a".into() }
+    );
+    let refused = decode(b"\"\xff\"").unwrap_err();
+    assert!(matches!(refused, JsonError::Operation(_)), "{refused:?}");
+}
+
+/// `count` items with `fields` fields each, and their type.
+fn items(count: usize, fields: usize, text: &str) -> (String, String) {
+    let texts = (1..fields).map(|n| format!(r#""field{n}":"{text}""#));
+    let item: Vec<_> = texts.chain([r#""loaves":2"#.into()]).collect();
+    let item = format!("{{{}}}", item.join(","));
+    let types = (1..fields).map(|n| format!("field{n}: string"));
+    let types: Vec<_> = types.chain(["loaves: number".into()]).collect();
+    (
+        format!("[{}]", vec![item; count].join(",")),
+        types.join("; "),
+    )
+}
+
+/// An event has the fuel to store the page of an importer item by item. It pays
+/// for reading the text of each item, also when the page is only a list.
+#[test]
+fn an_event_decodes_and_stores_a_page_item_by_item() {
+    for (count, fields, value, stored) in [
+        (100, 3, "abcdefghijkl", true),
+        (1_500, 3, "abcdefghijkl", false),
+        (100, 20, "abcdefghijkl", true),
+        (500, 20, "abcdefghijkl", true),
+        (500, 20, "abcdefghijkl", false),
+        (500, 20, "日本語日本語日本語日本語", false),
+    ] {
+        let (items, types) = items(count, fields, value);
+        let page = format!(r#"{{"items":{items}}}"#);
+        let decoded = "const read = decode<Order>(item);
+            if (read.status === 'rejected') throw new Error('refused');
+            const order = read.value;";
+        let used = [
+            ("{ items: Order[] }", "page.items", "const order = item;", &page),
+            ("{ items: unknown[] }", "page.items", decoded, &page),
+            ("unknown[]", "page", decoded, &items),
+        ]
+        .map(|(ty, list, read, source)| {
+            let store = if stored { "s.orders.push(order);" } else { "" };
+            let mut app = App::new(&format!(
+                r#"
+                import {{decode, handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+                type Order = {{ {types} }};
+                type State = {{ out: Default<string, "">; orders: Default<Order[], []> }};
+                const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+                    const page: {ty} = JSON.parse(text);
+                    let loaves = 0;
+                    for (const item of {list}) {{ {read} loaves += order.loaves; {store} }}
+                    s.out = String(loaves);
+                }});
+                export default pattern((s: PatternState<State>) => ({{out: s.out, count: s.orders.length, load: load(s)}}));
+                "#
+            ));
+            let run = app.load(source);
+            assert!(run.result.is_ok(), "{count} {fields} {ty}: {:?}", run.result);
+            assert_eq!(app.written(&run, "out"), text(&(2 * count).to_string()));
+            run.fuel_used
+        });
+        if !stored {
+            assert!(2 * used[1] < 5 * used[0], "{count} {fields}: {used:?}");
+        }
+    }
+}
+
+#[test]
+fn a_decoded_value_a_reason_and_a_branch_on_them_carry_the_label_of_the_item() {
+    let mut app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { raw: Default<string, "">; value: Default<string, "">; reason: Default<string, "">; status: Default<string, ""> };
+        const load = handler<void, State>((_, s) => {
+            const item: unknown = JSON.parse(s.raw);
+            const order = decode<{ id: string }>(item);
+            if (order.status === "fulfilled") s.value = order.value.id;
+            else s.reason = order.reason;
+        });
+        const look = handler<void, State>((_, s) => {
+            const item: unknown = JSON.parse(s.raw);
+            s.status = decode<{ id: string }>(item).status === "fulfilled" ? "yes" : "no";
+        });
+        export default pattern((s: PatternState<State>) => ({value: s.value, reason: s.reason, status: s.status, load: load(s), look: look(s)}));
+    "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let raw = app.field("raw");
+    // The fields that receive the results are public. The status alone tells
+    // whether the item matched, so a write that depends on it is refused too.
+    for (source, handler) in [
+        (r#"{"id":"a"}"#, "load"),
+        (r#"{"id":"a"}"#, "look"),
+        (r#"{"id":1}"#, "load"),
+        (r#"{"id":1}"#, "look"),
+    ] {
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        let secret = Datum::new(text(source), private.clone());
+        row.fields.insert(raw, secret);
+        let (run, _) = app.send(handler, Value::Record(BTreeMap::new()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{source} {handler}: {refused:?}"
+        );
+        assert_eq!(refused.label, private, "{source} {handler}");
+    }
+}
+
+#[test]
 fn json_writes_a_union_after_a_guard_leaves_one_case() {
     let body = r#"
         const shape: Shape = JSON.parse(text);
@@ -508,6 +794,11 @@ fn a_handler_changes_the_array_that_json_parse_or_split_returns() {
             "const xs: string[][] = JSON.parse(text); xs.push(['c']); s.out = JSON.stringify(xs.map((x) => x.length));",
             r#"[["a","b"]]"#,
             "[2,1]",
+        ),
+        (
+            "const read = decode<number[]>(JSON.parse(text) as unknown); if (read.status === 'rejected') return; const xs = read.value.slice(); xs.push(3); s.out = JSON.stringify([xs, read.value]);",
+            "[1,2]",
+            "[[1,2,3],[1,2]]",
         ),
         (
             "const xs = text.split(','); xs.push('c'); s.out = xs.join('');",
@@ -660,5 +951,65 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
             };
             assert_eq!(outcome, Some(expected), "{owner} {viewer} {name}");
         }
+    }
+}
+
+#[test]
+fn a_handler_converts_a_page_up_to_the_limit_of_a_string() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    // An event pays for reading its own text. The 1,000,000 units of the
+    // handler pay for the result, once to write it and once to store it.
+    let item = r#"<li class="entry item"><a href="/a">word</a></li>"#;
+    let page = format!("<ul>{}", item.repeat((1_048_576 - 4) / item.len()));
+    let run = app.load(&page);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let Value::Text(markdown) = app.written(&run, "out") else {
+        panic!("the field holds text");
+    };
+    assert!(String::from_utf16_lossy(&markdown.to_utf16()).ends_with("- [word](/a)"));
+    let hostile = "<b><!--".repeat(1_048_576 / 7);
+    assert!(app.load(&hostile).result.is_ok());
+    assert!(app.load(&"word ".repeat(90_000)).result.is_ok());
+    let refused = app.load(&"word ".repeat(110_000)).result.unwrap_err();
+    assert_eq!(refused.fault, RunFault::FuelExhausted);
+}
+
+#[test]
+fn markdown_keeps_the_label_of_the_html() {
+    let mut app = App::new(
+        r#"
+        import {handler, htmlToMarkdown, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { s.out = htmlToMarkdown(text); });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let run = app.load("<p>a <b>b</b><!-- c -->");
+    assert_eq!(app.written(&run, "out"), text("a **b**"));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    // The field that receives the text is public. A text without visible
+    // content is refused too.
+    for html in ["<p>a", "<!-- a -->"] {
+        let html = Datum::new(text(html), private.clone());
+        let (run, _) = app.send("load", Value::Record([(0, html)].into()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private);
     }
 }

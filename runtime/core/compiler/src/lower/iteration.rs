@@ -1617,7 +1617,10 @@ impl<'a> Lower<'a, '_> {
             && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
         {
             if !array.allocations.all_local {
-                return Err(f.fail("use `push` on a local array or assign a new array to state"));
+                return Err(f.fail(
+                    "`push` changes an array that this function made. Copy another one first, as \
+                     in `const copy = xs.slice()`, or assign a new array to the state",
+                ));
             }
             let values = args
                 .iter()

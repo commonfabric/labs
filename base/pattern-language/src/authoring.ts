@@ -289,6 +289,23 @@ export declare function principalOf(
 /** Gives the SHA-256 hash of the bytes, which has 32 bytes. */
 export declare function sha256(bytes: Uint8Array): Uint8Array;
 
+/**
+ * Checks an item of parsed JSON against the type `T`. An item that does not
+ * match gives the reason, and the other items are not affected.
+ */
+export declare function decode<T>(
+  item: unknown,
+):
+  | { status: "fulfilled"; value: T }
+  | { status: "rejected"; reason: string };
+
+/**
+ * Converts the visible content of an HTML document or fragment to Markdown.
+ * Scripts, styles, comments and hidden elements are left out. Only a handler
+ * can call it.
+ */
+export declare function htmlToMarkdown(html: string): string;
+
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
     NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,

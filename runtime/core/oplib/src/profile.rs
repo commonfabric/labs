@@ -3,6 +3,7 @@
 use crate::{
     Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
+    markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     value::ScalarValue,
@@ -166,6 +167,14 @@ macro_rules! profile {
             )*
         ];
     };
+}
+
+impl BootstrapLibraryOp {
+    /// Reports whether the browser build leaves the operation out. Then only a
+    /// handler can use it, and the browser does not predict that handler.
+    pub fn server_only(id: u32) -> bool {
+        id == Self::HtmlToMarkdown as u32
+    }
 }
 
 profile! {
@@ -361,6 +370,8 @@ profile! {
     111 => BytesToHex [Bytes] [] None, String, None, Execute::Direct(bytes::to_hex);
     112 => BytesFromText [String] [] None, Bytes, None, Execute::Direct(bytes::encode);
     113 => BytesToText [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::decode);
+    114 => HtmlToMarkdown [String] [] None, String, None,
+        Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
     115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
 }
 

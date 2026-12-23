@@ -21,6 +21,20 @@ mod bytes;
 pub mod collections;
 #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 mod compact;
+#[cfg(feature = "html")]
+mod html;
+#[cfg(feature = "html")]
+mod markdown;
+#[cfg(not(feature = "html"))]
+mod markdown {
+    use crate::{Fuel, collections::Error, text::Text};
+
+    /// The browser build has no converter. The compiler allows the operation
+    /// only in a handler, and the browser does not predict that handler.
+    pub(crate) fn from_html(_: &Text, _: &mut Fuel) -> Result<Text, Error> {
+        Err(Error::UnknownOperation)
+    }
+}
 pub mod numeric;
 pub mod profile;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]

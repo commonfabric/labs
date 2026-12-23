@@ -400,6 +400,188 @@ fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
     );
 }
 
+/// Gives numbers that look random and are the same in each run.
+struct Pseudorandom(u64);
+
+impl Pseudorandom {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, choices: &[&'a str]) -> &'a str {
+        choices[self.below(choices.len())]
+    }
+}
+
+fn append_json(random: &mut Pseudorandom, depth: usize, out: &mut String) {
+    const STRINGS: &[&str] = &[
+        r#""""#,
+        r#""a""#,
+        r#""b\u0061c""#,
+        r#""10""#,
+        r#""9""#,
+        r#""01""#,
+        r#""4294967295""#,
+        r#""é✓🎈""#,
+        r#""\n\t\b\f\r\"\\\/""#,
+        r#""\u0001\u001f\u007f""#,
+        r#""\ud83c\udf88""#,
+        r#""\ud83c""#,
+        r#""\udf88 \ud83c""#,
+        r#""a rather long name for a field""#,
+    ];
+    const SCALARS: &[&str] = &[
+        "null",
+        "true",
+        "false",
+        "0",
+        "-0",
+        "1.0",
+        "-12.50",
+        "1e3",
+        "1E+400",
+        "-1e400",
+        "1e-400",
+        "0.1e1",
+        "123456789012345678901",
+        "5e-324",
+    ];
+    out.push_str(random.pick(&["", "", " ", "\n\t"]));
+    match random.below(if depth < 5 { 6 } else { 2 }) {
+        0 => out.push_str(random.pick(SCALARS)),
+        1 => out.push_str(random.pick(STRINGS)),
+        kind => {
+            let (open, close) = if kind < 4 { ('[', ']') } else { ('{', '}') };
+            out.push(open);
+            for index in 0..random.below(6) {
+                if index > 0 {
+                    out.push(',');
+                }
+                if open == '{' {
+                    out.push_str(random.pick(STRINGS));
+                    out.push_str(random.pick(&[":", " : "]));
+                }
+                append_json(random, depth + 1, out);
+            }
+            out.push(close);
+        }
+    }
+    out.push_str(random.pick(&["", "", "\r\n"]));
+}
+
+/// Names a whole document as text.
+struct WholeText;
+
+impl collections::Forms for WholeText {
+    fn is_text(&self, _: u32) -> bool {
+        true
+    }
+    fn element(&self, _: u32, _: usize) -> Option<u32> {
+        None
+    }
+    fn field(&self, _: u32, _: &[u16], _: &mut Fuel) -> Result<Option<u32>, Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn json_read_as_text_has_one_form_for_each_value() {
+    for (source, expected) in [
+        (
+            r#" { "b" : 2, "a" : 1, "10" : 3, "9" : 4, "01": 5 } "#,
+            r#"{"9":4,"10":3,"01":5,"a":1,"b":2}"#,
+        ),
+        (
+            r#"{"a":1,"b":[],"a":{"d":null,"c":{}}}"#,
+            r#"{"a":{"c":{},"d":null},"b":[]}"#,
+        ),
+        // The order of the characters, and not of their UTF-16 code units.
+        (
+            "{\"\u{1f600}\":1,\"\u{e000}\":2,\"\\ud800\":3}",
+            "{\"\\ud800\":3,\"\u{e000}\":2,\"\u{1f600}\":1}",
+        ),
+        ("[-0, 1.0, 1E3, 0.10, 1e400]", "[0,1,1000,0.1,null]"),
+        (
+            r#"["\u0061\/\n", "\ud83d\ude00"]"#,
+            "[\"a/\\n\",\"\u{1f600}\"]",
+        ),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let mut fuel = Fuel::new(10_000);
+        let document = collections::read_json_as(&units, Some((&WholeText, 0)), &mut fuel);
+        let text = String::from_utf16(&document.ok().unwrap().texts[0]).unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn json_read_as_text_is_what_the_writer_gives_for_the_value() {
+    // Both readers accept the same texts, and refuse the others at the same place.
+    fn compare(source: &[u16]) -> bool {
+        let (mut read, mut rewritten) = (Fuel::new(1 << 30), Fuel::new(1 << 30));
+        let expected = collections::read_json(source, &mut read)
+            .map(|data| collections::canonical_json(data, &mut read).unwrap());
+        let actual = collections::read_json_as(source, Some((&WholeText, 0)), &mut rewritten)
+            .map(|document| document.texts);
+        let accepted = expected.is_ok();
+        assert_eq!(
+            actual,
+            expected.map(|text| vec![text]),
+            "{}",
+            String::from_utf16_lossy(source)
+        );
+        accepted
+    }
+    let mut random = Pseudorandom(0x9e37_79b9_7f4a_7c15);
+    let mut accepted = [0; 2];
+    for _ in 0..20_000 {
+        let mut source = String::new();
+        append_json(&mut random, 0, &mut source);
+        let mut units: Vec<_> = source.encode_utf16().collect();
+        accepted[0] += usize::from(compare(&units));
+        // Damage one place. Unpaired surrogates and control characters are among
+        // the replacements.
+        let at = random.below(units.len());
+        match random.below(3) {
+            0 => drop(units.remove(at)),
+            1 => units.truncate(at),
+            _ => {
+                let unit = [34, 44, 45, 46, 48, 58, 91, 92, 93, 101, 123, 125, 1, 0xd83c];
+                units[at] = unit[random.below(unit.len())];
+            }
+        }
+        accepted[1] += usize::from(compare(&units));
+    }
+    assert_eq!(accepted[0], 20_000);
+    assert!((2_000..15_000).contains(&accepted[1]), "{accepted:?}");
+
+    let nested = |depth| format!("{}1{}", r#"[{"a":"#.repeat(depth), "}]".repeat(depth));
+    let array = |length| format!("[{}1]", "1,".repeat(length - 1));
+    let object = |length| {
+        let fields: Vec<_> = (0..length).map(|n| format!(r#""{n}":{n}"#)).collect();
+        format!("{{{}}}", fields.join(","))
+    };
+    let repeated = format!(
+        "{{{}\"a\":1}}",
+        r#""a":[],"#.repeat(collections::MAX_ELEMENTS)
+    );
+    for (source, expected) in [
+        (nested(collections::MAX_DEPTH / 2), true),
+        (nested(collections::MAX_DEPTH / 2 + 1), false),
+        (array(collections::MAX_ELEMENTS), true),
+        (array(collections::MAX_ELEMENTS + 1), false),
+        (object(collections::MAX_ELEMENTS), true),
+        (object(collections::MAX_ELEMENTS + 1), false),
+        (repeated, true),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        assert_eq!(compare(&units), expected, "{source:.60}");
+    }
+}
+
 #[cfg(all(feature = "browser", not(feature = "server")))]
 #[test]
 fn browser_leaves_search_to_the_confirmed_window() {
