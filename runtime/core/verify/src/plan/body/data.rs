@@ -199,6 +199,30 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(InvalidReferenceKind);
                     };
                     let contract = s.interface(interface)?;
+                    if kind == LibraryOpId::MEMBER_QUERY {
+                        require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                        let contract = s
+                            .plan
+                            .interface
+                            .requires
+                            .get(&interface)
+                            .ok_or(InvalidBinding)?;
+                        let query = contract
+                            .queries
+                            .get(&ExportQueryId(field.0))
+                            .ok_or(InvalidBinding)?;
+                        let ([arg], [parameter]) = (rest, query.parameters.as_slice()) else {
+                            return Err(OperandType);
+                        };
+                        require(
+                            matches!(parameter.source, ParameterSource::Caller)
+                                && !matches!(s.ty(query.row_type)?, TypeDef::Row { .. }),
+                            InvalidBinding,
+                        )?;
+                        self.typed(*arg, parameter.ty)?;
+                        self.exact_result(Some(query.row_type))?;
+                        return Ok(0);
+                    }
                     if matches!(
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE

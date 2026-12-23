@@ -68,6 +68,32 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Read another instance's query
+
+Declare the part of the provider you use. For example, a board that takes
+a page and returns a revision can have the type
+`InstanceRef<{ detail: (page: { number: number; start: number }) => { revision: number } }>`.
+In a derived value, use
+`state.board.detail({ number: state.selected, start: 0 }).revision`.
+The page is a single argument. Match its fields by name and type. The board
+can return additional fields. Call a query from a view or derived value.
+Use a verb to request a change.
+
+Bind the board's instance address when you
+[create or rebind the reader](../../development/cf.md). A reader follows
+changes to both the page and the board. Each viewer reads with their own
+access to the board. To display a fallback to a sender, check
+`myRole(state.board) === "sender"` before reading from it. A viewer with
+no role cannot read the role or the query.
+
+Prefer filtering at the provider. A leading equality on a stored field can
+use an index built for that reader's snapshot. Building the index visits the
+source rows. Different labels, a large key set or an unsupported predicate
+can require a scan. When an instance is bound, the server writes a line that
+starts with `Instance query binding` to its log for each query that can scan,
+and says whether an index can serve it. The reply to `cf bind` does not
+include that line.
+
 ## Read JSON text
 
 Declare the type of the result. `JSON.parse` checks the text against it.
