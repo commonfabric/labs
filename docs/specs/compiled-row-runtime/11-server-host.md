@@ -238,8 +238,10 @@ no second way to write.
 
 ### Compiling
 
-The server compiles the bundles that sessions send it. The compiler is not
-trusted for what a plan means in either mode below, because the core
+The server compiles the bundles that sessions send it, and the bundles of
+releases that its spaces installed
+([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)). The compiler
+is not trusted for what a plan means in either mode below, because the core
 verifies every plan before it installs it (D16). The two modes differ in
 what the server's own process relies on.
 
@@ -249,7 +251,8 @@ what the server's own process relies on.
   it. In the _in-process_ mode a compile runs on a compile worker's thread
   in the server's process. The isolated mode is the default. The
   in-process mode is for a server whose one operator writes every bundle
-  it compiles, and for tests.
+  it compiles, and for tests. In that mode the server does not compile the
+  bundle of a release that came from another server.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
   return the same bytes (PLAN-3). For an isolated compile, the server
   starts the executable returned by `std::env::current_exe()` at its hidden

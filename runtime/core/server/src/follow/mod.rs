@@ -2,6 +2,7 @@
 //! reads one source snapshot and stages outside every destination writer.
 
 mod carry;
+mod compare;
 mod event;
 mod exchange;
 mod stage;
@@ -11,7 +12,7 @@ use super::{
     SpaceId,
     create::{Lease, Live, Shared, checkpoint},
 };
-use crate::{HostResult, interconnect::GateRefusal, lifecycle::now};
+use crate::{HostResult, compile::CompilePool, interconnect::GateRefusal, lifecycle::now};
 use commonfabric_core_exec::space_instance::{
     PrincipalId,
     following::{self as api, Follow, Status},
@@ -24,7 +25,10 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{LineageId, PlanHash},
 };
-use commonfabric_core_store::space::follow::{FollowHistory, RecordedStatement};
+use commonfabric_core_store::{
+    binding::StoredSourceBundle,
+    space::follow::{FollowHistory, RecordedStatement},
+};
 use commonfabric_core_verify::InstalledPlan;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -61,6 +65,7 @@ pub(crate) struct Service {
     mirrors: Mutex<BTreeMap<Key, Weak<Mirror>>>,
     proofs: Mutex<Proofs>,
     plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
+    compared: compare::Compared,
 }
 
 /// A parked destination keeps its follows. Pin proofs by the active
@@ -169,6 +174,7 @@ struct Runtime {
     handle: tokio::runtime::Handle,
     config: exchange::Config,
     workers: Arc<Semaphore>,
+    compiler: compare::Compiler,
 }
 
 struct Mirror {
@@ -215,7 +221,12 @@ impl Drop for Subscription {
 }
 
 impl Service {
-    pub(crate) fn start(&self, shared: &Arc<Shared>, key: Arc<SigningKey>) -> HostResult<()> {
+    pub(crate) fn start(
+        &self,
+        shared: &Arc<Shared>,
+        key: Arc<SigningKey>,
+        compiler: Weak<CompilePool>,
+    ) -> HostResult<()> {
         let config = exchange::Config::open(shared, key.clone())?;
         let runtime = Runtime {
             key,
@@ -223,6 +234,7 @@ impl Service {
             handle: tokio::runtime::Handle::current(),
             workers: Arc::new(Semaphore::new(config.workers)),
             config,
+            compiler: compare::Compiler::new(compiler),
         };
         self.runtime
             .set(runtime)
@@ -295,6 +307,7 @@ impl Service {
             let _ = s.0.opened.send((id, directory.lease(id)));
             s.0.changed.notify_one();
         }
+        compare::start(&directory, live);
         Ok(())
     }
 

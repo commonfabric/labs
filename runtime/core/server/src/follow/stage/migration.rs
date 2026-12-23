@@ -212,7 +212,11 @@ async fn a_space_does_not_park_between_two_pages_of_a_migration() {
     let shared = directory.shared.clone();
     shared
         .following
-        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
         .unwrap();
     let mut genesis = Genesis {
         space_id: id,

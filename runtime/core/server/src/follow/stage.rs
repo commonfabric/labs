@@ -857,10 +857,9 @@ fn look(
     if changed || installed {
         live.publication_changed(installed)?;
     }
+    compare::start(dir, live);
     if installed {
         dir.invalidate_home(id);
-    }
-    if installed {
         // The next refresh looks for a release that follows this one, also
         // if the copy that this one replaced cannot be deleted now.
         again.unfinished.insert(id, Unfinished::Continues);
@@ -889,7 +888,11 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     let shared = directory.shared.clone();
     shared
         .following
-        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
         .unwrap();
     let [sealed, open] = [[1; 32], [2; 32]];
     for id in [sealed, open] {

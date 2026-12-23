@@ -330,6 +330,8 @@ following space has none in the publisher's.
   ([LIFE-62](13-lifecycle-and-migration.md#saving-a-pattern)), and writes
   the upgrade record of FOLLOW-29. Where the follow keeps source and the
   statement names a bundle, the bundle is stored with its source record.
+  The server compares the two afterwards
+  ([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)).
   Otherwise the plan is installed with no bundle (LIFE-58), and its source
   is requested from the source space.
 
