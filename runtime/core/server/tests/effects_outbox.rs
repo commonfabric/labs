@@ -813,6 +813,33 @@ fn retry_policy_bounds_attempts_and_preserves_each_egress() {
     assert_eq!(sink.record().effects, [id]);
 }
 
+/// The store writes the payload again when the attempt number grows.
+#[test]
+fn a_large_request_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let retried = SinkSpec {
+        max_retries: 1,
+        ..spec(true)
+    };
+    let mut d = open(dir.path(), retried.clone());
+    let mut payload = vec![b'x'; 3 << 20];
+    payload[0] = b'/';
+    let large = OutboxRequest {
+        payload_bytes: payload,
+        ..request()
+    };
+    let id = submit(&mut d, retried, 1, vec![large]).outbox[0].idempotency_key;
+    let mut sink = TestSink::new(dir.path(), true);
+    sink.mode = Mode::Error(Failure::Closed);
+    d.dispatch(&mut sink, 1010).unwrap();
+    sink.mode = Mode::Immediate;
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 2);
+    let answer = OutboxResponse::Ok(b"ok".to_vec());
+    assert_settled(&d, id, State::Completed, answer);
+}
+
 #[test]
 fn restoring_a_pre_send_backup_recovers_egress_without_a_second_effect() {
     let dir = tempfile::tempdir().unwrap();

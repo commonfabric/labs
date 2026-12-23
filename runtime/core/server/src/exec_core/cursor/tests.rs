@@ -853,6 +853,44 @@ export const Feed = pattern((s: PatternState<State>) => ({
     assert_eq!(load.windows[&items].rows, Some(3));
 }
 
+#[test]
+fn a_window_loads_every_row_only_if_the_shared_value_reads_them() {
+    for (value, rows) in [
+        (
+            r#"["low", "medium", "high"].map(name => name.length)"#,
+            Some(3),
+        ),
+        ("s.items.map(item => item.rank)", None),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => {{
+  const sizes = {value};
+  return {{
+    [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+      .map(i => <p>{{sizes.filter(size => size > 2).length}}</p>)}}</main>
+  }};
+}});"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let shares = plan
+            .queries
+            .values()
+            .flat_map(|query| &query.nodes)
+            .any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            });
+        assert!(shares);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{value}");
+    }
+}
+
 /// The lock names a presence relation by its storage, and not by the scope
 /// it shares with session fields (LANG-28).
 #[test]
