@@ -4073,9 +4073,16 @@ impl Shared {
                     m.positions = None;
                 }
                 // The queue delivers the view. The directory sends the events
-                // of the calls that the view reads for this person.
+                // of the calls that the view reads for this person. The queue
+                // refuses a single read that finds no place in the session.
+                let admitted = |sub_id: &u32| {
+                    let subs = peer.subs.lock().expect("session subscriptions");
+                    !options.once
+                        || !subs.contains_key(sub_id)
+                            && subs.len() < peer.limits.max_subscriptions_per_session
+                };
                 let read = match &message {
-                    ClientMessage::Subscribe(m) => {
+                    ClientMessage::Subscribe(m) if admitted(&m.sub_id) => {
                         let view = commonfabric_core_ir::plan::ViewId(m.view);
                         let instance = m.instance.as_slice().try_into().ok();
                         instance
@@ -4109,7 +4116,8 @@ impl Shared {
                         == Some(&id.to_vec());
                     let mut held = None;
                     if subscribed || options.once {
-                        slot.update(|live| {
+                        slot.update(|mut live| {
+                            live.application.writer = Arc::downgrade(peer);
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),
@@ -4441,7 +4449,8 @@ impl Shared {
                         let mut held = None;
                         let stage = StageGuard::begin(id, peer, live);
                         peer.send_for(id, bytes);
-                        slot.update(|live| {
+                        slot.update(|mut live| {
+                            live.application.writer = Arc::downgrade(peer);
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),

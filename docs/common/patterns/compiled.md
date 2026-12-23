@@ -790,7 +790,10 @@ Write `once<PerUser<Result>>(verb, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
 sent the first time that the person opens a page that reads the call, or changes
 something themselves, while `event` has a value. It runs as that person.
-Nothing is sent for a person who may only read the space.
+Nothing is sent for a person who may only read the space. Opening a page sends
+the calls of the page's own pattern. The calls of an instance that is embedded
+in the page are sent when the person opens that instance's own page or changes
+something in it.
 
 Members can share a list in which one of them may not read every row, or not
 every result of a call. Write the callback so that this does not stop the other

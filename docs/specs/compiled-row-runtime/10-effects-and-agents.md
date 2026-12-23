@@ -291,9 +291,11 @@ leaves from a handler's commit.
   space-scope issue fires for the latest state, on written rows and never on
   demand, and runs as its writer (VIEW-90). The rule of a user-scope issue
   fires for one user at a time, on that user's own act: a commit of theirs
-  after which the event has a value for them, or a subscription of theirs
-  becoming the first of theirs to read the call's value while it has one,
-  which is the demand transition of VIEW-63 taken for that user alone. It runs
+  after which the event has a value for them, or a subscription of theirs that
+  starts to read the call's value while it has one and they may write to the
+  space. That is the demand transition of VIEW-63 taken for that user alone. A
+  subscription reads the calls of every list in its template, including one
+  that a condition hides at the time. It runs
   as that user. Its handler writes the marker and sends the event, in one
   commit, with an identifier minted from the marker (DATA-17), so the event is
   admitted once however often the firing is delivered (VIEW-65). The key is
