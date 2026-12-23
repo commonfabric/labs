@@ -85,6 +85,7 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
             Some(lock().as_bytes()),
             Default::default(),
             configured,
+            true,
         )
         .unwrap()
     };
@@ -168,13 +169,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
     }
 }
 
@@ -215,7 +216,7 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
 }
 
 #[test]
@@ -268,6 +269,27 @@ fn window() -> SortedWindow {
 }
 
 #[test]
+fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
+    let other = RelationId(REL.0 + 1);
+    let mut named = Named {
+        posting_query: None,
+        seeks: Default::default(),
+        relations: [REL, other].into(),
+        windows: [(REL, window())].into(),
+        search: None,
+        appends: Default::default(),
+        evaluates: true,
+    };
+    assert!(!named.independent_windows());
+    let mut page = window();
+    page.relation = other;
+    named.windows.insert(other, page);
+    assert!(named.independent_windows());
+    named.windows.get_mut(&other).unwrap().rows = None;
+    assert!(!named.independent_windows());
+}
+
+#[test]
 fn a_second_use_of_a_window_relation_requires_all_rows() {
     let plan = fixture();
     let names = Named {
@@ -277,6 +299,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -370,7 +393,7 @@ fn an_offline_execution_loads_the_complete_projection() {
 }
 
 #[test]
-fn an_internal_event_has_no_peer_summary() {
+fn an_event_without_a_session_has_no_direct_projection() {
     assert!(direct(Some(()), None::<()>, false, false).is_none());
 }
 
@@ -459,7 +482,8 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
-            false
+            false,
+            true
         )
         .is_none()
     );
@@ -773,22 +797,11 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
     );
 }
 
-/// The lock names a presence relation by its storage, and not by the scope
-/// it shares with session fields (LANG-28).
-#[test]
-fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+fn compile(source: &str) -> (ExecutablePlan, PlanLock) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
 
-    let source = r#"
-        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
-        interface State { pointer:Presence<number> }
-        const move=handler<void,State>((_,s)=>{s.pointer=3;});
-        export const Board=pattern((s:PatternState<State>)=>({
-            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
-        }));
-    "#;
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -806,10 +819,95 @@ fn t_lang_28_a_presence_field_is_bound_to_its_input() {
     };
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    (plan, compiled.updated_lock)
+}
+
+#[test]
+fn scalar_bindings_load_separately_from_a_sorted_list() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, UI, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+interface State {
+  items: Default<{group: string; rank: number}[], []>;
+  filter: PerUser<Default<string, "all">>;
+}
+export const Feed = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <strong>{s.filter}</strong>
+    {s.items.filter(i => i.group === s.filter).toSorted((a,b) => b.rank-a.rank)
+      .slice(0,3).map(i => <p>{i.rank}</p>)}
+  </main>
+}));"#,
+    );
+    let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+    assert_eq!(named.relations, [items].into());
+    assert!(named.independent_windows());
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+    let scalars = singletons(&plan, &lock)
+        .map(|(_, _, id, _)| id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(scalars.len(), 1);
+    assert_eq!(load.scanned, scalars);
+    assert_eq!(load.windows[&items].rows, Some(3));
+}
+
+#[test]
+fn a_window_loads_every_row_only_if_the_shared_value_reads_them() {
+    for (value, rows) in [
+        (
+            r#"["low", "medium", "high"].map(name => name.length)"#,
+            Some(3),
+        ),
+        ("s.items.map(item => item.rank)", None),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => {{
+  const sizes = {value};
+  return {{
+    [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+      .map(i => <p>{{sizes.filter(size => size > 2).length}}</p>)}}</main>
+  }};
+}});"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let shares = plan
+            .queries
+            .values()
+            .flat_map(|query| &query.nodes)
+            .any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            });
+        assert!(shares);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{value}");
+    }
+}
+
+/// The lock names a presence relation by its storage, and not by the scope
+/// it shares with session fields (LANG-28).
+#[test]
+fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+    let source = r#"
+        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
+        interface State { pointer:Presence<number> }
+        const move=handler<void,State>((_,s)=>{s.pointer=3;});
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+        }));
+    "#;
+    let (plan, lock) = compile(source);
     let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
     crate::directory::application::bind_locked_inputs(
         &plan,
-        &compiled.updated_lock,
+        &lock,
         &mut policy,
         &Default::default(),
         &mut vec![],

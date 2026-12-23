@@ -6,6 +6,7 @@ use commonfabric_core_exec::{
     cfc::{Session, resolve_readers},
     client::views,
     eval::{EventOrigin, OutputRow, QueryBindings},
+    firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
         collaborative::{Address, TextWrite, durable},
@@ -26,6 +27,13 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
+
+/// Whose event `execute` runs.
+pub(super) enum Cause<'a> {
+    /// A session's own, with the surface it was reviewed on, if any.
+    Session(Option<gesture::Surface<'a>>),
+    Rule(&'a rules::Firing),
+}
 
 /// DATA-43 test creation accepts an empty Members input. Ordinary
 /// arrays carry their own membership labels, including when empty.
@@ -188,11 +196,16 @@ impl RowProjection<'_> {
     }
 }
 
-fn partition(scope: Scope, actor: u32) -> u32 {
+pub(super) fn partition_id(principal: [u8; 32]) -> u32 {
+    let [a, b, c, d, ..] = principal;
+    u32::from_le_bytes([a, b, c, d]).max(1)
+}
+
+pub(super) fn partition(scope: Scope, actor: u32) -> u32 {
     if scope == Scope::PerSpace { 0 } else { actor }
 }
 
-fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
+pub(super) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     if scope == Scope::PerUser {
         content_hash(&[instance, principal].concat())
     } else {
@@ -405,7 +418,7 @@ fn restore_text(
 }
 
 impl Runner<'_> {
-    fn role(&self, actor: usize) -> Option<space::Role> {
+    pub(super) fn role(&self, actor: usize) -> Option<space::Role> {
         space::role(
             self.store.members(),
             self.actors[self.session_principals[actor]]
@@ -546,7 +559,7 @@ impl Runner<'_> {
         let plan = instance.plan.verified();
         let principal = &self.actors[self.session_principals[actor]];
         let who = principal.session.principal.0;
-        let partition_id = u32::from_le_bytes(who[..4].try_into().unwrap()).max(1);
+        let partition_id = partition_id(who);
         let mut rows = vec![];
         let inputs = self
             .store
@@ -561,9 +574,14 @@ impl Runner<'_> {
                         lineage: plan.header.lineage,
                         relation,
                     })? {
-                        if row.owner == owner(instance.id, who, def.scope)
-                            && row.partition == partition(def.scope, partition_id)
-                        {
+                        // A marker belongs to the row whose call sent the
+                        // event, so its fields name the instance and user.
+                        let belongs = if rules::records_firing(&plan, relation) {
+                            rules::belongs(&row, instance.id, who, def.scope)
+                        } else {
+                            row.owner == owner(instance.id, who, def.scope)
+                        };
+                        if belongs && row.partition == partition(def.scope, partition_id) {
                             rows.push(client::ConfirmedRow {
                                 relation,
                                 row: row.into(),
@@ -704,6 +722,7 @@ impl Runner<'_> {
         )?;
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
+        world.issue_instance = Some(Id::from_bytes(instance.id));
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -760,6 +779,7 @@ impl Runner<'_> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
+        self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
         self.demand(actor, index, view, &mut snap)?;
         let plan = self.instances[index].plan.verified();
@@ -780,15 +800,20 @@ impl Runner<'_> {
         }
         let bindings = Default::default();
         let authority = Default::default();
+        // A list that may leave out withheld rows is refused without an audit.
+        // A test has no audit log, so this one discards the keys of those rows.
+        let audit = |_: &RowKey| Ok(());
         let snapshot = || {
-            Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 &plan,
                 &snap.world,
                 &snap.session,
                 &snap.identity,
                 &bindings,
                 &authority,
-            )
+            );
+            evaluator.audit = Some(&audit);
+            evaluator
         };
         let collection = Id::from_bytes(self.instances[index].id);
         let mut inputs = ProjectionInputs {
@@ -1285,6 +1310,7 @@ impl Runner<'_> {
             .clone())
     }
 
+    /// Runs a session's event, then the rules that its commit sets off.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1293,6 +1319,30 @@ impl Runner<'_> {
         arg: Datum,
         review: Option<gesture::Surface>,
     ) -> Result<Disposition> {
+        let disposition = self.execute(actor, index, handler, arg, Cause::Session(review))?;
+        if !matches!(
+            disposition,
+            Disposition::Refused { .. } | Disposition::Fault
+        ) {
+            self.fire(actor, index, None)?;
+        }
+        Ok(disposition)
+    }
+
+    /// Runs one event against the current snapshot and commits it. A rule's
+    /// event commits together with its marker, or not at all.
+    pub(super) fn execute(
+        &mut self,
+        actor: usize,
+        index: usize,
+        handler: HandlerId,
+        arg: Datum,
+        cause: Cause<'_>,
+    ) -> Result<Disposition> {
+        let (review, firing) = match cause {
+            Cause::Session(review) => (review, None),
+            Cause::Rule(firing) => (None, Some(firing)),
+        };
         let Some(role) = self.role(actor) else {
             return Ok(refused(ReasonClass::NotFound));
         };
@@ -1342,7 +1392,9 @@ impl Runner<'_> {
                 return Ok(refused(ReasonClass::NotFound));
             }
         }
-        if let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)? {
+        if firing.is_none()
+            && let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)?
+        {
             return Ok(result);
         }
         let instance = &mut self.instances[index];
@@ -1363,7 +1415,7 @@ impl Runner<'_> {
         let target = EventTarget {
             instance: instance.id,
             handler: handler.0,
-            owning_row: None,
+            owning_row: firing.map(|f| f.marker()),
         };
         let positions = review
             .as_ref()
@@ -1383,7 +1435,9 @@ impl Runner<'_> {
             .admit(
                 principal,
                 target,
-                nonce.map(|n| n.to_vec()),
+                nonce
+                    .or_else(|| firing.map(|f| f.marker()))
+                    .map(|n| n.to_vec()),
                 self.time,
                 self.time,
             )
@@ -1403,31 +1457,35 @@ impl Runner<'_> {
         let Value::Record(fields) = &*arg.value else {
             return Err("expected an event record".into());
         };
-        let wire = commonfabric_core_abi::Core::encode_event(&client::Event {
-            subscription: 0,
-            id: vec![],
-            space: vec![],
-            instance: instance.id.to_vec(),
-            plan: plan.hash(),
-            handler,
-            target: None,
-            causes: Default::default(),
-            session_values: Default::default(),
-            created_at: self.time as f64,
-            owning_row: None,
-            arguments: fields.clone(),
-            dependencies: vec![],
-        })
-        .ok_or("event encoding failed")?;
-        let payload = argument_payload(&wire).ok_or("invalid event frame")?;
-        let arguments = vec![LoggedArgument {
-            value: payload.to_vec(),
-            label: self.public,
-        }];
-        // Check the wire shape before admission. The native runner supplies
-        // the mock files themselves from the test's typed expressions.
-        commonfabric_core_abi::Core::pending_arguments(payload, &self.labels.public())
-            .ok_or("invalid event payload")?;
+        let arguments = if firing.is_some() {
+            vec![]
+        } else {
+            let wire = commonfabric_core_abi::Core::encode_event(&client::Event {
+                subscription: 0,
+                id: vec![],
+                space: vec![],
+                instance: instance.id.to_vec(),
+                plan: plan.hash(),
+                handler,
+                target: None,
+                causes: Default::default(),
+                session_values: Default::default(),
+                created_at: self.time as f64,
+                owning_row: None,
+                arguments: fields.clone(),
+                dependencies: vec![],
+            })
+            .ok_or("event encoding failed")?;
+            let payload = argument_payload(&wire).ok_or("invalid event frame")?;
+            // Check the wire shape before admission. The native runner supplies
+            // the mock files themselves from the test's typed expressions.
+            commonfabric_core_abi::Core::pending_arguments(payload, &self.labels.public())
+                .ok_or("invalid event payload")?;
+            vec![LoggedArgument {
+                value: payload.to_vec(),
+                label: self.public,
+            }]
+        };
         let evidence =
             if let (Some(surface), Some(nonce), Some(positions)) = (review, nonce, positions) {
                 let signer = &self.actors[self.session_principals[actor]];
@@ -1491,7 +1549,7 @@ impl Runner<'_> {
                     nonce,
                     &positions,
                     self.time as u64,
-                    payload,
+                    &arguments[0].value,
                 );
                 let signed = challenge.sign(signer, claimed)?;
                 let evidence = signed.encode_evidence();
@@ -1517,25 +1575,53 @@ impl Runner<'_> {
             &bindings,
             &authority,
         );
-        eval.origin = EventOrigin::Session;
+        let fuel = if let Some(firing) = firing {
+            eval.trigger = Some(firing.label());
+            eval.used = Some(&firing.used);
+            firing.used.begin();
+            plan.rules[&firing.rule].budget.fuel
+        } else {
+            eval.origin = EventOrigin::Session;
+            FUEL
+        };
         let mut args = vec![arg];
         for &input in definition.state.values() {
             args.push(eval.input(input, &mut self.labels).map_err(debug)?);
         }
         let mut cause = None;
+        let mut returned = None;
         let (mut changes, mut disposition) = match eval.invoke(
             handler,
             args.clone(),
             ingress,
             &mut self.labels,
-            FUEL,
+            fuel,
             &snap.display,
         ) {
-            Ok((run, d)) => (run.changes, d),
+            Ok((run, d)) => {
+                if let Some(firing) = firing {
+                    let result = commonfabric_core_exec::firing::returned(
+                        &plan,
+                        firing.rule,
+                        &run,
+                        &mut self.labels,
+                    )
+                    .map_err(debug)?;
+                    returned = result
+                        .map(|(value, label)| {
+                            self.labels
+                                .join_ids(firing.label(), &label)
+                                .map(|label| (value, label))
+                        })
+                        .transpose()
+                        .map_err(debug)?;
+                }
+                (run.changes, d)
+            }
             Err(d) => {
                 if d == Disposition::Fault
                     && let Ok(run) =
-                        eval.trace_handler(handler, args, ingress, &mut self.labels, FUEL)
+                        eval.trace_handler(handler, args, ingress, &mut self.labels, fuel)
                     && let Err(error) = run.result
                 {
                     cause = Some(debug(error.fault));
@@ -1582,8 +1668,10 @@ impl Runner<'_> {
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
         let child = if let Some(staged) = creations.next() {
-            // The directory admits one checked creation per invocation.
-            if creations.next().is_none()
+            // The directory admits one checked creation per invocation, and
+            // none for a rule's event.
+            if firing.is_none()
+                && creations.next().is_none()
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
@@ -1597,6 +1685,18 @@ impl Runner<'_> {
         } else {
             None
         };
+        if firing.is_some()
+            && matches!(
+                disposition,
+                Disposition::Refused { .. } | Disposition::Fault
+            )
+        {
+            self.store.0.admission_mut().release(&admission);
+            return match cause {
+                Some(cause) => Err(format!("fault: {cause}")),
+                None => Ok(disposition),
+            };
+        }
         let mut touched = std::collections::BTreeSet::new();
         let mut initial_text = Map::new();
         let mut sends = vec![];
@@ -1626,13 +1726,31 @@ impl Runner<'_> {
                 | Change::Create(k, _)
                 | Change::MoveAfter(k, _) => k,
                 Change::CreateInstance { .. } => continue,
+                Change::Enqueue(id, payload) if firing.is_some_and(|f| f.asks(&plan, *id)) => {
+                    let (bytes, label) = match rules::agent_request(
+                        &plan,
+                        *id,
+                        payload,
+                        &snap.world,
+                        &self.labels,
+                        self.space_id,
+                    ) {
+                        Ok(request) => request,
+                        Err(reason) => {
+                            self.store.0.admission_mut().release(&admission);
+                            return Ok(refused(reason));
+                        }
+                    };
+                    sends.push((*id, bytes, label, staged.label.clone()));
+                    continue;
+                }
                 Change::Enqueue(id, payload) => {
                     let req = commonfabric_core_exec::outbox::native::Request::encode(
                         payload,
                         &mut self.labels,
                     )
                     .ok_or("invalid fetch payload")?;
-                    sends.push((*id, req, staged.label.clone()));
+                    sends.push((*id, req.bytes, req.label, staged.label.clone()));
                     continue;
                 }
                 _ => return Err("unsupported non-row handler effect".into()),
@@ -1650,6 +1768,13 @@ impl Runner<'_> {
         // The synchronous driver admits no other step until commit. Durable
         // retry records take over once the event is queued.
         self.store.0.admission_mut().release(&admission);
+        let refusal = match firing {
+            Some(firing) => {
+                let label = firing.refusal(&self.labels, principal)?;
+                Some(self.labels.intern(label).map_err(debug)?)
+            }
+            None => None,
+        };
         let mut class = |v: &TimedLabel| -> Result<u32> {
             let label = self.labels.resolve(v).map_err(debug)?;
             if let Some(id) = classes.find_class(label) {
@@ -1660,22 +1785,22 @@ impl Runner<'_> {
                 .map_err(debug)
         };
         let mut requests = vec![];
-        for (id, request, branch) in sends {
+        for (id, bytes, label, branch) in sends {
             let effect = &plan.effects[&id];
             let sink_id = content_hash(text(&effect.sink).as_bytes());
             requests.push(commonfabric_core_exec::outbox::OutboxRequest {
                 sink_id,
                 site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
                 ordinal: requests.len() as u64,
-                payload_bytes: request.bytes,
-                request_label: class(&request.label)?,
+                payload_bytes: bytes,
+                request_label: class(&label)?,
                 branch_label: class(&branch)?,
                 grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
                     handler: effect.receiver.0,
-                    owning_row: None,
+                    owning_row: firing.filter(|f| f.asks(&plan, id)).map(|f| f.marker()),
                 },
             });
         }
@@ -1753,6 +1878,39 @@ impl Runner<'_> {
             class(&entry.label)?;
         }
         let durable_change = !records.is_empty() || !deletes.is_empty();
+        if let Some(firing) = firing {
+            let outcome = match returned {
+                Some((value, label)) => Outcome::Returned(value, class(&label)?),
+                None if requests.is_empty() => {
+                    let name = rules::call(&plan, firing.rule);
+                    self.rules.note(format!("the event of {name} was refused"));
+                    let label = refusal.as_ref().ok_or("missing refusal label")?;
+                    Outcome::Failed(ReasonClass::Policy, class(label)?)
+                }
+                None => Outcome::Pending,
+            };
+            let request = requests.first().map(|r| {
+                commonfabric_core_exec::outbox::idempotency_key(
+                    &snap.identity,
+                    ingress,
+                    r.site,
+                    r.ordinal,
+                )
+            });
+            let relation = firing.relation(&plan);
+            let marker = firing.record(
+                &plan,
+                instance.id,
+                principal.0,
+                self.time,
+                class(firing.label())?,
+                (request, outcome),
+            );
+            records.push((
+                relation,
+                marker.row(self.store.indexes(relation).map_err(debug)?),
+            ));
+        }
         let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let durable = sequencer.durable();
@@ -1787,7 +1945,14 @@ impl Runner<'_> {
                 Disposition::Refused { .. } | Disposition::Fault
             ),
         });
+        let owners = deletes.iter().map(|(_, id)| *id).collect();
+        let markers = commonfabric_core_exec::firing::owned_markers(&plan, &owners, |marker| {
+            let mut reader = sequencer.store().reader()?;
+            reader.read(|s| s.scan_relation(marker))
+        })
+        .map_err(debug)?;
         overlay.deletes = deletes;
+        overlay.deletes.extend(markers);
         for (rel, mut stored) in records {
             stored.visibility = sequencer
                 .store()
@@ -2356,6 +2521,27 @@ fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
     );
 }
 
+/// Only a division shows the sign of a zero.
+#[test]
+fn both_engines_keep_a_negative_zero_key_as_zero() {
+    check_created_titles(
+        r#"const zero = -0;
+  const listed = new Set([zero, 0]);
+  const added = new Set<number>();
+  added.add(zero);
+  const map = new Map<number, number>();
+  map.set(zero, zero);
+  const keys = [...listed, ...added, ...map.keys()];
+  const kept = keys.length === 3 && keys.every(key => 1 / key > 0);
+  const signed = [zero, ...map.values()].every(value => 1 / value < 0);
+  const optional = new Set<number | undefined>();
+  optional.add(zero);
+  const present = [...optional];
+  const nested = present.length === 1 && present.every(key => 1 / (key ?? -1) > 0);
+  s.items.push({ titles: [kept && signed && nested ? "open" : "missing"] });"#,
+    );
+}
+
 #[test]
 fn both_engines_match_optional_scalar_keys_from_map_get() {
     check_created_titles(
@@ -2878,4 +3064,50 @@ fn repeated_sibling_references_share_one_projection_budget() {
         recursive_entries(&body, &format!("{steps} ada.sees(app.entries, [])")).unwrap_err(),
         "projection node limit exceeded"
     );
+}
+
+// Creating the list passes no rows, and must accept that the row captured by
+// `open` has no value yet. A test cannot supply a stored pattern, so it does
+// not call `open`.
+#[test]
+fn a_pattern_with_a_captured_row_starts_from_its_defaults() {
+    let plan = compile_scenario(
+        r#"import {
+  handler, pattern, type Default, type InstanceRef, type PatternRef, type PatternState, type Verb,
+} from "@commonfabric/pattern-language";
+interface Kind { finish: Verb<void> }
+interface Item { name: string; done: boolean }
+interface Entry { kind: PatternRef<Kind, {}> }
+interface Made { one: InstanceRef<{}> }
+type State = {
+  items: Default<Item[], []>;
+  entries: Default<Entry[], []>;
+  made: Default<Made[], []>;
+};
+const finish = handler<void, { row: Item }>((_, s) => { s.row.done = true; });
+const open = handler<{ entry: Entry }, State>(({ entry }, s) => {
+  s.items.push({ name: "new", done: false });
+  const row = s.items.at(-1);
+  if (row === undefined) throw new Error("Missing row.");
+  s.made.push({ one: entry.kind({ finish: finish({ row }) }) });
+});
+const add = handler<{ name: string }, State>(({ name }, s) => {
+  s.items.push({ name, done: false });
+});
+export default pattern((s: PatternState<State>) => ({
+  count: s.items.length, open: open(s), add: add(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("add an item", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [ada.sends(app.add, {name: "first"}), ada.sees(app.count, 1)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
 }

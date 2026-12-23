@@ -218,7 +218,14 @@ impl Inputs {
             if !peer.verified.covers(&space) {
                 return Err(ReasonClass::NotFound.into());
             }
-            let turn = live.source(space).ok_or(ReasonClass::NotFound)?;
+            let turn = live.source(space).ok_or_else(|| {
+                // Another turn can hold the provider for a moment.
+                if live.application.busy_sources.borrow().contains(&space) {
+                    ReasonClass::Unavailable
+                } else {
+                    ReasonClass::NotFound
+                }
+            })?;
             let target = turn.slot.live.as_deref().ok_or(ReasonClass::NotFound)?;
             let provider = validate_target(live, target, peer, hash, plan, interface, row)?;
             let address = ExternalInstance {

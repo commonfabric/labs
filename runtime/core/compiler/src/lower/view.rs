@@ -3,11 +3,13 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
 mod list;
 mod presence;
 mod selection;
+mod shared;
 mod style;
 
 const COLLECTION_MUTATION: &str =
@@ -212,6 +214,16 @@ impl<'a> Lower<'a, '_> {
             session_reads: Set::new(),
             prediction: Prediction::ConfirmedOnly,
         })
+    }
+
+    /// Reports an event that changes the view only once the server answers.
+    fn unpredicted(&mut self, f: &Frame, span: Span) {
+        self.notice(
+            &f.file,
+            span,
+            "CLIENT-50",
+            "The server confirms this event before the view updates.",
+        );
     }
 
     fn reviewable(&self, id: HandlerId) -> bool {
@@ -560,6 +572,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
                 }
+                self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -577,6 +590,7 @@ impl<'a> Lower<'a, '_> {
                     Ty::Instance(_)
                 )
             {
+                self.unpredicted(f, e.span());
                 return self.member_event(f, p, m, invocation.map(|v| &**v));
             }
         }
@@ -671,12 +685,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if prediction == Prediction::ConfirmedOnly {
-            self.notice(
-                &f.file,
-                e.span(),
-                "CLIENT-50",
-                "The server confirms this event before the view updates.",
-            );
+            self.unpredicted(f, e.span());
         }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },
@@ -1044,9 +1053,49 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("no template IDs available"))
     }
 
+    /// Refuses an export that changes a value another export reads. Each
+    /// export evaluates from its own copy of the body's values.
+    fn export_changes(
+        &mut self,
+        f: &Frame,
+        start: (usize, usize),
+        file: &str,
+        name: &str,
+        e: &Expression<'a>,
+        exports: &Map<String, &'a Expression<'a>>,
+    ) -> Result<()> {
+        let mut observed = false;
+        if f.wrote_capture(start, self.graph.budget)? {
+            for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
+                let symbols = self.graph.callback_symbols(file, other.span())?;
+                observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
+            }
+        }
+        if observed {
+            return Err(self.graph.error(
+                file,
+                e.span(),
+                "LANG-116",
+                "This export changes a value that the pattern's body made, and another \
+                 export cannot see the change. Change a copy in the called function, such \
+                 as `[...items]`, and return it.",
+            ));
+        }
+        Ok(())
+    }
+
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        // An instance member can be unavailable while the arm that reads it
+        // is inactive.
+        if self.projections.keys().any(|(name, label)| {
+            f.slots
+                .get(&format!("{name}.{label}"))
+                .is_some_and(|slot| slot.id == value.id)
+        }) {
+            return true;
+        }
         let ty = match self.plan.types[value.ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => value.ty,
@@ -1430,6 +1479,8 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        // The verifier accepts only constants in static vector graphics.
+        let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1484,6 +1535,17 @@ impl<'a> Lower<'a, '_> {
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
+                        if vector {
+                            return Err(self.graph.error(
+                                &f.file,
+                                a.span,
+                                "PLAN-7",
+                                format!(
+                                    "A drawing handles no events. Put `{key}` on an element \
+                                     around it."
+                                ),
+                            ));
+                        }
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
@@ -1505,8 +1567,24 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
-                    if key == "style" {
+                    if key == "style" && !vector {
                         self.style(f, p, e)?
+                    } else if vector {
+                        let (ty, value) = drawn(e)
+                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                        let ty = self.ty(ty);
+                        Attribute::Constant {
+                            value: self.constant(ty, value),
+                        }
+                    } else if (component || key.starts_with("aria-"))
+                        && let Some((ty, value)) = scalar(e)
+                    {
+                        // A literal is part of the template, so the conditions
+                        // around the element add no label to it.
+                        let ty = self.ty(ty);
+                        Attribute::Constant {
+                            value: self.constant(ty, value),
+                        }
                     } else {
                         let mut value = if key == "href" && self.undefined(f, e) {
                             let string = self.ty(TypeDef::String);
@@ -1552,6 +1630,12 @@ impl<'a> Lower<'a, '_> {
                         {
                             value = self.instance(f, value)?.0;
                         }
+                        let shape =
+                            if component && matches!(sink, SinkClass::ComponentProperty { .. }) {
+                                self.property_shape(f, tag, key, value.ty)?
+                            } else {
+                                None
+                            };
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
@@ -1564,7 +1648,13 @@ impl<'a> Lower<'a, '_> {
                                     .ok_or_else(|| f.fail("editor needs a writable field"))?,
                             );
                         }
-                        Attribute::Hole { hole }
+                        match shape {
+                            Some(shape) => Attribute::Named {
+                                hole,
+                                shape: shape.into(),
+                            },
+                            None => Attribute::Hole { hole },
+                        }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
@@ -1580,14 +1670,13 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
+                    let value = crate::frontend::jsx_attribute(l);
+                    if key == "style" {
+                        self.check_style(f, l.span, &String::from_utf16_lossy(&value.to_utf16()))?;
+                    }
                     let ty = self.ty(TypeDef::String);
                     Attribute::Constant {
-                        value: self.constant(
-                            ty,
-                            Literal::String {
-                                value: crate::frontend::jsx_attribute(l),
-                            },
-                        ),
+                        value: self.constant(ty, Literal::String { value }),
                     }
                 }
                 None => {
@@ -1598,9 +1687,33 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported attribute value")),
             };
+            if vector
+                && let Attribute::Constant { value } = value
+                && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
+                && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
+            {
+                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+            }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
+        }
+        if tag == "cf-url-param" && !choices.pending.is_empty() {
+            return Err(f.fail(
+                "`cf-url-param` does nothing in a conditional, so bind one handler and \
+                 choose inside it",
+            ));
+        }
+        if tag == "cf-url-param"
+            && (events.is_empty()
+                || events
+                    .values()
+                    .any(|event: &EventBinding| event.prediction != Prediction::SessionLocal))
+        {
+            return Err(f.fail(
+                "opening a link sends this event, so bind a handler that writes only \
+                 `PerSession` state",
+            ));
         }
         if choices.pending.is_empty() {
             self.pair_control(f, p, &attributes, &mut events, choices)?;
@@ -1698,7 +1811,7 @@ impl<'a> Lower<'a, '_> {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
             {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
+                for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let input =
@@ -1739,6 +1852,15 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
+                    if !self.entry {
+                        self.plan.interface.member_inputs.insert(
+                            input,
+                            MemberInput {
+                                instance: slot.input,
+                                export,
+                            },
+                        );
+                    }
                     self.projections.insert((name.clone(), label), input);
                 }
             }
@@ -1851,27 +1973,25 @@ impl<'a> Lower<'a, '_> {
             });
             f.slots.insert(format!("?{name}"), v);
         }
-        for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
-            if let TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } = self.plan.types[ty.0 as usize]
-            {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
-                    let label = String::from_utf16(&field.name.current.to_utf16())
-                        .map_err(|_| f.fail("invalid output name"))?;
-                    let input = self.projections[&(name.clone(), label.clone())];
-                    let ty = self.plan.inputs[&input].ty;
-                    let value = f.param(ty);
-                    f.slots.insert(format!("{name}.{label}"), value.clone());
-                    parameters.push(Parameter {
-                        id: ParameterId(value.id.0),
-                        source: ParameterSource::Input { input },
-                        ty,
-                    });
-                    inputs.insert(ViewInput::Binding { input });
-                }
+        for ((name, label), input) in self.projections.clone() {
+            if !self.state.contains_key(&name) {
+                continue;
             }
+            let ty = self.plan.inputs[&input].ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let value = f.param(ty);
+            let wrapper = f.param(available);
+            for id in [value.id, wrapper.id] {
+                parameters.push(Parameter {
+                    id: ParameterId(id.0),
+                    source: ParameterSource::Input { input },
+                    ty,
+                });
+            }
+            inputs.insert(ViewInput::Binding { input });
+            guard_slots.insert(input, wrapper.id);
+            f.slots.insert(format!("?{name}.{label}"), wrapper);
+            f.slots.insert(format!("{name}.{label}"), value);
         }
         if let Some(param) = body.params.items.first() {
             if param.initializer.is_some() {
@@ -1937,7 +2057,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, false) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::PURE) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
@@ -1988,7 +2108,14 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty()
+        let mut captures = false;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
+        }
+        if captures
+            || !self.lists.is_empty()
             || !self.sites.is_empty()
             || !collections.is_empty()
             || self
@@ -2028,6 +2155,7 @@ impl<'a> Lower<'a, '_> {
         let title = outputs.get("[TITLE]").copied();
         // A nested mount must keep the wrapper as the parent of its provider.
         // Give it a private member template, outside the public export set.
+        let exports = outputs.clone();
         let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
         let projections = outputs
             .into_iter()
@@ -2139,6 +2267,7 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
             let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
+            let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2169,6 +2298,8 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
+                // The pipeline replaces the frame and the changes it records.
+                self.export_changes(&f, start, file, &name, e, &exports)?;
                 let saved = self.projection.replace(ProjectionSnapshot::new(
                     &f,
                     &parameters,
@@ -2312,6 +2443,7 @@ impl<'a> Lower<'a, '_> {
                     (trace, false)
                 }
             };
+            self.export_changes(&f, start, file, &name, e, &exports)?;
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {
@@ -2849,6 +2981,7 @@ struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
     check_writes: bool,
+    check_faults: bool,
 }
 
 impl<'a> ProjectionEffects<'a> {
@@ -2857,6 +2990,15 @@ impl<'a> ProjectionEffects<'a> {
             functions,
             visiting: Set::new(),
             check_writes: true,
+            check_faults: true,
+        }
+    }
+
+    /// Reports only writes, for a computation that still runs elsewhere.
+    fn writes(functions: &'a [Function]) -> Self {
+        Self {
+            check_faults: false,
+            ..Self::new(functions)
         }
     }
 
@@ -2884,7 +3026,7 @@ impl<'a> ProjectionEffects<'a> {
         block: &Block,
         mut private: Set<ValueId>,
     ) -> std::ops::ControlFlow<(), bool> {
-        if matches!(block.exit, Exit::Fault { .. }) {
+        if self.check_faults && matches!(block.exit, Exit::Fault { .. }) {
             return std::ops::ControlFlow::Break(());
         }
         let mut next = block.parameters.len() as u32;
@@ -2986,13 +3128,29 @@ fn needs_iteration(block: &Block) -> bool {
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
-    keep: Option<ValueId>,
+    keep: impl IntoIterator<Item = ValueId>,
 ) -> Result<Map<ValueId, ValueId>> {
-    compact_slots(
-        Compaction::Projection(functions),
-        block,
-        Set::from_iter(keep),
-    )
+    let mode = Compaction::Projection {
+        functions,
+        callback: None,
+    };
+    compact_slots(mode, block, Set::from_iter(keep))
+}
+
+/// Also moves the position where the callback begins in the outer block.
+fn compact_callback(
+    functions: &[Function],
+    block: &mut Block,
+    item: ValueId,
+    callback: usize,
+) -> Result<(Map<ValueId, ValueId>, usize)> {
+    let position = std::cell::Cell::new(callback);
+    let mode = Compaction::Projection {
+        functions,
+        callback: Some(&position),
+    };
+    let ids = compact_slots(mode, block, Set::from([item]))?;
+    Ok((ids, position.get()))
 }
 
 /// Keeps every instruction and its site in a handler or helper. A read
@@ -3090,7 +3248,10 @@ fn visit_frames(
 
 #[derive(Clone, Copy)]
 enum Compaction<'a> {
-    Projection(&'a [Function]),
+    Projection {
+        functions: &'a [Function],
+        callback: Option<&'a std::cell::Cell<usize>>,
+    },
     Arguments(&'a Set<ValueId>),
 }
 
@@ -3122,18 +3283,34 @@ fn compact_slots(
             ));
         }
     }
+    let inner = match mode {
+        Compaction::Projection { functions, .. } => Compaction::Projection {
+            functions,
+            callback: None,
+        },
+        mode => mode,
+    };
     for ins in &mut block.instructions {
         // An arm or loop initially forwards every slot. Prune those
         // arguments before counting uses so unused forwarding does not
         // make a fresh accumulator look shared.
         visit_frames(&mut ins.operation, |args, body| {
-            let ids = compact_slots(mode, body, Set::new())?;
+            let ids = compact_slots(inner, body, Set::new())?;
             prune(args, &ids);
             Ok(())
         })?;
     }
     match mode {
-        Compaction::Projection(functions) => retain_projection(functions, block, &mut live)?,
+        Compaction::Projection {
+            functions,
+            callback,
+        } => {
+            let kept = retain_projection(functions, block, &mut live)?;
+            if let Some(callback) = callback {
+                let before = &kept[..callback.get()];
+                callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
         Compaction::Arguments(unused) => {
             let results = block
                 .instructions
@@ -3158,7 +3335,7 @@ fn compact_slots(
     for ins in &mut block.instructions {
         block_operands(
             &mut ins.operation,
-            matches!(mode, Compaction::Projection(_)),
+            matches!(mode, Compaction::Projection { .. }),
             rename,
         )?
     }
@@ -3177,11 +3354,12 @@ fn compact_slots(
     Ok(ids)
 }
 
+/// Reports which instructions remain.
 fn retain_projection(
     functions: &[Function],
     block: &mut Block,
     live: &mut Set<ValueId>,
-) -> Result<()> {
+) -> Result<Vec<bool>> {
     // A dead slot can alias a live collection. A fresh allocation is
     // private at its first use if no later operation reads it. An earlier
     // use could have stored it in a record or another collection.
@@ -3229,8 +3407,10 @@ fn retain_projection(
             live.insert(*v);
         })?;
     }
-    block.instructions.retain(|_| retained.pop().unwrap());
-    Ok(())
+    retained.reverse();
+    let mut kept = retained.iter();
+    block.instructions.retain(|_| *kept.next().unwrap());
+    Ok(retained)
 }
 
 pub(super) fn compact_helper(
@@ -3263,7 +3443,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3506,7 +3686,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }
@@ -3566,4 +3745,35 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a literal attribute of a drawing. The template holds a number as text.
+fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let value = match (e.get_inner_expression(), scalar(e)) {
+        (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (_, Some((_, Literal::Number { value }))) => {
+            to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
+        }
+        (_, literal) => return literal,
+    };
+    Some((TypeDef::String, Literal::String { value }))
+}
+
+/// Reads a number or a boolean written directly as a component property.
+fn scalar(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let number = |value| {
+        let value = Number::new(value);
+        Some((TypeDef::Number, Literal::Number { value }))
+    };
+    match e.get_inner_expression() {
+        Expression::NumericLiteral(n) => number(n.value),
+        Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
+            match u.argument.get_inner_expression() {
+                Expression::NumericLiteral(n) => number(-n.value),
+                _ => None,
+            }
+        }
+        Expression::BooleanLiteral(b) => Some((TypeDef::Bool, Literal::Bool { value: b.value })),
+        _ => None,
+    }
 }

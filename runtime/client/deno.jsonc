@@ -1,8 +1,7 @@
 {
   "name": "@commonfabric/client",
   "imports": {
-    "@noble/post-quantum": "npm:@noble/post-quantum@^0.8.0",
-    "playwright-core": "npm:playwright-core@1.56.1"
+    "playwright-core": "npm:playwright-core@1.66.1"
   },
   "exports": {
     ".": "./src/mod.ts",

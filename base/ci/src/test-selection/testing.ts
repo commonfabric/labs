@@ -120,6 +120,7 @@ export function testRepository(
     workflow: "bakery.yml",
     defaultBranch: "main",
     dials: TEST_DIALS,
+    ownLabels: [],
     aliases: "bakery-aliases",
     topology: () => Promise.resolve([]),
     capabilities: new Map([[TEST_PLATFORM.id, TEST_PLATFORM]]),

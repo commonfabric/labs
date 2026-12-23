@@ -39,7 +39,7 @@ test("source inventory helpers group tracked files by package", () => {
     isTrackedSourcePath("runtime/client/test/cell.test.ts"),
     false,
   );
-  assertEquals(isTrackedSourcePath("scripts/start-local-dev.sh"), false);
+  assertEquals(isTrackedSourcePath("scripts/install-cf.sh"), false);
   assertEquals(isTrackedSourcePath("scripts/build.ts"), false);
   assertEquals(isTrackedSourcePath("runtime/client/README.md"), false);
   assertEquals(isTrackedSourcePath("base/static/assets/app.js"), false);
@@ -71,6 +71,22 @@ test("source inventory helpers group tracked files by package", () => {
   );
   assertEquals(
     isTrackedSourcePath("runtime/ui/iframe-board/guest.js"),
+    true,
+  );
+  assertEquals(isTrackedSourcePath("runtime/core/kernel/src/lib.rs"), true);
+  assertEquals(isTrackedSourcePath("runtime/core/kernel/build.rs"), false);
+  assertEquals(
+    isTrackedSourcePath("runtime/core/abi/examples/vectors.rs"),
+    false,
+  );
+  assertEquals(isTrackedSourcePath("runtime/client/fixture/mod.rs"), false);
+  assertEquals(isTrackedSourcePath("runtime/core/oplib/src/tests.rs"), false);
+  assertEquals(
+    isTrackedSourcePath("runtime/core/store/src/binding/event_crash_tests.rs"),
+    false,
+  );
+  assertEquals(
+    isTrackedSourcePath("runtime/core/ir/src/pattern_test.rs"),
     true,
   );
   assertEquals(

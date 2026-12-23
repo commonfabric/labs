@@ -1,7 +1,7 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
 import { changedReview } from "@commonfabric/client";
-import { refusalMessage } from "../src/row/mount.ts";
+import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
@@ -131,11 +131,12 @@ function deployment(tamper = false) {
 }
 
 /** Controls each side of a device handshake while routing is in progress. */
-async function handshake(root = new SigningKey()) {
+async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const key = new SigningKey();
   const device = await DeviceIdentity.link(
     disk(),
     () => Promise.resolve(root),
+    key.did,
     BigInt(Date.now() + 60_000),
     () => Promise.resolve(),
   );
@@ -169,7 +170,7 @@ async function handshake(root = new SigningKey()) {
         {
           kind: "welcome",
           principal: device.principal,
-          expires: now + 30_000n,
+          expires: now + lifetimeMs,
           renewalNonce: nonce,
           retryWindowMs: 1n,
           limits: { message: 65536, window: 1, eventsPerSecond: 1 },
@@ -592,6 +593,7 @@ describe("Compiled-row shell", () => {
     const linked = DeviceIdentity.link(
       disk(),
       () => Promise.resolve(root),
+      server.identity,
       BigInt(Date.now() + 60_000),
       () => Promise.resolve(),
       undefined,
@@ -636,6 +638,67 @@ describe("Compiled-row shell", () => {
     await listening;
     socket.close();
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("rejects a device welcome that arrives before the challenge", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    const other = new SigningKey();
+    deliver({
+      kind: "welcome",
+      principal: device.principal,
+      expires: BigInt(Date.now() + 30_000),
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 1n,
+      limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+      serverKey: other.publicKey,
+      serverSignature: other.signCoseSign1(
+        welcomeStatement(new Uint8Array(16), device.principal),
+      ),
+    });
+    await expect(pending).rejects.toThrow("Unexpected session message");
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("rejects a device session that has expired when it opens", async () => {
+    const { server, device, socket, listening, welcome } = await handshake(
+      undefined,
+      0n,
+    );
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await expect(pending).rejects.toThrow("Session expired");
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("locates a guest holder on the page's origin only where one is named", () => {
+    const assets = { worker: "/worker.js", wasm: "/core.wasm" };
+    const original = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { origin: "https://page.invalid" },
+    });
+    try {
+      expect(holderLocation(assets)).toBeUndefined();
+      expect(holderLocation({ ...assets, guestHolder: "/.guest" })?.href)
+        .toBe("https://page.invalid/.guest");
+    } finally {
+      if (original) Object.defineProperty(globalThis, "location", original);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
   });
 
   it("negotiates one device engine and reports its terminal message once", async () => {
@@ -826,6 +889,7 @@ describe("Compiled-row shell", () => {
     const linked = await DeviceIdentity.link(
       storage,
       () => Promise.resolve(root),
+      new SigningKey().did,
       expires,
       () => Promise.resolve(),
       () => now,
@@ -842,6 +906,7 @@ describe("Compiled-row shell", () => {
     const storage = disk();
     const seed = new Uint8Array(32).fill(0x98);
     const root = new SigningKey(seed);
+    const server = new SigningKey();
     let prompts = 0;
     const prompt = () => {
       prompts++;
@@ -851,6 +916,7 @@ describe("Compiled-row shell", () => {
     await DeviceIdentity.link(
       storage,
       prompt,
+      server.did,
       BigInt(Date.now() + 60000),
       (verb, bytes) => {
         expect(verb).toBe("record-delegation");
@@ -877,7 +943,6 @@ describe("Compiled-row shell", () => {
       ).principal,
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
-    const server = new SigningKey();
     const nonce = new Uint8Array(16);
     const handshake = restored.open(origin, server.did, {
       kind: "challenge",
@@ -966,6 +1031,7 @@ describe("Compiled-row shell", () => {
     const agent = new SigningKey(deviceSeed);
     const link = issueDelegation(owner, {
       delegate: agent.did,
+      server: new SigningKey().did,
       kind: "acts-for",
       scope: fullScope,
       notBefore: 1n,

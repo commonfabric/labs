@@ -56,7 +56,8 @@ pub struct Install {
         required_unless_present_any = ["revision", "lock", "watch"]
     )]
     pub first: bool,
-    /// Require this lineage revision and the corresponding lock
+    /// Require this lineage revision and the corresponding lock. Defaults to
+    /// the revision recorded beside the lock
     #[arg(long, visible_alias = "expect-revision", requires = "lock")]
     pub revision: Option<u64>,
     /// Keep refusal summaries in the JSON result only
@@ -65,7 +66,8 @@ pub struct Install {
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Read the compiler lock and write it after a committed save
+    /// Read the compiler lock, and after a committed save write it and record
+    /// the revision in FILE.revisions
     #[arg(long)]
     pub lock: Option<PathBuf>,
     /// Allow the compiler to update the supplied lock
@@ -114,6 +116,9 @@ pub struct View {
     pub after: Option<String>,
     #[arg(long, value_delimiter = ',')]
     pub projection: Option<Vec<u32>>,
+    /// Print declared field names and string literal values in edits
+    #[arg(long)]
+    pub named: bool,
     /// ABI view parameters in hex
     #[arg(long)]
     pub parameters: Option<String>,
@@ -163,6 +168,32 @@ pub enum Delegation {
     Revoke { home: String, id: String },
 }
 
+/// One of the caller's own agent requests.
+#[derive(Args)]
+pub struct AgentRequest {
+    /// Request ID, as `cf agent ls` prints it
+    pub id: String,
+    /// The queue's instance address, for a request the home does not list
+    #[arg(long, value_hint = clap::ValueHint::Url)]
+    pub queue: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Agent {
+    /// List your agent requests
+    Ls {
+        /// List your requests in this queue instance instead of the home's
+        #[arg(long, value_hint = clap::ValueHint::Url)]
+        queue: Option<String>,
+    },
+    /// Show one of your requests with its prompt, progress and result
+    Show(AgentRequest),
+    /// Stop a waiting or running request, for good
+    Cancel(AgentRequest),
+    /// Delete a completed or canceled request with its prompt and result
+    Remove(AgentRequest),
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Audience {
     Members,
@@ -180,14 +211,14 @@ pub struct Follow {
     #[command(flatten)]
     pub view: View,
     /// Release lineage in hex. Omit for view streaming or --standing
-    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters"])]
+    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters","named"])]
     pub lineage: Option<String>,
     #[arg(long, requires = "lineage")]
     pub source: Option<String>,
     #[arg(long, requires = "lineage")]
     pub publisher: Option<String>,
     /// Follow patterns brought in by reference
-    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters"])]
+    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters","named"])]
     pub standing: bool,
     #[arg(long)]
     pub mode: Option<Mode>,
@@ -195,6 +226,17 @@ pub struct Follow {
     pub hold_ms: Option<u64>,
     #[arg(long)]
     pub keep_source: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Identity {
+    /// Delete each space the home lists that nobody else can read, then the
+    /// home, with consent given in advance and nobody present
+    Retire {
+        /// The signing key's DID, to confirm which identity is retired
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -331,6 +373,9 @@ pub enum IndexCommand {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List, read, cancel and remove your agent requests
+    #[command(subcommand)]
+    Agent(Agent),
     /// Share, find and take patterns through the pattern index
     Index(IndexArgs),
     /// Start a loopback server and set up the developer's home
@@ -343,6 +388,8 @@ pub enum Command {
     CompileWorker {
         #[arg(default_value_t = 256 << 20)]
         memory_bytes: usize,
+        #[arg(long)]
+        cpu_seconds: Option<u32>,
         #[arg(long)]
         check_types: bool,
     },
@@ -374,8 +421,12 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
-    /// Print the signing key’s DID
-    Identity,
+    /// Print the signing key’s DID, or retire its identity
+    #[command(visible_alias = "id")]
+    Identity {
+        #[command(subcommand)]
+        action: Option<Identity>,
+    },
     /// Print the signing key’s DID and the 24 words that restore it
     RecoveryPhrase,
     /// Sign a genesis and create a space

@@ -449,6 +449,9 @@ impl ReferenceRead {
 #[derive(Clone, Debug)]
 pub enum ArraySource {
     Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that a parent passed. The value also has the
+    /// label of the choice of that instance.
+    Passed(Id, Datum),
     Capture(Id, Datum),
 }
 
@@ -492,6 +495,8 @@ pub struct World {
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,
+    /// Referenced members that a handler cannot read.
+    pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.
@@ -514,6 +519,10 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The rows that the host left out because the reader of this snapshot may
+    /// not see them. A listing omits such a row. A read of the row itself, or of
+    /// the whole collection, is refused.
+    pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that
@@ -785,6 +794,14 @@ impl RowKey {
 }
 
 impl World {
+    /// Whether the host left out a row of this collection.
+    pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
+        self.omitted
+            .range(RowKey::start(relation)..)
+            .next()
+            .is_some_and(|(key, _)| key.relation == relation)
+    }
+
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {
         self.rows
             .range(RowKey::start(field.relation)..)

@@ -3,10 +3,10 @@ import type { GuestGrant } from "@commonfabric/pattern-language/guest";
 import type { GuestFile } from "../guest/document.ts";
 
 /** One checked type tree in plan field order. */
-export interface GuestShape {
+export interface ValueShape {
   readonly kind: string;
   readonly name: string;
-  readonly fields: readonly GuestShape[];
+  readonly fields: readonly ValueShape[];
 }
 
 /** A plan-addressed guest and its arguments in the enclosing view. */
@@ -20,7 +20,7 @@ export interface GuestNode {
   readonly bindings: readonly {
     kind: string;
     name: string;
-    shape: GuestShape;
+    shape: ValueShape;
     hole?: number;
   }[];
   readonly events: ReadonlyMap<string, EventBinding>;
@@ -93,12 +93,22 @@ export type TemplateNode =
 /** An element attribute or component property bound to a constant or hole. */
 export type Attribute =
   | { readonly kind: "Constant"; readonly value: number }
-  | { readonly kind: "Hole"; readonly hole: HoleId };
+  | {
+    readonly kind: "Hole";
+    readonly hole: HoleId;
+
+    /** Names for a component property that holds records or enum cases. */
+    readonly shape?: ValueShape;
+  };
 
 /** A view column and the sink to which the core may deliver its value. */
 export interface Hole {
   readonly field: number;
   readonly ty: number;
+
+  /** The names of a string literal union, by the tag its stored value holds. */
+  readonly cases?: ReadonlyMap<number, string>;
+
   readonly sink: SinkClass;
 }
 

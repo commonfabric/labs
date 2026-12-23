@@ -31,6 +31,7 @@ export const SPEC_PENDING_BUDGET = 40;
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
   RUST_HARNESS,
+  /^runtime\/agent-browsing\/src\/.*\.ts$/,
   /^(?:base\/pattern-language\/test|runtime\/client\/src)\/.*\.tsx?$/,
   /^runtime\/core\/(?:(?:kernel|server|compiler|verify)\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,

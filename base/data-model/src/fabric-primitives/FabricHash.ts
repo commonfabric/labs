@@ -90,6 +90,8 @@ export class FabricHash extends BaseFabricPrimitive implements ApiFabricHash {
     this.#tag = tag;
     this.#justHashString = toUnpaddedBase64url(this.#hash);
     this.#fullStringForm = `${tag}:${this.#justHashString}`;
+
+    Object.freeze(this);
   }
 
   //
@@ -155,11 +157,6 @@ export class FabricHash extends BaseFabricPrimitive implements ApiFabricHash {
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   /** The keys a state holds in either format, which the codecs read whole. */
   static #STATE_KEYS: readonly string[] = Object.freeze(["tag", "hash"]);
@@ -295,6 +292,11 @@ export class FabricHash extends BaseFabricPrimitive implements ApiFabricHash {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [JSON_CODEC](): NonterminalCodec {

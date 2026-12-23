@@ -15,7 +15,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, VerbId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, RulePrincipal, VerbId};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -440,6 +440,7 @@ struct LinkReads {
     reserved: BTreeMap<SpaceId, super::create::Turn>,
     observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
     busy: std::collections::BTreeSet<SpaceId>,
+    remote: super::remote::Pass,
 }
 
 impl LinkReads {
@@ -630,6 +631,7 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
+        self.application.remote.get_mut().absorb(reads.remote);
         self.application
             .remote_dependencies
             .get_mut()
@@ -675,6 +677,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             // Parallel recipients share this lock. Release the exclusive
             // destination turn before the next recipient tries to acquire it.
             let mut reads = self.reads.lock().unwrap();
+            if directory.elsewhere(target.space) {
+                return reads.remote.address(&peer, &target);
+            }
             let reserved = reads.reserved.contains_key(&target.space);
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
@@ -742,6 +747,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
+        display: bool,
     ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
         let Some(peer) = self.peer.upgrade() else {
             return Ok(None);
@@ -773,6 +779,44 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .entry((peer.id, *handle.as_bytes()))
             .or_default()
             .insert(target.space);
+        reads.remote.display = display;
+        if directory.elsewhere(target.space) {
+            if !display {
+                world.withheld.instance(handle, target.space);
+                return Ok(Some(target));
+            }
+            let Some(key) = super::remote::ImageKey::new(&peer, target, reader.hash(), interface)
+            else {
+                return Ok(None);
+            };
+            let super::remote::RemoteLookup::Ready(image) =
+                reads.remote.read(directory.remote.as_ref(), &key)
+            else {
+                return Ok(None);
+            };
+            // XSPACE-59. The provider followed these edges without knowing
+            // the edge that leads to it from here.
+            if image.hops >= super::wave::MAX_DERIVATION_HOPS
+                || image.sources.iter().any(|s| s.space_id == self.space)
+            {
+                return Ok(None);
+            }
+            let LinkReads {
+                observed, remote, ..
+            } = &mut *reads;
+            let view = directory.remote.as_ref();
+            if remote.mixes(view, target.space, &image)
+                || observed
+                    .iter()
+                    .any(|(_, head)| remote.contradicts(view, &head.basis()))
+            {
+                return Ok(None);
+            }
+            let edge = (handle, interface, mark);
+            return Ok(image
+                .project(&peer, reader, world, session, edge, labels)
+                .map(|()| target));
+        }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
             return Ok(None);
@@ -787,6 +831,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let busy = worker.busy_sources.take();
         let dependencies = worker.remote_dependencies.take();
         let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
+        let path = worker.held.replace(vec![self.space]);
+        let cuts = worker.cuts.take();
+        let touched = std::mem::take(&mut reads.remote.touched);
+        worker.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -797,6 +845,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
         );
         reads.reserved.extend(worker.sources.replace(reserved));
+        worker.held.replace(path);
+        worker.cuts.replace(cuts);
+        reads.remote = worker.remote.take();
+        let images = std::mem::replace(&mut reads.remote.touched, touched);
+        reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
         let nested_busy = worker.busy_sources.replace(busy);
         let dependencies = worker.remote_dependencies.replace(dependencies);
@@ -810,28 +863,39 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         sources.extend(observed.keys().copied());
         sources.extend(dependencies);
         sources.extend(nested_busy.iter().copied());
+        sources.extend(images);
         sources.remove(&self.space);
         let mut ready = nested_busy.is_empty();
         reads
             .busy
             .extend(nested_busy.into_iter().filter(|&s| s != self.space));
         for (space, cut) in observed {
-            if let Some(head) = cut.head.upgrade()
+            if cut.cut.image().is_some() {
+                continue;
+            }
+            if let Some(head) = cut.cut.head()
                 && reads
                     .observed
                     .get(&space)
                     .is_none_or(|prior| Arc::ptr_eq(prior, &head))
             {
+                ready &= !reads
+                    .remote
+                    .contradicts(directory.remote.as_ref(), &head.basis());
                 reads.observed.insert(space, head);
             } else {
                 reads.busy.insert(space);
                 ready = false;
             }
         }
-        if !ready || result.transpose()?.is_none() {
-            return Ok(None);
+        match result {
+            Some(Ok(())) if ready => Ok(Some(target)),
+            Some(Err(error)) => {
+                crate::exec_core::diagnostics::provider(&*error);
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        Ok(Some(target))
     }
 }
 
@@ -914,12 +978,70 @@ pub(super) fn invocation(
         return Some(export);
     }
     let handler = HandlerId(event.handler);
-    (directory_mounted
+    // The queue writes rows. The directory writer also creates instances,
+    // stages requests and fires the rules that run as their writer.
+    let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
+        h.bound
+            && (!h.effects.creates_instances.is_empty()
+                || !h.effects.effects.is_empty()
+                || installed
+                    .plan
+                    .rules
+                    .values()
+                    .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
+    });
+    // The queue settles every event it runs. The directory writer can leave
+    // one unsettled while it lacks an instance on another server.
+    let references = !installed.plan.interface.requires.is_empty()
+        && live
+            .application
+            .directory
+            .upgrade()
+            .is_some_and(|directory| directory.remote.connected())
+        && live.has_presentation(peer, 0, instance, &installed);
+    (directory_only
+        || directory_mounted
+        || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
+}
+
+/// CALL-8. Returns the installed plan where a browser event formed under an
+/// earlier plan may run in it. The handler the event names is its retry target
+/// (STORE-15), so the event runs that handler or none: both plans must export
+/// it as the same verb, with an equal argument contract.
+pub(super) fn upgraded_plan(
+    live: &Live,
+    peer: &Peer,
+    event: &crate::protocol::EventMessage,
+    policy: &CreationPolicy,
+    action: bool,
+) -> HostResult<Option<PlanHash>> {
+    let handler = HandlerId(event.handler);
+    if !crate::exec_core::is_refresh(event)
+        && let Some(previous) = event.plan
+        && let Ok(instance) = event.instance.as_slice().try_into()
+        && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && let Some(current) = live.instance_plan(peer, instance, None)
+        // Evidence and a paired edit describe the view of the earlier plan.
+        && !(action
+            && (event.evidence.is_some()
+                || peer.verified.paired_bytes(event).is_some()
+                || current.plan.interface.reviewed_writers.contains(&handler)))
+        && let Some(bytes) = live.core.executable_bytes(PlanHash(previous))?
+        && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+        && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
+        && crate::describe::same_call(&old, &current.plan, verb)
+        && current.plan.interface.verbs[&verb].handler == handler
+        && !policy.requires_review(&current, handler)
+        && !current.plan.interface.opened_handlers.contains(&handler)
+    {
+        return Ok(Some(current.hash));
+    }
+    Ok(None)
 }
 
 /// Checks reachable provider plans before loading a viewer's Home.
@@ -1946,6 +2068,19 @@ impl Engine {
                             }
                             pending.deltas.append(&mut frame.deltas);
                             continue;
+                        }
+                        match &message {
+                            Ok(ServerMessage::Frame(frame)) => peer.log_refusals(&self.id, frame),
+                            Ok(_) => {}
+                            // A frame that also ends subscriptions decodes
+                            // only as a batch.
+                            Err(_) => {
+                                if let Ok((frame, _)) =
+                                    crate::protocol::FrameMessage::decode_batch(&bytes)
+                                {
+                                    peer.log_refusals(&self.id, &frame);
+                                }
+                            }
                         }
                         if let Ok(message) = &mut message {
                             // A catch-up delta ends at the checked head. Its starting

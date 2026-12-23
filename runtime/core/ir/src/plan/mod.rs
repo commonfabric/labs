@@ -143,6 +143,7 @@ macro_rules! identifiers {
 mod codec;
 mod exchange;
 mod function;
+mod json;
 mod map;
 mod policy;
 mod query;
@@ -150,6 +151,7 @@ mod template;
 
 pub use exchange::*;
 pub use function::*;
+pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
@@ -410,22 +412,12 @@ impl RelationDef {
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
     pub fn session_local(&self, policies: &PlanTable<PolicyId, PolicyDef>) -> bool {
-        let local_floor = |id: Option<PolicyId>| {
-            id.is_none_or(|id| {
-                policies.get(&id).is_some_and(|def| {
-                    def.integrity == IntegrityExpr::None
-                        && def.authorship.is_none()
-                        && def.represented_principal.is_none()
-                        && def.authorized_writers.is_none()
-                        && def.confidentiality.clauses.iter().all(|clause| {
-                            clause
-                                .alternatives
-                                .iter()
-                                .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
-                        })
-                })
-            })
-        };
+        self.session_local_with(|id| policies.get(&id).is_some_and(PolicyDef::session_local))
+    }
+
+    /// Applies `session_local` with the caller's answer for each policy.
+    pub fn session_local_with(&self, local: impl Fn(PolicyId) -> bool) -> bool {
+        let local_floor = |id: Option<PolicyId>| id.is_none_or(&local);
         self.presence()
             || self.scope == Scope::PerSession
                 && self.policies.write_ceiling.is_none()
@@ -559,6 +551,38 @@ tagged! {
                       dot_all: bool, unicode: bool },
         2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
                           dot_all: bool },
+        3 => Json { ty: TypeId, shape: JsonShape },
+    }
+}
+
+tagged! {
+    /// The JSON form of a type. It holds the field names and literal values
+    /// that the type table omits. Another shape is named by its constant,
+    /// which precedes this one.
+    JsonShape {
+        // Every value of a scalar or enum type, or of the type of `null`.
+        0 => Scalar,
+        // Only the listed values of a scalar type.
+        1 => Literals { values: Vec<Literal> },
+        2 => Array { element: ConstantId },
+        3 => Optional { value: ConstantId },
+        // Fields by record slot, in ascending order of their names.
+        4 => Record { fields: Vec<JsonField> },
+        // A JSON array with one element for each record slot.
+        5 => Tuple { elements: Vec<ConstantId> },
+        // The first case that has a scalar value reads it.
+        6 => Union { cases: Vec<ConstantId> },
+        // Records that a required string field tells apart.
+        7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+        // Case 0 of the type is `null`, and case 1 has this shape.
+        8 => Nullable { value: ConstantId },
+    }
+}
+
+record! {
+    JsonField {
+        name: Text,
+        shape: ConstantId,
     }
 }
 
@@ -590,7 +614,7 @@ impl Constant {
                 multiline,
                 dot_all,
             } => (source, global, ignore_case, multiline, dot_all, false, true),
-            Self::Value { .. } => return None,
+            Self::Value { .. } | Self::Json { .. } => return None,
         };
         let flags = [
             (b'g', *global),
@@ -628,6 +652,7 @@ tagged! {
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
         // Tag 18 is reserved.
+        19 => Null,
     } validate validate_record_fields
 }
 
@@ -808,6 +833,8 @@ pub struct InterfaceDef {
     pub text_exports: PlanMap<ViewId, InputId>,
     /// Instance arguments that bind a verb to the captured occurrence.
     pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// The export that supplies each member input of a mounted child.
+    pub member_inputs: PlanMap<InputId, MemberInput>,
     /// Integrity checks on referenced event data, before dispatch.
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
@@ -998,6 +1025,10 @@ impl Wire for InterfaceDef {
             self.record_names.write(writer)?;
             self.sequences.write(writer)?;
         }
+        if !self.member_inputs.is_empty() {
+            writer.tag(0xf1)?;
+            self.member_inputs.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1139,6 +1170,13 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf1) {
+            reader.tag()?;
+            interface.member_inputs = Wire::read(reader)?;
+            if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -1147,6 +1185,13 @@ record! {
     MemberSetter {
         field: ExportFieldId,
         verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberInput {
+        instance: InputId,
+        export: ExportFieldId,
     }
 }
 

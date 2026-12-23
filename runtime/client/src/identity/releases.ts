@@ -3,16 +3,25 @@
 import { sha256 } from "@commonfabric/content-hash";
 
 import {
+  coseRecord,
+  coseRecordLength,
+  readCoseRecord,
+} from "@commonfabric/identity/cose";
+import {
+  parseDid,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+  type SigningKey,
+  verifyCose,
+  verifyEarlierSignature,
+} from "@commonfabric/identity/principal";
+
+import {
   type Bytes,
   FrameReader,
   FrameWriter,
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
-import {
-  coseRecord,
-  coseRecordLength,
-  readCoseRecord,
-} from "../protocol/cose.ts";
 import {
   decodeDelegation,
   decodeStoredDelegation,
@@ -21,14 +30,6 @@ import {
   encodeDelegation,
   verifyChain,
 } from "./delegation.ts";
-import {
-  parseDid,
-  PUBLIC_KEY_LENGTH,
-  SIGNATURE_LENGTH,
-  type SigningKey,
-  verifyCose,
-  verifyEarlierSignature,
-} from "./principal.ts";
 
 const utf8 = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

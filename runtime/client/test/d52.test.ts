@@ -1351,7 +1351,7 @@ describe("D52 session-bound interactions", () => {
       delta: boolean,
       column: number,
       label: number,
-      value: string | Bytes = "Room",
+      value: string | Bytes | ((w: FrameWriter) => void) = "Room",
     ) => {
       const w = new FrameWriter("payload");
       w.u32(delta ? 1 : 0);
@@ -1374,7 +1374,8 @@ describe("D52 session-bound interactions", () => {
       w.bool(true);
       w.bool(false);
       w.bool(true);
-      if (typeof value === "string") {
+      if (typeof value === "function") value(w);
+      else if (typeof value === "string") {
         w.u8(4);
         w.text(value);
       } else {
@@ -1418,6 +1419,63 @@ describe("D52 session-bound interactions", () => {
     );
     update("did:peer:other");
     expect(labels.bindings(target, "confirmed")).toBeUndefined();
+  });
+
+  it("compares the scalar inside a confirmed union with the displayed text", () => {
+    const { labels, packet, target } = confirmedProjection();
+    target.disclosed["0"] = "3";
+    const update = (tag: number, payload: (w: FrameWriter) => void) =>
+      labels.apply(
+        packet(true, 2, 1, (w) => {
+          w.u8(11);
+          w.u32(tag);
+          w.bool(true);
+          payload(w);
+        }),
+        true,
+      );
+    const number = (value: number) => (w: FrameWriter) => {
+      w.u8(3);
+      w.f64(value);
+    };
+    update(0, number(3));
+    expect(labels.bindings(target, "confirmed")).toEqual(
+      labels.bindings(target),
+    );
+    update(0, number(4));
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+    update(1, (w) => {
+      w.u8(4);
+      w.text("3");
+    });
+    expect(labels.bindings(target, "confirmed")).toBeDefined();
+    update(2, (w) => {
+      w.u8(9);
+      w.u32(0);
+    });
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+  });
+
+  it("compares the name of a confirmed literal with the displayed text", () => {
+    const { labels, packet, target } = confirmedProjection();
+    target.disclosed["0"] = "yellow";
+    const cases = new Map([["0", new Map([[0, "green"], [1, "yellow"]])]]);
+    const confirmed = () => labels.bindings({ ...target, cases }, "confirmed");
+    const update = (tag: number) =>
+      labels.apply(
+        packet(true, 2, 1, (w) => {
+          w.u8(7);
+          w.u32(tag);
+        }),
+        true,
+      );
+    update(1);
+    expect(confirmed()).toEqual(labels.bindings(target));
+    expect(labels.bindings(target, "confirmed")).toBeUndefined();
+    update(0);
+    expect(confirmed()).toBeUndefined();
+    update(2);
+    expect(confirmed()).toBeUndefined();
   });
 
   it("uses only checked windows when a review also receives prediction rows", () => {

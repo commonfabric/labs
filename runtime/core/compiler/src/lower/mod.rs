@@ -22,7 +22,10 @@ mod function;
 mod interface;
 mod issue;
 mod iteration;
+mod json;
+mod null;
 mod query;
+mod removal;
 mod schema;
 mod view;
 use crate::LinkedPlan;
@@ -71,6 +74,8 @@ struct Lower<'a, 'b> {
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
+    /// The names that hold a copy of a stored collection's rows.
+    copies: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -362,6 +367,7 @@ pub(crate) fn build(
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
+            copies: Set::new(),
             sites,
             regions,
             lists,
@@ -556,6 +562,8 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        l.notices.sort();
+        l.notices.dedup();
         lowered.push((root, l.plan, l.pending, flows, l.notices));
     }
 
@@ -669,7 +677,10 @@ impl Lower<'_, '_> {
     }
 
     fn constant(&mut self, ty: TypeId, value: Literal) -> ConstantId {
-        let c = Constant::Value { ty, value };
+        self.intern_constant(Constant::Value { ty, value })
+    }
+
+    fn intern_constant(&mut self, c: Constant) -> ConstantId {
         if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
             return ConstantId(i as u32);
         }

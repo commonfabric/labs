@@ -27,6 +27,7 @@ commonfabric_core_oplib::select_build! {
 
 pub mod collaborative;
 mod value;
+mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
@@ -40,8 +41,9 @@ pub(crate) struct DisplayReads {
 pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
-pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
+pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
+pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -52,7 +54,8 @@ pub use commonfabric_core_store::schema::outcome::Limit;
 /// budget for a rule or a bounded subrun.
 pub const HANDLER_BASE_FUEL: u64 = 1_000_000;
 
-/// CORE-111 upper bound on additional storage work per admitted payload byte.
+/// CORE-111 upper bound on additional work to store or parse each admitted
+/// payload byte.
 /// Binary costs one unit per byte. A two-byte UTF-16 code unit costs at most
 /// three units in the storage key, including an unpaired surrogate.
 pub const HANDLER_FUEL_PER_BYTE: u64 = 2;

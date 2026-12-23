@@ -29,7 +29,7 @@ use commonfabric_core_store::{
         RelationKey, Value,
         outcome::{Disposition, ReasonClass},
     },
-    sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
+    sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
     space::Provenance,
 };
@@ -122,14 +122,13 @@ pub enum SaveRefusal {
     Claim { actual: PlanHash },
     Condition { present_revision: Option<u64> },
     Upgrade(UpgradeRejection),
-    Downgrade,
     MigrationRequired,
 }
 
 impl SaveRefusal {
     pub fn class(self) -> ReasonClass {
         match self {
-            Self::Condition { .. } | Self::Downgrade => ReasonClass::Guard,
+            Self::Condition { .. } => ReasonClass::Guard,
             _ => ReasonClass::Invalid,
         }
     }
@@ -1062,10 +1061,16 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let source = self
-            .installed_source(saved.plan_hash)?
-            .filter(|b| Some(b.bundle_hash) == saved.bundle_id)
-            .ok_or(INVALID)?;
+        // A release and a later save can run one plan from different sources.
+        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
+        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
+            Some(source) => source,
+            None => self
+                .store
+                .source_bundle(saved.plan_hash)?
+                .filter(current)
+                .ok_or(INVALID)?,
+        };
         Ok((saved, source))
     }
 
@@ -1339,7 +1344,6 @@ impl SpaceInstance {
 
         let base = branch.as_ref().map_or(u64::MAX, Branch::base_batch);
         let mut previous = None;
-        let mut downgrade = false;
         let mut revision = 0;
         if let Some(versions) = self.admin.versions.get(&lineage) {
             for &(_, version) in versions
@@ -1349,9 +1353,6 @@ impl SpaceInstance {
                 previous = version;
                 if let Some(v) = version {
                     revision = v.revision;
-                    downgrade |= v.plan_hash == plan_hash;
-                } else {
-                    downgrade = false;
                 }
             }
         }
@@ -1386,7 +1387,6 @@ impl SpaceInstance {
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
-                    downgrade |= saved.plan_hash == plan_hash;
                     private = Some(plan);
                 }
             }
@@ -1498,18 +1498,6 @@ impl SpaceInstance {
                 && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
             refusal = Some(SaveRefusal::MigrationRequired);
-        }
-        if downgrade && plan_hash != verified.hash() {
-            // FOLLOW-47. After unfollow, recompiling earlier modules against
-            // the release lock is a new revision. The ordinary upgrade checks
-            // above still require the lock to extend the current one.
-            let from_release = match previous {
-                Some(saved) if branch.is_none() => self.release_files(saved)?.is_some(),
-                _ => false,
-            };
-            if !from_release {
-                refusal = Some(SaveRefusal::Downgrade);
-            }
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
@@ -2916,13 +2904,16 @@ impl SpaceInstance {
     }
 
     /// A retained event is individually undoable only when its batch
-    /// contains no other event. M11.3 stores prior values per batch.
+    /// contains no other event. M11.3 stores prior values per batch. The
+    /// hook writes the text index entries of the changed rows. Without one
+    /// the commit unpublishes the indexes over their collections.
     pub fn undo(
         &mut self,
         session: Session,
         sender: PrincipalId,
         event_id: &[u8],
         now_ms: i64,
+        derive: Option<&mut dyn DeriveHook>,
     ) -> Result<UndoReport> {
         let actor = session.principal;
         let role = self.require_role(actor)?;
@@ -2953,6 +2944,7 @@ impl SpaceInstance {
             &mut self.store,
             target.0,
             &call.event(None),
+            derive,
             |report| undo_result(report).into(),
         )?)
     }

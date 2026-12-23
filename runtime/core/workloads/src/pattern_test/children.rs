@@ -9,9 +9,10 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_server::{
     directory::Child,
-    exec_core::composition::{Declaration, Frame, Lock, State},
+    exec_core::composition::{Declaration, Lock, ReferenceSite, State},
 };
 use commonfabric_core_store::labels::LabelStore;
+use std::rc::Rc;
 
 pub(super) struct Created {
     provider: usize,
@@ -19,7 +20,7 @@ pub(super) struct Created {
 }
 
 pub(super) struct Children {
-    imports: Vec<InstalledPlan>,
+    imports: Vec<Rc<InstalledPlan>>,
     lock: Lock,
     committed: Map<Id, Created>,
 }
@@ -28,7 +29,7 @@ impl Children {
     pub(super) fn new(source: &Pattern, imports: Vec<InstalledPlan>) -> Result<Self> {
         let lock = Lock::parse(std::str::from_utf8(&source.lock).map_err(debug)?).map_err(debug)?;
         Ok(Self {
-            imports,
+            imports: imports.into_iter().map(Rc::new).collect(),
             lock,
             committed: Map::new(),
         })
@@ -106,18 +107,10 @@ impl Instance<'_> {
         if self.children.committed.is_empty() {
             return Ok(());
         }
+        let role = policy.viewer_role.ok_or("missing role")?;
         let parent = self.declaration(self.children.imports.len())?;
-        let mut host = Frame::directory(
-            parent.plan.hash(),
-            Id::from_bytes(self.id),
-            actor.clone(),
-            snap.session.clone(),
-            std::mem::take(&mut snap.world),
-            0,
-        );
-        let mut counters = Default::default();
         let mut edges = vec![];
-        for (key, row) in &host.world.rows {
+        for (key, row) in &snap.world.rows {
             for (&field, value) in &row.fields {
                 let ty = parent.plan.relations[&key.relation].fields[&field].ty.ty;
                 if let TypeDef::Reference {
@@ -126,62 +119,41 @@ impl Instance<'_> {
                     && let Value::Reference(Reference::Handle(id)) = *value.value
                     && let Some(child) = self.children.committed.get(&id)
                 {
-                    edges.push((key.clone(), field, interface, child));
+                    let mark = labels
+                        .join_ids(&row.existence, &value.label)
+                        .map_err(debug)?;
+                    edges.push((interface, child, mark));
                 }
             }
         }
-        for (key, field, interface, child) in edges {
+        for (interface, child, label) in edges {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
-            if let Some(role) = policy.viewer_role {
-                host.world.instance_roles.insert(
-                    child.state.id,
-                    (actor.principal.as_str().into(), role, labels.public()),
-                );
-            }
-            for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
-                let slot = (child.state.id, interface, Some(export));
-                let row = &host.world.rows[&key];
-                let mark = labels
-                    .join_ids(&row.existence, &row.fields[&field].label)
-                    .map_err(debug)?;
-                let Some(name) = provider
-                    .projection_name(&parent.plan, required)
-                    .map_err(debug)?
-                else {
-                    host.world
-                        .member_values
-                        .insert(slot, Datum::new(Value::Undefined, mark.clone()));
-                    host.world
-                        .member_unavailable
-                        .insert(slot, Datum::new(Value::Bool(false), mark));
-                    continue;
-                };
-                let Some(value) = frame
-                    .export_member(
-                        &provider,
-                        &snap.identity,
-                        labels,
-                        &name,
-                        parent.plan.array_result(required, &provider.plan).as_ref(),
-                        &mut counters,
-                    )
-                    .map_err(debug)?
-                else {
-                    host.world.member_values.remove(&slot);
-                    host.world
-                        .member_unavailable
-                        .insert(slot, Datum::new(Value::Bool(true), mark));
-                    continue;
-                };
-                host.project(&parent, &key, field, &provider, &value, labels)
-                    .map_err(debug)?;
-            }
+            let site = ReferenceSite {
+                selected: None,
+                handle: child.state.id,
+                interface,
+                role,
+                audience: labels.public(),
+                label,
+            };
+            frame
+                .project_reference(
+                    &parent.plan,
+                    site,
+                    &provider,
+                    || self.children.imports[child.provider].clone(),
+                    &snap.identity,
+                    labels,
+                    None,
+                    &mut snap.world,
+                    &snap.session,
+                )
+                .map_err(debug)?;
         }
-        snap.world = host.world;
         Ok(())
     }
 }

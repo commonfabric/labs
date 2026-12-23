@@ -101,6 +101,63 @@ This changes the filled primary button's background, text color, hover family,
 and radius for that subtree. Use the same pattern around a larger section when
 several controls should share the treatment.
 
+A theme can read state, as in `theme={{ accentColor: state.accent }}`, and every
+entry it leaves out comes from the theme around it. Give a color for both
+schemes as `{ light: "#121826", dark: "#dfe5f2" }`. `cf-theme` ignores an entry
+that could load a resource, such as one with `url()`, and a `density`,
+`colorScheme` or `animationSpeed` that it does not know.
+
+## Theme Variables in Inline Styles
+
+A native element takes the theme's values through `var(--cf-theme-*)` in its
+inline `style`:
+
+```tsx
+<p style="color: var(--cf-theme-color-text-muted); border-radius: var(--cf-theme-border-radius)">
+  Nothing here yet
+</p>;
+```
+
+Each value comes from the nearest `cf-theme`, so it follows the light or dark
+scheme.
+
+Use only the names `cf-theme` publishes. The
+[theme system reference](../../../skills/lit-component/references/theme-system.md#using-theme-css-variables)
+lists them. A `var()` with any other name must refer to a custom property set in
+the same inline `style` or in the inline `style` of an element around it, such as
+`--accent: var(--cf-theme-color-primary)`. That includes component variables
+such as `--cf-colors-*` and `--cf-spacing-*`: a value that only a component's
+stylesheet gives them is not available to an inline style.
+
+A custom property set around the element has two more limits. Its value must be
+a literal or use only theme variables. It must also be set in the same view: a
+row of a list, a branch of a conditional view and a child view can each be
+checked before they join the view around them. Use the theme variable itself
+there, or set the property again inside.
+
+The checks that keep a style from loading a resource or leaving its view set
+these limits:
+
+- Write `var(--name)` without a fallback. The host puts a theme around every
+  pattern, so each published variable has a value.
+- `background`, `position`, `z-index`, `cursor` and `transition` accept literal
+  values only. For a themed fill use `background-color`.
+- A value given to `cf-theme` must be self-contained. An entry that holds a
+  function that loads a resource, such as `url(...)`, a `;` or an escape is
+  ignored. The enclosing theme supplies that entry, or the default theme where
+  there is none.
+
+A `style` applies as a whole, so one refused declaration removes every
+declaration in the attribute. Where the refusal is reported depends on its cause:
+
+- The compiler reports a declaration written out in the `style` itself that
+  breaks one of the first two limits, at its place in the source.
+- The browser console reports a variable that is not available, under "Pattern
+  rendering issues", with the refused `declaration`. For a computed style it
+  names the property and leaves out the value.
+- The server removes a computed style that breaks one of the first two limits.
+  Neither the compiler nor the browser reports it.
+
 ## Theme-First Workflow
 
 See [form controls](../../../patterns/examples/form-demo/main.tsx)

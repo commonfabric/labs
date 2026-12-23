@@ -309,4 +309,8 @@ Returns CSS duration value based on animation speed setting.
 ### mergeWithDefaultTheme(partialTheme: any, baseTheme?: CFTheme): CFTheme
 
 Merges partial theme with default, supporting pattern-style properties like
-`accentColor`, `fontFace`, and `borderRadius`.
+`accentColor`, `fontFace`, and `borderRadius`. An entry is ignored when its text
+holds a function that loads a resource or reads an attribute, such as `url()` or
+`attr()`, or a `;`, brace, escape or comment. A color must be a string or an
+object with a `light` and a `dark` string. A `density`, `colorScheme` or
+`animationSpeed` must be one of the words that its type lists.

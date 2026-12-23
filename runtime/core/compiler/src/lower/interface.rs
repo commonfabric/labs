@@ -37,9 +37,10 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Literal(s) => format!("literal{:?}", s.index_key()),
         Ty::Numeric(n) => format!("number{n}"),
         Ty::Boolean(b) => b.to_string(),
-        Ty::Function(args, result, writes) => format!(
-            "function({:?},{writes})->{}",
+        Ty::Function(args, result, effect) => format!(
+            "function({:?},{})->{}",
             args.iter().map(contract_shape).collect::<Vec<_>>(),
+            *effect != crate::types::Effect::PURE,
             contract_shape(result)
         ),
         Ty::Verb(t) => format!("verb({})", contract_shape(t)),
@@ -192,7 +193,7 @@ impl<'a> Lower<'a, '_> {
             .iter()
             .filter(|(name, _)| UiTarget::from_export(name).is_none());
         for (i, (name, field)) in fields.enumerate() {
-            if let Ty::Function(parameters, result, false) = &field.ty {
+            if let Ty::Function(parameters, result, crate::types::Effect::PURE) = &field.ty {
                 let [parameter] = parameters.as_slice() else {
                     return Err(Error::error("", "PLAN-14", "use a single query argument"));
                 };

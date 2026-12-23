@@ -3,9 +3,8 @@
 import { fromFileUrl, join } from "@std/path";
 
 import {
-  createPlanLockForTestingOnly as createPlanLock,
-  parsePlanLockForTestingOnly as parsePlanLock,
-  serializePlanLockForTestingOnly as serializePlanLock,
+  emptyPlanLockForTestingOnly as emptyPlanLock,
+  type PlanLock,
 } from "@commonfabric/pattern-language/for-testing-only";
 
 import { root } from "../../integration/browser.ts";
@@ -106,7 +105,7 @@ export async function install(
     throw new Error("Unexpected Chat imports");
   }
   const lock = lineage
-    ? new TextEncoder().encode(serializePlanLock(createPlanLock(lineage)))
+    ? new TextEncoder().encode(emptyPlanLock(lineage))
     : undefined;
   const { result } = await driver.save(
     { entry, modules, lock },
@@ -120,7 +119,7 @@ export async function install(
   if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
     throw new Error(entry + " installation failed " + Deno.inspect(result));
   }
-  const parsed = parsePlanLock(new TextDecoder().decode(result.lock));
+  const parsed: PlanLock = JSON.parse(new TextDecoder().decode(result.lock));
   if (lineage && lineage !== parsed.lineage) {
     throw new Error("Wrong root lineage");
   }

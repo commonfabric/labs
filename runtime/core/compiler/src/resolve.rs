@@ -395,19 +395,26 @@ impl<'a> Graph<'a, '_> {
     /// Finds captured bindings by symbol, including those reached through
     /// nested helper calls. The caller selects only values in its environment.
     pub fn captures(&mut self, key: &Key, span: Span) -> Result<BTreeSet<Key>> {
-        let mut seen = BTreeSet::new();
+        self.free(&key.0, span, BTreeSet::from([key.clone()]))
+    }
+
+    /// Finds each symbol that a callback, or a helper it calls, refers to.
+    pub fn callback_symbols(&mut self, file: &str, span: Span) -> Result<BTreeSet<Key>> {
+        self.free(file, span, BTreeSet::new())
+    }
+
+    fn free(&mut self, file: &str, span: Span, mut seen: BTreeSet<Key>) -> Result<BTreeSet<Key>> {
         let mut free = BTreeSet::new();
-        let mut todo = vec![(key.clone(), span)];
-        while let Some((key, span)) = todo.pop() {
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let src = &self.sources[key.0.as_str()];
+        let mut todo = vec![(file.to_owned(), span)];
+        while let Some((file, span)) = todo.pop() {
+            let src = &self.sources[file.as_str()];
             for &s in src.refs.range(span.start..span.end).map(|(_, s)| s) {
-                self.budget.charge(&key.0, key.0.len() + 1)?;
-                let k = (key.0.clone(), s);
-                if let Some(f) = self.helper(&k) {
-                    todo.push((k.clone(), f.body.span))
+                self.budget.charge(&file, file.len() + 1)?;
+                let k = (file.clone(), s);
+                if let Some(f) = self.helper(&k)
+                    && seen.insert(k.clone())
+                {
+                    todo.push((file.clone(), f.body.span))
                 }
                 free.insert(k);
             }

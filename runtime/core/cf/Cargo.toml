@@ -35,3 +35,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 webpki-roots = "1"
 zeroize = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-kernel = { path = "../kernel" }
+harness-fabric = { path = "../harness/fabric" }
+harness-records = { path = "../harness/records" }

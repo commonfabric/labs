@@ -13,6 +13,7 @@ import {
 } from "./topic.ts";
 import { Session } from "./session.ts";
 import { activity, discussion, search } from "./views.ts";
+import { watch } from "./watch.ts";
 import { write } from "./write.ts";
 
 const help = `Usage: deno task -q topics <command> [options]
@@ -35,7 +36,8 @@ CF_JOURNAL work as in cf. -i, --identity FILE overrides CF_KEY_FILE.
       --only KINDS         Comma-separated ${kinds.join(", ")}.
       --match REGEX        Match change text. Filtered changes count as seen.
       --agent-name NAME    Ignore new comments and links by NAME.
-  watch                    Stream recent activity until Ctrl-C.
+  watch                    Show recent activity and changes live until q or
+                           Ctrl-C; without a terminal, stream activity.
   browse [TOPIC]           Search, read, file and reply interactively.
 
   new TITLE [body]         File a Topic.
@@ -200,6 +202,9 @@ async function main() {
   }
   await using session = new Session(board);
   if (command === "watch") {
+    if (Deno.stdin.isTerminal() && Deno.stdout.isTerminal()) {
+      return await watch(session);
+    }
     for await (const topics of activity(session)) {
       console.log(topics.slice(0, 20).map(line).join("\n"));
     }

@@ -284,9 +284,10 @@ describe("check-cfc-correspondence", () => {
   it("checks Rust decision headers, citations and pending markers over the governed sources", async () => {
     const decision = "runtime/core/kernel/src/decisions/mod.rs";
     const harness = "runtime/core/harness/loop/src/labels.rs";
+    const browsing = "runtime/agent-browsing/src/browsing/actions.ts";
     const caller = "runtime/core/exec/src/lib.rs";
     const gathered = await gatherInput(
-      [decision, harness, caller, "README.md"],
+      [decision, harness, caller, browsing, "README.md"],
       (path) =>
         Promise.resolve(path === SNAPSHOT_PATH ? JSON.stringify(snapshot) : ""),
     );
@@ -294,7 +295,12 @@ describe("check-cfc-correspondence", () => {
       files.map((file) => file.path);
     expect(paths(gathered.rustDecisionFiles)).toEqual([decision]);
     expect(paths(gathered.citationFiles)).toEqual([decision, harness]);
-    expect(paths(gathered.markerFiles)).toEqual([decision, harness, caller]);
+    expect(paths(gathered.markerFiles)).toEqual([
+      decision,
+      harness,
+      caller,
+      browsing,
+    ]);
     expect(report(gathered).code).toBe(0);
     expect(
       report({

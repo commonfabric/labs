@@ -322,8 +322,11 @@ pub fn command(path: &Path, place: &Place, name: &str) -> Command {
                 place.home.join("configuration.json"),
             );
     }
-    if let Some(directory) = std::env::var_os("TMPDIR") {
-        command.env("TMPDIR", directory);
+    // `LLVM_PROFILE_FILE` is where an instrumented binary writes its coverage.
+    for key in ["TMPDIR", "LLVM_PROFILE_FILE"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
     command
 }
@@ -946,18 +949,30 @@ impl BinarySession {
 
     /// Writes an export and reads its files.
     fn exported(&mut self) -> Result<Export, DriverError> {
-        self.exports += 1;
-        let directory = self.place.exports.join(format!("export-{}", self.exports));
+        let directory = self.export_directory();
         let export = Call::Export(ExportParams {
             session: self.session.clone(),
             directory: directory.to_string_lossy().into_owned(),
         });
         self.process.connection.accepted::<Value>(&export)?;
-        // HTEST-13 applies to every export, including an in-flight log
-        // read during a restart sweep. The audit runs outside the kit.
+        self.audited(&directory)
+    }
+
+    /// A directory for the next export, which the harness makes.
+    fn export_directory(&mut self) -> PathBuf {
+        self.exports += 1;
+        self.place.exports.join(format!("export-{}", self.exports))
+    }
+
+    /// Reads the files of the export in `directory`, and notes what breaks
+    /// a committed schema or fails the audit.
+    fn audited(&mut self, directory: &Path) -> Result<Export, DriverError> {
+        // HTEST-13 applies to every export, including that of a log a
+        // process left with its run in flight. The audit runs outside the
+        // kit.
         let result = Command::new(&self.binary.path)
             .arg("audit")
-            .arg(&directory)
+            .arg(directory)
             .output()
             .map_err(failed)?;
         if !result.status.success() {
@@ -967,7 +982,7 @@ impl BinarySession {
             ));
         }
         let mut files = Export::new();
-        read_files(&directory, "", &mut files)
+        read_files(directory, "", &mut files)
             .map_err(|error| failed(format!("the export: {error}")))?;
         self.breaches.extend(schema::export_breaches(&files));
         Ok(files)
@@ -1119,6 +1134,25 @@ impl Session for BinarySession {
 
     fn export(&mut self) -> Result<Export, DriverError> {
         self.exported()
+    }
+
+    fn stored_export(&mut self) -> Result<Export, DriverError> {
+        if self.session.as_str().is_empty() {
+            return Ok(Export::new());
+        }
+        let directory = self.export_directory();
+        let written = command(&self.binary.path, &self.place, "export")
+            .args(["--session", self.session.as_str(), "--to"])
+            .arg(&directory)
+            .output()
+            .map_err(failed)?;
+        if !written.status.success() {
+            return Err(failed(format!(
+                "the export of the ended process's store: {}",
+                String::from_utf8_lossy(&written.stderr)
+            )));
+        }
+        self.audited(&directory)
     }
 
     fn kill(&mut self) -> Result<(), DriverError> {

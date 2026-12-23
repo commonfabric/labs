@@ -7,8 +7,7 @@ import {
 } from "@commonfabric/ci/coverage-gates";
 import { claimsFor } from "@commonfabric/ci/topology";
 import { describe, it } from "@commonfabric/test-support/test";
-import { loadTopology } from "../test-topology.ts";
-import { coverageMembers } from "./unit.ts";
+import { allCoverageMembers, loadTopology } from "../test-topology.ts";
 
 const root = fromFileUrl(new URL("../..", import.meta.url)).replace(/\/$/, "");
 
@@ -19,7 +18,7 @@ describe("coverage-gates", () => {
   describe("the coverage gates in the repository's own topology", () => {
     it("holds a gate for every measured set, and one suite claims each", async () => {
       const suites = await loadTopology(root);
-      const members = await coverageMembers(root);
+      const members = await allCoverageMembers(root);
       const gates = suites.find((one) => one.id === COVERAGE_GATE_SUITE)!;
       const sets = measuredSets(suites);
       expect(sets.length).toBeGreaterThan(0);

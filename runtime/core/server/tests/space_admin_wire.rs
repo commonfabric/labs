@@ -143,7 +143,7 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
     let (_, o) = save(&mut s, target, &text, Some(lock.clone()), check).await;
     assert!(o.check);
     assert_eq!(o.report.unwrap().refusal, None);
-    let (result, o) = save(
+    let (mut result, o) = save(
         &mut s,
         target,
         &text,
@@ -176,6 +176,13 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
         options(2, Condition::ExpectedRevision(1)),
     )
     .await;
+    // A replay returns the recorded installation without the notices of its
+    // build.
+    let SaveResult::Accepted { diagnostics, .. } = &mut result else {
+        panic!("{result:?}")
+    };
+    assert!(!diagnostics.is_empty());
+    diagnostics.clear();
     assert_eq!(replay, (result, o));
     let (_, o) = save(
         &mut s,
@@ -251,6 +258,16 @@ async fn read_bytes(
     exchange(s, bytes).await
 }
 
+fn preview_parameters(id: [u8; 16], secret: Option<[u8; 32]>) -> Vec<u8> {
+    let mut parameters = one(id);
+    parameters.drain(4..8);
+    if let Some(secret) = secret {
+        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
+        parameters.extend_from_slice(&one(secret)[8..]);
+    }
+    parameters
+}
+
 // A fresh socket puts every refusal at the same sequence number (T-SHARE-4).
 async fn refused_preview(
     server: &Server,
@@ -258,12 +275,7 @@ async fn refused_preview(
     id: [u8; 16],
     secret: Option<[u8; 32]>,
 ) -> Vec<u8> {
-    let mut parameters = one(id);
-    parameters.drain(4..8);
-    if let Some(secret) = secret {
-        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
-        parameters.extend_from_slice(&one(secret)[8..]);
-    }
+    let parameters = preview_parameters(id, secret);
     let mut outsider = server.connect(5).await;
     let bytes = read_bytes(&mut outsider, target, 5, parameters, None).await;
     assert!(matches!(
@@ -371,6 +383,147 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
         assert_eq!(change.surface, Some(Surface::Native));
         assert!(change.evidence_digest.is_some());
     }
+}
+
+#[tokio::test]
+async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
+    use commonfabric_core_client::{
+        Client, ClientError, Credentials, Journal, Surface, parse_lenient,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let delete = |n, evidence| event(target, n, SpaceVerbId::Delete, one(target.0), evidence);
+    let evidence = |f: FrameMessage| {
+        matches!(&f.outcomes[0].kind, Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Evidence)
+    };
+    // Another owner reads the space.
+    commit(
+        &mut owner,
+        target,
+        30,
+        SpaceVerb::Grant(person(2), Role::Owner),
+    )
+    .await;
+    assert!(evidence(invoke(&mut owner, delete(31, None)).await));
+    commit(&mut owner, target, 32, SpaceVerb::Revoke(person(2))).await;
+    // Evidence that does not decode is not the absence of evidence.
+    assert!(evidence(
+        invoke(&mut owner, delete(36, Some(vec![1, 2, 3]))).await
+    ));
+    drop(owner);
+    // A device's session holds a delegation, not the principal's own key.
+    let start = now() / 1000 * 1000;
+    for (n, kind) in [(37, Kind::Represents), (38, Kind::ActsFor)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let (mut device, _) = server.open(2, vec![link.encode().unwrap()]).await;
+        assert!(evidence(invoke(&mut device, delete(n, None)).await));
+    }
+    let origin = format!("ws://{}", server.addr);
+    let connect = |scope| {
+        Client::connect(
+            &origin,
+            Arc::new(Credentials {
+                signer: key(1),
+                chain: vec![],
+                scope,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join("journal")),
+            None,
+        )
+    };
+    let base = format!("cf://{}/{}", server.addr, did(&target.0));
+    let space = parse_lenient(&base, None).unwrap();
+    let outcome = |reply: serde_json::Value| (reply["status"].clone(), reply["class"].clone());
+    let committed = (json!("committed"), serde_json::Value::Null);
+    let refused = (json!("refused"), json!("evidence"));
+    // A session of the principal's own key with a scope deletes nothing.
+    let bound = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
+        ..Scope::ALL
+    };
+    let mut bounded = connect(Some(bound)).await.unwrap();
+    let reply = bounded.delete_unshared(&space, [50; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), refused);
+    drop(bounded);
+    let mut client = connect(None).await.unwrap();
+    let verb = |name: &str| parse_lenient(&format!("{base}/~space/{name}"), None).unwrap();
+    // An open invitation lets its addressee read the space's preview.
+    let invite = json!({
+        "id": hex::encode([7; 16]),
+        "role": Role::Reader as u8,
+        "expiresAtMs": now() + 50000,
+        "uses": 1,
+        "note": "",
+        "addressee": hex::encode(id(3)),
+    });
+    let reply = client
+        .call_reviewed(
+            &verb("invite"),
+            invite,
+            [60; 32],
+            Surface::Native,
+            &mut |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome(reply.json), committed);
+    let reply = client.delete_unshared(&space, [61; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), refused);
+    let withdraw = json!({"id": hex::encode([7; 16])});
+    let reply = client
+        .call(&verb("withdraw"), withdraw, [62; 32], &mut |_| Ok(false))
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for (n, subject, role) in [
+        (1, hex::encode(id(3)), Role::Reader),
+        (3, String::new(), Role::Reader),
+        (5, hex::encode(id(3)), Role::Sender),
+    ] {
+        let grant = json!({"subject": subject, "role": role as u8});
+        let reply = client
+            .call_reviewed(&verb("grant"), grant, [n; 32], Surface::Native, &mut |_| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), committed);
+        let reply = client.delete_unshared(&space, [n + 10; 32]).await.unwrap();
+        assert_eq!(outcome(reply.json), refused);
+        let revoke = json!({"subject": subject});
+        let reply = client
+            .call_reviewed(
+                &verb("revoke"),
+                revoke,
+                [n + 1; 32],
+                Surface::Native,
+                &mut |_| Ok(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), committed);
+    }
+    let reply = client.delete_unshared(&space, [20; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), committed);
+    let gone = client.read(&verb("me"), Default::default()).await;
+    let gone = ClientError::classify(gone.unwrap_err());
+    assert!(matches!(gone, ClientError::NotFound(_)), "{gone:?}");
+    drop(client);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -493,7 +646,33 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         refused_preview(&server, target, [12; 16], Some([42; 32])).await,
         expected
     );
+    // Only the one-shot invitation view can find the instance before membership.
+    let ClientMessage::Subscribe(mut preview) =
+        ClientMessage::decode(&subscription(target.0, target.1, 5)).unwrap()
+    else {
+        unreachable!()
+    };
+    preview.instance.clear();
+    preview.parameters = preview_parameters([12; 16], Some(secret));
+    let once = ReadOptions {
+        once: true,
+        ..Default::default()
+    };
     let mut stranger = server.connect(4).await;
+    let response = exchange(&mut stranger, preview.encode_read(&once).unwrap()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&response).unwrap() else {
+        panic!("Expected a preview without an instance")
+    };
+    assert_eq!(&first.dictionaries.identifiers[4..36], &target.1);
+    let mut invalid = preview.clone();
+    invalid.parameters = preview_parameters([12; 16], Some([42; 32]));
+    for request in [
+        invalid.encode_read(&once).unwrap(),
+        preview.encode_read(&ReadOptions::default()).unwrap(),
+    ] {
+        let mut outsider = server.connect(5).await;
+        assert_eq!(exchange(&mut outsider, request).await, expected);
+    }
     for offered in [None, Some([42; 32])] {
         let args = invitation_arguments(SpaceVerb::Redeem(
             [12; 16],
@@ -725,6 +904,7 @@ async fn authority_is_rechecked_for_every_directory_request() {
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             Scope::ALL,
             start,
@@ -1866,6 +2046,7 @@ export const Profile = pattern((s: PatternState<State>) => ({
     let link = Delegation::issue(
         &key(1),
         key(4).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         scope,
         start,
@@ -2612,6 +2793,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -2834,6 +3016,7 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3096,6 +3279,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -3848,6 +4032,7 @@ async fn t_conn_13_one_form() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -4297,7 +4482,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         assert!(
             matches!(
                 name.to_str().unwrap(),
-                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm"
+                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm" | "space.sqlite-synced"
             ),
             "{name:?}"
         );
@@ -5424,6 +5609,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     let link = Delegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,

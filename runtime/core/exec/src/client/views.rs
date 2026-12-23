@@ -444,7 +444,8 @@ impl LinkAudience {
         if self.everyone_reads {
             return true;
         }
-        let (_, mut seen) = plan.queries[&plan.views[&view].query].dependencies(plan);
+        let query = &plan.queries[&plan.views[&view].query];
+        let mut seen = query.dependencies(plan).functions;
         let mut pending: Vec<_> = seen.iter().copied().collect();
         while let Some(id) = pending.pop() {
             let function = &plan.functions[id.0 as usize];
@@ -760,7 +761,7 @@ pub(super) fn support_row(
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
-    let base = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+    let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
         if !labels
             .can_access_id(c, &base)
@@ -1550,11 +1551,9 @@ fn guarded_copy(body: &Block, slot: ValueId) -> Option<ValueId> {
         let Exit::Yield { value: Some(slot) } = arm.body.exit else {
             return None;
         };
-        let index = (slot.0 as usize).checked_sub(arm.body.parameters.len())?;
-        Some(&arm.body.instructions.get(index)?.operation)
+        producer(&arm.body, slot).map(|(_, op)| op)
     }
-    let index = (slot.0 as usize).checked_sub(body.parameters.len())?;
-    let Operation::If { yes, no, .. } = &body.instructions.get(index)?.operation else {
+    let (_, Operation::If { yes, no, .. }) = producer(body, slot)? else {
         return None;
     };
     for (present, absent) in [(yes, no), (no, yes)] {
@@ -1602,7 +1601,7 @@ pub(crate) fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<Val
     for (i, instruction) in body.instructions.iter().enumerate() {
         let here = ValueId((body.parameters.len() + i) as u32);
         let unused = match &instruction.operation {
-            Constant { .. } | OptionalNone => true,
+            Constant { .. } | OptionalNone | Null => true,
             Not { value }
             | OptionalSome { value }
             | OptionalIsSome { value }
@@ -1865,8 +1864,23 @@ pub(super) fn overlay(
             };
             root = record;
         }
-        let mut copies = PlanMap::new();
+        let shared =
+            QueryArgument::shared_function(arguments).map(|id| &plan.functions[id.0 as usize].body);
+        let mut drafts = Drafts {
+            constants: &plan.constants,
+            copies: PlanMap::new(),
+            shared: PlanMap::new(),
+        };
         for (i, arg) in arguments.iter().enumerate() {
+            if let QueryArgument::Shared { field, .. } = arg
+                && let Some(body) = shared
+                && let Exit::Return { value: Some(root) } = body.exit
+                && let Some((_, Operation::RecordNew { fields })) = producer(body, root)
+                && let Some(entry) = fields.iter().find(|entry| entry.field == *field)
+            {
+                let slot = ValueId((sources.len() + i) as u32);
+                drafts.shared.insert(slot, (body, entry.value));
+            }
             if let QueryArgument::Parameter { id } = arg
                 && let Some(Parameter {
                     source: ParameterSource::Input { input },
@@ -1876,36 +1890,40 @@ pub(super) fn overlay(
                 && plan.relations[&field.relation].scope == Scope::PerSession
                 && edited.contains(&(field.relation, field.field))
             {
-                copies.insert(
+                drafts.copies.insert(
                     ValueId((sources.len() + i) as u32),
                     evaluator.input(*input, labels)?,
                 );
             }
         }
-        if !copies.is_empty() {
+        if !drafts.copies.is_empty() {
             for row in &mut output.rows {
-                replace(
-                    &plan.constants,
-                    body,
-                    root,
-                    &mut row.record,
-                    &copies,
-                    labels,
-                )?;
+                replace(&drafts, body, root, &mut row.record, labels)?;
             }
         }
     }
     Ok(())
 }
 
+/// The session inputs a projection copies, by the parameter that holds each.
+struct Drafts<'a> {
+    constants: &'a [Constant],
+    copies: PlanMap<ValueId, Datum>,
+    /// Where another function made each value that the rows share. Its
+    /// parameters are the leading parameters of the row's function.
+    shared: PlanMap<ValueId, (&'a Block, ValueId)>,
+}
+
 fn replace(
-    constants: &[Constant],
+    drafts: &Drafts<'_>,
     body: &Block,
     slot: ValueId,
     datum: &mut Datum,
-    copies: &PlanMap<ValueId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
+    let Drafts {
+        constants, copies, ..
+    } = drafts;
     if let Some(copy) = guarded_copy(body, slot)
         && copies.contains_key(&copy)
     {
@@ -1917,7 +1935,7 @@ fn replace(
         } else {
             datum
         };
-        return replace(constants, body, copy, value, copies, labels);
+        return replace(drafts, body, copy, value, labels);
     }
     if let Some(input) = copies.get(&slot) {
         let label = labels
@@ -1926,31 +1944,35 @@ fn replace(
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }
-    let Some(index) = (slot.0 as usize).checked_sub(body.parameters.len()) else {
-        return Ok(());
+    let Some((_, operation)) = producer(body, slot) else {
+        return match drafts.shared.get(&slot) {
+            Some(&(body, slot)) => replace(drafts, body, slot, datum, labels),
+            None => Ok(()),
+        };
     };
-    let Some(instruction) = body.instructions.get(index) else {
-        return Ok(());
-    };
-    match (&instruction.operation, Rc::make_mut(&mut datum.value)) {
+    match (operation, Rc::make_mut(&mut datum.value)) {
         (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
             // A conditional region can capture an array of records in a
             // button argument. Only the nonempty arm can have supplied
             // these items. Leave the guard and all computed values intact.
             if let Some((arm, slot)) = captured_array(constants, body, *record, *field) {
-                let local = arm
-                    .arguments
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, id)| Some((ValueId(i as u32), copies.get(id)?.clone())))
-                    .collect();
-                replace(constants, &arm.body, slot, datum, &local, labels)?;
+                let local = Drafts {
+                    constants,
+                    copies: arm
+                        .arguments
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, id)| Some((ValueId(i as u32), copies.get(id)?.clone())))
+                        .collect(),
+                    shared: PlanMap::new(),
+                };
+                replace(&local, &arm.body, slot, datum, labels)?;
             }
         }
         (Operation::RecordNew { fields }, Value::Record(record)) => {
             for entry in fields {
                 if let Some(child) = record.get_mut(&entry.field) {
-                    replace(constants, body, entry.value, child, copies, labels)?;
+                    replace(drafts, body, entry.value, child, labels)?;
                 }
             }
         }
@@ -1958,7 +1980,7 @@ fn replace(
             if items.len() == elements.len() =>
         {
             for (&slot, child) in elements.iter().zip(items) {
-                replace(constants, body, slot, child, copies, labels)?;
+                replace(drafts, body, slot, child, labels)?;
             }
         }
         _ => {}
@@ -2031,6 +2053,71 @@ mod tests {
                 ..Default::default()
             },
         )])
+    }
+
+    #[test]
+    fn a_draft_reaches_a_row_through_a_value_the_rows_share() {
+        let ty = TypeId(0);
+        let block = |parameters, operations: Vec<(bool, Operation)>, result| Block {
+            parameters: vec![ty; parameters],
+            result: None,
+            instructions: operations
+                .into_iter()
+                .map(|(result, operation)| Instruction {
+                    result: result.then_some(ty),
+                    operation,
+                })
+                .collect(),
+            exit: Exit::Return {
+                value: Some(ValueId(result)),
+            },
+        };
+        let entry = |field, value| RecordEntry {
+            field,
+            value: ValueId(value),
+        };
+        let assign = Operation::LocalSet {
+            local: LocalId(0),
+            value: ValueId(0),
+        };
+        // The assignment has no result and so takes no slot.
+        let list = Operation::ArrayNew {
+            elements: vec![ValueId(0)],
+        };
+        let fields = vec![entry(0, 1)];
+        let once = block(
+            1,
+            vec![
+                (false, assign.clone()),
+                (true, list),
+                (true, Operation::RecordNew { fields }),
+            ],
+            2,
+        );
+        // The parameters are the draft, the shared list and the row.
+        let fields = vec![entry(0, 0), entry(1, 1), entry(2, 2)];
+        let row = block(
+            3,
+            vec![(false, assign), (true, Operation::RecordNew { fields })],
+            3,
+        );
+
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let text = |value: &str| Datum::new(Value::Text(value.into()), public.clone());
+        let output = |draft: &str| {
+            let list = Datum::new(Value::Array(vec![text(draft)]), public.clone());
+            let fields = [(0, text(draft)), (1, list), (2, text("row"))];
+            Datum::new(Value::Record(fields.into_iter().collect()), public.clone())
+        };
+        let drafts = Drafts {
+            constants: &[],
+            copies: PlanMap::from([(ValueId(0), text("new"))]),
+            shared: PlanMap::from([(ValueId(1), (&once, ValueId(1)))]),
+        };
+        let mut datum = output("old");
+        replace(&drafts, &row, ValueId(3), &mut datum, &mut labels).unwrap();
+        assert_eq!(datum, output("new"));
     }
 
     #[test]

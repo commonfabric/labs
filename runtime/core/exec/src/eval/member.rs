@@ -86,6 +86,33 @@ impl<'a> Window<'a> {
     }
 }
 
+/// Reads a window of an array the reader already holds whole. A mounted child
+/// does so, because its parent projects the instance for both of them.
+pub(crate) fn window(
+    array: &Datum,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<(Datum, usize), Refusal> {
+    let window = Window::new(args)?;
+    let Value::Array(items) = &*array.value else {
+        return Err(Refusal::InvalidInput);
+    };
+    let mut membership = array.label.clone();
+    let mut values = Vec::with_capacity(window.count.min(items.len()));
+    for item in items {
+        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+        if window.include(item, &Translation::Copy, &mut membership, labels, remaining)?
+            && values.len() < window.count
+        {
+            values.push(item.clone());
+        }
+    }
+    let value = Datum::new(Value::Array(values), membership);
+    let bytes = transfer_size(&value)?;
+    Ok((value, bytes))
+}
+
 /// Keeps an already admitted executable and its imports alive for one read.
 pub trait SourcePlan {
     fn plan(&self) -> VerifiedPlan<'_>;
@@ -176,6 +203,9 @@ fn translate(
     Ok(Datum::new(data, label))
 }
 
+/// The rows that one projected list can hold.
+pub const MAX_ROWS: usize = commonfabric_core_oplib::collections::MAX_ELEMENTS;
+
 /// Select columns before transferring a row. Membership and ordering are
 /// observations even when the selected window is empty.
 pub fn result(
@@ -186,12 +216,30 @@ pub fn result(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     let result = window_result(shape, output, floor, labels, remaining, None)?;
-    if shape.wrap {
-        let label = result.label.clone();
-        Ok(Datum::new(Value::Some(result), label))
-    } else {
-        Ok(result)
+    Ok(wrap(shape, result))
+}
+
+/// Converts the column of a singleton export that another host evaluated.
+/// A sequence needs the provider's rows.
+pub fn column(
+    shape: &MemberResult,
+    value: &Datum,
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<Datum, Refusal> {
+    if shape.sequence {
+        return Err(Refusal::InvalidInput);
     }
+    let value = translate(value, &shape.value, labels, remaining)?;
+    Ok(wrap(shape, value))
+}
+
+fn wrap(shape: &MemberResult, value: Datum) -> Datum {
+    if !shape.wrap {
+        return value;
+    }
+    let label = value.label.clone();
+    Datum::new(Value::Some(value), label)
 }
 
 fn window_result(
@@ -206,7 +254,7 @@ fn window_result(
     if let Some(floor) = floor {
         membership = join(labels, &membership, floor)?;
     }
-    if window.is_none() && output.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+    if window.is_none() && output.rows.len() > MAX_ROWS {
         return Err(Refusal::Limit);
     }
     let mut values =
@@ -250,7 +298,7 @@ fn window_result(
                         values.push(translate(item, element, labels, remaining)?);
                     }
                 }
-                return Ok(Datum::new(Value::Array(values), membership));
+                break;
             }
             if !w.include(source, &shape.value, &mut membership, labels, remaining)?
                 || values.len() >= w.count
@@ -265,15 +313,17 @@ fn window_result(
         }
         values.push(value);
     }
-    if shape.sequence {
+    // The caller reads the whole list, so each value has the label of all rows.
+    for value in &mut values {
+        value.label = join(labels, &value.label, &membership)?;
+    }
+    if shape.sequence || window.is_some() {
         return Ok(Datum::new(Value::Array(values), membership));
     }
     if values.len() != 1 {
         return Err(Refusal::InvalidInput);
     }
-    let mut value = values.pop().ok_or(Refusal::Missing)?;
-    value.label = join(labels, &value.label, &membership)?;
-    Ok(value)
+    values.pop().ok_or(Refusal::Missing)
 }
 
 /// A cross-space transfer rebuilds nested values, even where the provider
@@ -313,6 +363,11 @@ impl QuerySource {
             audience,
             indexes: Default::default(),
         }
+    }
+
+    /// Returns the space of the first withheld member this source has read.
+    pub(crate) fn withheld_read(&self) -> Option<crate::runtime::WithheldSource> {
+        self.world.withheld.read()
     }
 
     pub(crate) fn call(
@@ -469,6 +524,27 @@ mod tests {
     }
 
     #[test]
+    fn a_column_from_another_host_is_converted_and_one_row_is_not_a_list() {
+        let mut labels = LabelDictionary::new();
+        let mut shape = MemberResult {
+            view: ViewId(0),
+            sequence: false,
+            wrap: true,
+            column: Some(FieldId(7)),
+            value: Translation::Copy,
+        };
+        let list = Datum::new(Value::Array(vec![]), labels.public());
+        let value = column(&shape, &list, &mut labels, &mut 1_000).unwrap();
+        assert!(matches!(&*value.value, Value::Some(inner) if *inner == list));
+
+        shape.sequence = true;
+        assert!(matches!(
+            column(&shape, &list, &mut labels, &mut 1_000),
+            Err(Refusal::InvalidInput)
+        ));
+    }
+
+    #[test]
     fn the_provider_seeks_only_the_callers_matching_rows() {
         let source = r#"
 import {pattern,type PatternState,type PerUser,type Default} from "@commonfabric/pattern-language";
@@ -553,18 +629,18 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
         );
         let identity = SpaceIdentity::new(&[7; 32]);
         let text = |s: &str| Datum::new(Value::Text(s.into()), public.clone());
-        let restricted = labels
+        let own = labels
             .intern(commonfabric_core_kernel::Label {
                 confidentiality: vec![vec![Atom::User("reader".into())]],
                 integrity: vec![],
             })
             .unwrap();
-        for n in [100u64, 10_000] {
+        for (n, class) in [(100u64, &public), (10_000, &public), (100, &own)] {
             let mut world = World::default();
             world.existence.insert(relation, public.clone());
             world
                 .field_labels
-                .insert((relation, key.field), restricted.clone());
+                .insert((relation, key.field), class.clone());
             for i in 0..n {
                 let mut bytes = [0; 32];
                 bytes[..8].copy_from_slice(&i.to_be_bytes());
@@ -572,20 +648,14 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
                     relation,
                     id: Id::from_bytes(bytes),
                 };
+                let word = if i < 3 { "match" } else { "unrelated" };
                 world.rows.insert(
                     id.clone(),
                     crate::Row {
                         existence: public.clone(),
                         fields: [(
                             key.field,
-                            Datum::new(
-                                Value::Text(if i < 3 { "match" } else { "unrelated" }.into()),
-                                if n == 100 {
-                                    restricted.clone()
-                                } else {
-                                    public.clone()
-                                },
-                            ),
+                            Datum::new(Value::Text(word.into()), class.clone()),
                         )]
                         .into(),
                     },
@@ -667,8 +737,10 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             );
             let (empty, miss) = read("missing", true);
             assert_eq!(empty, read("missing", false).0);
-            assert_ne!(empty.0, public);
             assert_eq!((miss.index_rows, miss.rows_scanned), (0, 1));
+            // The caller does not read the rows that the seek left out, but
+            // its answer depends on them.
+            assert_eq!([&empty.0, &warm.0], [class; 2]);
 
             // A source with no eligible key still scans, but membership and
             // predicate checks precede the transfer of the projected prefix.
@@ -763,6 +835,89 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
                     .is_none()
             );
             assert_eq!(counts.index_rows, 1);
+        }
+    }
+
+    #[test]
+    fn each_value_of_a_list_has_the_label_of_all_its_rows() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let own = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let row = |label: &TimedLabel| OutputRow {
+            id: Id::from_bytes([1; 32]),
+            record: Datum::new(Value::Text("a".into()), label.clone()),
+            order: std::rc::Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+        };
+        let output = QueryOutput {
+            existence: own.clone(),
+            rows: vec![row(&public), row(&own)],
+            cursors: Default::default(),
+        };
+        let shape = MemberResult {
+            view: ViewId(0),
+            column: None,
+            value: Translation::Copy,
+            sequence: true,
+            wrap: false,
+        };
+        let list = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
+        let Value::Array(values) = &*list.value else {
+            panic!("{list:?}");
+        };
+        let found: Vec<_> = values.iter().map(|value| &value.label).collect();
+        assert_eq!((&list.label, found), (&own, vec![&own, &own]));
+
+        // A window compares every row, or every item of one stored array, to
+        // select its values.
+        let record = |label: &TimedLabel| {
+            let text = Datum::new(Value::Text("a".into()), label.clone());
+            Datum::new(Value::Record([(0, text)].into()), label.clone())
+        };
+        let records = [&public, &own].map(record);
+        let listed = QueryOutput {
+            existence: public.clone(),
+            rows: records
+                .iter()
+                .map(|record| OutputRow {
+                    record: record.clone(),
+                    ..row(&public)
+                })
+                .collect(),
+            cursors: Default::default(),
+        };
+        let array = Datum::new(Value::Array(records.into()), public.clone());
+        let stored = QueryOutput {
+            existence: public.clone(),
+            rows: vec![OutputRow {
+                record: Datum::new(Value::Record([(7, array)].into()), public.clone()),
+                ..row(&public)
+            }],
+            cursors: Default::default(),
+        };
+        let column = MemberResult {
+            view: ViewId(0),
+            column: Some(FieldId(7)),
+            value: Translation::Array(Box::new(Translation::Copy)),
+            sequence: false,
+            wrap: false,
+        };
+        let window = Window {
+            count: 1,
+            filter: Some((0, &Text::from("a"))),
+        };
+        for (shape, output) in [(&shape, &listed), (&column, &stored)] {
+            let list =
+                window_result(shape, output, None, &mut labels, &mut 100, Some(&window)).unwrap();
+            let Value::Array(values) = &*list.value else {
+                panic!("{list:?}");
+            };
+            let found: Vec<_> = values.iter().map(|value| &value.label).collect();
+            assert_eq!((&list.label, found), (&own, vec![&own]));
         }
     }
 }

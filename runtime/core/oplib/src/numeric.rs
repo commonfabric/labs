@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 mod format;
 mod parse;
 pub use format::{to_decimal, to_fixed, to_radix};
-pub use parse::{number_from_text, parse_float, parse_int};
+pub use parse::{is_finite_decimal, is_unit_decimal, number_from_text, parse_float, parse_int};
 
 use super::{
     Fault, Fuel,

@@ -522,6 +522,9 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
+                    self.parses(text);
+                }
                 for argument in &arguments {
                     self.inspect(argument, false)?;
                 }
@@ -547,15 +550,18 @@ impl Machine<'_, '_, '_> {
                         {
                             use crate::eval::member::Member;
                             let member = if kind == LibraryOpId::MEMBER_WINDOW {
+                                world
+                                    .withheld
+                                    .read_member(&(handle, interface, Some(field)));
                                 Member::Window(field)
                             } else {
+                                world.withheld.read_instance(&handle);
                                 Member::Method(ExportQueryId(field.0))
                             };
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&member))
-                                .ok_or_else(Failure::read_refused)?;
+                                .and_then(|sources| sources.get(&member));
                             let contract = self
                                 .plan
                                 .interface
@@ -564,19 +570,43 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let (value, bytes) = source
-                                .call(
+                            let result = if let Some(source) = source {
+                                let result = source.call(
                                     self.environment,
                                     contract,
                                     member,
                                     &arguments[1..],
                                     self.labels,
                                     &mut remaining,
+                                );
+                                world.withheld.record(source.withheld_read());
+                                result
+                            } else {
+                                let slot = (handle, interface, Some(field));
+                                let array = world
+                                    .member_values
+                                    .get(&slot)
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let Some(array) = array else {
+                                    // VIEW-83. The refusal carries the label of the reason.
+                                    if kind == LibraryOpId::MEMBER_WINDOW
+                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    {
+                                        self.use_read_label(&reason.label)?;
+                                    }
+                                    return Err(Failure::read_refused());
+                                };
+                                crate::eval::member::window(
+                                    array,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
                                 )
-                                .map_err(|err| match err {
-                                    crate::Refusal::Limit => Failure::limit(),
-                                    _ => Failure::read_refused(),
-                                })?;
+                            };
+                            let (value, bytes) = result.map_err(|err| match err {
+                                crate::Refusal::Limit => Failure::limit(),
+                                _ => Failure::read_refused(),
+                            })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
@@ -587,13 +617,15 @@ impl Machine<'_, '_, '_> {
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
+                        let member = (
+                            handle,
+                            interface,
+                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                        );
+                        world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
-                            .get(&(
-                                handle,
-                                interface,
-                                (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
-                            ))
+                            .get(&member)
                             .ok_or_else(Failure::read_refused)?;
                         if !matches!(*status.value, Value::Bool(_)) {
                             return Err(Failure::invalid_value());
@@ -601,15 +633,19 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
-                    let mut value = world
-                        .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let slot = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    world.withheld.read_member(&slot);
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // VIEW-83. The refusal carries the label of the reason.
+                        if let Some(reason) = world.member_unavailable.get(&slot) {
+                            self.use_read_label(&reason.label)?;
+                        }
+                        return Err(Failure::read_refused());
+                    };
                     self.use_read_label(&value.label)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
@@ -650,6 +686,21 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
+                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(Failure::invalid_plan());
+                    };
+                    let label = self.operation_label()?;
+                    let value = crate::eval::library::json(
+                        self.plan,
+                        *op,
+                        value,
+                        *shape,
+                        &label,
+                        &mut self.fuel,
+                    )?;
+                    return self.library_result(value);
+                }
                 let regex = regex
                     .map(|id| {
                         self.plan
@@ -658,13 +709,14 @@ impl Machine<'_, '_, '_> {
                             .ok_or(RunFault::InvalidPlan)
                     })
                     .transpose()?;
-                crate::eval::library::run(
+                let value = crate::eval::library::run(
                     *op,
                     &arguments,
                     regex,
                     &self.operation_label()?,
                     &mut self.fuel,
-                )?
+                )?;
+                return self.library_result(value);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
@@ -756,7 +808,10 @@ impl Machine<'_, '_, '_> {
                     // A membership probe observes the requested collection even for
                     // a reference owned by another relation of the same row type.
                     if key.relation != *relation {
-                        let label = self.relation_existence(*relation)?;
+                        let label = self.row_existence(&crate::RowKey {
+                            relation: *relation,
+                            id: key.id,
+                        })?;
                         self.use_read_label(&label)?;
                         Value::Undefined
                     } else if self.exists(&link)? {
@@ -1144,7 +1199,8 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    event.label = self.operation_label()?;
+                    let used = self.operation_label()?;
+                    event.label = Self::join(self.labels, &event.label, &used)?;
                     pending
                         .events
                         .borrow_mut()

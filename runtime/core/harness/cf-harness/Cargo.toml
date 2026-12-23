@@ -8,6 +8,15 @@ publish = false
 name = "cf-harness"
 path = "src/main.rs"
 
+# These tests compile to nothing without the defects they exercise.
+[[test]]
+name = "clock"
+required-features = ["faults"]
+
+[[test]]
+name = "faults"
+required-features = ["faults"]
+
 [features]
 # Defects and faults the conformance kit's own tests need (HTEST-8,
 # HTEST-15). Off in every release: a build without debug assertions refuses

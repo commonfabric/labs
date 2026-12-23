@@ -43,8 +43,13 @@ impl Pipeline {
         QueryEdge { node, row_type }
     }
 
+    /// Shares one scan of a relation between its readers. The scan that omits
+    /// withheld rows stays apart, because a count in the list's callback needs
+    /// every row.
     fn scan(&mut self, relation: RelationId, ty: TypeId) -> QueryEdge {
-        if let Some(edge) = self.scans.get(&(relation, ty)) {
+        if let Some(edge) = self.scans.get(&(relation, ty))
+            && Some(edge.node) != self.skip
+        {
             return edge.clone();
         }
         self.inputs.insert(ViewInput::Relation { relation });
@@ -287,6 +292,21 @@ impl<'a> Lower<'a, '_> {
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,
             };
+            if let Operator::Project { arguments, .. } = &n.operator
+                && let Some(function) = QueryArgument::shared_function(arguments)
+            {
+                let reads = &self.plan.functions[function.0 as usize].effects.reads;
+                for nested in &reads.queries {
+                    pipe.inputs
+                        .extend(self.plan.queries[nested].inputs.iter().cloned());
+                }
+                pipe.inputs.extend(
+                    reads
+                        .relations
+                        .iter()
+                        .map(|&relation| ViewInput::Relation { relation }),
+                );
+            }
             let fun = &self.plan.functions[function.0 as usize];
             for nested in &fun.effects.reads.queries {
                 pipe.inputs
@@ -872,13 +892,13 @@ impl<'a> Lower<'a, '_> {
             return Ok(false);
         };
         if !matches!(self.graph.operation(&f.file,map)?,Ty::Method(_,name) if name=="map") {
-            return Ok(self.collection_rows(f, e)?.is_some());
+            return Ok(self.collection_rows(f, e, false)?.is_some());
         }
         let Some(member) = map.callee.as_member_expression() else {
             return Ok(false);
         };
         let source = member.object();
-        let Some(rows) = self.collection_rows(f, source)? else {
+        let Some(rows) = self.collection_rows(f, source, false)? else {
             return Ok(false);
         };
         if !rows.search {
@@ -936,13 +956,15 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Recognizes stages that preserve the rows of a stored collection.
+    /// Recognizes stages that preserve the rows of a stored collection. The
+    /// collection itself counts only when `bare` is set.
     pub(super) fn collection_rows(
         &mut self,
         f: &Frame,
         mut e: &'a Expression<'a>,
+        bare: bool,
     ) -> Result<Option<CollectionRows>> {
-        let mut staged = false;
+        let mut staged = bare;
         let mut equality = false;
         let mut search = false;
         while let Expression::CallExpression(call) = e.get_inner_expression() {
@@ -1216,6 +1238,12 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
+        // A sort with no comparator orders the values as an array.
+        if outer.is_some_and(|(_, sort)| sort.arguments.is_empty())
+            || inner.is_some_and(|sort| sort.arguments.is_empty())
+        {
+            return Ok(None);
+        }
         let from = self.list_source(pipe, source, source.span(), 0)?;
         let projected = self.project(pipe, from.clone(), projection, None)?;
         let Some(QueryNode {
@@ -1363,9 +1391,16 @@ impl<'a> Lower<'a, '_> {
         let mut collection_type = None;
         // A local collection retains its stored field IDs through the sort.
         // A supplied collection can require the provider's record layout.
-        let collection = self.collection_rows(f, window)?.filter(|source| {
-            (!count || source.search) && (map.is_none() || source.equality || source.search)
-        });
+        // A query reads the bindings its callbacks capture as parameters. A
+        // count has no row to export.
+        let captures = !count && f.block.instructions.is_empty() && self.output_captures(f, e)?;
+        let collection = self
+            .collection_rows(f, window, captures && map.is_some())?
+            .filter(|source| {
+                captures
+                    || (!count || source.search)
+                        && (map.is_none() || source.equality || source.search)
+            });
         let local = collection
             .as_ref()
             .is_some_and(|source| source.owned || source.equality);
@@ -1785,6 +1820,54 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// Reports what the verifier would refuse in a listing, at the list's site.
+    fn check_skip(&self, file: &str, site: Span, pipe: &Pipeline) -> Result<()> {
+        if pipe.nodes.iter().any(|node| {
+            !matches!(
+                node.operator,
+                Operator::Scan { .. }
+                    | Operator::Window { .. }
+                    | Operator::Project { .. }
+                    | Operator::Map { .. }
+                    | Operator::Filter { .. }
+                    | Operator::Sort { .. }
+            )
+        }) {
+            return Err(self.plan_error(
+                file,
+                site,
+                "combine listWithSkip only with filter, toSorted, toReversed, slice and map",
+            ));
+        }
+        for input in &pipe.inputs {
+            if let ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } = input
+                && !self.plan.relations[relation].allow_skip
+            {
+                let name = self
+                    .lock
+                    .relations
+                    .active
+                    .iter()
+                    .find(|(_, id)| **id == relation.0)
+                    .and_then(|(path, _)| path.rsplit(['.', '/']).next())
+                    .unwrap_or("the collection");
+                return Err(self.plan_error(
+                    file,
+                    site,
+                    format!(
+                        "a list with listWithSkip needs `AllowListingSkip<T>` on every \
+                         collection that it reads: declare `{name}` with it"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -2075,6 +2158,14 @@ impl<'a> Lower<'a, '_> {
                 if pipe.skip.replace(edge.node).is_some() {
                     return Err(self.plan_error(&file, site, "request skip once per listing"));
                 }
+                if !matches!(
+                    self.plan.types[edge.row_type.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ) {
+                    return Err(self.plan_error(&file, site, "pass stored rows to listWithSkip"));
+                }
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
@@ -2187,6 +2278,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(vec![]);
         };
         if aliases.is_empty()
+            || pipe.skip.is_some()
             || f.has_writes()
             || pipe.unsafe_replay.is_some()
             || !pipe.guards.is_empty()
@@ -2343,7 +2435,8 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
-        if f.wrote_capture(start, self.graph.budget)? {
+        let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
+        if wrote_capture {
             pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
         }
         pipe.trace.extend(value.trace);
@@ -2352,9 +2445,24 @@ impl<'a> Lower<'a, '_> {
         };
         let captures = self.captured_lists(pipe, &mut f, arg.span(), callback)?;
         let item_slot = ValueId(row.id.0 + captures.len() as u32);
-        let live = compact_block(&self.plan.functions, &mut f.block, Some(item_slot))?;
-        let (sources, arguments) =
+        let (live, callback) =
+            compact_callback(&self.plan.functions, &mut f.block, item_slot, callback)?;
+        let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
+        if !wrote_capture
+            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+        {
+            // The shared function receives the same guarded inputs.
+            for argument in &arguments {
+                if let QueryArgument::GuardedParameter { id, path, .. } = argument {
+                    pipe.guards.push(GuardedInput {
+                        parameter: *id,
+                        path: path.clone(),
+                        consumer: function,
+                    });
+                }
+            }
+        }
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
@@ -2507,10 +2615,11 @@ impl<'a> Lower<'a, '_> {
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         self.check_list_replay(&f.file, &pipe)?;
         let query = QueryId(view.0);
+        let last = self.pipeline_labels(query, &mut pipe);
         if let Some(source) = pipe.skip {
+            self.check_skip(&f.file, c.span, &pipe)?;
             self.plan.interface.listing_reads.insert(query, source);
         }
-        let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
             write: false,
             direct: None,

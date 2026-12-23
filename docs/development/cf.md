@@ -22,9 +22,13 @@ seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
 and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. Copy the four printed
-`CF_HARNESS_FABRIC_*` exports into the agent's environment. Keep the personal
-key out of that environment.
+the home space with further delegation disabled. It writes the matching
+Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
+JSON object into the `providers` list of a
+[harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The object names the agent's key and link by path. Keep the personal key out
+of the agent's environment. Run the command again to renew the link; the
+provider entry stays valid while the port and the deployment are the same.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -100,6 +104,14 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+`max_response_bytes` limits a response twice: the body as the destination
+sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
+more of these are the status and the kept headers, so the largest body is
+that much smaller than the limit. A larger response fails the request.
+A response is delivered as one event, so the limit itself has a maximum of
+about 9 MiB. The server does not start with a larger one, and names the
+largest.
+
 Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
 The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
@@ -142,8 +154,8 @@ the step functions, and how to reproduce failures.
 
 Use a key that the deployment authorizes to create spaces. Generate a new
 one with `cf keygen FILE` and register its printed DID with the operator
-if needed. `cf identity` prints the selected key's DID. Neither command
-connects to a server.
+if needed. `cf identity`, or `cf id`, prints the selected key's DID.
+Neither it nor `keygen` connects to a server.
 
 This example uses `jq`, a local server and a pattern with a `count` view and
 an `add` verb. Run it from the directory containing the entry module.
@@ -204,8 +216,8 @@ cf read "$app/count"
   [--update-lock] [--rename SECTION:OLD=NEW] [--retire SECTION:NAME]
   [--watch]` walks local TypeScript and TSX imports under
   the entry directory or the specified root. With `--lock FILE` it reads an
-  existing lock, selects the installed revision or a first save and atomically
-  writes the returned lock on commit. A rejected edit leaves the file intact.
+  existing lock and atomically writes the returned lock on commit. A rejected
+  edit leaves the file intact.
   Use `--first` to require a new lineage. With a lock, `--revision N`
   (also `--expect-revision N`) requires the installed revision to equal
   `N` at commit. A source edit can advance the revision even when the plan
@@ -213,18 +225,43 @@ cf read "$app/count"
   to the lock. `--watch` permits those changes and saves again when any
   bundled module changes. For example, run
   `cf save "$space" main.tsx --lock pattern.lock --watch`.
+- A committed save with `--lock FILE` records the new revision in
+  `FILE.revisions`, a JSON file beside the lock with one entry for each
+  deployment origin, space, branch and lineage. So does `home setup` when it
+  installs the root. Later `save` and `check` commands without `--revision`
+  require that recorded revision, so a save that someone else made in between
+  is refused rather than overwritten. Saves that run at the same time take
+  turns updating the record by locking `FILE.revisions.lock`, an empty file
+  that stays beside it. The record describes one working copy:
+  keep it out of version control, and keep it with the source and lock when you
+  move them. A lock whose lineage the space does not hold makes a first save.
+- When the space holds the lineage and there is no record, for example because
+  the lock came from version control, `save` and `check` are refused with class
+  `guard` and no `revision`. After either `guard` refusal over a revision, find
+  the lineage's `plan_hash` with `cf lineages "$space"` and fetch the installed
+  source with `cf source "$space" PLAN_HASH`. Merge its `modules` and `lock`
+  with yours, then repeat the command with `--revision` set to the `revision`
+  that `source` printed. One committed save records the revision again.
 - `check` compiles once without installing or writing the lock. Omit
   `--watch`. Inspect `diagnostics` for errors and notices and `changes`
   for the proposed changes. For example,
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
-- A successful `check` or `save` can include a `D18` notice in
-  `diagnostics`. It identifies a path on which a handler write can be
+  `check` never changes the recorded revision.
+- A successful `check` or `save` can include notices in `diagnostics`. A
+  `D18` notice identifies a path on which a handler write can be
   refused. Another path can reach the same write without that refusal.
-  The runtime checks the actual execution. A replay can return the
-  recorded installation without compiling again or repeating the notices.
+  The runtime checks the actual execution. A `CLIENT-50` notice names an
+  event binding that the browser cannot predict, so the page shows the result
+  only when the server answers. The pattern can
+  [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
+  until then, and the notice remains. A `VIEW-11` notice names a read that
+  scans or searches a collection. A `PLAN-104` notice says which values and
+  grants a guest receives. A replay can return the recorded installation
+  without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
-  `guard` (exit 26) with the installed `revision` when present. An upgrade
+  `guard` (exit 26) with the installed `revision` when present. An unknown
+  revision returns the same class and status without one. An upgrade
   that fails compatibility checks or requires a migration returns class
   `incompatible` (exit 4). This includes a malformed stored binding or a
   candidate that drops a bound row reference, changes its type, or requires
@@ -269,6 +306,14 @@ cf read "$app/count"
   `LoosenedIntegrity`. Neither `--rename` nor `--retire` converts the
   reservation into a paired writer. A different contract needs a new
   field or lineage and an explicit decision about existing values.
+- To return a pattern to its earlier source, save the earlier modules with
+  the present lock and `--update-lock`. The save takes the next revision and
+  keeps every row. It is checked like any other update. Rows keep their
+  present values. Use `undo` or `recover` to change them back. Take the
+  modules from version control, because `cf source` serves only the present
+  bundle. Reverse a `--rename` with another one. A name that only the later
+  version had is retired, and declaring it again gives it a new identifier
+  and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -298,9 +343,9 @@ cf read "$app/count"
   `check` leaves the lock on disk untouched.
   For a FabriChat room whose lock names `entry#select` and both
   `region/27` templates, preserve the selection handler's ID and retire
-  the two removed regions. Use the room's lock and find the installed
-  revision for the room's lineage with `cf lineages "$space"`. The
-  example assumes revision 1.
+  the two removed regions. Use the room's lock and the revision that
+  `cf source` printed with the room's source. The example assumes
+  revision 1.
   Confirm that `check` shows `Post` and `Obliterate` for the message
   author and display name. Use these decisions only when they match
   the names in the lock and the diagnostic.
@@ -319,8 +364,9 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly. It needs no running instance or
-  subscription. A plan without source returns `no-source`.
+  lock and compiler information directly, with the lineage's `revision`. It
+  needs no running instance or subscription. A plan without source returns
+  `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -510,6 +556,16 @@ can be sent back unchanged. The Rust client returns such text as
   An `update` carries decoded `fields` keyed by numeric field ID and a
   `removed` list of field IDs. References appear as canonical addresses.
   A delta contains only changes. Use `describe` to look up field names.
+  Add `--named` to `read` or `follow` to use declared names in `fields`,
+  nested records and `removed`, and to print string literal unions such
+  as `"open"` by name. A tagged record prints as an object with its case
+  name, such as `{"closed":{"by":"Ada"}}`, which is the form `call` takes.
+  Undescribed fields keep their IDs. If nested
+  names would put the combined description over the frame limit, the
+  server uses numeric nested fields for that description. This changes
+  only the decoded edits. Projection requests still take numeric IDs
+  and the hex bytes keep their ABI encoding. Omit the flag for scripts
+  that use field IDs and enum ordinals.
   For a described `[UI]` view, `cf read "$app/%5BUI%5D"` returns the
   outer view's rows. Nested windows participate in projection checks. The
   reply excludes the browser template, handlers and nested window data.
@@ -520,7 +576,7 @@ can be sent back unchanged. The Rust client returns such text as
   Each output line contains that `id` and a `reply` in
   the corresponding command's JSON format. Replies can interleave.
   - `read` and `follow` take an `address` and optional `parameters`, `count`
-    and `after` as for `read`. For example,
+    and `after` as for `read`. Set `"named":true` for named edits. For example,
     `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
     a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
     Ignore any replies already in flight for that ID.
@@ -534,6 +590,12 @@ can be sent back unchanged. The Rust client returns such text as
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
+  Names also work inside arrays of records when the installed plan
+  describes them. For example, file a topic with
+  `cf call "$board/file" '{"rows":[{"author":"Ada","title":"Lunch","body":"Where?","continuation":[]}]}'`.
+  Supply each field once. A name and its ID in the same record are
+  duplicate arguments. A declared numeric name takes precedence over a
+  different field's ID.
   Decimals use `{"coefficient":125,"scale":2}`. On the
   main line, pass a full same-space row address from a view or creation
   receipt for a row reference. This works both for top-level fields and
@@ -553,6 +615,29 @@ can be sent back unchanged. The Rust client returns such text as
   the target cannot be resolved by name.
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
+
+## Agent requests
+
+A pattern can ask the caller's agent harness for a run. Each such request is a
+row in the queue of the space where it was made, and the caller's home lists it
+with the queue's address. These commands show only the caller's own requests.
+
+- `cf agent ls` prints every request the home lists as `id`, `queue` and
+  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent show ID` adds the prompt, claimant, lease, progress and result.
+- `cf agent cancel ID` stops a pending or claimed request for good. A worker
+  that runs it stops when it reads the change. The pattern that asked receives
+  a `canceled` error. A request that has already ended is rejected (exit 24).
+- `cf agent remove ID` deletes a completed or canceled request with its prompt,
+  progress and result. Cancel an active request first.
+
+Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
+there is no home. `cancel` and `remove` print the receipt of the call with a
+`request` object that gives the status afterwards, `removed` once the row is
+gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
+requester can cancel or remove: another member and an owner of the space are
+refused. The person's own devices can use these commands. A session with an
+acts-for delegation cannot use any of them (exit 2).
 
 ## Recover a lost reply
 
@@ -583,6 +668,9 @@ and retry once within the server's retry window.
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 `recover SPACE POSITION` requests reviewed recovery at a history position.
+Searches match the restored rows after either command. After `recover`, the
+server rebuilds a pattern's search indexes when someone next opens or writes
+to it, which takes longer for a large collection.
 
 ## Reviewed pattern actions
 
@@ -599,6 +687,11 @@ space access, still requires its own confirmation.
 The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
 allows any pattern to declare these controls in its own verified templates,
 even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
+
+For example, a reviewer can approve a private order for the same team.
+Copying it to a public field also requires authority to widen its audience.
+See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
+for the authoring limits and the checks to run.
 
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
@@ -680,7 +773,9 @@ confirmation prevents submission.
 
 `delegation issue HOME DID --out FILE --expires MS [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
-private binary file before asking the home space to record it. Expiry is
+private binary file before asking the home space to record it. The link
+names the server the command is connected to, and no other server accepts it
+in a session. Issue one on each server that the key is to use. Expiry is
 Unix time in milliseconds. The default kind is `represents` and the default
 scope permits all. `--grant-scope` uses the same syntax as `--scope`.
 
@@ -688,9 +783,11 @@ For a new profile, use its key to create its home and run
 `delegation issue HOME PERSON_DID --out FILE --no-expiry`. This signs a
 profile control statement. The person can act as the profile with owner
 scope over every space and verb, including further delegation, until
-revocation. Use the statement first in the chain. The session acts only as
-the profile. Verify that the person can open the profile, then discard
-the profile key. The command does not delete your key file.
+revocation. The statement names no server and holds on each. Revoke it at
+the profile's home on every server that has one. Use the statement first in
+the chain. The session acts only as the profile. Verify that the person can
+open the profile, then discard the profile key. The command does not delete
+your key file.
 
 Use `--expires` for devices and agents. The server checks its lifetime
 limits on each finite link. To accommodate clock skew, the command sets
@@ -699,16 +796,60 @@ This margin counts toward the lifetime limit. Expiry must follow issuance. `--no
 and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate.
+signs a revocation for a link or delegate. Run it on the server that the
+link names. A profile control statement names none, so revoke it at the
+profile's home on every server that has one. Release statements that the
+delegate signed before the revocation stay valid.
 
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.
+
+## Retiring an identity
+
+`identity retire --confirm DID`, also written `id retire`, deletes the
+spaces the home space lists that the principal owns and nobody else can
+read, then the home space, with nobody present. `DID` must be the
+principal's DID, which guards against retiring the wrong identity by
+mistake. The command refuses `--scope` and `--delegation`: it runs only on
+a session of the principal's own key. Use it only where the person agreed
+to this deletion in advance, such as on a host made for them that is being
+removed.
+
+The command reads the home space's `spaces` and `profiles` lists, and the
+principal's role in each space they name. It sends `delete` with no
+evidence of a gesture for each space the principal owns. The server
+admits that only for a space in which no other subject has an entry of
+any role, which has no publication, and to which no invitation is active
+(SPACE-26). In the home space a `sender` entry does not count, since a
+sender there only delivers to the person. The command keeps every other listed space: one shared with
+another person, a public profile, a space with a publication, one the
+principal does not own, and one on another server. It does not touch a
+space the home space does not list. It needs no terminal.
+
+The reply lists the deleted addresses, the home space last, names each
+kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,
+and lists the spaces that read as missing, such as one an earlier run
+deleted:
+
+```json
+{
+  "status": "retired",
+  "deleted": ["cf://HOST/SPACE", "cf://HOST/HOME"],
+  "kept": [{ "space": "cf://HOST/SHARED", "reason": "read-by-others" }],
+  "missing": []
+}
+```
+
+A run that fails part-way exits with the status of the failure and leaves
+the home space, and running it again carries on. A run when the home space
+reads as missing deletes nothing, names the home space in `missing`, and
+succeeds.
 
 ## Exit status
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Committed, checked or successful read or local command |
+| 0 | Committed, checked, retired, or successful read or local command |
 | 1 | Failed pattern test, transport, protocol, closing or local error |
 | 2 | Usage error or test compilation failure |
 | 3 | Refused without a recognized class |

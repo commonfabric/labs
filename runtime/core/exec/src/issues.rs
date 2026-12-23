@@ -1,10 +1,24 @@
-//! Issue identity excludes the payload, time, delivery and label class.
+//! The events that a rule's trigger query sends, and their identity. Issue
+//! identity excludes the payload, time, delivery and label class.
 use crate::{Datum, Refusal, Value, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RuleId, SiteId},
 };
 use std::{cell::RefCell, rc::Rc};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod reads;
+#[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
+mod trigger;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reads::{Reads, markers, reads};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rows::RowSteps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;

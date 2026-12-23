@@ -109,10 +109,9 @@ placeholders that
   is the score or the distance, the position in the input, and the row
   identifier, and paging forward uses it (VIEW-16).
 - **SEARCH-5.** Each function has a reference implementation in TypeScript
-  in `base/pattern-language/`. The plain-evaluation harness runs it over
-  arrays of the rows the viewer may read (LANG-5), and what it returns is
-  the meaning. The engine returns the same rows, order, scores, distances,
-  spans, labels, and refusals.
+  in `base/pattern-language/`. What it returns over an array of the rows the
+  viewer may read is the meaning (LANG-5). The engine returns the same rows,
+  order, scores, distances, spans, labels, and refusals.
 - **SEARCH-6.** A `Vector` holds 32-bit floating-point components. Its type
   names where it came from: `Vector<"embedder">` is a vector from that sink,
   and `toVector(numbers)` gives a `Vector<"numbers">` whose components are
@@ -256,14 +255,19 @@ CREATE TABLE search_stats (
   and not to the size of the index. The entries of a changed or removed
   row are removed with FTS5's `delete` command, which takes the row's
   number and each field's text as it was. The store reads that text, and
-  the part the row was in, before it overwrites the row.
+  the part the row was in, before it overwrites the row. An undo (LIFE-18)
+  writes the entries of the rows it changes in the same way.
 - **SEARCH-17.** The text index is a function of the stored rows and is not
   logged. A test rebuilds it from the rows and compares, after every event
   of a generated sequence that includes a crash, a removal, an undo, and a
   plan upgrade (VIEW-22). A call site that a plan upgrade adds to a
   populated space has its index filled in bounded transactions off the
   commit path, and until it is complete its searches run on the recomputing
-  evaluator (VIEW-23).
+  evaluator (VIEW-23). A batch that changes rows and does not write their
+  entries unpublishes, in its own transaction, every text index over the
+  collections it changed. A recovery (LIFE-24) and a rewind (LIFE-87) are
+  such batches, because they write every row of the space. An unpublished
+  index is filled again like a new one.
 - **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
   the `delete` command of SEARCH-16 removes a row's entries from the
   index's pages. The index does not use FTS5's `contentless_delete`
@@ -547,9 +551,8 @@ export default pattern((state: PatternState<Input>) => {
   several indexes, those of a union (SEARCH-42) or of several spaces
   (SEARCH-37), the rule applies to each, and the result is the best of
   the rows scored in all of them. The reference implementation (SEARCH-5)
-  applies the same rule, and the plain-evaluation harness gives it each
-  row's number in `search_rows`, as it gives a strict read its withheld
-  contributors ([LANG-2](02-pattern-language.md)).
+  applies the same rule, with the position in the input as the row's
+  number.
 
 ### The build
 
@@ -588,7 +591,7 @@ design is known to risk, and the evidence column is empty.
 | A search reads index entries of a class withheld from the viewer, and its time shows how many there are | SEARCH-15, SEARCH-20 | T-SEARCH-3, T-SEARCH-10 | None recorded |
 | The index splits text one way and the query or the reference another, so a word that is there is not found | SEARCH-7, SEARCH-9 | T-SEARCH-1, T-SEARCH-2 | None recorded |
 | A person's query is passed to FTS5 as an expression, so a quotation mark is an error and a column name reads another field | SEARCH-10 | T-SEARCH-4 | None recorded |
-| The index drifts from the rows after a crash, an undo, or an upgrade | SEARCH-16, SEARCH-17 | T-SEARCH-5 | None recorded |
+| The index drifts from the rows after a crash, an undo, a recovery, or an upgrade | SEARCH-16, SEARCH-17 | T-SEARCH-5 | None recorded |
 | Removed text or a removed vector stays readable in the database file | SEARCH-18, SEARCH-29 | T-SEARCH-6 | None recorded |
 | An approximate index returns different neighbors depending on the order rows were added, and no test can say which answer is right | SEARCH-26 | T-SEARCH-1 | None recorded |
 | Two arithmetics rank two close vectors differently, so the server and the reference disagree at the edge of a window | SEARCH-23, SEARCH-25 | T-SEARCH-7 | None recorded |
@@ -629,6 +632,8 @@ design is known to risk, and the evidence column is empty.
   sequence that includes a crash, a removal, an undo, and a plan upgrade,
   each text index, its statistics, and each vector index equal a rebuild
   from the rows: every token's rows, and every row's vector.
+  After a recovery and after a rewind no text index over a changed
+  collection is published, and a search returns exactly the rows that match.
 - **T-SEARCH-6. Nothing stays in the file.** A row is written with a
   distinctive token and a distinctive vector, changed to a second token
   and a second vector, and removed. Retention passes it, and the

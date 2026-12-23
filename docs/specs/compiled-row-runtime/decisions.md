@@ -25,7 +25,8 @@ These decisions govern the modules listed here.
 | The system mints every identity | D5, DATA-17 | An address holds an identifier the engine minted. No address holds a key an author built |
 | A reference designates and carries no rights | D6, DATA-10, DATA-60 | An address grants nothing, and a string becomes a reference only at a declared reference position |
 | The server host is its own process, and services that are not about spaces are reached as connectors | D15 | Nothing about blobs, webhooks, or model services is added to the engine |
-| The deployment moves once, and nothing in the design exists for the move | D19, LIFE-31 | No earlier address, session, invitation, or delegation format is accepted by the engine |
+| The deployment moves once and carries nothing of the Cell runtime: no data, no principals, and no identifiers. Data moved by hand is outside this specification | The owner, 2026-12-15. D19, LIFE-26, LIFE-27, LIFE-37, LIFE-88 | There is no transition tool and nothing in the design exists for the move. No earlier address, session, invitation, or delegation is accepted by the engine, and no earlier principal holds a role (LIFE-31) |
+| Every person starts with a new identity, and every space is created in this engine by an ordinary client | The owner, 2026-12-15. D31 | No binding, key, or statement of the Cell runtime is read, and no principal exists for the move. A person creates their own home space (SPACE-4) |
 | All instances of a pattern in a space run one version | D20, LIFE-15 | A save's condition is per lineage and per space |
 | The acting principal is the session's, and no field selects it | LABEL-24, SERVER-14 | A delegation changes how a session's principal is established, never a field of a message |
 | Evidence of a gesture is not built by the server | LABEL-25, SERVER-19 | Reviewed actions on membership and invitations need evidence a client supplied |
@@ -47,8 +48,9 @@ These decisions govern the modules listed here.
 | A session that acts for a principal runs its events as that principal and with its integrity, and records the delegate. The agent as its own acting principal is a later step | The owner. D33 | IDENT-13 and IDENT-16 state it, and the row of "Rulings needed" proposes the issuer |
 | A session open as a profile records its writes as the profile, and nothing another principal reads names the person | The owner | IDENT-9, IDENT-11, and IDENT-12 stand as written |
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
+| A delegation is for one server to act on, and what a delegate signed while it held stays valid for every reader after it is revoked | The owner | IDENT-30. Not taken: a list of the person's homes that each revocation is sent to, which an unreachable home and a saved genesis both defeat |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
-| Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | LIFE-34 carries a source document of the class "no label", and the tool gives it no label |
+| Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | SPACE-10 gives the space's roles to its readers and writers, and LABEL-106 governs a field that declares no confidentiality by its space |
 | The server host and compile worker are entry points of the Rust command line | The owner, 2026-12-13. D35 | `cf serve` starts the host. For an isolated compile it runs its own executable with `compile-worker` (SERVER-51), keeping the host and compiler on the same build. |
 | The agent harness is a binary in Rust on the engine's client library and label kernel, under `runtime/core/harness/` | The owner. D48 | Modules 26 to 29 specify it, and [the harness lane](../../history/plans/compiled-row-runtime/harness-lane.md) builds it |
 | Deno is used at most to bundle browser files at build time | The owner, 2026-12-13. D43 | A deployment needs no Deno installation to run the server, any `cf` command or the files loaded in a browser (CORE-18, CONN-25). The harness and mount are separate programs. |
@@ -58,6 +60,7 @@ These decisions govern the modules listed here.
 | An entry of a room goes when its session does, by whatever the transport's keepalive is, and no time removes one. A room is per space | The owner | CLIENT-94, SERVER-58 |
 | Publishing presence is a write, and who may publish is decided as any write is | The owner | LABEL-106: a `writer` publishes by default, and a field's integrity requirements narrow that |
 | A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
+| The address bar is a display to the viewer. A pattern may put a value private to the viewer in the URL of the viewer's page, after the `#`, which no browser sends to a server | The owner, 2026-12-22 | CLIENT-132 and SHARE-29. §8.10.6 of the specification gives a display the acting user as its audience |
 | A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
 | A derived position causes a change only by issuing an event once for a key, which runs as the principal whose write caused it. `agent` is issued this way, is run by the harness the requester delegated to in their home, and may change only what the prompt's authored parts command | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62. D14 stands as written |
 | A request to an agent harness is announced by a notice in its requester's home space, which is what a harness follows. The request, its inputs, and its result stay in the space that asked | The owner | EFFECT-62, EFFECT-64, RUN-15 |
@@ -65,6 +68,7 @@ These decisions govern the modules listed here.
 | Cross-space derived views propagate in topological waves up to 16 hops, wake parked spaces only on rule triggers, catch up cold spaces from persisted watermarks, and record telemetry for idle-budgeted background catch-up of shared hubs | The owner. D51 | STORE-87, STORE-90, SERVER-61 to SERVER-63, XSPACE-57 to XSPACE-61 |
 | Space membership in labels is evaluated by a point lookup against published space roles rather than by expanding member lists into per-principal disjunctions | The owner | LABEL-110, XSPACE-61 |
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
+| A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -82,7 +86,6 @@ alternative is what was considered and not taken.
 | D27 | A device acts as its person, an agent acts as itself with its issuer's access, and a profile acts as itself | Every delegated session acts as the issuer. Or every delegated session acts as the delegate | A device is the person's own instrument and must not appear in labels. An agent's writes are not the person's, and a policy has to be able to tell | IDENT-9 to IDENT-17, and the table in "Which principal acts" |
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
-| D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
 | D35 | The mount stays a Deno program using the TypeScript row client | Port the mount to the Rust client | The mount can use the same client as the shell. No ruling covers the mount. | [Module 24](24-surfaces.md), [launch path](../../history/plans/compiled-row-runtime/launch-path.md#how-they-are-built) |
 | D36 | One connection carries several sessions, each with its own proof and one principal | Open a separate connection for every principal | A person and their profiles can share a connection while each keeps its own authority, subscriptions and lifetime. | CONN-24, IDENT-12 |
 | D41 | A grant carries by the identifier it names or by a succession statement. A release statement is one, and a follow names the publisher for its owners' own statements only | Every statement by hash carries to any plan the space installs for the lineage. Or none carries, and each is issued again | The first lets a follow speak for a third principal who endorsed one plan. The second strands every endorsement at each release, which the owner ruled out | FOLLOW-36 to FOLLOW-38, LABEL-97 |
@@ -147,7 +150,6 @@ and an implementer does not settle one silently.
 | | Question | Module |
 | --- | --- | --- |
 | Q1 | In a social space, is the acting principal the profile or the person? D27 proposes the profile, which changes what the Cell runtime records | 22 |
-| Q2 | Is a home space's data carried at all? LIFE-77 leaves it, because only a person can create a home space, and leaves each person the addresses of their carried spaces | 13 |
 | Q3 | May an agent hold standing access under a delegation, or only access for the length of one request? | 22, 10 |
 | Q4 | How is a root key replaced when it is lost or exposed? The hybrid identity specification leaves the statement for a later key unspecified | 22 |
 | Q5 | When every owner of a space has lost their keys, may the operator name a new owner, and what record does that leave? | 21 |
@@ -167,9 +169,9 @@ and an implementer does not settle one silently.
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
-| Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
+| Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
 
 ## Rulings the CFC specification has to make
 
@@ -184,7 +186,7 @@ built as proposed and marked.
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
 | Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
-| Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
+| Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops. A device linked by the holder of a root key | IDENT-9 to IDENT-21, IDENT-27 to IDENT-29 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |
 | Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |

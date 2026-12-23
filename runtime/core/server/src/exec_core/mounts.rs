@@ -2,7 +2,9 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::web_view};
+use crate::{
+    directory::application::Program, exec_core::composition::projected_member, http::web_view,
+};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -515,7 +517,7 @@ fn application(
     configured: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
-    use commonfabric_core_exec::runtime::ArraySource;
+    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
     use commonfabric_core_ir::plan::Binding as Capture;
     let array_input = |id| {
         let ty = child.inputs.get(&id)?.ty;
@@ -532,32 +534,7 @@ fn application(
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                // Forward a member by its checked binding. Reconstructing a
-                // list from a parent column would replace row IDs with positions.
-                let value = if let Some(source) = eval.world.member_arrays.get(&input) {
-                    arrays.insert(id, source.clone());
-                    match source {
-                        ArraySource::Member(handle, interface, field) => eval
-                            .world
-                            .member_values
-                            .get(&(*handle, *interface, Some(*field)))?
-                            .clone(),
-                        ArraySource::Capture(_, value) => value.clone(),
-                    }
-                } else if let Ok(value) = eval.input(input, labels) {
-                    value
-                } else if array_input(id)?
-                    && !child
-                        .queries
-                        .values()
-                        .any(|query| query.inputs.contains(&ViewInput::Binding { input: id }))
-                {
-                    // A withheld sibling need not participate in this view.
-                    continue;
-                } else {
-                    return None;
-                };
-
+                let value = eval.input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],
@@ -596,12 +573,43 @@ fn application(
             return None;
         }
     }
+    let mut withheld = BTreeMap::new();
+    // The child reads an instance through its parent's projection. Both plans
+    // have one ID for the contract, because an ID comes from the program's
+    // lineage and the contract's shape. A contract of another program matches
+    // no projection. The choice of the instance adds its confidentiality to
+    // each member, as it does for a member the child reads in a function.
+    for (&id, member) in &child.interface.member_inputs {
+        let Some(instance) = values.get(&member.instance) else {
+            continue;
+        };
+        let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
+            &*instance.value,
+            instance_interface(child, child.inputs.get(&member.instance)?),
+        ) else {
+            return None;
+        };
+        let export = member.export;
+        let slot = (*handle, interface, Some(export));
+        if let Some(source) = eval.world.withheld.source(&slot) {
+            withheld.insert(id, source);
+            continue;
+        }
+        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+            continue;
+        };
+        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
+        }
+        values.entry(id).or_insert(value);
+    }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
         }
-        if array_input(id)? {
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays
                 .entry(id)
                 .or_insert_with(|| ArraySource::Capture(row.id, value.clone()));
@@ -618,11 +626,22 @@ fn application(
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
+    for (input, source) in withheld {
+        world.withheld.input(input, source);
+        for (&q, query) in &child.queries {
+            for param in &query.parameters {
+                if param.source == (ParameterSource::Input { input }) {
+                    world.withheld.parameter((q, param.id), source);
+                }
+            }
+        }
+    }
     Some(world)
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and
-/// occurrence labels only for relations selected by its bindings.
+/// occurrence labels, and name the omitted rows, only for relations selected by
+/// its bindings.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -633,6 +652,7 @@ pub(crate) fn captured_world(
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
+        withheld: parent.withheld.mounted(),
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
@@ -657,6 +677,7 @@ pub(crate) fn captured_world(
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
+        omitted: Default::default(),
         row_order: Default::default(),
         append_positions: Default::default(),
         cursors: parent.cursors.clone(),
@@ -672,6 +693,13 @@ pub(crate) fn captured_world(
             relation,
             id: Id::from_bytes([0; 32]),
         };
+        for (key, _) in parent
+            .omitted
+            .range(start.clone()..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.omitted.insert(key.clone(), ());
+        }
         for (key, row) in parent
             .rows
             .range(start.clone()..)

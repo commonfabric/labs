@@ -1,8 +1,10 @@
 //! Applies one sequenced batch in the binding's durable write transaction.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, Operator, PlanHash, QueryId, RelationId, decode_executable,
+};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -212,6 +214,22 @@ impl PreparedBatch {
         }
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
+        } else {
+            // SEARCH-17. No hook wrote the postings of the changed rows.
+            let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
+            for (key, _) in &report.changed {
+                lineages
+                    .entry(key.lineage)
+                    .or_default()
+                    .insert(key.relation);
+            }
+            let mut plans = BTreeMap::new();
+            for (lineage, relations) in lineages {
+                writer.reset_text(lineage, |site| {
+                    Ok(searched(writer.db(), &mut plans, site)?
+                        .is_none_or(|relation| relations.contains(&relation)))
+                })?;
+            }
         }
         writer.space_changes.replace(settlement);
         match plane {
@@ -228,7 +246,7 @@ impl PreparedBatch {
                 .map_err(|_| Error::Format("Cannot commit event label classes"))?;
         }
         let mut external_records = Vec::new();
-        let mut seen_externals = std::collections::BTreeSet::new();
+        let mut seen_externals = BTreeSet::new();
         for &target in &self.externals {
             let key = (target.space, *target.instance.as_bytes());
             if seen_externals.insert(key) {
@@ -400,6 +418,40 @@ pub(super) fn holds_head(
         && read("batch")? == positions.batch
         && read("generation")? == positions.generation
         && read("space_position")? == positions.space_position)
+}
+
+/// Finds the relation that a text index covers, which its query scans first.
+/// `site` is the part of the index's definition after the lineage. The
+/// result is absent for an executable or a query that cannot be read.
+fn searched(
+    db: &Database,
+    plans: &mut BTreeMap<[u8; 32], Option<ExecutablePlan>>,
+    site: &[u8],
+) -> Result<Option<RelationId>> {
+    let Some((&hash, query)) = site.split_first_chunk() else {
+        return Ok(None);
+    };
+    let plan = match plans.entry(hash) {
+        Entry::Occupied(plan) => plan.into_mut(),
+        Entry::Vacant(entry) => {
+            let bytes: Option<Vec<u8>> = db
+                .query(
+                    "SELECT executable FROM plans WHERE hash = ?",
+                    [hash],
+                    |row| row.get(0),
+                )?
+                .pop();
+            entry.insert(bytes.and_then(|bytes| decode_executable(&bytes).ok()))
+        }
+    };
+    let scan = plan.as_ref().and_then(|plan| {
+        let id = QueryId(u32::from_le_bytes(*query.first_chunk()?));
+        plan.queries.get(&id)?.nodes.first()
+    });
+    Ok(scan.and_then(|node| match node.operator {
+        Operator::Scan { relation } => Some(relation),
+        _ => None,
+    }))
 }
 
 /// Loads the relation catalog entry shared by row writes and index maintenance.

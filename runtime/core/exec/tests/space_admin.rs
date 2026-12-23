@@ -334,16 +334,20 @@ fn extended(optional: bool) -> ExecutablePlan {
 }
 
 fn lock(lineage: LineageId) -> LockSnapshot<'static> {
-    lock_with_field(lineage, Some("amount"))
+    lock_with_fields(lineage, Some("amount"), Some("ready"))
 }
 
-fn lock_with_field(lineage: LineageId, amount: Option<&'static str>) -> LockSnapshot<'static> {
+fn lock_with_fields(
+    lineage: LineageId,
+    amount: Option<&'static str>,
+    ready: Option<&'static str>,
+) -> LockSnapshot<'static> {
     LockSnapshot::new(
         lineage,
         [
             (1, LockScope::Relation, Some("rows")),
             (2, LockScope::Fields(R), amount),
-            (3, LockScope::Fields(R), Some("ready")),
+            (3, LockScope::Fields(R), ready),
             (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
         ],
@@ -382,6 +386,25 @@ fn save_if_current(
     current: impl FnOnce() -> bool,
 ) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
+    let amount = p
+        .relations
+        .get(&R)
+        .and_then(|r| r.fields.get(&F))
+        .map(|_| "amount");
+    let lock = lock_with_fields(lineage, amount, Some("ready"));
+    save_with_lock(space, actor, request, p, text, &lock, current)
+}
+
+fn save_with_lock(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    text: &str,
+    names: &LockSnapshot<'_>,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
+    let lineage = p.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
@@ -394,13 +417,6 @@ fn save_if_current(
         debug: None,
     }];
     let previous = lock(lineage);
-    let lock = lock_with_field(
-        lineage,
-        p.relations
-            .get(&R)
-            .and_then(|r| r.fields.get(&F))
-            .map(|_| "amount"),
-    );
     let previous_lock = space
         .lineages(OWNER)
         .unwrap()
@@ -416,7 +432,7 @@ fn save_if_current(
             } else {
                 "v1"
             },
-            lock: &lock,
+            lock: names,
             previous_lock,
             consumers: &[],
             diagnostics: vec!["compiled".into()],
@@ -668,6 +684,75 @@ fn source_save_supplies_the_introduced_default_on_populated_rows_after_reopen() 
 }
 
 #[test]
+fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
+    // LIFE-17, LIFE-56. The plan hash repeats in the succession.
+    let f = Fixture::new("earlier-source");
+    let mut s = populated(&f);
+    let first = s.lineages(OWNER).unwrap()[0].plan_hash;
+    let noted = install(&mut s, 2, &with_note("first note"), "note");
+    drop(s);
+
+    let mut s = f.open();
+    let retired = lock_with_fields(LINEAGE, Some("amount"), None);
+    let mut again = |lock: &LockSnapshot<'_>, id, check| {
+        let request = SaveRequest {
+            check,
+            ..request(id, SaveCondition::Revision(2))
+        };
+        save_with_lock(
+            &mut s,
+            session(OWNER),
+            request,
+            &plan(),
+            "original",
+            lock,
+            || true,
+        )
+    };
+    // The earlier bundle's own lock does not extend the present one.
+    assert!(matches!(
+        again(&lock(LINEAGE), &[3; 16], false),
+        Err(AdminError::Save(SaveRefusal::Upgrade(
+            UpgradeRejection::InvalidLock
+        )))
+    ));
+    let SaveResult::Checked(checked) = again(&retired, &[4; 16], true).unwrap() else {
+        panic!()
+    };
+    assert_eq!(checked.refusal, None);
+    let SaveResult::Saved(returned) = again(&retired, &[5; 16], false).unwrap() else {
+        panic!()
+    };
+    assert_eq!((returned.plan_hash, returned.revision), (first, 3));
+    let mut store = s.into_store().unwrap();
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(3000, WRITER)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = edit(30);
+                overlay.upserts[0].1.id = [30; 32];
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    drop(store);
+
+    let s = f.open();
+    let hops: Vec<_> = s.lineages(OWNER).unwrap()[0]
+        .succession
+        .iter()
+        .map(|hop| (hop.predecessor, hop.successor))
+        .collect();
+    assert_eq!(hops, [(first, noted.plan_hash), (noted.plan_hash, first)]);
+    for (id, amount) in [(10, 20), (30, 30)] {
+        let row = s.store().read(|r| r.get(REL, &[id; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(amount));
+    }
+}
+
+#[test]
 fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() {
     let f = Fixture::new("undo-added-column");
     let mut s = populated(&f);
@@ -708,7 +793,9 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
         at(8)[&REL][&[10; 32]].fields[&6],
         Value::text(&Text::from("extra"))
     );
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.restored.len(), 1);
     assert_eq!(report.restored[0].field, Some(F.0));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
@@ -740,7 +827,8 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
         drop(s);
         let mut s = f.open();
         if restore == "undo" {
-            s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+            s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
         } else {
             let proof = signed(
                 review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
@@ -1478,8 +1566,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120));
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.batch, 8);
     let mut store = s.into_store().unwrap();
     assert_eq!(main_value(&store), Value::Int(10));
@@ -1495,7 +1585,7 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     );
     assert!(s.branch(session(OWNER), 3).is_err());
     assert!(matches!(
-        s.undo(session(OWNER), WRITER, &[10; 16], 121),
+        s.undo(session(OWNER), WRITER, &[10; 16], 121, None),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
 }

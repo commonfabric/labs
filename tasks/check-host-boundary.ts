@@ -122,6 +122,12 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/exec/src/client/views.rs") {
       source = source.replace('b"highlights" | b"profiles"', 'b"highlights"');
     }
+    // Retirement reads the home space's lists that SPACE-24 names.
+    if (path === "runtime/core/cf/src/retire.rs") {
+      source = source
+        .replace('first_texts(client, home, "profiles")', "first_texts()")
+        .replace("a row of `profiles`", "a row of the other");
+    }
     if (path === "runtime/client/src/bindings/collaborative.ts") {
       source = source.replace('case "profiles":', 'case "":');
     }

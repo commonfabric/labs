@@ -103,8 +103,10 @@ import {
   type SelectionReason,
   suiteCharge,
   suiteLoad,
+  type SuiteShape,
   testsOf,
   unholdableSuites,
+  unitPrices,
 } from "./test-selection/plan.ts";
 import {
   type Census,
@@ -138,6 +140,12 @@ import {
   FULL_RUN_LABEL,
 } from "./test-selection/policy.ts";
 import { appendSummary, clipped, say, setStepOutput } from "./step-summary.ts";
+import {
+  changedSince,
+  CHECKOUT_DIFF,
+  CHECKOUT_STATUS,
+  type CheckoutState,
+} from "./clean-tree.ts";
 import {
   errorExcerpt,
   type FailedCommand,
@@ -465,15 +473,31 @@ const RUN_LABEL = /^\s*ci\s*:/i;
  * chosen by score, under `ci: <n>x`; and the default where neither is
  * there.
  *
- * A label beginning `ci:` in any spelling is one of these. Any such label
- * this cannot read, and more than one of them, is a problem: running the
+ * A label beginning `ci:` in any spelling is one of these, except the
+ * repository's `own` labels, each matched exactly. Any such label this
+ * cannot read, and more than one of them, is a problem: running the
  * default instead would run something the label did not ask for, and say
- * nothing.
+ * nothing. An `own` label outside the namespace, or one that is a run
+ * size, would hide a mistake in the repository's list, so it throws.
  */
 export function requestedRun(
   labels: readonly string[],
+  own: readonly string[],
 ): { ok: true; full: boolean; scale: number } | { ok: false; problem: string } {
-  const asking = labels.filter((label) => RUN_LABEL.test(label)).sort();
+  for (const label of own) {
+    if (
+      !RUN_LABEL.test(label) || label === FULL_RUN_LABEL ||
+      SCALE_LABEL.test(label)
+    ) {
+      throw new Error(
+        `the repository's own label \`${label}\` must begin \`ci:\` and ` +
+          `not be a run size`,
+      );
+    }
+  }
+  const asking = labels.filter((label) =>
+    RUN_LABEL.test(label) && !own.includes(label)
+  ).sort();
   if (asking.length > 1) {
     return {
       ok: false,
@@ -693,6 +717,13 @@ export interface Batch {
   projected: number;
 
   /**
+   * What one run of each unit is priced at, by `unitPrices()`, which is
+   * what the lane records the passes it made as priced at: what the suite's
+   * correction is fitted against. Absent, it records no price.
+   */
+  prices?: ReadonlyMap<Unit, number>;
+
+  /**
    * Every identity the manifest holds in the batch's units, as
    * `knownKey()` names it. A test holding others is recorded on every run
    * where it is one of these, and otherwise only when it fails on its own
@@ -797,6 +828,45 @@ export function unitsForRun(
 }
 
 /**
+ * What the packer charges a batch of `suite` for the lane's `selections` of
+ * it, and what one run of each of its units is priced at.
+ */
+function chargeOf(
+  manifest: Manifest,
+  suite: string,
+  selections: readonly Pick<Selection, "entry" | "repeats">[],
+): Pick<Batch, "projected" | "prices"> {
+  const own = selections.filter(({ entry }) => entry.suite === suite);
+  return {
+    projected: suiteCharge(manifest, suite, own),
+    prices: unitPrices(manifest, suite, own),
+  };
+}
+
+/**
+ * What the passes `executions` of a batch whose units are priced at
+ * `prices` are charged by: each pass whole, as it was asked to run.
+ */
+export function shapeOf(
+  executions: readonly Pick<Execution, "units">[],
+  prices: ReadonlyMap<Unit, number>,
+): SuiteShape {
+  const priced = executions.map(({ units }) =>
+    units.map((unit) => {
+      const price = prices.get(unit);
+      if (price === undefined) throw new Error(`${unit} has no price`);
+      return price;
+    })
+  );
+  return {
+    passes: executions.length,
+    units: priced.reduce((sum, pass) => sum + pass.length, 0),
+    tests: priced.flat().reduce((sum, price) => sum + price, 0),
+    floor: priced.reduce((sum, pass) => sum + maxOf([0, ...pass]), 0),
+  };
+}
+
+/**
  * Turns a lane's selections into batches. A unit runs once carrying the
  * skip list of everything inside it that was not selected and encloses
  * nothing that was, so choosing one test out of a file leaves its
@@ -875,11 +945,7 @@ export function batchesOf(
       suite,
       units: [],
       runs: new Map(),
-      projected: suiteCharge(
-        manifest,
-        suiteId,
-        selections.filter(({ entry }) => entry.suite === suiteId),
-      ),
+      ...chargeOf(manifest, suiteId, selections),
       known: suiteKnows,
       holds: suiteHolds,
       ...(askers.has(suiteId) ? { askers: askers.get(suiteId)! } : {}),
@@ -1063,6 +1129,22 @@ function measurementRecord(
 /** One span of time a lane measured about itself, in seconds. */
 function timingRecord(name: string, seconds: number, ok: boolean): TestRecord {
   return measurementRecord(name, seconds * 1000, ok);
+}
+
+/** What git says of the tracked files of the checkout at `root`. */
+async function readCheckout(root: string): Promise<CheckoutState> {
+  return {
+    status: await gitOutput(
+      root,
+      [...CHECKOUT_STATUS],
+      "cannot read the checkout's status",
+    ),
+    diff: await gitOutput(
+      root,
+      [...CHECKOUT_DIFF],
+      "cannot read the checkout's changes",
+    ),
+  };
 }
 
 /** Appends records to the lane's own spool, where it has one. */
@@ -1329,7 +1411,12 @@ export async function runBatch(
   // reader taking the batch's records as one list cannot tell a pass that
   // ran from one that stopped part way.
   const executions: Execution[] = [];
+  // The passes that started a command, which a stop can leave short of
+  // every pass the batch set up.
+  const began = new Set<Execution>();
   let ok = true;
+  // Whether a command failed by itself, as a stop does not make one fail.
+  let failed = false;
   let seconds = 0;
   // Executions that ended badly having recorded no failure of their own,
   // which is a failure somewhere the records cannot see: a runner that
@@ -1342,8 +1429,6 @@ export async function runBatch(
   // batch's records as one list cannot tell that from a batch where
   // every execution ran.
   let unexplained = 0;
-  // How many times a pass opened a unit, over every pass.
-  let opened = 0;
   // Seconds the records the suite places in a unit took, and what the
   // units' hooks took, over every pass.
   let ran = 0;
@@ -1362,7 +1447,6 @@ export async function runBatch(
     const outputDir = path.join(workDir, `${batch.suite.id}-${run}`);
     const batchSpool = path.join(outputDir, "spool");
     await Deno.mkdir(batchSpool, { recursive: true });
-    opened += requests.length;
     // The tests a unit's skip list named for the plan, by unit and name.
     // Each is a test the plan gave another lane, or none, or one the
     // manifest does not hold that the first pass ran already, so the skip
@@ -1397,6 +1481,7 @@ export async function runBatch(
     });
     for (const invocation of invocations) {
       if (stop.signal !== undefined) break;
+      began.add(execution);
       const { results } = invocation;
       const outcome = await runInvocation(invocation, {
         ...env,
@@ -1410,6 +1495,7 @@ export async function runBatch(
       }, stop);
       seconds += outcome.seconds;
       if (!outcome.ok) ok = false;
+      if (!outcome.ok && !outcome.stopped) failed = true;
       // A command a stop cut short neither passed nor failed its check. One
       // that exited by itself did, whenever the stop arrived.
       if (invocation.exitStatus !== undefined && !outcome.stopped) {
@@ -1501,25 +1587,51 @@ export async function runBatch(
       settleRepeats(batch, execution, outcomes, settledAskers, settledUnits);
     }
   }
-  // A batch that stopped part way measured only the part it ran, and the
-  // cost fit reads only a passing batch's measurements.
+  // A batch that stopped part way measured only the part it ran, so its
+  // figures fail. The cost fit reads them as a bound, and only where the
+  // floor written beside them below passes.
   if (stop.signal !== undefined) ok = false;
   const measured = coverage !== undefined;
+  // A pass the stop came before is no pass the batch made.
+  const made = stop.signal === undefined
+    ? executions
+    : executions.filter((execution) => began.has(execution));
   const figures: [BatchMeasurementKind, number][] = [
     ["spent", seconds * 1000],
     ["ran", ran * 1000],
-    ["units", opened],
-    ["passes", executions.length],
+    ["units", made.reduce((sum, { units }) => sum + units.length, 0)],
+    ["passes", made.length],
     ["projected", batch.projected * 1000],
   ];
+  // What the passes it made are priced at, each pass whole, which is what
+  // the packer multiplies a suite's correction by and so what the
+  // correction is fitted against: what the tests took is a different
+  // figure where the prices take no account of something, such as
+  // coverage, that slows them.
+  const shape = batch.prices === undefined || made.length === 0
+    ? undefined
+    : shapeOf(made, batch.prices);
+  if (shape !== undefined) figures.push(["priced", shape.tests * 1000]);
+  // A batch the stop cut short says something all the same: the passes it
+  // made, the one cut short counted whole, take at least as long as the
+  // batch had run. Its own figures fail, since they describe only the part
+  // it ran, and one more says that they bound the passes it made from
+  // below, with the floor their longest units set. That one passes only
+  // where no command failed by itself, since a batch that waited out a
+  // failing test says nothing of what running the suite costs. A command
+  // the stop killed failed for the stop, and what its records say then is
+  // unfinished: a file's own hooks are recorded as failed until they end.
+  const stopped = shape !== undefined && stop.signal !== undefined;
   spoolRecords(spool, [
     ...records,
     // What the batch spent, what its tests took between them, how many
-    // times its passes opened a unit, and how many passes it made. The
-    // publisher fits a suite's cost beyond its tests from the four
-    // together. The fifth, what the packer charged the lane for the
-    // batch, is not fitted from: set beside the first, it says how far
-    // the fit the lane was packed by was out.
+    // times its passes opened a unit, how many passes it made, what the
+    // packer charged the lane for the batch, and, where it made a pass and
+    // the packer priced its units, what it priced its passes' tests at. The publisher fits a
+    // suite's cost from what it spent, its units, its passes and its
+    // priced tests, or what its tests took where it says no price. What
+    // the packer charged is not fitted from: set beside what it spent, it
+    // says how far the fit the lane was packed by was out.
     //
     // The tests' own time is summed here rather than read back from the
     // records, because a reader has no way to tell which of a report's
@@ -1538,6 +1650,15 @@ export async function runBatch(
         ok,
       )
     ),
+    ...(stopped
+      ? [
+        measurementRecord(
+          batchMeasurementName(batch.suite.id, measured, "stoppedFloor"),
+          shape.floor * 1000,
+          !failed,
+        ),
+      ]
+      : []),
     ...hooks.map(({ unit, seconds }) =>
       timingRecord(
         hooksMeasurementName(batch.suite.id, measured, unit),
@@ -2440,6 +2561,14 @@ export interface LaneDeps {
    * SIGTERM; a lane run from inside a test is stopped by the test.
    */
   stop?: () => LaneStop;
+
+  /**
+   * What git says of the tracked files of the checkout at `root`, which a
+   * lane reads before its batches and after them. The default asks git; a
+   * lane run from inside a test whose root is no checkout says what the
+   * checkout holds.
+   */
+  checkout?: (root: string) => Promise<CheckoutState>;
 }
 
 /**
@@ -3124,6 +3253,14 @@ export async function runLane(
   if (options.partial) {
     spoolRecords(spool, [measurementRecord(PARTIAL_MEASUREMENT_NAME, 0, true)]);
   }
+  // The checkout as the lane found it, before anything it opens or runs
+  // can write into it. A checkout the lane cannot read fails it, once the
+  // lane is far enough along to say so.
+  const checkout = (): Promise<CheckoutState | Error> =>
+    (deps.checkout ?? readCheckout)(options.root).catch((error) =>
+      error instanceof Error ? error : new Error(String(error))
+    );
+  const found = await checkout();
   // Where the work the packer projected starts: opening the capabilities
   // is part of it, and what came before is the prologue.
   const startedAt = performance.now();
@@ -3385,6 +3522,29 @@ export async function runLane(
   // A lane that has passed so far keeps its directory until its coverage
   // is converted, which can still fail it.
   const undecided = ok;
+  // After every batch, and after the capabilities have closed, so that
+  // nothing the lane started writes into the checkout once it has looked.
+  // A lane told to stop ran only part of its plan, and says nothing.
+  if (stop.signal === undefined) {
+    const left = found instanceof Error ? found : await checkout();
+    if (left instanceof Error || found instanceof Error) failLane(left);
+    else {
+      const changed = changedSince(found, left);
+      if (changed.length > 0) {
+        ok = false;
+        // The note is clipped to one line of the summary, so the log holds
+        // every file.
+        console.log("ci-lane: the lane changed these tracked files:");
+        for (const file of changed) console.log(`  ${file}`);
+        notes.push(
+          clipped(
+            `The lane changed ${changed.length} tracked file(s), which a ` +
+              `test run must not: ${changed.join(", ")}.`,
+          ),
+        );
+      }
+    }
+  }
   describeConflicts(conflicts);
   if (rerun !== undefined) describeReruns(rerun, dials);
   // After the capabilities are closed, because a conversion is the lane's
@@ -3735,10 +3895,12 @@ export async function main(
   if (options.laneCount) {
     // A pull request's labels decide whether it is the full run and how
     // much it spends on tests chosen by score. One this cannot read stops
-    // the run here, before any lane starts, and says why.
+    // the run here, before any lane starts, and says why. The repository's
+    // own labels are checked whether or not the run was given any.
+    const read = requestedRun(options.labels ?? [], repository.ownLabels);
     const requested = options.labels === undefined
       ? { ok: true as const, full: options.full, scale: options.scale ?? 1 }
-      : requestedRun(options.labels);
+      : read;
     if (!requested.ok) {
       console.error(`::error::${requested.problem}`);
       return 1;

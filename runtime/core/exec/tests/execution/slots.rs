@@ -1073,6 +1073,8 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
 #[derive(Clone, Copy)]
 enum Selection {
     Region,
+    /// Both arms hold the same application, and the default outlives the selector.
+    RegionArms,
     RegionList,
     Member,
     Forwarded,
@@ -1152,10 +1154,12 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
     let mut owner = TemplateId(0);
     let value = match selection {
         Selection::Member => Stored::Ref([4; 32]),
-        Selection::Region | Selection::RegionList => {
+        Selection::Region | Selection::RegionArms | Selection::RegionList => {
             host.types[MEMBER.0 as usize] = TypeDef::Bool;
             owner = TemplateId(1);
             let root = application(&mut host, executable_hash(&leaf).unwrap());
+            let swap = matches!(selection, Selection::RegionArms);
+            let children = if swap { vec![root.clone()] } else { vec![] };
             host.templates.insert(
                 owner,
                 TemplateDef {
@@ -1168,14 +1172,14 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
                 TemplateId(2),
                 TemplateDef {
                     view: VIEW,
-                    root: TemplateNode::Fragment { children: vec![] },
+                    root: TemplateNode::Fragment { children },
                     holes: Default::default(),
                 },
             );
             item.root = TemplateNode::Region {
                 selector: HoleId(0),
                 arms: [(1, owner), (0, TemplateId(2))].into(),
-                default: None,
+                default: swap.then_some(TemplateId(2)),
             };
             if matches!(selection, Selection::RegionList) {
                 host.constants[0] = Constant::Value {
@@ -1549,7 +1553,9 @@ fn malformed_nested_mounts_are_refused() {
         let mut first = nested_delivery(selection);
         let mount = &mut first.policy.mounts.as_mut().unwrap()[1];
         match selection {
-            Selection::Region | Selection::RegionList => mount.row = Id::from_bytes([9; 32]),
+            Selection::Region | Selection::RegionArms | Selection::RegionList => {
+                mount.row = Id::from_bytes([9; 32])
+            }
             Selection::Member => mount.instance = Id::from_bytes([9; 32]),
             Selection::Forwarded => mount.parent = 2,
             Selection::Dynamic => mount.slot = 2,
@@ -1626,6 +1632,67 @@ fn check_nested_expiry(selection: Selection, first: First) {
 #[test]
 fn nested_expiry_of_region_selector() {
     nested_expiry(Selection::Region);
+}
+
+/// Paints both sides of a region's change to an arm at the same address.
+/// Returns the leaf mounted before it and the commands that follow.
+fn replaced_arm(first: First, next: Option<First>) -> (u32, PlanHash, Vec<Command>) {
+    let leaf = first.policy.mounts.as_ref().unwrap()[1].plan;
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let before = core.tick_composed(2000.).unwrap();
+    let nested = before
+        .children
+        .iter()
+        .find_map(|c| match c {
+            Command::MountSlot {
+                instance,
+                plan,
+                parent,
+                ..
+            } if *plan == leaf && matches!(parent.instance, InstanceRef::Region(..)) => {
+                Some(*instance)
+            }
+            _ => None,
+        })
+        .unwrap();
+    if let Some(next) = next {
+        core.first(next).unwrap();
+    }
+    let after = core.tick_composed(3000.).unwrap().children;
+    assert!(
+        after
+            .iter()
+            .any(|c| matches!(c, Command::Render(Change::SetRegion { arm: None, .. })))
+    );
+    (nested, leaf, after)
+}
+
+#[test]
+fn replacing_a_region_arm_disposes_its_slots() {
+    let (nested, _, after) = replaced_arm(nested_delivery(Selection::RegionArms), None);
+    // `SetRegion` removes the arm and the views in its slots.
+    assert!(!after.iter().any(|c| matches!(
+        c,
+        Command::Render(Change::Unmount { instance: InstanceRef::Explicit(id) }) if *id == nested
+    )));
+}
+
+#[test]
+fn replacing_a_region_arm_mounts_the_same_view_in_the_new_arm() {
+    let mut next = nested_delivery(Selection::RegionArms);
+    next.sequence += 1;
+    next.request_id += 1;
+    next.policy.mounts.as_mut().unwrap()[1].template = TemplateId(2);
+    let (nested, leaf, after) = replaced_arm(nested_delivery(Selection::RegionArms), Some(next));
+    let mounted = after
+        .iter()
+        .filter_map(|c| match c {
+            Command::MountSlot { instance, plan, .. } if *plan == leaf => Some(*instance),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(matches!(mounted[..], [id] if id != nested), "{after:?}");
 }
 
 #[test]

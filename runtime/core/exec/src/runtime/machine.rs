@@ -213,8 +213,8 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Only the first storage walk of an admitted leaf can spend its byte
-/// allowance. Keeping the Rc alive prevents reuse of its address during a run.
+/// Only the first use that stores or parses an admitted leaf can spend its
+/// byte allowance. Keeping the Rc alive prevents reuse of its address during a run.
 #[derive(Default)]
 struct InputFuel {
     leaves: Vec<(Rc<Value>, u64)>,
@@ -299,10 +299,20 @@ struct Machine<'p, 'e, 'k> {
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
+    handed: Option<Handed>,
 }
+
+/// A value for another function's frame, and the rows of a scan.
+type HandedValue = (Datum, Option<ScanRows>);
+
+/// Receives the fields of the record that ends a function. A record would
+/// refuse a long list and drop the evidence of a value from before an exit.
+#[derive(Default, Clone)]
+pub(crate) struct Handed(pub Rc<RefCell<Vec<HandedValue>>>);
 
 #[derive(Default, Clone)]
 pub(crate) struct QueryInputs {
+    pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -395,6 +405,7 @@ pub(crate) fn execute(
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
+        handed: query.handed,
         legacy_reasons,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -417,7 +428,9 @@ pub(crate) fn execute(
         let mut inputs = crate::map_vec(args, Slot::immutable);
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
+            let selected = arg.datum.selected;
             *arg = Slot::scan(rows, arg.datum.label.clone());
+            arg.datum.selected = selected;
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
@@ -472,7 +485,7 @@ pub(crate) fn execute(
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
-        fuel_used: (budget - vm.fuel.remaining()).saturating_add(vm.input.used),
+        fuel_used: budget.saturating_add(vm.input.used) - vm.fuel.remaining(),
         fuel_label,
         bound: reached,
     };
@@ -643,6 +656,17 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Lets an event pay for reading the text that it carries: the walk before
+    /// the operation, and one unit for each UTF-16 code unit.
+    fn parses(&mut self, text: &Datum) {
+        if let Value::Text(units) = &*text.value {
+            let bytes = units.index_key().len() as u64;
+            let units = units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default();
+            let paid = self.input.spend(text, bytes + units as u64);
+            self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
+        }
+    }
+
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
         let mut stack = vec![(value, 0, false)];
@@ -704,6 +728,13 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn immutable_result(&mut self, value: Value) -> Step<Option<Slot>> {
         self.result(value, false).map(Some)
+    }
+
+    /// Publishes the result of a library operation. An array is new, so the
+    /// function can change it.
+    fn library_result(&mut self, value: Value) -> Step<Option<Slot>> {
+        let mutable = matches!(value, Value::Array(_));
+        self.result(value, mutable).map(Some)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -782,6 +813,22 @@ impl<'p> Machine<'p, '_, '_> {
             memo.insert(key, (snapshot.value.clone(), fuel));
         }
         Ok(snapshot)
+    }
+
+    /// Keeps a value's label and a scan's rows for another function's frame.
+    fn hand_over(&mut self, slot: &Slot) -> Step<HandedValue> {
+        if let Some(cell) = &slot.mutable
+            && let local = cell.borrow()
+            && let Some(rows) = &local.rows
+        {
+            self.observe_scan(slot, &local)?;
+            let mut value = slot.datum.clone();
+            value.replace_data(&Datum::new(Value::Array(Vec::new()), self.labels.public()));
+            value.label = Self::join(self.labels, &value.label, &local.datum.label)?;
+            return Ok((value, Some(rows.clone())));
+        }
+        let value = self.datum(slot)?;
+        Ok((self.freeze(value, 0)?, None))
     }
 
     /// Selection belongs to this path. Other aliases still see the same data.
@@ -954,6 +1001,7 @@ impl<'p> Machine<'p, '_, '_> {
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
         let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
         root.control_dependent = caller_control_dependent;
+        let handed = self.handed.take();
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
@@ -1033,6 +1081,18 @@ impl<'p> Machine<'p, '_, '_> {
                     self.charge(1)?;
                     stack.push(child);
                     continue;
+                }
+                if let (Some(handed), Operation::RecordNew { fields }) =
+                    (&handed, &instruction.operation)
+                    && top.path.is_empty()
+                    && top.next == top.block.instructions.len()
+                {
+                    self.charge(fields.len() as u64)?;
+                    // The copies replace the values this function allocated.
+                    self.allocated = 0;
+                    *handed.0.borrow_mut() =
+                        try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
+                    return Ok(Datum::new(Value::Undefined, self.operation_label()?));
                 }
                 let output = if let Operation::Call {
                     function: callee,

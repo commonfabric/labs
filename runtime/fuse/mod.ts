@@ -39,7 +39,8 @@ export type SupervisorStatusWriter = (
 
 /**
  * Build the function that writes the daemon's supervisor state to its status
- * file, the record `cf fuse status` reads.
+ * file, which whatever started the daemon names with `--supervisor-status` and
+ * can read at any time.
  *
  * The states form a lifecycle, and the calls announcing them come from places
  * that do not coordinate: the startup path, the readiness report, the heartbeat
@@ -101,10 +102,11 @@ export function createSupervisorStatusWriter(
 
 /**
  * Report a supervisor state to both sinks. `write` records it in the status file
- * that `cf fuse status` reads; `publish` announces it on the readiness channel a
- * background mount's parent blocks on. The announcement goes out in a `finally`,
- * so a failed status write cannot strand a parent waiting on the channel, and
- * the write's error still reaches the caller.
+ * that `--supervisor-status` names; `publish` announces it on standard output,
+ * the readiness channel that the process which started the daemon can block on.
+ * The announcement goes out in a `finally`, so a failed status write cannot
+ * strand a parent waiting on the channel, and the write's error still reaches
+ * the caller.
  */
 export async function announceSupervisorState(
   write: SupervisorStatusWriter,
@@ -289,9 +291,10 @@ export async function main(
   }
   const supervisorStatusPath = String(args["supervisor-status"] ?? "");
   const supervisorStatusStartedAt = new Date().toISOString();
-  // The status file is the record `cf fuse status` reads later. The heartbeat
-  // refreshes it; readers take a snapshot whenever they ask. The writer keeps
-  // those snapshots whole and in order — see createSupervisorStatusWriter.
+  // The status file holds the daemon's latest state for the process that
+  // started it. The heartbeat refreshes it; a reader may open it at any time.
+  // The writer keeps each read whole and the states in order — see
+  // createSupervisorStatusWriter.
   const writeSupervisorStatus: SupervisorStatusWriter = supervisorStatusPath
     ? createSupervisorStatusWriter({
       statusPath: supervisorStatusPath,
@@ -346,9 +349,9 @@ export async function main(
   /**
    * Report a startup failure and stop.
    *
-   * The message goes to stderr and to the supervisor status channel. A
-   * background mount's stderr goes nowhere its parent reads, and the channel
-   * is what `cf fuse mount` blocks on.
+   * The message goes to stderr and, when `--supervisor-status` is given, to the
+   * status file and the readiness channel, for a parent process that waits on
+   * the channel and does not read stderr.
    */
   const failStartup = async (message: string): Promise<never> => {
     await writeFailedSupervisorStartupStatus(

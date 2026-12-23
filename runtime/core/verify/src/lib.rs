@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod css;
-pub use css::safe_style;
+pub use css::{refused_declaration, safe_style};
 
 mod plan;
 pub mod ref_writes;
@@ -19,9 +19,9 @@ pub use plan::with_plan_imports;
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup, MemberQuery,
     MemberResult, PlanRejection, PlanSchema, ReferenceLookup, TextEditor, Translation,
-    VerifiedPlan, member_lookup, numeric_window_sort, reference_lookup, row_field_sort, row_lookup,
-    safe_preview_url, safe_property, safe_url, sorted_window_key, verify_plan,
-    verify_plan_with_imports,
+    VerifiedPlan, drawing_attribute, member_lookup, numeric_window_sort, reference_lookup,
+    row_field_sort, row_lookup, safe_preview_url, safe_property, safe_url, sorted_window_key,
+    url_parameter, verify_plan, verify_plan_with_imports,
 };
 
 use commonfabric_core_ir::function::{
