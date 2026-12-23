@@ -280,7 +280,7 @@ result on every target
 
 ## Loops
 
-24. [x] **Loops in handlers and functions.** A handler, and a function at module
+23. [x] **Loops in handlers and functions.** A handler, and a function at module
     scope, can repeat with `while`, `do ... while` and `for (;;)`, and use
     `break` and `continue` (LANG-35). What runs after a jump depends on the
     values that decided it (PLAN-76).
@@ -291,7 +291,7 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 23 can start at once. Step 3
 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22
 follows 5. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
