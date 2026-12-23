@@ -17,6 +17,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A freshness interval of less than one minute is refused.",
     "A private field can be exported under its own name.",
     "`isSyncing` accepts a member of a referenced instance.",
+    "Dates are read and written by a module that also holds `Temporal`.",
     "A handler can hold each form of loop, with `break` and `continue`.",
 ];
 

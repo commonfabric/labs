@@ -439,8 +439,8 @@ open: {open} }}; }});"#
     ))
 }
 
-/// The body of a function whose number `limit` decides how its loop ends.
-const LIMITED: [&str; 7] = [
+/// The body of a function whose number `limit` decides how the function ends.
+const LIMITED: [&str; 9] = [
     "let n = 0; while (true) { if (limit > n) break; n++; } return 0;",
     "let n = 0; do { if (limit > n) break; n++; } while (n < 3); return 0;",
     "let n = 0; do { n++; } while (n < limit); return 0;",
@@ -448,6 +448,9 @@ const LIMITED: [&str; 7] = [
     "for (const x of [1, 2]) { if (x > limit) break; } return 0;",
     "for (const x of [1, 2]) { if (x > limit) return 1; } return 0;",
     "const a: number[] = []; do { a.push(1); } while (a.length < limit); return a.length;",
+    // This call throws where the date is out of range.
+    "const at = Temporal.Instant.fromEpochMilliseconds(limit); return 0;",
+    "for (const x of [1, 2]) { const at = Temporal.Instant.fromEpochMilliseconds(limit); } return 0;",
 ];
 
 fn open_reads(request: &CompileRequest) -> Vec<String> {
