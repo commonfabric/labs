@@ -596,14 +596,7 @@ fn application(
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
-    let array_input = |id| {
-        let ty = child.inputs.get(&id)?.ty;
-        let ty = match child.types[ty.0 as usize] {
-            TypeDef::Optional { value } => value,
-            _ => ty,
-        };
-        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
-    };
+    let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
@@ -836,6 +829,7 @@ impl Source for Windows<'_, '_> {
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
+        self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);

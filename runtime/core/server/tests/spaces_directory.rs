@@ -235,6 +235,103 @@ async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
     b.stop().await;
 }
 
+/// T-IDENT-6.
+#[tokio::test]
+async fn a_revocation_ends_an_agents_month_of_access_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let start = now() / 1000 * 1000;
+    let month = 30 * 86_400_000u64;
+    let link = |lifetime| {
+        Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + lifetime),
+        )
+        .unwrap()
+    };
+    let bytes = |value: Vec<u8>| {
+        commonfabric_core_abi::space::arguments(&[(1, call::Value::Bytes(value))].into()).unwrap()
+    };
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+
+    let excessive = link(month + 1000).encode().unwrap();
+    assert!(matches!(
+        server.open(2, vec![excessive.clone()]).await.1,
+        Control::Refused { .. }
+    ));
+    let record = event(
+        home,
+        7,
+        SpaceVerbId::RecordDelegation,
+        bytes(excessive),
+        None,
+    );
+    assert!(!matches!(
+        invoke(&mut owner, record).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+
+    let accepted = link(month);
+    let chain = vec![accepted.encode().unwrap()];
+    let record = event(
+        home,
+        8,
+        SpaceVerbId::RecordDelegation,
+        bytes(chain[0].clone()),
+        None,
+    );
+    assert!(matches!(
+        invoke(&mut owner, record).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let (mut agent, reply) = server.open(2, chain.clone()).await;
+    assert!(matches!(reply, Control::Welcome { .. }), "{reply:?}");
+    subscribe(&mut agent, home, 1).await;
+
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(accepted.id),
+    )
+    .unwrap();
+    let revoke = event(
+        home,
+        9,
+        SpaceVerbId::RevokeDelegation,
+        bytes(proof.encode().unwrap()),
+        None,
+    );
+    assert!(matches!(
+        invoke(&mut owner, revoke).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    // The agent sends nothing. The server closes its session by itself.
+    assert!(matches!(
+        Control::decode(&receive(&mut agent).await),
+        Some(Control::Closing {
+            reason: commonfabric_core_abi::session::Closing::Authority,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.open(2, chain.clone()).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    assert!(matches!(
+        server.open(2, chain).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let temp = tempfile::tempdir().unwrap();

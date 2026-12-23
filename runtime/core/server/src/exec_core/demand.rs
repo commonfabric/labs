@@ -39,7 +39,8 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
-    /// The end of the period that the last projection's time inputs hold for.
+    /// The last second for which the time inputs and the rows of the last
+    /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
@@ -53,10 +54,13 @@ pub(super) struct ProjectedEditor {
 }
 
 impl Demand {
-    /// Forgets what the previous projection read.
-    pub(super) fn begin(&mut self) {
+    /// Forgets what the previous projection read. Its cached results do not
+    /// outlive its expiry, because a row expires with no change of position.
+    pub(super) fn begin(&mut self, time: u64) {
         self.targets_read.clear();
-        self.expiry = Default::default();
+        if std::mem::take(&mut self.expiry).passed(time as i64) {
+            self.cache.park();
+        }
     }
 
     /// The end of the period that the views of the page read at `time`. Every
