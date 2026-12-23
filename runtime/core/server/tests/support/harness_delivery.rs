@@ -186,6 +186,7 @@ async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: 
         let link = Delegation::issue(
             &key(issuer),
             key(signer).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             start,

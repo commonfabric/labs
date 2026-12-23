@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_exec::runtime::{Destination, WritePolicy};
+use commonfabric_core_exec::runtime::{Destination, RunFault, WritePolicy};
 use commonfabric_core_exec::{
     Datum, Refusal, Row, RowKey, Value, World,
     cfc::Session,
@@ -6318,6 +6318,10 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/json.rs"]
+mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
@@ -7862,6 +7866,213 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             assert_eq!((a.len(), b.len()), (1, 1));
             assert_eq!(a[0].label, private);
             assert_eq!(a[0].label, b[0].label);
+        }
+    }
+}
+
+#[test]
+fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
+    let mut plan = fixture();
+    let string = plan_type(&mut plan, TypeDef::String);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let flag = plan_type(&mut plan, TypeDef::Bool);
+    let either = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, string), (1, number)].into(),
+        },
+    );
+    let list = plan_type(&mut plan, TypeDef::Array { element: either });
+    let maybe = plan_type(&mut plan, TypeDef::Optional { value: flag });
+    let word = plan_type(
+        &mut plan,
+        TypeDef::Enum {
+            cases: [(3, "x".into()), (5, "y".into())].into(),
+        },
+    );
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let mut record = |fields: Vec<FieldType>| {
+        let fields = (0..).zip(fields).collect();
+        plan_type(&mut plan, TypeDef::Record { fields })
+    };
+    let pair = record(vec![field(maybe), field(word)]);
+    let round = record(vec![field(string), field(number)]);
+    let named = record(vec![field(string), optional(string)]);
+    let choice = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, round), (1, named)].into(),
+        },
+    );
+    let fields = [
+        field(list),
+        optional(number),
+        optional(pair),
+        optional(choice),
+        optional(number),
+    ];
+    let record = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: (0..).zip(fields).collect(),
+        },
+    );
+    let mut shape = |ty, shape| {
+        plan.constants.push(Constant::Json { ty, shape });
+        ConstantId(plan.constants.len() as u32 - 1)
+    };
+    let fields = |fields: &[(&str, ConstantId)]| JsonShape::Record {
+        fields: fields
+            .iter()
+            .map(|&(name, shape)| JsonField {
+                name: name.into(),
+                shape,
+            })
+            .collect(),
+    };
+    let literal = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    let text = shape(string, JsonShape::Scalar);
+    let count = shape(number, JsonShape::Scalar);
+    let truth = shape(flag, JsonShape::Scalar);
+    let words = shape(word, JsonShape::Scalar);
+    let (circle, label) = (
+        shape(string, literal("round")),
+        shape(string, literal("named")),
+    );
+    let sizes = [10., 20.].map(|value| Literal::Number {
+        value: Number::new(value),
+    });
+    let size = shape(
+        number,
+        JsonShape::Literals {
+            values: sizes.into(),
+        },
+    );
+    let part = shape(
+        either,
+        JsonShape::Union {
+            cases: vec![text, count],
+        },
+    );
+    let parts = shape(list, JsonShape::Array { element: part });
+    let maybe = shape(maybe, JsonShape::Optional { value: truth });
+    let pair = shape(
+        pair,
+        JsonShape::Tuple {
+            elements: vec![maybe, words],
+        },
+    );
+    let round = shape(round, fields(&[("kind", circle), ("size", count)]));
+    let named = shape(named, fields(&[("kind", label), ("name", text)]));
+    let choice = shape(
+        choice,
+        JsonShape::Tagged {
+            tag: "kind".into(),
+            cases: vec![round, named],
+        },
+    );
+    let whole = shape(
+        record,
+        fields(&[
+            ("a", parts),
+            ("b", count),
+            ("c", pair),
+            ("d", choice),
+            ("e", size),
+        ]),
+    );
+    let mut body = PureBody::new(vec![string]);
+    let convert = |op, value| Operation::Library {
+        op,
+        arguments: vec![value],
+        regex: Some(whole),
+    };
+    let parsed = body.add(record, convert(LibraryOpId::JSON_PARSE, ValueId(0)));
+    let written = body.add(string, convert(LibraryOpId::JSON_STRINGIFY, parsed));
+    let function = body.finish(&mut plan, string, written);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (source, expected) in [
+        (
+            r#"{"b":2,"a":[1,"x",-0.5],"z":null}"#,
+            Ok(r#"{"a":[1,"x",-0.5],"b":2}"#),
+        ),
+        (r#"{"a":[]}"#, Ok(r#"{"a":[]}"#)),
+        (
+            r#"{"a":["x",true]}"#,
+            Err("JSON.parse at a[1]: expected a string or a number, found a boolean"),
+        ),
+        (
+            "{",
+            Err("JSON.parse: the text is not valid JSON near the end"),
+        ),
+        (
+            r#"{"e":20,"d":{"size":-0,"kind":"round"},"c":[true,"y"],"a":[]}"#,
+            Ok(r#"{"a":[],"c":[true,"y"],"d":{"kind":"round","size":0},"e":20}"#),
+        ),
+        (
+            r#"{"d":{"name":"\ud800","kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named","name":"\ud800"}}"#),
+        ),
+        (
+            r#"{"d":{"kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named"}}"#),
+        ),
+        (
+            r#"{"a":[],"c":[false,"z"]}"#,
+            Err(r#"JSON.parse at c[1]: expected "x" or "y", found another string"#),
+        ),
+        (
+            r#"{"a":[],"d":{"kind":"bent"}}"#,
+            Err(
+                r#"JSON.parse at d: expected an object with "kind" set to "round" or "named", found another object"#,
+            ),
+        ),
+        (
+            r#"{"a":[],"e":30}"#,
+            Err("JSON.parse at e: expected 10 or 20, found another number"),
+        ),
+    ] {
+        for label in [labels.public(), private.clone()] {
+            let args = vec![Datum::new(Value::Text(source.into()), label.clone())];
+            let reference = oracle_run(&evaluator, function, &args, &mut labels);
+            let run = evaluator
+                .function(function, args, &mut labels, 1_000_000)
+                .unwrap();
+            assert_eq!(run.fuel_used, reference.fuel_used, "{source}");
+            match (run.result, reference.result, expected) {
+                (Ok(value), Ok(reference), Ok(expected)) => {
+                    assert_eq!(oracle_value(&value), reference);
+                    assert_eq!(value, Datum::new(Value::Text(expected.into()), label));
+                }
+                (Err(error), Err(reference), Err(expected)) => {
+                    assert_eq!(error.fault, RunFault::FailedAssertion(expected.into()));
+                    assert_eq!(
+                        reference.fault,
+                        oracle::RunFault::FailedAssertion(expected.into())
+                    );
+                    assert_eq!((&error.label, &reference.label), (&label, &label));
+                }
+                other => panic!("{source}: {other:?}"),
+            }
         }
     }
 }

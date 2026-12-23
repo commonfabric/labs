@@ -625,6 +625,9 @@ impl Client {
         {
             return Err("Deployment identity mismatch".into());
         }
+        // The server waits for an `open` once it is asked for a session, so a
+        // delegation it would refuse is found before asking.
+        for_server(&credentials, reads_for.as_ref(), &self.deployment)?;
         let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
         let ready = timeout(self.config.request_timeout, async {
             self.commands
@@ -669,10 +672,29 @@ impl Client {
         &self.principal
     }
 
+    /// The identity of the server the session is on.
+    pub fn deployment(&self) -> &MlDsa65Did {
+        &self.deployment
+    }
+
     /// Bearer credential for this lease's same-deployment HTTP headers.
     pub fn token(&self) -> &Id {
         &self.token
     }
+}
+
+/// Refuses a delegation that `server` does not take in a session (IDENT-30).
+fn for_server(
+    credentials: &Credentials,
+    reads_for: Option<&ReadDelegation>,
+    server: &MlDsa65Did,
+) -> Result<()> {
+    if credentials.chain.iter().all(|link| link.holds_on(server))
+        && reads_for.is_none_or(|grant| grant.holds_on(server))
+    {
+        return Ok(());
+    }
+    Err("The delegation is not for this server. Issue one on it.".into())
 }
 
 fn disconnected() -> std::io::Error {
@@ -752,6 +774,7 @@ impl Opening {
         let started = Instant::now();
         let credentials = &self.credentials;
         let key = &credentials.signer;
+        for_server(credentials, self.reads_for.as_ref(), &identity.parse()?)?;
         let actor = verify_chain(
             &credentials.chain,
             key.did(),
