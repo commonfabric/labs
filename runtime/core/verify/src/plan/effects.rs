@@ -74,8 +74,9 @@ impl Schema<'_> {
                     return Ok(());
                 };
                 let reviewed = &self.policy(policy)?.reviewed;
+                self.charge(reviewed.len())?;
                 require(
-                    reviewed.as_ref().is_none_or(|ids| ids.contains(&id)),
+                    reviewed.iter().all(|writers| writers.contains(&id)),
                     InvalidPolicy,
                 )
             };

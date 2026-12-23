@@ -2030,6 +2030,11 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
     };
     mutation(&plan, EventPrediction, indirect);
+    // A declared query counts, even if the function does not run it.
+    mutation(&plan, EventPrediction, |plan| {
+        let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+        handler.effects.reads.queries.insert(PRESENT);
+    });
     let id = VerbId(1);
     let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
     handler.exported_verb = Some(id);
@@ -4091,7 +4096,11 @@ fn collection_field_read_requires_both_relations() {
         },
     };
     let check = |query: &QueryDef| {
-        QueryCheck::new(&schema, query).operator(0, &node, &[], &mut Default::default())
+        QueryCheck {
+            schema: &schema,
+            query,
+        }
+        .operator(0, &node, &[], &mut Default::default())
     };
     check(&query).unwrap();
     for (check_id, dependency) in [

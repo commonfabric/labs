@@ -173,7 +173,7 @@ impl Schema<'_> {
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
             for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id)?.is_empty() {
+                if handler.bound && !self.gestures(id).is_empty() {
                     writers.insert(id);
                 }
             }
@@ -1070,9 +1070,13 @@ impl Schema<'_> {
                     }
                 }
                 if matched != captured.len() {
-                    let known: PlanKeys<_> = query.parameters.iter().map(|p| p.id).collect();
-                    let unknown = captured.keys().find(|id| !known.contains(id));
-                    return Err(unknown.map_or(InvalidBinding, |id| UnknownParameter(*id)));
+                    self.charge_scan(captured.len().saturating_mul(query.parameters.len()))?;
+                    for id in captured.keys() {
+                        require(
+                            query.parameters.iter().any(|parameter| &parameter.id == id),
+                            UnknownParameter(*id),
+                        )?;
+                    }
                 }
                 self.signature_ref(&unbound, query.output.row_type, false)?
             }
@@ -1762,7 +1766,10 @@ impl Schema<'_> {
                     self.view(self.template(*item)?.view)?.row_type == view.row_type,
                     InvalidTemplate,
                 )?;
-                let check = QueryCheck::new(self, self.query(view.query)?);
+                let check = QueryCheck {
+                    schema: self,
+                    query: self.query(view.query)?,
+                };
                 check.window(view.row_type, window)?;
                 self.charge_scan(check.query.nodes.len())?;
                 check.identity(key)?;
@@ -1868,7 +1875,7 @@ impl Schema<'_> {
                     require(
                         !self.plan.interface.trusted_actions.contains_key(handler)
                             && !self.plan.interface.reviewed_writers.contains(handler)
-                            && self.gestures(*handler)?.is_empty(),
+                            && self.gestures(*handler).is_empty(),
                         InvalidEventBinding,
                     )?;
                 }
@@ -2033,14 +2040,18 @@ impl Schema<'_> {
             )?;
         }
         if let Some(id) = handler {
-            let effects = &self.function(self.handler(id)?.function)?.effects;
+            let handler = self.handler(id)?;
+            let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
-            let reads = self.session_reads(id)?;
+            if event.prediction != Prediction::SessionLocal {
+                for &id in &handler.effects.reads.queries {
+                    require(!self.reads_room(id)?, EventPrediction)?;
+                }
+            }
             require(
-                event.prediction == Prediction::SessionLocal || !reads.room,
-                EventPrediction,
+                *self.session_reads(id)? == event.session_reads,
+                EventSessionReads,
             )?;
-            require(reads.fields == event.session_reads, EventSessionReads)?;
             if self.predecessor {
                 return Ok(());
             }
@@ -2151,13 +2162,13 @@ impl Schema<'_> {
                 }),
             EventPrediction,
         )?;
-        let direct = effects.reads.relations.iter();
-        let direct = direct.chain(&effects.creates).chain(&effects.removes);
-        let fields = effects.reads.fields.iter().chain(&effects.writes);
-        let mut relations: Vec<_> = direct
-            .chain(fields.map(|field| &field.relation))
-            .copied()
-            .collect();
+        let mut relations = Vec::new();
+        for used in [&effects.reads.relations, &effects.creates, &effects.removes] {
+            relations.extend(used);
+        }
+        for field in effects.reads.fields.iter().chain(&effects.writes) {
+            relations.push(field.relation);
+        }
         for &parameter in effects
             .writes_through_parameters
             .keys()
@@ -2285,11 +2296,15 @@ impl Schema<'_> {
                 )?;
             }
         }
-        let policies = interface.module_policies.values();
-        let exports: usize = policies.map(|policy| policy.exports().count()).sum();
+        let mut witnesses = 0;
+        for rule in interface.module_policies.values().flat_map(|p| &p.rules) {
+            if let ExchangeGuard::Transformation { chain, .. } = &rule.guard {
+                witnesses += chain.len();
+            }
+        }
         for (&id, op) in &interface.transformations {
             let symbol = 1 + scan_work(op.symbol.index_key().len());
-            self.charge(exports.saturating_mul(symbol))?;
+            self.charge_scan(witnesses.saturating_mul(symbol))?;
             require(
                 interface
                     .module_policies

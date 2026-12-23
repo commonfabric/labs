@@ -90,10 +90,11 @@ impl TemplateNode {
                     children,
                     ..
                 } => {
-                    holes.extend(attributes.values().filter_map(|a| match a {
-                        Attribute::Hole { hole } => Some(*hole),
-                        Attribute::Constant { .. } => None,
-                    }));
+                    for attribute in attributes.values() {
+                        if let Attribute::Hole { hole } = attribute {
+                            holes.push(*hole);
+                        }
+                    }
                     pending.extend(children);
                 }
                 Self::Fragment { children } => pending.extend(children),

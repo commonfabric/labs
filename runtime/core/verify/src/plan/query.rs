@@ -1,7 +1,5 @@
 //! Query edge types, operator signatures, and invalidation dependencies.
 
-use std::cell::OnceCell;
-
 use super::{reasons::*, *};
 use schema::Fields;
 
@@ -132,7 +130,10 @@ impl Schema<'_> {
                 }
             }
             self.parameters(&query.parameters)?;
-            let check = QueryCheck::new(self, query);
+            let check = QueryCheck {
+                schema: self,
+                query,
+            };
             check.dependencies()?;
             let mut sources = Vec::with_capacity(query.nodes.len());
             let mut identities = Vec::with_capacity(query.nodes.len());
@@ -329,17 +330,6 @@ impl Schema<'_> {
 pub(super) struct QueryCheck<'s, 'p> {
     pub schema: &'s Schema<'p>,
     pub query: &'p QueryDef,
-    guarded_inputs: OnceCell<PlanKeys<InputId>>,
-}
-
-impl<'s, 'p> QueryCheck<'s, 'p> {
-    pub fn new(schema: &'s Schema<'p>, query: &'p QueryDef) -> Self {
-        Self {
-            schema,
-            query,
-            guarded_inputs: OnceCell::new(),
-        }
-    }
 }
 
 impl QueryCheck<'_, '_> {
@@ -356,12 +346,13 @@ impl QueryCheck<'_, '_> {
         require(self.query.inputs.contains(&required), UndeclaredQueryInput)
     }
 
-    /// Finds the inputs whose refusal the output accounts for. A guard list
-    /// alone does not show that. The output must actually pass the
-    /// availability argument to the named consumer.
-    fn find_guarded_inputs(&self) -> PlanKeys<InputId> {
-        let output = self.query.nodes.get(self.query.output.node.0 as usize);
-        let Some(
+    // A guard list alone cannot account for refusal. The output must
+    // actually pass the availability argument to the named consumer.
+    fn guarded_wish(&self, input: InputId) -> Check<bool> {
+        let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
+            return Ok(false);
+        };
+        let (function, arguments) = match &output.operator {
             Operator::ApplyWithArguments {
                 function,
                 arguments,
@@ -371,44 +362,33 @@ impl QueryCheck<'_, '_> {
                 function,
                 arguments,
                 ..
-            },
-        ) = output.map(|node| &node.operator)
-        else {
-            return PlanKeys::new();
+            } => (function, arguments),
+            _ => return Ok(false),
         };
-        let guarded: PlanKeys<_> = self
-            .query
-            .guards
-            .iter()
-            .filter(|g| g.path.is_empty() && g.consumer == *function)
-            .map(|g| g.parameter)
-            .collect();
-        let passed: PlanKeys<_> = arguments
-            .iter()
-            .filter_map(|arg| match arg {
-                QueryArgument::GuardedParameter {
-                    id,
-                    path,
-                    available: true,
-                } if path.is_empty() && guarded.contains(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        self.query
-            .parameters
-            .iter()
-            .filter_map(|p| match p.source {
-                ParameterSource::Input { input } if passed.contains(&p.id) => Some(input),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn guarded_wish(&self, input: InputId) -> bool {
-        self.guarded_inputs
-            .get_or_init(|| self.find_guarded_inputs())
-            .contains(&input)
+        let entries = self.query.guards.len() + self.query.parameters.len();
+        self.schema
+            .charge_scan(arguments.len().saturating_mul(entries))?;
+        Ok(arguments.iter().any(|arg| {
+            let QueryArgument::GuardedParameter {
+                id,
+                path,
+                available: true,
+            } = arg
+            else {
+                return false;
+            };
+            path.is_empty()
+                && self
+                    .query
+                    .guards
+                    .iter()
+                    .any(|g| g.parameter == *id && g.path.is_empty() && g.consumer == *function)
+                && self
+                    .query
+                    .parameters
+                    .iter()
+                    .any(|p| p.id == *id && p.source == ParameterSource::Input { input })
+        }))
     }
 
     /// Checks that this query declares every input of a query that it reads.
@@ -434,7 +414,7 @@ impl QueryCheck<'_, '_> {
                                     kind: RefKind::Collection { .. } | RefKind::Output { .. }
                                 }
                         ) {
-                            require(self.guarded_wish(input), InvalidInputKind)?;
+                            require(self.guarded_wish(input)?, InvalidInputKind)?;
                         }
                     }
                 }
@@ -967,7 +947,7 @@ impl QueryCheck<'_, '_> {
             Operator::Input { input, arguments } => {
                 let binding = s.input(*input)?;
                 if binding.wish.is_some() {
-                    require(self.guarded_wish(*input), InvalidInputKind)?;
+                    require(self.guarded_wish(*input)?, InvalidInputKind)?;
                 }
                 self.input(ViewInput::Binding { input: *input })?;
                 match s.ty(binding.ty)? {
