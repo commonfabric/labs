@@ -12,12 +12,17 @@ use crate::{
     types::{Field, Fields, Key, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
-use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    rc::Rc,
+};
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;
 mod effects;
+mod first_rows;
 mod function;
 mod interface;
 mod issue;
@@ -31,6 +36,7 @@ mod view;
 use crate::LinkedPlan;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
+use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
@@ -40,6 +46,8 @@ struct PendingUse {
     target: String,
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
+    /// Where the pattern is written as an element of a view.
+    element: Option<(String, Span)>,
 }
 
 /// Function IDs and block paths identify the same loop on each replay
@@ -52,6 +60,10 @@ struct Lower<'a, 'b> {
     applications: Map<(String, u32), Application>,
     positions: Vec<usize>,
     mounted: Set<SubPlanUseId>,
+    /// The collections each pattern takes as inputs, by the pattern's path.
+    collections: Rc<Map<String, Vec<schema::Row>>>,
+    /// The record types of the rows that a handler writes out for them.
+    first_rows: Map<TypeId, FirstRows>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -86,6 +98,7 @@ struct Lower<'a, 'b> {
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
+    request_inputs: Set<ViewInput>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
@@ -288,7 +301,8 @@ pub(crate) fn build(
             }
         }
     }
-    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -355,6 +369,7 @@ pub(crate) fn build(
                 .insert((h.at.file.as_str(), h.at.start), h);
         }
     }
+    let collections = Rc::new(first_rows::collections(&patterns));
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
@@ -382,6 +397,8 @@ pub(crate) fn build(
             applications,
             positions: Vec::new(),
             mounted: Set::new(),
+            collections: collections.clone(),
+            first_rows: Map::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
@@ -415,6 +432,7 @@ pub(crate) fn build(
             extra_arms: None,
             projection: None,
             request_parameters: vec![],
+            request_inputs: Set::new(),
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
@@ -424,7 +442,9 @@ pub(crate) fn build(
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows)?;
+        let declared = Span::new(origin.1, origin.1);
+        l.schema(&root, rows)
+            .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
                 return Err(error(
@@ -617,7 +637,21 @@ pub(crate) fn build(
     for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
-            let hash = installed[&child.target].verified().hash();
+            let target = installed[&child.target].verified();
+            if let Some((file, span)) = &child.element
+                && target
+                    .rules
+                    .keys()
+                    .any(|&rule| target.reply(rule).is_some())
+            {
+                return Err(graph.error(
+                    file,
+                    *span,
+                    "LANG-65",
+                    "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
+                ));
+            }
+            let hash = target.hash();
             targets.insert(child.target);
             plan.sub_plans.insert(
                 id,
@@ -707,7 +741,7 @@ impl Lower<'_, '_> {
     /// Attaches the innermost source location to failures from plan-only helpers.
     fn locate(&self, file: &str, span: Span, error: Error) -> Error {
         if (error.line, error.column) == (1, 1)
-            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14")
+            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14" | "PLAN-50")
             && (error.file.is_empty() || error.file == file)
         {
             self.graph.error(file, span, &error.rule, error.message)

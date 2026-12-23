@@ -491,6 +491,53 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
 }
 
 #[test]
+fn bytes_and_their_converters_say_how_to_use_them() {
+    let direct = "call encode or decode on the new object directly";
+    for (outside, inside, message) in [
+        (
+            "",
+            "s.same = Uint8Array.fromHex(text) === Uint8Array.fromHex('00');",
+            "a.toHex() === b.toHex()",
+        ),
+        (
+            "",
+            "s.same = JSON.stringify({ file: Uint8Array.fromHex(text) }) === '';",
+            "write bytes as text with toBase64()",
+        ),
+        (
+            "",
+            "const c = new TextEncoder(); s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "",
+            "const c = new TextDecoder(); s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+        (
+            "const c = new TextEncoder();",
+            "s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "const c = new TextDecoder();",
+            "s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+    ] {
+        let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { same: Default<boolean, false> };
+OUTSIDE
+const load = handler<{ text: string }, State>(({ text }, s) => { INSIDE });
+export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s) }));"#
+            .replace("OUTSIDE", outside)
+            .replace("INSIDE", inside);
+        refused_with(&request(&source), message, inside);
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -1860,6 +1907,17 @@ fn private_map_aggregation_only_affects_its_consumers() {
         &request(&source.replace("total:s.visible", "total:totals.get('subtotal') ?? 0")),
         "D18",
     );
+}
+
+#[path = "fixtures/bytes.rs"]
+mod bytes;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_handler_converts_between_bytes_and_text() {
+    for (body, ..) in bytes::CONVERSIONS {
+        accepted(&request(&bytes::handler(body)));
+    }
 }
 
 #[path = "fixtures/null.rs"]
@@ -3283,6 +3341,128 @@ fn stored_row_references_mount_and_dispatch_from_a_list() {
             .flat_map(|f| &f.body.instructions)
             .any(|i| matches!(i.operation, Operation::SendMember { .. }))
     );
+}
+
+#[test]
+fn a_private_field_can_be_exported_under_its_own_name() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type PatternState} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={title:Confidential<Default<string,''>,Team>;size:Default<number,1>};
+    type Output={title:Confidential<string,Team>};
+    export const Page=pattern((s:PatternState<State>):Output=>({title:s.title}));
+    "#;
+    for source in [
+        source.to_owned(),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title?:Confidential<string,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title?:Confidential<string,Team>}",
+            ),
+        source
+            .replace("string,Team>}", "string,Team>;size:number}")
+            .replace("title:s.title", "title:s.title,size:s.size"),
+        source.replace("title:s.title", "title:s.title,[UI]:<p>{s.size}</p>"),
+        source.replace("({title:s.title})", "({title:`${s.title}!`})"),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title:Confidential<Default<{text:string}[],[]>,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title:Confidential<number,Team>}",
+            )
+            .replace("title:s.title", "title:s.title.length"),
+    ] {
+        let mut request = request(&source);
+        let (compiled, _) = accepted(&request);
+        let policies = &compiled.updated_lock.policies.active;
+        assert_ne!(
+            policies["entry#Page.title:floor"],
+            policies["output:entry#Page.title:floor"]
+        );
+        request.lock = Some(compiled.updated_lock.clone());
+        request.lock_mode = LockMode::Check;
+        assert_eq!(accepted(&request).0.plan_bytes, compiled.plan_bytes);
+    }
+    // The field stays private to its own readers.
+    refused(
+        &request(&source.replace(
+            "Output={title:Confidential<string,Team>}",
+            "Output={title:Confidential<string,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}]>}",
+        )),
+        "D18",
+    );
+}
+
+#[test]
+fn an_output_with_the_name_of_a_passed_list_does_not_widen_its_readers() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    interface Item {name:string}
+    type List=Confidential<Default<Item[],[]>,Alice>;
+    export const Child=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Bob>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Page=pattern((s:PatternState<{list:List}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    let named = source.replace("size:", "items:");
+    for source in [source, &named] {
+        let diagnostic = refused(&request(source), "D18");
+        assert!(diagnostic.message.contains("alice"), "{diagnostic:?}");
+        let source = source.replace("number,Bob", "number,Alice");
+        linked(&request(&source));
+        // The input can declare the readers itself.
+        let source = source.replace("{items:Item[]}", "{items:Confidential<Item[],Alice>}");
+        linked(&request(&source));
+        linked(&request(&source.replace(
+            "List=Confidential<Default<Item[],[]>,Alice>",
+            "List=Confidential<MaxConfidentiality<Default<Item[],[]>,Alice>,Alice>",
+        )));
+    }
+}
+
+#[test]
+fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    interface Item {name:string}
+    export const Grand=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Alice>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Child=pattern((s:PatternState<{items:Confidential<Item[],Alice>}>)=>({[UI]:<Grand items={s.items}/>}));
+    export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    linked(&request(source));
+    refused(
+        &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
+        "D18",
+    );
+}
+
+#[test]
+fn a_write_ceiling_does_not_take_the_readers_of_an_output() {
+    let source = r#"
+    import {pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    type State={size:MaxConfidentiality<Default<number,1>,Alice>};
+    export const Page=pattern((s:PatternState<State>):{size:Confidential<number,Bob>}=>({size:s.size}));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|relation| relation.fields.values())
+        .find(|field| field.write_ceiling.is_some())
+        .unwrap();
+    let ceiling = &plan.policies[&field.write_ceiling.unwrap()];
+    assert_eq!(ceiling.confidentiality.clauses.len(), 1);
+    assert_eq!(field.floor, None);
 }
 
 #[test]
@@ -6614,6 +6794,194 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
             panic!("{expr}")
         };
         assert!(ds[0].message.contains("cf-principal"), "{ds:?}");
+    }
+}
+
+#[test]
+fn a_field_can_accept_what_a_delegate_writes_for_its_principal() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Principal,principalOf,type WriteAuthorizedBy,type AuthoredForCurrentUser,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    type State={text:WriteAuthorizedBy<AuthoredForCurrentUser<string>,typeof set>;other:RequiresIntegrity<string,readonly [{kind:"authored-for";subject:CurrentPrincipal}]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),by:principalOf(s.text,"authored-for")}));
+    "#;
+    let (_, plan) = accepted(&request(src));
+    verify_plan(&plan).unwrap();
+    let kinds = |atom: &PolicyAtom| atom.kind == atom_kind::AUTHORED_FOR;
+    assert!(
+        plan.policies
+            .values()
+            .any(|p| p.authorship.as_ref().is_some_and(kinds))
+    );
+    assert!(plan.policies.values().any(|p| {
+        p.authorship.is_none()
+            && matches!(&p.integrity, IntegrityExpr::Atom { atom } if kinds(atom))
+    }));
+    assert!(plan.functions.iter().any(|f| {
+        f.body.instructions.iter().any(|i| {
+            matches!(i.operation, Operation::PrincipalOf { kind, .. } if kind == atom_kind::AUTHORED_FOR)
+        })
+    }));
+    // A field declares one authorship claim.
+    let both = src
+        .replace(
+            "type AuthoredForCurrentUser",
+            "type AuthoredByCurrentUser,type AuthoredForCurrentUser",
+        )
+        .replace(
+            "<AuthoredForCurrentUser<string>",
+            "<AuthoredByCurrentUser<AuthoredForCurrentUser<string>>",
+        );
+    let CompileResponse::Rejected(ds) = parity(&request(&both)) else {
+        panic!("Two authorship claims were accepted")
+    };
+    assert!(!ds.is_empty());
+    let unknown = src.replace(r#"s.text,"authored-for""#, r#"s.text,"written-for""#);
+    let CompileResponse::Rejected(ds) = parity(&request(&unknown)) else {
+        panic!("An unknown claim was accepted")
+    };
+    assert!(
+        ds[0].message.contains("principalOf expects the literal"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn a_field_with_two_writers_requires_the_authorship_claim_it_declares() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type WriteAuthorizedBy,type CLAIM} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    const clear=handler<void,State>((_,s)=>{s.text="";});
+    type State={text:WriteAuthorizedBy<CLAIM<string>,readonly [typeof set,typeof clear]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),clear:clear(s)}));
+    "#;
+    for (claim, kind) in [
+        ("AuthoredByCurrentUser", atom_kind::AUTHORED_BY),
+        ("AuthoredForCurrentUser", atom_kind::AUTHORED_FOR),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("CLAIM", claim)));
+        let ceiling = plan
+            .relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .find_map(|f| f.write_ceiling)
+            .unwrap();
+        let policy = &plan.policies[&ceiling];
+        let writers = policy.authorized_writers.as_ref().unwrap();
+        assert_eq!(writers.clauses.first().unwrap().alternatives.len(), 2);
+        let IntegrityExpr::Atom { atom } = &policy.integrity else {
+            panic!("{claim}: {:?}", policy.integrity)
+        };
+        assert_eq!(atom.kind, kind);
+        assert_eq!(
+            atom.parameters,
+            [AtomParameter::Context {
+                value: ContextValue::Principal
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_nullable_field_can_default_to_null_or_to_its_other_type() {
+    use commonfabric_core_ir::plan::*;
+    let (_, plan) = accepted(&request(
+        r#"
+    import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={chosen:Default<string|null,null>;list:Default<string|null,"inbox">;only:Default<null,null>};
+    export const App=pattern((s:PatternState<State>)=>({chosen:s.chosen,list:s.list,only:s.only}));
+    "#,
+    ));
+    let defaults: Vec<_> = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .filter_map(|f| f.default)
+        .map(|id| match &plan.constants[id.0 as usize] {
+            Constant::Value { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let expected = [
+        union(0, Literal::Null),
+        union(
+            1,
+            Literal::String {
+                value: "inbox".into(),
+            },
+        ),
+        Literal::Null,
+    ];
+    assert_eq!(defaults.len(), expected.len(), "{defaults:?}");
+    for value in expected {
+        assert!(defaults.contains(&value), "{value:?}: {defaults:?}");
+    }
+}
+
+#[test]
+fn a_write_policy_names_one_owner_and_only_handlers() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,type WritePolicyAnyOf,type TrustedActionWrite} from '@commonfabric/pattern-language';
+    const other="set";
+    const set=handler<{text:string},{text:string}>(({text},s)=>{s.text=text;});
+    type State={text:POLICY};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));
+    "#;
+    // An owner can be one fixed principal, whoever is acting.
+    let owned = r#"Cfc<WriteAuthorizedBy<string,typeof set>,{ownerPrincipal:"did:key:alice"}>"#;
+    let (_, plan) = accepted(&request(&src.replace("POLICY", owned)));
+    let owner = plan
+        .policies
+        .values()
+        .find_map(|p| p.condition(atom_kind::OWNER_PRINCIPAL))
+        .unwrap();
+    assert_eq!(
+        owner.parameters,
+        [AtomParameter::Principal {
+            value: "did:key:alice".into()
+        }]
+    );
+    for (policy, message) in [
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,string]>",
+            "expected a declared handler",
+        ),
+        (
+            "WriteAuthorizedBy<string,readonly [typeof set,typeof other]>",
+            "expected a declared handler",
+        ),
+        (
+            "WritePolicyAnyOf<string,[]>",
+            "expected at least one write policy",
+        ),
+        (
+            "WritePolicyAnyOf<string,WriteAuthorizedBy<unknown,typeof set>>",
+            "expected a tuple of write policies",
+        ),
+        (
+            "WritePolicyAnyOf<string,[WriteAuthorizedBy<string,typeof set>]>",
+            "expected a single writer policy over unknown",
+        ),
+        (
+            "Cfc<string,{}>",
+            "Cfc requires a nonempty record of policy declarations",
+        ),
+        (
+            r#"TrustedActionWrite<{text:string}[],typeof set,string,"Surface">"#,
+            "expected literal action and surface names",
+        ),
+    ] {
+        let CompileResponse::Rejected(ds) = parity(&request(&src.replace("POLICY", policy))) else {
+            panic!("{policy} was accepted")
+        };
+        assert!(ds[0].message.contains(message), "{policy}: {ds:?}");
     }
 }
 
@@ -12540,6 +12908,16 @@ export default pattern((s: PatternState<State>) => ({ count: s.books.length }));
 }
 
 #[test]
+fn collection_defaults_reject_rows_of_one_person() {
+    let source = r#"import { type Default, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { books: PerUser<Default<{ title: string }[], [{ title: "Dawn" }]>> };
+export default pattern((s: PatternState<State>) => ({ count: s.books.length }));"#;
+    let diagnostic = refused(&request(source), "PLAN-50");
+    let message = "starting rows require a per-space collection of plain scalar fields";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+}
+
+#[test]
 fn collection_defaults_reject_linked_children() {
     let mut request = composites::home();
     let child = request.modules.get_mut("library.tsx").unwrap();
@@ -12553,8 +12931,388 @@ fn collection_defaults_reject_linked_children() {
     assert!(
         diagnostic
             .message
-            .contains("starting rows require an entry pattern")
+            .contains("declares starting rows, which only the entry pattern can do")
     );
+    assert_ne!((diagnostic.line, diagnostic.column), (1, 1));
+}
+
+/// A shop whose handler creates a bakery with the arguments `call`.
+fn bakery(list: &str, call: &str) -> CompileRequest {
+    request(
+        &r#"import { type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, type PerUser, type Statement, UI } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Shown { total: number }
+interface Review { text: string }
+interface Sealed { text: Confidential<string, Own> }
+interface Visit { text: string; private: Confidential<string, Own> }
+interface Guest { visitor: InstanceRef<Shown> }
+interface Menu { title: string }
+interface Dish { text: string; menu?: Menu }
+interface Course { text: string; from?: { menus: Menu[] } }
+interface Reply { text: string; parent?: Reply }
+interface Said extends Statement { text: string }
+interface Rating { text: string; stars: Default<number, 3>; by?: string; at?: { place: string }; taste?: "good" | "bad" }
+type Inner = { name: string; menus: Default<Menu[], []>; reviews: LIST };
+export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
+interface Kind { make: PatternRef<{ name: string; reviews: Review[] }, Shown> }
+type State = { bakeries: Default<{ bakery: InstanceRef<Shown> }[], []>; kinds: Default<Kind[], []>; mine: Default<Review[], []> };
+const create = handler<{ text: string }, State>(({ text }, s) => {
+  CALL
+});
+export default pattern((s: PatternState<State>) => ({
+  create: create(s), totals: s.bakeries.map((b) => b.bakery.total), mine: s.mine.length, kinds: s.kinds.length,
+}));"#
+            .replace("LIST", list)
+            .replace("CALL", call),
+    )
+}
+
+// DATA-32. The argument names the collection and its columns by the
+// permanent IDs of the new instance's plan.
+#[test]
+fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
+    use commonfabric_core_ir::plan::{FieldType, SubPlanTarget};
+    use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+    let (compiled, plan) = linked(&bakery(
+        "Default<Review[], []>",
+        r#"const bakery: InstanceRef<Shown> = Bakery({ name: "Rye", reviews: [{ text }] });
+  s.bakeries.push({ bakery });"#,
+    ));
+    let lock = &compiled.updated_lock;
+    let (_, &relation) = lock
+        .relations
+        .active
+        .iter()
+        .find(|(path, _)| path.ends_with("#Bakery.reviews"))
+        .unwrap_or_else(|| panic!("{:?}", lock.relations.active));
+    let column = lock.fields[&relation].active["text"];
+    let (argument, row) = plan
+        .types
+        .iter()
+        .enumerate()
+        .find_map(|(i, ty)| match ty {
+            TypeDef::Record { fields } if fields.len() == 1 => {
+                match plan.types[fields.get(&relation)?.ty.0 as usize] {
+                    TypeDef::Array { element } => Some((i, element.0 as usize)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .expect("a record of the collection");
+    assert!(matches!(&plan.types[row], TypeDef::Record { fields } if fields.keys().eq([&column])));
+
+    // The verifier compares the argument with the installed collection.
+    assert_eq!(compiled.links.len(), 1);
+    let (child, _) = decode_hashed_executable(&compiled.links[0].plan_bytes).unwrap();
+    let check = |plan: &ExecutablePlan, child: &ExecutablePlan| {
+        let hash = verify_plan(child).unwrap().hash();
+        let child = InstalledPlan::from_executable(child.clone(), hash).unwrap();
+        let mut plan = plan.clone();
+        for sub in plan.sub_plans.values_mut() {
+            sub.target = SubPlanTarget::Plan { hash };
+        }
+        verify_plan_with_imports(&plan, &[&child]).map(|_| ())
+    };
+    check(&plan, &child).unwrap();
+    let flag = TypeId(plan.types.len() as u32);
+    let forge = |edit: &dyn Fn(&mut Vec<TypeDef>)| {
+        let mut plan = plan.clone();
+        plan.types.push(TypeDef::Bool);
+        edit(&mut plan.types);
+        plan
+    };
+    let record =
+        |types: &mut Vec<TypeDef>, at: usize, edit: &dyn Fn(u32, &mut FieldType) -> u32| {
+            if let TypeDef::Record { fields } = &mut types[at] {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(id, mut field)| (edit(id, &mut field), field))
+                    .collect();
+            }
+        };
+    for (name, forged) in [
+        (
+            "another relation",
+            forge(&|types| record(types, argument, &|id, _| id + 1)),
+        ),
+        (
+            "another column",
+            forge(&|types| record(types, row, &|id, _| id + 1)),
+        ),
+        (
+            "an optional required column",
+            forge(&|types| {
+                record(types, row, &|id, field| {
+                    field.optional = true;
+                    id
+                });
+            }),
+        ),
+        (
+            "another column type",
+            forge(&|types| {
+                record(types, row, &|id, field| {
+                    field.ty = flag;
+                    id
+                });
+            }),
+        ),
+    ] {
+        assert!(check(&forged, &child).is_err(), "{name}");
+    }
+
+    // A collection that restricts its rows takes none from a creator, even
+    // when its columns are the same.
+    for (list, takes_rows) in [
+        ("Default<Review[], []>", true),
+        ("PerUser<Default<Review[], []>>", false),
+        ("Confidential<Default<Review[], []>, Own>", false),
+        ("Default<Sealed[], []>", false),
+    ] {
+        let (compiled, _) = linked(&bakery(
+            list,
+            r#"const bakery: InstanceRef<Shown> = Bakery({ name: "Rye" });
+  s.bakeries.push({ bakery });"#,
+        ));
+        let (child, _) = decode_hashed_executable(&compiled.links[0].plan_bytes).unwrap();
+        let lock = &compiled.updated_lock;
+        assert_eq!(lock.fields[&relation].active["text"], column, "{list}");
+        assert_eq!(check(&plan, &child).is_ok(), takes_rows, "{list}");
+    }
+}
+
+// DATA-32, LANG-59. A list that the handler writes out travels as a record of
+// its collection. The handler's own collection travels as a reference.
+#[test]
+fn a_creation_takes_each_form_of_a_list() {
+    let ratings = "Default<Rating[], []>";
+    for (list, reviews, written) in [
+        (ratings, "[]", true),
+        (ratings, "[{ text }]", true),
+        (
+            ratings,
+            r#"[{ text, stars: 5, by: text, at: { place: text }, taste: "good" }]"#,
+            true,
+        ),
+        (
+            ratings,
+            r#"[{ text, by: text === "" ? undefined : text }]"#,
+            true,
+        ),
+        (ratings, r#"text === "" ? [] : [{ text }]"#, true),
+        (ratings, r#"text === "" ? undefined : [{ text }]"#, true),
+        (ratings, "s.mine.map((row) => ({ text: row.text }))", true),
+        (
+            ratings,
+            r#"[{ text }, ...s.mine.filter((row) => row.text !== text).map((row) => ({ text: row.text }))]"#,
+            true,
+        ),
+        (
+            ratings,
+            r#"text.split(" ").map((text) => ({ text }))"#,
+            true,
+        ),
+        ("Rating[]", "[{ text }]", true),
+        ("Review[]", "s.mine", false),
+    ] {
+        let call = format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {reviews} }});
+  s.bakeries.push({{ bakery }});"#
+        );
+        let mut shop = bakery(list, &call);
+        if !written {
+            let source = shop.modules.values_mut().next().unwrap();
+            *source = source.replace("mine: Default<Review[], []>", "mine: Review[]");
+        }
+        let (compiled, plan) = linked(&shop);
+        let lock = &compiled.updated_lock;
+        let input =
+            commonfabric_core_ir::plan::InputId(lock.exports.active["input:entry#Bakery.reviews"]);
+        let types = plan
+            .functions
+            .iter()
+            .filter_map(|function| {
+                let instructions = &function.body.instructions;
+                instructions.iter().find_map(|step| match &step.operation {
+                    Operation::InstanceCreate { bindings, .. } => {
+                        Some((function, bindings[&input]))
+                    }
+                    _ => None,
+                })
+            })
+            .map(|(function, value)| {
+                // A shared collection is a parameter of the handler.
+                let step = (value.0 as usize).checked_sub(function.body.parameters.len())?;
+                function.body.instructions.get(step)?.result
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(types.len(), 1, "{reviews}: {types:?}");
+        let record =
+            types[0].is_some_and(|ty| matches!(plan.types[ty.0 as usize], TypeDef::Record { .. }));
+        assert_eq!(record, written, "{list} {reviews}");
+    }
+}
+
+#[test]
+fn two_handlers_write_first_rows_of_one_type() {
+    let call = |rows: &str| {
+        format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {rows} }});
+  s.bakeries.push({{ bakery }});"#
+        )
+    };
+    let mut shop = bakery("Default<Review[], []>", &call("[{ text }]"));
+    let source = shop.modules.values_mut().next().unwrap();
+    let second = format!(
+        "const again = handler<{{ text: string }}, State>(({{ text }}, s) => {{ {} }});\nexport default",
+        call("[{ text }, { text }]")
+    );
+    *source = source
+        .replace("export default", &second)
+        .replace("create: create(s),", "create: create(s), again: again(s),");
+    let (_, plan) = linked(&shop);
+    let written = plan.functions.iter().filter_map(|function| {
+        let steps = &function.body.instructions;
+        let created = steps.iter().find_map(|step| match &step.operation {
+            Operation::InstanceCreate { bindings, .. } => Some(bindings),
+            _ => None,
+        })?;
+        let mut results = created.values().filter_map(|value| {
+            let step = (value.0 as usize).checked_sub(function.body.parameters.len())?;
+            Some(steps[step].result?.0)
+        });
+        results.find(|&ty| matches!(plan.types[ty as usize], TypeDef::Record { .. }))
+    });
+    let written: Vec<_> = written.collect();
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0], written[1]);
+}
+
+#[test]
+fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
+    let create = |reviews: &str| {
+        format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {reviews} }});
+  s.bakeries.push({{ bakery }});"#
+        )
+    };
+    let verb = "Leave `reviews` out, and add the rows through a verb of the new instance.";
+    for (list, call, rule, message) in [
+        (
+            "Default<Visit[], []>",
+            create("[{ text, private: text }]"),
+            "PLAN-61",
+            format!("because `private` declares a policy or a scope. {verb}"),
+        ),
+        (
+            "Confidential<Default<Review[], []>, Own>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because it declares a policy or a source of its own. {verb}"),
+        ),
+        (
+            "PerUser<Default<Review[], []>>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because each person has their own rows in it. {verb}"),
+        ),
+        (
+            "Default<Guest[], []>",
+            create("s.bakeries.map((b) => ({ visitor: b.bakery }))"),
+            "PLAN-61",
+            format!("because `visitor` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        // The creating pattern has no collection of these row types.
+        (
+            "Default<Dish[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `menu` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Course[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `from` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Reply[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because `parent` holds a reference, a file or collaborative text. {verb}"),
+        ),
+        (
+            "Default<Review[], []>",
+            create("[...s.mine]"),
+            "PLAN-61",
+            "write the new rows out, as in `list.map((row) => ({ title: row.title }))`".into(),
+        ),
+        (
+            "Default<Review[], []>",
+            create("s.mine"),
+            "PLAN-61",
+            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
+                .into(),
+        ),
+        (
+            "Review[]",
+            create("s.mine"),
+            "PLAN-61",
+            "a handler cannot pass `mine` by reference, because it has a default. To copy the rows, write `mine.map("
+                .into(),
+        ),
+        (
+            "Default<Review[], []>",
+            "s.kinds.push({ make: Bakery.bind({}) });".into(),
+            "PLAN-61",
+            "a pattern reference cannot hold a list input, neither written out nor shared. Leave `reviews` out".into(),
+        ),
+        (
+            "Default<Said[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because its rows are statements. {verb}"),
+        ),
+        (
+            "Default<Review[], []>",
+            format!("const rows: Review[] = [{{ text }}]; {}", create("rows")),
+            "PLAN-61",
+            "names a stored row, which only a collection creates".into(),
+        ),
+        (
+            "Default<Review[], []>",
+            create("[{}]"),
+            "Type error",
+            "missing required row field `text`".into(),
+        ),
+    ] {
+        let diagnostic = refused(&bakery(list, &call), rule);
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
+    }
+
+    // A list without a default takes the identity of the creator's list of the
+    // same row type, so there can be only one.
+    let mut shop = bakery("Review[]", &create("[{ text }]"));
+    let source = shop.modules.values_mut().next().unwrap();
+    *source = source.replace("mine: Default", "old: Default<Review[], []>; mine: Default");
+    let diagnostic = refused(&shop, "PLAN-50");
+    let message = "ambiguous row provider: `mine` and `old` hold rows of the same type";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 15, "{diagnostic:?}");
+
+    // A view shows an instance and cannot give it rows.
+    let mut shop = bakery("Default<Review[], []>", "s.mine.push({ text });");
+    let source = shop.modules.values_mut().next().unwrap();
+    *source = source.replace(
+        "mine: s.mine.length",
+        r#"[UI]: <Bakery name="Rye" reviews={[{ text: "Good" }]} />, mine: s.mine.length"#,
+    );
+    let diagnostic = refused(&shop, "PLAN-61");
+    let message = "a view passes a stored collection here";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
 }
 
 #[test]
@@ -12991,5 +13749,106 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         };
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
+    }
+}
+
+// DATA-34, LANG-104, XSPACE-38. The two plans number the fields of a record
+// apart, so an equal number says nothing about the field.
+#[test]
+fn a_reader_matches_the_fields_of_an_exported_record_by_name() {
+    let provider = |value: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+type Dry = {{kind:"dry";heat:number}};
+type State = {{
+    card:InstanceRef<{{title:string;count:number}}>;
+    title:string;
+    pair:[number,string];
+    same:{{kind:"wash";load:number}}|Dry;
+    wider:{{kind:"wash";load:number;rpm:number}}|Dry;
+    maybe:{{load:number;name:string}}|null;
+    more:{{dryer:boolean;load:number;name:string}}|null;
+    other:{{liters:number;name:string}}|null;
+}};
+export const Page = pattern((s:PatternState<State>)=>({{ room: {value} }}));
+"#
+        )))
+        .1
+    };
+    let reader = |ty: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>)=>({{ room: s.card.room }}));
+"#
+        )))
+        .1
+    };
+    let flat = "{load:number,name:string}";
+    let nested = "{list:{load:number,name:string}[],on?:{load:number}}";
+    let tagged = r#"{kind:"wash",load:number}|{kind:"dry",heat:number}"#;
+    let held = format!("{{name:string,state:{tagged}}}");
+    let held = held.as_str();
+    let paired = "{pair:[number,string]}";
+    let nullable = "{load:number,name:string}|null";
+    let linked = "{card:InstanceRef<{title:string}>,name:string}";
+    let rated = "{card:InstanceRef<{rating:number}>,name:string}";
+    // Whether the contract holds, and whether the value has to be selected
+    // from instead of copied whole.
+    for (ty, value, fits, selects) in [
+        (flat, "{load:7,name:s.title}", true, false),
+        (flat, "{dryer:true,load:7,name:s.title}", true, true),
+        (flat, "{load:7,name:s.title,size:3}", true, true),
+        (flat, "{liters:7,name:s.title}", false, false),
+        (flat, "{name:s.title}", false, false),
+        (flat, r#"{load:"7",name:s.title}"#, false, false),
+        (
+            nested,
+            "{list:[{a:1,load:7,name:s.title}],on:{b:1,load:2}}",
+            true,
+            true,
+        ),
+        (
+            nested,
+            "{list:[{a:1,name:s.title}],on:{b:1,load:2}}",
+            false,
+            false,
+        ),
+        (tagged, "s.same", true, false),
+        (tagged, "s.wider", false, false),
+        (held, "{name:s.title,state:s.same}", true, false),
+        (held, "{extra:1,name:s.title,state:s.same}", true, true),
+        (held, "{extra:1,name:s.title,state:s.wider}", false, false),
+        (paired, "{pair:s.pair}", true, false),
+        (paired, "{extra:1,pair:s.pair}", true, true),
+        (paired, "{pair:{load:7,name:s.title}}", false, false),
+        (flat, "s.pair", false, false),
+        (nullable, "s.maybe", true, false),
+        (nullable, "s.more", true, true),
+        (nullable, "s.other", false, false),
+        (nullable, "{load:7,name:s.title}", false, false),
+        (flat, "s.maybe", false, false),
+        (linked, "{card:s.card,name:s.title}", true, false),
+        (linked, "{card:s.card,extra:1,name:s.title}", true, true),
+        (rated, "{card:s.card,extra:1,name:s.title}", false, false),
+    ] {
+        let (consumer, source) = (reader(ty), provider(value));
+        let (consumer, source) = (
+            verify_plan(&consumer).unwrap(),
+            verify_plan(&source).unwrap(),
+        );
+        let contract = consumer.interface.requires.values().next().unwrap();
+        let field = contract.outputs.values().next().unwrap();
+        assert_eq!(
+            consumer.accepts_minimum(contract, &source),
+            fits,
+            "{ty} {value}"
+        );
+        assert_eq!(
+            consumer.field_result(field, &source).is_some(),
+            selects,
+            "{ty} {value}"
+        );
     }
 }

@@ -129,6 +129,7 @@ impl Case {
             HANDLER,
             args.iter().map(oracle_value).collect(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &reference,
                 clearance: viewer.clearance(),

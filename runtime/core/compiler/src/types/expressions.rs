@@ -6,7 +6,7 @@ impl<'a> Checker<'a, '_> {
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, e: &Expression) -> Option<Path> {
+    pub(super) fn path(&self, e: &Expression) -> Option<Path> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
@@ -1326,6 +1326,7 @@ impl Ty {
             T::Regex => "RegExp",
             T::Set(_) => "Set",
             T::Map(..) => "Map",
+            T::Bytes => "Bytes",
             T::Builtin(n) if n == "Array" => "ArrayConstructor",
             T::Builtin(n) if n == "Number" => "NumberConstructor",
             T::Builtin(n) => n,

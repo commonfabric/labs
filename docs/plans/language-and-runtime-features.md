@@ -90,13 +90,13 @@ the same pull request.
 
 ## Model calls and lookups
 
-5. [ ] **Model calls over rows.** Accept `generateObject` and `generateText`
-   inside `.map`, with fields of stored rows in the prompt, and accept the
-   response as the event of `once`. EFFECT-28 defines the first and
-   [LANG-65](../specs/compiled-row-runtime/02-pattern-language.md) the second.
-   For the third, EFFECT-19 names a rule as a consumer of a request, and
-   LANG-136 defines the event. One commit enqueues the requests of all rows that
-   lack a response. The response keeps the label of the rows it was made from.
+5. [x] **Model calls over rows.** `generateObject` and `generateText` can stand
+   inside a `.map` over stored rows, with fields of the row in the prompt
+   (EFFECT-28, LANG-150), and the response can be the event of `once`
+   (EFFECT-19, LANG-136). One commit enqueues the requests of the rows that lack
+   a response, up to the call site's rate, and the next interval sends more
+   (EFFECT-29). A request and its response have the label of their row
+   (LABEL-119).
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
@@ -165,10 +165,11 @@ bytes from outside keep the label they arrived with.
     faults on the first value that does not match. `decode` checks one item at a
     time and gives its value, or the reason that it does not match
     ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
-12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
-    make or convert one. Add the standard conversions to and from base64 and
-    hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
-    limit.
+12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
+    hexadecimal and UTF-8 text, and `sha256`
+    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
+    bytes in its row, and `BlobRef` is the type for a large file.
 13. [x] **A response with its status and headers.** An author's `fetch` gives
     the status, the text and the headers of the response, following the standard
     `Response` where it fits. The sink's binding lists the headers it may
@@ -316,14 +317,30 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
+## Creating an instance with its first rows
+
+24. [x] **First rows of a new instance.** A handler that creates an instance can
+    write out a list for one of its collections, as in `Bakery({ name, reviews:
+    [{ text }] })`. These are the first rows of the new instance, and they belong
+    to it (DATA-32). Passing the handler's own collection by name lets the new
+    instance read it (LANG-59).
+    _Done when_ the rows, the instance and the event are one commit, a refused
+    event leaves none of them behind, the rows have the labels and the owner
+    that a `push` in the same handler gives, a private value refuses the
+    creation, and the server, `cf test` and both executors agree. A list that is
+    not supported gets an error with its line that says what to write instead.
+    An address in a first row does not open as an outside link, which is stricter
+    than `push`.
+
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
-and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
-follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
-the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
-and change the compiler's lowering. Check them before editing the same files.
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
+follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
+and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
+composition](https://github.com/commonfabric/labs/pull/10794) and change the
+compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of

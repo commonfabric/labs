@@ -1021,7 +1021,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
-            self.note_unlogged();
+            self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1047,7 +1047,10 @@ impl Writer<'_> {
         })
     }
 
-    fn note_unlogged(&self) {
+    fn note_change(&self, relation: RelationKey) {
+        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
+            changed.insert(relation);
+        }
         if self.committing_batch.get().is_none() {
             self.unlogged.set(true);
         }
@@ -1061,7 +1064,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
-            self.note_unlogged();
+            self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();

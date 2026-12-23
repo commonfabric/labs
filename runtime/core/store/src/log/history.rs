@@ -280,7 +280,20 @@ fn read_batch_from(
 /// Reads the retention clock without materializing the replay payload.
 /// Trimming still decodes and validates the full batch before deleting it.
 pub fn batch_time(snapshot: &Snapshot<'_>, batch: u64) -> Result<i64> {
-    Ok(read_batch_header(snapshot.db(), batch)?.coarse_time_ms)
+    Ok(batch_header(snapshot, batch)?.coarse_time_ms)
+}
+
+/// Reads the positions and time of a batch without its changes or inputs.
+pub fn batch_header(snapshot: &Snapshot<'_>, batch: u64) -> Result<Header> {
+    read_batch_header(snapshot.db(), batch)
+}
+
+/// Returns the time of the last batch, or zero for a log without one.
+pub fn last_time(snapshot: &Snapshot<'_>) -> Result<i64> {
+    match snapshot.image_positions()?.batch {
+        0 => Ok(0),
+        batch => batch_time(snapshot, batch),
+    }
 }
 
 /// Reads only a batch header, without decoding its changes or inputs.
