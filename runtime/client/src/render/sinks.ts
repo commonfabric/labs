@@ -99,10 +99,12 @@ const URL_ATTRIBUTES = new Set([
 ]);
 /**
  * Attributes a template can set on an HTML element, beyond the common ones.
- * The plan verifier holds an equal list in `element-attributes.txt`.
+ * `*` stands for every HTML element. The plan verifier holds an equal list in
+ * `element-attributes.txt`.
  */
 export const elementAttributes: ReadonlyMap<string, readonly string[]> =
   new Map([
+    ["*", "dir lang".split(" ")],
     ["a", "href".split(" ")],
     ["audio", ["controls"]],
     ["button", "disabled name placeholder type value".split(" ")],
@@ -145,8 +147,15 @@ const COMMON_ATTRIBUTES = new Set([
   "style",
   "title",
 ]);
+
+// The ARIA attributes here change how a screen reader presents elements
+// outside the one that carries them.
 const BLOCKED_ATTRIBUTES = new Set([
   "archive",
+  "aria-activedescendant",
+  "aria-flowto",
+  "aria-modal",
+  "aria-owns",
   "attributionsrc",
   "codebase",
   "http-equiv",
@@ -438,7 +447,7 @@ export function writeAttribute(
 
 /** Whether a template can set this lowercase attribute on an element. */
 function acceptsAttribute(tag: string, name: string): boolean {
-  if (!NAME.test(name)) return false;
+  if (blockedAttribute(name)) return false;
   if (
     COMMON_ATTRIBUTES.has(name) || name.startsWith("aria-") ||
     name.startsWith("data-")
@@ -447,7 +456,7 @@ function acceptsAttribute(tag: string, name: string): boolean {
   if (tag.includes("-")) {
     return tag === "cf-markdown" && name === "content";
   }
-  return elementAttributes.get(tag)?.includes(name) ?? false;
+  return ["*", tag].some((key) => elementAttributes.get(key)?.includes(name));
 }
 
 function blockedAttribute(name: string): boolean {

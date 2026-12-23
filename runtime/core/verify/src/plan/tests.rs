@@ -6010,6 +6010,34 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
     }
+    for (name, ty, value, valid) in [
+        ("role", STRING, "img".into(), true),
+        ("role", STRING, "presentation".into(), true),
+        ("role", STRING, "button".into(), false),
+        ("aria-label", STRING, "Full moon".into(), true),
+        ("aria-hidden", STRING, "true".into(), true),
+        ("aria-hidden", STRING, "yes".into(), false),
+        ("aria-expanded", STRING, "true".into(), false),
+    ]
+    .map(|(name, ty, value, valid): (_, _, Text, _)| (name, ty, Literal::String { value }, valid))
+    .into_iter()
+    .chain([
+        ("aria-hidden", BOOL, Literal::Bool { value: true }, true),
+        ("fill", BOOL, Literal::Bool { value: true }, false),
+    ]) {
+        plan.constants.truncate(constant.0 as usize);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: value.clone(),
+        });
+        let mut svg = element("svg", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut svg else {
+            unreachable!()
+        };
+        attributes.insert(name.into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = svg;
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name} {value:?}");
+    }
 }
 
 #[test]
@@ -6032,6 +6060,11 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("a", "href", "https://example.org", false),
         ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
+        ("p", "aria-describedby", "hint", true),
+        ("p", "aria-owns", "x", false),
+        ("p", "ARIA-FlowTo", "x", false),
+        ("p", "aria-activedescendant", "x", false),
+        ("div", "aria-modal", "true", false),
     ] {
         let mut plan = query_fixture();
         let id = ConstantId(plan.constants.len() as u32);
@@ -6105,7 +6138,10 @@ fn t_client_37_elements_take_only_the_attributes_listed_for_them() {
         ("div", "id", true),
         ("div", "slot", true),
         ("div", "aria-label", true),
+        ("div", "aria-owns", false),
         ("div", "data-from", true),
+        ("div", "lang", true),
+        ("input", "dir", true),
         ("button", "type", true),
         ("button", "disabled", true),
         ("input", "placeholder", true),
@@ -6134,6 +6170,8 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
         ("href", false),
         ("background", false),
         ("src", false),
+        ("lang", false),
+        ("aria-owns", false),
         ("class", true),
         ("aria-label", true),
         ("data-from", true),

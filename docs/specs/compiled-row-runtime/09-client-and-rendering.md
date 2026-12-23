@@ -418,15 +418,18 @@ A template holds:
   handle. No closure from the pattern runs on the main thread.
 - **CLIENT-135.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
-  `style`, `title`, `aria-*` and `data-*`. The others are listed for one
-  element at a time, and an unlisted attribute is refused by the plan
-  verifier and again by the renderer when it writes. The list is one file,
-  and a test compares both checks with it. So an attribute that opens or
-  covers an element, moves focus, fetches, names another element, or picks a
-  window has no effect until it is added on purpose. Examples are `popover`,
-  `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target` on
-  an `area`. A component takes its remaining values as properties, and the
-  renderer lists those for each component.
+  `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
+  `aria-flowto`, `aria-modal` and `aria-owns`, which change how a screen
+  reader presents elements outside the view. Every HTML element also takes
+  `lang` and `dir`. The others are listed for one element at a time, and an
+  unlisted attribute is refused by the plan verifier and again by the
+  renderer when it writes. The list is one file, and a test compares both
+  checks with it. So an attribute that opens or covers an element, moves
+  focus, fetches, names another element, or picks a window has no effect
+  until it is added on purpose. Examples are `popover`, `popovertarget`,
+  `command`, `commandfor`, `referrerpolicy`, and `target` on an `area`. A
+  component takes its remaining values as properties, and the renderer lists
+  those for each component.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
