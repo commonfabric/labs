@@ -302,6 +302,9 @@ export declare function principalOf(
   kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined;
 
+/** Gives the SHA-256 hash of the bytes, which has 32 bytes. */
+export declare function sha256(bytes: Uint8Array): Uint8Array;
+
 /**
  * Checks an item of parsed JSON against the type `T`. An item that does not
  * match gives the reason, and the other items are not affected.

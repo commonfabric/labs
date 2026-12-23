@@ -1,5 +1,6 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
+use crate::bytes::{is_utf8, options as byte_options};
 use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
@@ -44,10 +45,31 @@ impl<'a> Checker<'a, '_> {
         {
             return Ok(T::Regex);
         }
-        if !matches!(id.name.as_str(), "Map" | "Set" | "Error") {
+        if !matches!(
+            id.name.as_str(),
+            "Map" | "Set" | "Error" | "TextEncoder" | "TextDecoder"
+        ) {
             return Err(self.bad(s, &format!("unsupported constructor {}", id.name)));
         }
         let args = self.args(&n.arguments)?;
+        if matches!(id.name.as_str(), "TextEncoder" | "TextDecoder") {
+            if let Some(types) = &n.type_arguments {
+                let message = format!("{} takes no type argument", id.name);
+                return Err(self.error(types.span, &message));
+            }
+            match args.as_slice() {
+                [] => {}
+                [label, options @ ..] if id.name == "TextDecoder" && options.len() < 2 => {
+                    if !is_utf8(label) {
+                        return Err(self.error(label.span(), "TextDecoder reads \"utf-8\" only"));
+                    }
+                    byte_options("TextDecoder", options.first().copied())
+                        .map_err(|message| self.error(s, &message))?;
+                }
+                _ => return Err(self.error(s, "wrong constructor arity")),
+            }
+            return Ok(T::Builtin(id.name.to_string()));
+        }
         let types = self.arguments(n.type_arguments.as_deref())?;
         // Map entries are pairs, even when both positions are printable scalars.
         let entries = match (id.name.as_str(), types.as_slice()) {
@@ -927,6 +949,10 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
             }
+            ("sha256", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                T::Bytes
+            }
             ("htmlToMarkdown", [], [x]) => {
                 self.checked(x, &T::String)?;
                 self.change(Effect::SERVER, s);
@@ -1412,7 +1438,7 @@ impl<'a> Checker<'a, '_> {
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
-                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }). Use cf-principal to display a principal",
+                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }), and write bytes as text with toBase64(). Use cf-principal to display a principal",
                             ));
                         }
                         if obj.owner() == "JSON"
@@ -1445,6 +1471,9 @@ impl<'a> Checker<'a, '_> {
                             }
                             receiver = Some(t);
                         }
+                    }
+                    'o' => {
+                        byte_options(n, Some(*x)).map_err(|message| self.error(s, &message))?;
                     }
                     'N' => {
                         let ty = self.expr(x, None)?;
@@ -1543,6 +1572,7 @@ impl<'a> Checker<'a, '_> {
                             'n' => T::Number,
                             'i' => T::Int,
                             's' => T::String,
+                            'b' => T::Bytes,
                             _ => return Err(self.bad(s, "invalid argument signature")),
                         };
                         self.checked(x, &ty)?;
@@ -1569,6 +1599,7 @@ impl<'a> Checker<'a, '_> {
             "number?" => T::Number.optional(),
             "boolean" => T::Bool,
             "bigint" => T::Int,
+            "bytes" => T::Bytes,
             "item?" => elem()?.optional(),
             "strings" => T::String.array(),
             "array" | "values" => elem()?.array(),

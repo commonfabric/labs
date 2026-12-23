@@ -491,6 +491,53 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
 }
 
 #[test]
+fn bytes_and_their_converters_say_how_to_use_them() {
+    let direct = "call encode or decode on the new object directly";
+    for (outside, inside, message) in [
+        (
+            "",
+            "s.same = Uint8Array.fromHex(text) === Uint8Array.fromHex('00');",
+            "a.toHex() === b.toHex()",
+        ),
+        (
+            "",
+            "s.same = JSON.stringify({ file: Uint8Array.fromHex(text) }) === '';",
+            "write bytes as text with toBase64()",
+        ),
+        (
+            "",
+            "const c = new TextEncoder(); s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "",
+            "const c = new TextDecoder(); s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+        (
+            "const c = new TextEncoder();",
+            "s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "const c = new TextDecoder();",
+            "s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+    ] {
+        let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { same: Default<boolean, false> };
+OUTSIDE
+const load = handler<{ text: string }, State>(({ text }, s) => { INSIDE });
+export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s) }));"#
+            .replace("OUTSIDE", outside)
+            .replace("INSIDE", inside);
+        refused_with(&request(&source), message, inside);
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -2021,6 +2068,17 @@ fn private_map_aggregation_only_affects_its_consumers() {
         &request(&source.replace("total:s.visible", "total:totals.get('subtotal') ?? 0")),
         "D18",
     );
+}
+
+#[path = "fixtures/bytes.rs"]
+mod bytes;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_handler_converts_between_bytes_and_text() {
+    for (body, ..) in bytes::CONVERSIONS {
+        accepted(&request(&bytes::handler(body)));
+    }
 }
 
 #[path = "fixtures/null.rs"]
