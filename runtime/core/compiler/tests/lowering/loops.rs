@@ -861,6 +861,7 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
 /// default of a column that a first row leaves out.
 #[test]
 fn an_instance_is_created_in_each_form_of_a_loop() {
+    use commonfabric_core_ir::plan::Number;
     let create = "const shop: InstanceRef<Shown> = Shop({ name: 'Rye', reviews: [{ text }] }); s.shops.push({ shop });";
     let from_reference = "for (const kind of s.kinds) { const shop: InstanceRef<Shown> = kind.make({ name: 'Rye' }); s.shops.push({ shop }); }";
     let bind = "s.kinds.push({ make: Shop.bind({}) });";
