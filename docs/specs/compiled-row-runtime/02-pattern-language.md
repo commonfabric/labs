@@ -540,8 +540,9 @@ ends.
   the values that decided it (LANG-80). This covers the rest of the pass, the
   passes after it, and the statements after the loop. The last statement of a
   function with a result is a `return`, or a `switch` whose every case returns
-  a value. Before the last statement, `return` with a value can stand in an
-  `if` and in a loop, but not in a `switch`.
+  a value. Before the last statement of a helper function, `return` with a
+  value can stand in an `if` and in a loop, but not in a `switch`. A handler
+  returns a value only in its last statement.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would

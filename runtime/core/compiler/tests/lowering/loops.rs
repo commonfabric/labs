@@ -289,6 +289,7 @@ fn a_write_that_some_passes_make_without_the_secret_is_decided_at_run_time() {
             "for (const x of [1])",
             "for (const x of [1, 2])",
             "for (let i = 0; i < 2; i++)",
+            "for (let i = 0; i < 99; i++)",
             "for (let i = 0; i < s.visible; i++)",
             "while (s.visible < 3)",
         ] {

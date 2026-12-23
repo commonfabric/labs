@@ -757,7 +757,8 @@ error: this write to a field anyone in the space may read reveals whether
   A check without diagnostics does not establish an allowance. The checker
   can skip path enumeration when no fixed read floor can force a refusal.
   The detailed report identifies bodies where syntax or precision limits
-  prevented a complete analysis.
+  prevented a complete analysis. In such a body a site is an error when the
+  kernel refuses it for the reads of all paths to it, taken together.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
   (PLAN-79). The native compiler checks patterns written in the
   compiled-row language (LANG-99).
