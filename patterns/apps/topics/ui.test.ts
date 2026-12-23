@@ -56,7 +56,38 @@ export const sharedLink =
       ben.sees(control("cf-url-param", "").value, "1"),
       ada.sees(control("cf-url-param", "").value, ""),
       ben.fills(field("Search"), "dinner"),
+      ben.sees(field("Search").value, "dinner"),
       ben.presses(button("#2 Dinner · 0 comments")),
       ben.sees(control("cf-url-param", "").value, "2"),
+    ];
+  });
+
+export const searchModes =
+  test("Activity sets a search aside and Words returns to it", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const board = Topics({});
+    return [
+      ada.sends(board.file, {
+        rows: [
+          { author: "Ada", title: "Lunch", body: "Where", continuation: [] },
+          { author: "Ada", title: "Dinner", body: "When", continuation: [] },
+        ],
+      }),
+      ben.fills(field("Search"), "  DIN  "),
+      ben.lacks(button("#1 Lunch · 0 comments")),
+      ben.sees(button("#2 Dinner · 0 comments").count, 1),
+      ada.sees(button("#1 Lunch · 0 comments").count, 1),
+      ben.presses(button("Activity")),
+      ben.sees(field("Search").value, "  DIN  "),
+      ben.sees(button("#1 Lunch · 0 comments").count, 1),
+      ben.presses(button("Words")),
+      ben.lacks(button("#1 Lunch · 0 comments")),
+      ben.presses(button("Activity")),
+      ben.fills(field("Search"), "din"),
+      ben.lacks(button("#1 Lunch · 0 comments")),
+      ben.fills(field("Search"), " "),
+      ben.sees(button("#1 Lunch · 0 comments").count, 1),
+      ben.sees(button("#2 Dinner · 0 comments").count, 1),
     ];
   });

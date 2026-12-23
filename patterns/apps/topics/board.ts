@@ -75,9 +75,10 @@ export interface Board extends Filing {
   links: PerSpace<Default<LinkItem[], []>>;
   mentions: PerSpace<Default<Mention[], []>>;
   shown: PerUser<Private<Default<number, 50>>>;
-  needle: PerSession<Private<Default<string, "">>>;
   query: PerSession<Private<Default<string, "">>>;
-  mode: PerSession<Default<"activity" | "words", "activity">>;
+  /** The query that the viewer set aside to see the activity. */
+  aside: PerSession<Private<Default<string, "">>>;
+
   selectedNumber: PerSession<Private<Default<number, 0>>>;
   title: PerSession<Private<Default<string, "">>>;
   body: PerSession<Private<Default<string, "">>>;
@@ -331,16 +332,16 @@ export const setUrl = handler<Input, Pick<Board, "url">>(
   },
 );
 
-/** The search field switches between matches and activity in this session. */
-export const setQuery = handler<
-  Input,
-  Pick<Board, "query" | "needle" | "mode">
->(({ detail }, state) => {
-  const needle = detail.value.trim().toLowerCase();
-  state.query = detail.value;
-  state.needle = needle;
-  state.mode = needle === "" ? "activity" : "words";
-});
+/**
+ * Keeps the typed text. A text field can show a private value only if its
+ * handler writes that value and nothing else, so the search itself is computed
+ * from this field.
+ */
+export const setQuery = handler<Input, Pick<Board, "query">>(
+  ({ detail }, state) => {
+    state.query = detail.value;
+  },
+);
 
 export const setTitle = handler<Input, Pick<Board, "title">>(
   ({ detail }, state) => {
@@ -362,11 +363,15 @@ export const setDraft = handler<Input, Pick<Board, "commentDraft">>(
     state.commentDraft = detail.value;
   },
 );
-export const setMode = handler<{ mode: Board["mode"] }, Pick<Board, "mode">>(
-  ({ mode }, state) => {
-    state.mode = mode;
-  },
-);
+
+/** Sets the current query aside, or returns to its matches. */
+export const setMode = handler<
+  { mode: "activity" | "words" },
+  Pick<Board, "query" | "aside">
+>(({ mode }, state) => {
+  state.aside = mode === "activity" ? state.query : "";
+});
+
 export const selectTopic = handler<
   { number: number },
   Pick<Board, "selectedNumber" | "commentDraft" | "url">

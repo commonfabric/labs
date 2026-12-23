@@ -2287,8 +2287,20 @@ describe("row-assets", () => {
       const topics = page.locator("aside li button");
       await topics.nth(49).waitFor();
       const activity = await topics.allTextContents();
+      for (const typed of ["l", "lu", "lun"]) {
+        await search.press(typed.at(-1)!);
+        await settled(page);
+        expect(await search.inputValue()).toBe(typed);
+        expect(await topics.allTextContents()).toEqual([
+          "#1 Lunch · 0 comments",
+        ]);
+      }
+      await search.clear();
+      await settled(page);
+      // Each key arrives while the page applies the one before.
       await search.pressSequentially("lun");
       await settled(page);
+      expect(await search.inputValue()).toBe("lun");
       expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
       await search.fill("  SAL  ");
       await settled(page);
@@ -2296,6 +2308,11 @@ describe("row-assets", () => {
         "#2 Dinner · 0 comments",
       ]);
       await page.getByRole("button", { name: "Activity" }).click();
+      await settled(page);
+      expect(await search.inputValue()).toBe("  SAL  ");
+      expect(await topics.allTextContents()).toEqual(activity);
+      // The keyboard passes the field on the way from the button to the list.
+      await search.focus();
       await settled(page);
       expect(await topics.allTextContents()).toEqual(activity);
       await page.getByRole("button", { name: "Words" }).click();
@@ -2308,6 +2325,7 @@ describe("row-assets", () => {
       expect(await topics.count()).toBe(0);
       await search.clear();
       await settled(page);
+      expect(await search.inputValue()).toBe("");
       expect(await topics.allTextContents()).toEqual(activity);
       expect(
         await page.getByRole("button", {

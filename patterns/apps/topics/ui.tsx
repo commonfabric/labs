@@ -52,11 +52,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
     shown,
     selectedNumber,
     query,
-    needle,
-    mode,
+    aside,
     authorName,
     commentDraft,
   } = state;
+  const searching = query.trim() !== "" && query !== aside;
   // Keep computed lists inside the UI. A shared computation before the
   // return makes the compiler emit singleton arrays instead of keyed views.
   const cite = citeTopic(state);
@@ -210,14 +210,14 @@ export const Topics = pattern((state: PatternState<Board>) => {
           </strong>
           <button
             type="button"
-            aria-pressed={mode === "activity"}
+            aria-pressed={!searching}
             onClick={() => switchMode({ mode: "activity" })}
           >
             Activity
           </button>
           <button
             type="button"
-            aria-pressed={mode === "words"}
+            aria-pressed={searching}
             onClick={() => switchMode({ mode: "words" })}
           >
             Words
@@ -282,7 +282,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </button>
             )}
             <ul style="padding:0">
-              {(mode !== "words" || needle === "") && (
+              {!searching && (
                 <>
                   {topics.toSorted((a, b) =>
                     b.lastActivityAt - a.lastActivityAt
@@ -301,9 +301,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   ))}
                 </>
               )}
-              {mode === "words" && needle !== "" && (
+              {searching && (
                 <>
-                  {searchText(topics, needle, {
+                  {searchText(topics, query, {
                     fields: (row) => [row.title, row.body],
                     weights: [2, 1],
                     prefix: true,

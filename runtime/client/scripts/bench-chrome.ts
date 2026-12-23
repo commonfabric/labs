@@ -770,24 +770,20 @@ export async function browserSample(
           await act();
           await tab.evaluate(() => document.rowBench.paint);
         };
-        const mode = (tab: Page, name: string) =>
-          go(
-            tab,
-            { selector: 'header button[aria-pressed="true"]', expected: name },
-            () => tab.getByRole("button", { name, exact: true }).click(),
-          );
+        const activity = {
+          selector: 'header button[aria-pressed="true"]',
+          expected: "Activity",
+        };
         const input = (tab: Page, name: string) =>
           tab.locator('cf-input[aria-label="' + name + '"] input');
         stage = "search setup";
-        await mode(page, "Words");
         await measure(
           "search",
           { selector: sidebar, listing: demo.matches },
           () => input(page, "Search").fill(demo.term),
           "beforeinput",
         );
-        await mode(page, "Activity");
-        await input(page, "Search").fill("");
+        await go(page, activity, () => input(page, "Search").fill(""));
 
         stage = "comment setup";
         bob = await open(1);
@@ -821,7 +817,6 @@ export async function browserSample(
         stage = "checking backlinks";
         const incoming = "article ul li button";
         await Promise.all([page, peer].map(async (tab) => {
-          await mode(tab, "Words");
           await go(
             tab,
             { selector: sidebar, listing: matches },
@@ -838,7 +833,17 @@ export async function browserSample(
           { selector: "article ol li:last-child p", expected: comment },
           () => link(page, incoming, from).click(),
         );
-        await Promise.all([page, peer].map((tab) => mode(tab, "Activity")));
+        await Promise.all(
+          [page, peer].map((tab) =>
+            go(
+              tab,
+              activity,
+              () =>
+                tab.getByRole("button", { name: "Activity", exact: true })
+                  .click(),
+            )
+          ),
+        );
         stage = "filing setup";
         const heading = "ChromeTopic" + index;
         await page.getByText("New Topic", { exact: true }).click();

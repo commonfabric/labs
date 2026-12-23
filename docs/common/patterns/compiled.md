@@ -402,6 +402,12 @@ confirmed result separate.
   embedded instance.
   [Topics](../../../patterns/apps/topics/ui.tsx) links to the open topic
   this way.
+- `cf-input` and `cf-textarea` show a private value only if `value` is a
+  `PerSession` or `PerUser` text field of the pattern, and one handler, bound
+  to either `oncf-input` or `oncf-change`, writes that field and does nothing
+  else. Otherwise the browser withholds the value, and the control becomes
+  empty while the person types. Compute anything else that depends on the
+  text in the view, such as `query.trim() !== ""`.
 - Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Take colors, radii, fonts and spacing for a native element from the theme,
