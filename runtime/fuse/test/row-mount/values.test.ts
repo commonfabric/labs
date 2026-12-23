@@ -69,6 +69,13 @@ describe("argumentsFor()", () => {
     expect(() => sent(longer, true)).toThrow("Invalid event value");
   });
 
+  it("sends `null` for an optional value only if its type includes `null`", () => {
+    const optional = (element: StructuralType) =>
+      ({ kind: "optional", element }) as const;
+    expect(sent(optional(scalar("string")), null)).toBe("00");
+    expect(sent(optional(nullable), null)).toBe("1a" + "0c0000000006");
+  });
+
   it("refuses a value of neither type", () => {
     expect(() => sent(nullable, 2)).toThrow("Invalid event value");
     expect(() => sent(union(scalar("string"), scalar("bool")), null))
