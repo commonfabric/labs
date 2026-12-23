@@ -2201,7 +2201,6 @@ import {
 } from "@commonfabric/pattern-language";
 
 type State = { visits: Default<number, 0>; rooms: Default<{ name: string }[], []> };
-const Dot = pattern(({ size }: { size: number }) => ({ [UI]: <i>{size}</i> }));
 const visit = handler<{ by: number }, State>(({ by }, s) => { s.visits += by; });
 const add = handler<void, State>((_, s) => { s.rooms.push({ name: "hall" }); });
 export const Topics = pattern((s: PatternState<State>) => {
@@ -2217,6 +2216,9 @@ export const Topics = pattern((s: PatternState<State>) => {
   };
 });
 "#;
+const DOT: &str = r#"
+const Dot = pattern(({ size }: PatternState<{ size: number }>) => ({ [UI]: <i>{size}</i> }));
+"#;
 const SEND: &str = r#"once<PerUser<boolean>>(send, { by: 1 }).pending ? "waits" : "sent""#;
 
 /// Runs the steps of a test, which wait for an update of a page.
@@ -2229,10 +2231,11 @@ async fn before_timeout(steps: impl Future<Output = ()>) {
 /// (LANG-136), also where the queue delivers the page.
 #[tokio::test]
 async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
-    for page in ["{state}", "{state}<Dot size={8} />"] {
-        let source = VISITS
-            .replace("CALL", &format!("const state = {SEND};"))
-            .replace("PAGE", page);
+    let alone = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}PAGE");
+    let with_child = alone.replace("PAGE", "<Dot size={8} />") + DOT;
+    for source in [alone.replace("PAGE", ""), with_child] {
         let (dir, hash, lock) = seed_pattern(&source);
         let (addr, stop, task) = installed::serve(dir.path()).await;
         let view = lock.views.active["entry#Topics.[UI]"];
