@@ -829,6 +829,7 @@ impl Source for Windows<'_, '_> {
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
+        self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);

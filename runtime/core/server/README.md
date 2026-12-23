@@ -243,15 +243,21 @@ Each release to a subscriber records the last second of the periods that its
 page or export read. A period is a date, a time bucket, a freshness interval, or
 the budget interval of a request that was refused. A freshness interval shorter
 than a minute counts as one minute. The periods of the child patterns that a
-page shows count too, and so do those of the patterns whose exports it uses. A
-space with subscribers keeps one timer for the earliest of these times. When the
-timer ends, the server evaluates the views whose time has passed and sends what
+page shows count too, and so do those of the patterns whose exports it uses. The
+next expiry among the stored rows of the collections that the server loads for
+the page or export counts in the same way, to the second. It does not count for
+a wish that reads another space, a search, or a list that an index supplies. The
+rows of those may expire only once their plans declare `NextExpiry`. A space
+with subscribers keeps one timer for the earliest of these times. When the timer
+ends, the server evaluates the views whose time has passed and sends what
 changed, with no write to the space. An open page therefore issues a demanded
 request again when its freshness interval ends, or when the date that its query
 reads ends. A page that reconnects after the end of a period gets its whole
 window again instead of the changes. So does every page whose pattern demands a
-request. The browser evaluates its own views again at the end of a period. If it
-evaluates every view of a page, the server keeps no timer for that page.
+request, and a page for which the server loads a collection in which a row that
+its reader may read has expired since. The browser evaluates its own views again
+at the end of a period. If it evaluates every view of a page, the server keeps
+no timer for that page.
 
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics

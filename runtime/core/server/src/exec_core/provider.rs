@@ -1085,6 +1085,7 @@ impl BrowserBindings {
                     demand
                         .expiry
                         .include(ProviderExpiry::plan(&plan, nested.time));
+                    demand.expiry.include(source.next_expiry(nested.time));
                     homes.track(&self.roots, actor, &plan, &nested, demand, true);
                 }
                 if let Err(error) = homes.bind(
