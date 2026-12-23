@@ -1616,7 +1616,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   there ends the narrowing by that test. In a condition only the truth of the
   operands of `&&` and `||` counts, so they need no type in common, as in
   `if (found && count > 1)`. Comparing distinct literal types by `===` or
-  `!==` is a type error even where both widen to the same base type.
+  `!==` is a type error even where both widen to the same base type. A
+  comparison with `undefined` is accepted also where the value is always
+  there, as in TypeScript.
   - In a loop, a narrowing from before the loop holds if it also holds at the
     end of every round, because the next round starts there. So a variable
     that the loop assigns, or a field when the loop writes, has its declared

@@ -54,7 +54,6 @@ ArrayConstructor.[Symbol.species]	fixture.tsx	1	52	unresolved name Symbol
 ArrayConstructor.isArray	fixture.tsx	1	46	unsupported member isArray for Binding
 ArrayConstructor.of	fixture.tsx	1	46	unsupported member of for Binding
 ArrayConstructor.prototype	fixture.tsx	1	46	unsupported member prototype for Binding
-String.match	fixture.tsx	1	83	write an element type for the empty array
 String.[Symbol.iterator]	fixture.tsx	1	46	unresolved name Symbol
 String.anchor	fixture.tsx	1	40	unsupported member anchor for String
 String.big	fixture.tsx	1	40	unsupported member big for String
@@ -157,7 +156,6 @@ ObjectConstructor.preventExtensions	fixture.tsx	1	47	unsupported member preventE
 ObjectConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
 ObjectConstructor.seal	fixture.tsx	1	47	unsupported member seal for Binding
 ObjectConstructor.setPrototypeOf	fixture.tsx	1	47	unsupported member setPrototypeOf for Binding
-RegExp.exec	fixture.tsx	1	84	write an element type for the empty array
 RegExp.[Symbol.matchAll]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
 RegExp.[Symbol.match]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
 RegExp.[Symbol.replace]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
@@ -313,6 +311,7 @@ DateConstructor.UTC	fixture.tsx	1	30	unresolved name Date
 DateConstructor.now	fixture.tsx	1	30	unresolved name Date
 DateConstructor.parse	fixture.tsx	1	30	unresolved name Date
 DateConstructor.prototype	fixture.tsx	1	30	unresolved name Date
+stdlib-spread arguments	fixture.tsx	1	69	write positional arguments
 stdlib-dynamic RegExp construction	fixture.tsx	1	39	unsupported constructor RegExp
 stdlib-untyped array element	fixture.tsx	1	24	write a concrete type or narrow the value
 stdlib-dynamic flatten depth	fixture.tsx	1	40	write a constant depth

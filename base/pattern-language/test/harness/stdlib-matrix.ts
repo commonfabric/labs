@@ -581,7 +581,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "the values of && and ||": admitted(
     `type V = { v: number };
     function both(n: number, t: string, b: bigint, q: V | null, r?: V) {
-      const number = n && 7, text = t && "x", big = b && 3n, record = q && q.v, optional = r && r.v;
+      const number: number = n && 7, text: string = t && "x", big: bigint = b && 3n;
+      const record = q && q.v, optional = r && r.v;
       return [
         String(1 / number), text, String(big), record === null ? "null" : String(record),
         optional === undefined ? "absent" : String(optional),
