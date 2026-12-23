@@ -203,8 +203,21 @@ impl NameBudget {
                 Json::Object(decoded)
             }
             Value::Union(tag, value) => {
+                // A call takes `null` and the other values of `T | null` without
+                // the name of a case.
+                let unnamed = |case: &&Field| case.id == *tag;
+                let null = match schema {
+                    Some(Type::Union(cases)) => cases.iter().find(|case| case.ty.is_null()),
+                    _ => None,
+                };
+                let beside = schema.and_then(Type::beside_null);
+                if null.filter(unnamed).is_some() {
+                    Json::Null
+                } else if let (Some(case), Some(value)) = (beside.filter(unnamed), value) {
+                    self.output_as(value, base, Some(&case.ty))?
+                }
                 // A named case has the form a call takes.
-                if let Some(Type::Union(cases)) = schema
+                else if let Some(Type::Union(cases)) = schema
                     && let Some(case) = cases.iter().find(|case| case.id == *tag)
                 {
                     let name = self.copy(&case.name)?;
@@ -859,6 +872,40 @@ mod tests {
             names.output_as(&done, &base, None)?,
             json!({"tag":5,"value":{"0":"Ada"}})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn null_and_the_value_beside_it_print_without_a_case_name() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let case = |id: u32, ty: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(ty.into()),
+        };
+        let mut names = NameBudget::default();
+        let mut print = |cases: &[Field], tag, value: Option<Value>| {
+            let value = Value::Union(tag, value.map(Box::new));
+            names.output_as(&value, &base, Some(&Type::Union(cases.to_vec())))
+        };
+        let [null, text, flag, unit] = [
+            case(0, "null"),
+            case(1, "string"),
+            case(2, "bool"),
+            case(1, "unit"),
+        ];
+        let milk = || Some(Value::Text(b"milk".to_vec()));
+        let two = [null.clone(), text.clone()];
+        assert_eq!(print(&two, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&two, 1, milk())?, json!("milk"));
+        // Three cases need their names, and `null` does not.
+        let three = [null.clone(), text, flag];
+        assert_eq!(print(&three, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&three, 1, milk())?, json!({"1":"milk"}));
+        // A case without a value is known only by its name.
+        assert_eq!(print(&[null, unit], 1, None)?, json!("1"));
         Ok(())
     }
 

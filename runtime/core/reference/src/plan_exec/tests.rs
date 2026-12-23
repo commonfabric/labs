@@ -2043,7 +2043,19 @@ fn collection_append_and_insert_keep_nested_null() {
             );
             assert!(run.result.is_ok());
             assert_eq!(run.changes.len(), 1);
-            assert!(format!("{:?}", run.changes[0]).contains(&format!("{leaf:?}")));
+            let (Change::Collection(CollectionEdit::Append { value, .. })
+            | Change::Collection(CollectionEdit::Insert { value, .. })) = &run.changes[0]
+            else {
+                panic!("{:?}", run.changes[0])
+            };
+            let Value::Record(fields) = &*value.value else {
+                panic!("{value:?}")
+            };
+            let Value::Array(items) = &*fields[&0].value else {
+                panic!("{value:?}")
+            };
+            assert_eq!((fields.len(), items.len()), (1, 1));
+            assert_eq!(*items[0].value, leaf);
         }
     }
 }

@@ -411,8 +411,9 @@ impl Slot<'_> {
     }
 }
 
-// Follow schema order even when optional members are absent. No reference,
-// event binding, null, or other capability can be made by a response.
+// Follow schema order even when optional members are absent. A response makes
+// only plain data, `null` where its type allows it, and no reference, event
+// binding or other capability.
 pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     bounded(v)?;
     decode_value(schema, v, label)

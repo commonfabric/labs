@@ -4769,12 +4769,17 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[test]
-fn connector_replies_reject_references_and_null() {
+fn connector_replies_reject_references_and_accept_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",
         "generateObject<Data>({prompt:s.path})",
     ] {
-        for ty in ["InstanceRef<{name:string}>", "string|null"] {
+        for (ty, accepted) in [
+            ("InstanceRef<{name:string}>", false),
+            ("string|null", true),
+            ("{name:string|null}[]", true),
+            ("InstanceRef<{name:string}>|null", false),
+        ] {
             let source = format!(
                 r#"import {{pattern,fetchJson,generateObject,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
             type Data={{item:{ty}}};
@@ -4783,10 +4788,9 @@ fn connector_replies_reject_references_and_null() {
                 return {{result:request.result}};
             }});"#
             );
-            assert!(matches!(
-                parity(&request(&source)),
-                CompileResponse::Rejected(_)
-            ));
+            let response = parity(&request(&source));
+            let analyzed = matches!(response, CompileResponse::Analyzed { .. });
+            assert_eq!(analyzed, accepted, "{call} {ty}: {response:?}");
         }
     }
 }
