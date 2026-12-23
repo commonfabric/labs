@@ -116,13 +116,16 @@ impl Costs<'_> {
             | CollectionPointRead { .. }
             | OutputRead { .. } => Work::Share,
             Library {
-                arguments, regex, ..
+                op,
+                arguments,
+                regex,
             } => {
+                let query = matches!(op.member_parts(), Some((LibraryOpId::MEMBER_QUERY, ..)));
                 let mut used = arguments
                     .iter()
                     .map(|id| types[id.0 as usize])
                     .chain(result);
-                if regex.is_some() || used.any(|ty| self.collection(ty)) {
+                if query || regex.is_some() || used.any(|ty| self.collection(ty)) {
                     Work::Share
                 } else {
                     Work::Pass
