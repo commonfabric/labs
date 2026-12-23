@@ -16,6 +16,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
     "A private field can be exported under its own name.",
+    "`isSyncing` accepts a member of a referenced instance.",
     "A view embeds another instance with `cf-space-view`, and `src` takes only a stored file.",
 ];
 

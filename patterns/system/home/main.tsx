@@ -3,12 +3,7 @@
 
 /** A private, single-owner Home over compiled rows. */
 
-import {
-  isUnavailable,
-  pattern,
-  type PatternState,
-  UI,
-} from "@commonfabric/pattern-language";
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
@@ -37,7 +32,7 @@ import {
   matches,
   openSpace,
   pin,
-  type ProfileEntry,
+  profileLabel,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -63,16 +58,6 @@ import {
   pruneOffers,
   unblockSender,
 } from "./inbox.ts";
-
-/** Reads the profile space's live display name, falling back while unnamed or unavailable. */
-function profileLabel(entry: ProfileEntry): string {
-  if (isUnavailable(entry.target.profile)) return "Unnamed profile";
-  const record = entry.target.profile;
-  if (record === undefined || record.displayName.trim() === "") {
-    return "Unnamed profile";
-  }
-  return record.displayName;
-}
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
