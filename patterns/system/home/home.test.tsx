@@ -44,6 +44,63 @@ export const agentRequests =
         status: "completed",
       }),
       owner.sees(home.agentNotices, []),
+      owner.sees(home.agentRuns, [{
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "completed",
+      }]),
+    ];
+  });
+
+/** A canceled run stays findable until the requester removes its request. */
+export const agentRemoval =
+  test("lists a canceled run until its request is removed", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner });
+    return [
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "claimed",
+      }),
+      owner.sees(home.agentRuns, [{ status: "claimed" }]),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "canceled",
+      }),
+      owner.sees(home.agentNotices, []),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "claimed",
+      }),
+      owner.sees(home.agentRuns, [{ queue: "queue", status: "canceled" }]),
+      visitor.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "removed",
+      }).refused("policy"),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "removed",
+      }),
+      owner.sees(home.agentRuns, []),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "removed",
+      }),
+      owner.sees(home.agentRuns, []),
     ];
   });
 
