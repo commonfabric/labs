@@ -1229,6 +1229,63 @@ fn a_member_needs_more_than_its_window_when_a_child_receives_the_instance() {
 }
 
 #[test]
+fn a_projection_names_the_function_whose_results_its_rows_share() {
+    let shared = |field| QueryArgument::Shared {
+        function: FunctionId(1),
+        field,
+    };
+    let arguments = vec![
+        QueryArgument::Constant { id: ConstantId(0) },
+        QueryArgument::Parameter { id: ParameterId(2) },
+        shared(0),
+        shared(1),
+    ];
+    let (fixed, values) = QueryArgument::split_shared(&arguments);
+    assert_eq!((fixed, values), arguments.split_at(2));
+    assert_eq!(QueryArgument::shared_function(values), Some(FunctionId(1)));
+    assert_eq!(
+        QueryArgument::shared_function(&arguments),
+        Some(FunctionId(1))
+    );
+    assert_eq!(QueryArgument::split_shared(fixed), (fixed, &[][..]));
+    assert_eq!(QueryArgument::shared_function(fixed), None);
+
+    let mut plan = generated_plan(0).executable;
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments,
+            function: FunctionId(0),
+            filter: false,
+            first: false,
+        },
+    });
+    let bytes = encode_executable(&plan).unwrap();
+    assert_eq!(decode_executable(&bytes).unwrap(), plan);
+
+    // What the shared function reads is a dependency of the query.
+    let functions = plan.queries[&QUERY].dependencies(&plan).functions;
+    assert!(functions.contains(&FunctionId(0)));
+    assert!(functions.contains(&FunctionId(1)));
+}
+
+#[test]
+fn a_function_reads_nothing_only_if_every_part_of_its_summary_is_empty() {
+    let function = FunctionId(0);
+    let mut plan = generated_plan(0).executable;
+    assert!(!plan.reads_nothing(function));
+    plan.functions[0].effects.reads = ReadSummary::default();
+    assert!(plan.reads_nothing(function));
+    plan.functions[0].effects.reads.through_parameters =
+        PlanTable::from([(ParameterId(0), PlanKeys::from([FIELD]))]);
+    assert!(!plan.reads_nothing(function));
+    assert!(!plan.reads_nothing(FunctionId(u32::MAX)));
+}
+
+#[test]
 fn member_operations_name_their_kind_contract_and_field() {
     for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_WINDOW {
         let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();

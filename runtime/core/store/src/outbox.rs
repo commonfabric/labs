@@ -12,7 +12,26 @@ use crate::{
     labels::{GrantId, LabelStore},
     log::LoggedArgument,
     schema::install_outbox,
+    sequencer::{BatchLimits, queued_len},
 };
+
+/// The largest response that can reach its handler. Its event takes a batch,
+/// and no batch above the limit commits.
+pub fn largest_response() -> usize {
+    // From 64 KiB on, the encoding adds the same number of bytes to each.
+    let response = OutboxResponse::Ok(vec![0; 1 << 16]);
+    let target = EventTarget {
+        instance: [0; 32],
+        handler: 0,
+        owning_row: Some([0; 32]),
+    };
+    let argument = LoggedArgument {
+        value: encode(&response).expect("a response of bytes"),
+        label: 0,
+    };
+    let event = queued_len(target.encode().len(), None, None, &[argument]);
+    BatchLimits::default().max_bytes - (event - (1 << 16))
+}
 
 /// Reports unfinished deliveries or responses without installing a dispatcher.
 pub fn has_pending(store: &Store) -> Result<bool> {
@@ -481,7 +500,8 @@ impl Outbox {
     }
 
     fn apply_reservation(&mut self, request: &Request, attempt: u32, bytes: &[u8]) -> Result<()> {
-        self.store_mut().write(|w| {
+        // The row holds the payload, and a longer attempt number moves it.
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 if db.execute(
                     "UPDATE outbox SET state=1, attempt=? WHERE idempotency_key=? AND state=0 AND attempt=?",
@@ -507,7 +527,8 @@ impl Outbox {
     }
 
     fn apply_egress(&mut self, request: &Request, bytes: &[u8], retry: bool) -> Result<()> {
-        self.store_mut().write(|w| {
+        // A response can be as large as the batch that delivers it.
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 if db.execute(
                     "UPDATE outbox SET state=? WHERE idempotency_key=? AND state=1 AND attempt=?",
@@ -645,7 +666,7 @@ impl Outbox {
                 owning_row: request.binding.owning_row,
             },
         )?;
-        self.store_mut().write(|w| {
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 let changed = db.execute(
                     "UPDATE outbox SET state=? WHERE idempotency_key=?
@@ -685,5 +706,44 @@ fn reopening_an_installed_outbox_needs_no_writer_transaction() -> Result<()> {
     let second = Outbox::open(admission)?;
     let work = second.store().take_work();
     assert_eq!((work.transactions, work.syncs), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
+    use crate::{
+        log::EventOutcome,
+        sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+    for (size, fits) in [(0, true), (1, false)] {
+        let mut store = Store::open_in_memory()?;
+        let target = EventTarget {
+            instance: [1; 32],
+            handler: 1,
+            owning_row: Some([2; 32]),
+        };
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [3; 32],
+            target: target.encode(),
+            retry_key: None,
+            plan_hash: [4; 32],
+            arguments: vec![LoggedArgument {
+                value: encode(&OutboxResponse::Ok(vec![0; largest_response() + size]))?,
+                label: 0,
+            }],
+            evidence: None,
+            admitted_at_ms: 1000,
+            random_seed: [5; 32],
+        };
+        let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions::default(),
+        );
+        assert_eq!(result.is_ok(), fits, "{:?}", result.err());
+    }
     Ok(())
 }
