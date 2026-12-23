@@ -479,6 +479,17 @@ tagged! {
     } operands([0u32; 2])
 }
 
+impl ViewInput {
+    /// The length in seconds of the date or time bucket that this input reads.
+    pub fn period(&self) -> Option<u64> {
+        match self {
+            Self::CurrentDate => Some(86_400),
+            Self::TimeBucket { seconds } => Some(*seconds).filter(|&seconds| seconds > 0),
+            _ => None,
+        }
+    }
+}
+
 tagged! {
     RowSetMode {
         0 => Strict,

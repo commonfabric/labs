@@ -210,6 +210,20 @@ projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
 
+Each release to a subscriber records the last second of the periods that its
+page or export read. A period is a date, a time bucket, a freshness interval, or
+the budget interval of a request that was refused. The periods of the child
+patterns that a page shows count too, and so do those of the patterns whose
+exports it uses. A space with subscribers keeps one timer for the earliest of
+these times. When the timer ends, the server evaluates the views whose time has
+passed and sends what changed, with no write to the space. An open page
+therefore issues a demanded request again when its freshness interval ends, or
+when the date that its query reads ends. A page that reconnects after the end of
+a period gets its whole window again instead of the changes. So does every page
+whose pattern demands a request. The browser evaluates its own views again at
+the end of a period. For a page whose views it evaluates alone, the server keeps
+no timer.
+
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
 with a full load of the instance. The server panics if the two evaluations
 disagree on rows, labels, positions, dependencies, or bounds. It also evaluates

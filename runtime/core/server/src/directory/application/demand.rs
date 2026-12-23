@@ -560,6 +560,15 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
     ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
 }
 
+/// The end of the interval in which a request over `budget` is refused. A
+/// budget of no requests refuses it in every interval.
+fn budget_expiry(budget: &RuleBudget, time_ms: u64) -> ProviderExpiry {
+    if budget.effects == 0 {
+        return ProviderExpiry(None);
+    }
+    bucket_expiry(time_ms, budget_interval_ms(budget))
+}
+
 pub(crate) struct Responses<'a> {
     pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
     pub effects: &'a Registry,
@@ -593,6 +602,11 @@ impl Responses<'_> {
             if session_binding(plan, policy, rule.query) {
                 return None;
             }
+            // A request can change with the date although no view reads it.
+            expiry.include(ProviderExpiry::clock(
+                &plan.queries.get(&rule.query)?.inputs,
+                policy.time,
+            ));
             let slot = native::Slot {
                 plan,
                 instance,
@@ -661,14 +675,14 @@ impl Responses<'_> {
             let error =
                 at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
             // A durable pending row already has a dispatcher. A missing
-            // response over budget limits reuse of the cached provider
-            // projection to the current budget interval.
+            // response over budget limits reuse of this projection to the
+            // current budget interval.
             if !world.rows.contains_key(&commonfabric_core_exec::RowKey {
                 relation: slot.relation,
                 id: commonfabric_core_ir::identity::Id::from_bytes(key.row_id(self.identity)),
             }) {
                 if error.is_some() {
-                    expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+                    expiry.include(budget_expiry(&rule.budget, time as u64));
                 } else {
                     missing.push(id);
                 }
@@ -685,4 +699,15 @@ fn demand_expiry_includes_only_seconds_in_the_current_bucket() {
     assert_eq!(bucket_expiry(20_000, 10_000).0, Some(29));
     assert_eq!(bucket_expiry(3_000, 2_250).0, Some(4));
     assert_eq!(bucket_expiry(3_000, 250).0, Some(3));
+}
+
+#[test]
+fn a_budget_of_no_requests_has_no_later_interval_to_wait_for() {
+    let budget = |effects| RuleBudget {
+        fuel: 1,
+        effects,
+        interval_seconds: 2,
+    };
+    assert_eq!(budget_expiry(&budget(1), 12_500).0, Some(13));
+    assert_eq!(budget_expiry(&budget(0), 12_500).0, None);
 }

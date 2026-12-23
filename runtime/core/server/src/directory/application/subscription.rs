@@ -1,6 +1,6 @@
 //! Materializes a checked window for one authenticated recipient.
 
-use super::{Live, Peer, Projection};
+use super::{Live, Peer, Projection, ProviderExpiry};
 use crate::exec_core::cursor::check_loads;
 use crate::{
     auth::did,
@@ -57,6 +57,8 @@ pub(crate) struct Subscription {
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
+    /// The end of the period that the last release's inputs hold for.
+    pub(in crate::directory) expiry: ProviderExpiry,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -299,6 +301,7 @@ impl Subscription {
             deferred: false,
             upstream: Default::default(),
             mounted_membership: false,
+            expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
         })
@@ -619,6 +622,7 @@ impl Subscription {
             self.missing_requests = std::mem::take(&mut rendered.missing_requests);
         }
         self.mounted_membership = rendered.mounted_membership;
+        self.expiry = rendered.expiry;
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();

@@ -1062,7 +1062,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<HostResult<()>> {
+    ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let role = peer.access(self)?;
         if !role.can_read() {
@@ -1111,8 +1111,9 @@ impl Live {
             audience: audience.clone(),
             role,
         };
+        let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
-            if let Err(error) = self.project_inherited(
+            match self.project_inherited(
                 peer,
                 reader,
                 *address.instance.as_bytes(),
@@ -1122,7 +1123,8 @@ impl Live {
                 session,
                 labels,
             )? {
-                return Some(Err(error));
+                Ok(inherited) => expiry.include(inherited),
+                Err(error) => return Some(Err(error)),
             }
         } else if let Err(error) = frame.project_reference(
             reader,
@@ -1149,7 +1151,7 @@ impl Live {
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
         }
-        Some(Ok(()))
+        Some(Ok(expiry))
     }
 
     fn project_provider(
@@ -2590,7 +2592,7 @@ async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResul
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     const answer=generateText({prompt:s.name,freshness_interval_ms:2000});
-    return {title:answer.result??s.name};
+    return {title:answer.result??answer.error??s.name};
 });
 "#,
         Check::Freshness,
@@ -2663,6 +2665,18 @@ fn configure_demand(
     let plan = assets.entries[&hash].installed.verified();
     live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
     Ok(())
+}
+
+/// Lets the first key send to the sink of [`model_registry`].
+#[cfg(test)]
+fn send_grant() -> commonfabric_core_store::labels::Grant {
+    commonfabric_core_store::labels::Grant {
+        id: [8; 32],
+        kind: "send".into(),
+        resource: [7; 32],
+        grantee: commonfabric_core_kernel::Atom::User(socket::key(1).did().to_string()),
+        deadline: None,
+    }
 }
 
 #[cfg(test)]
@@ -2945,9 +2959,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     };
     if let Some((viewer, admitted)) = private {
         use commonfabric_core_kernel::Atom;
-        use commonfabric_core_store::{
-            events::PrincipalId, labels::Grant, members::Subject, schema::Role,
-        };
+        use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -2985,13 +2997,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
                     confidentiality: vec![vec![who]],
                     ..Default::default()
                 })?;
-                tx.record_grant(Grant {
-                    id: [8; 32],
-                    kind: "send".into(),
-                    resource: [7; 32],
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })
+                tx.record_grant(send_grant())
             })?;
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
@@ -3802,6 +3808,62 @@ export default Page;
             "{reply:?}"
         );
         assert!(deadline(&shared.turn(consumer).await?) > expires);
+
+        // An open page issues the request again with no message from its client
+        // (EFFECT-27), and shows the name until the next answer arrives.
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: source.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "title").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        shared.turn(source).await?.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+            Ok(live)
+        })?;
+        let mut reader = loop {
+            let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+                .await
+                .0;
+            exchange(&mut reader, request.clone()).await;
+            shared.turn(source).await?.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut None,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+            let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+                .await
+                .0;
+            let shown = titles(exchange(&mut reader, request.clone()).await);
+            // The interval can end before the answer is read.
+            if shown != ["Note"] {
+                assert!(["done", "second"].contains(&&*shown[0]), "{shown:?}");
+                break reader;
+            }
+        };
+        let update = socket::receive(&mut reader).await;
+        assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
         stop.cancel();
         server.await??;
         return Ok(());
