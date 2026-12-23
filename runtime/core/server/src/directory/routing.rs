@@ -4222,7 +4222,7 @@ impl Shared {
                 }),
             Request::Describe(m) if m.instance == live.instance => {
                 let mut description = views::describe(m.request_id, access, peer, live);
-                description.existence = peer.verified.entry(Default::default());
+                description.existence = peer.verified.entry(views::space_label(live, peer));
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -4862,14 +4862,20 @@ impl Shared {
                         return Ok(());
                     }
                 }
+                // A session whose bound hides the space is never sent its
+                // root, yet may write there (IDENT-17). The root is then
+                // tested as any other instance it was not sent. Admission
+                // still refuses each reference it was not sent.
+                let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
                 if branch.is_none()
                     && m.plan.is_some()
                     && !peer.ids.lock().unwrap().permits(m)
-                    && (live
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())?
-                        .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
+                    && (!hidden()
+                        && live
+                            .reader
+                            .borrow_mut()
+                            .read(|s| s.root_instance())?
+                            .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
                         || m.instance
                             .as_slice()
                             .try_into()

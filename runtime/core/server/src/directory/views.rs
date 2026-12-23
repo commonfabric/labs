@@ -213,6 +213,19 @@ pub(super) fn members_label(live: &Live) -> Label {
     }
 }
 
+/// The label of what the space governs because it has none of its own (D38).
+/// A viewer who is no reader, such as a `sender`, is told only that it may
+/// see what it is shown (SHARE-15).
+pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
+    if peer.direct_read(live).is_some_and(Role::can_read) {
+        return members_label(live);
+    }
+    Label {
+        confidentiality: vec![vec![Atom::User(peer.verified.issuer().to_string())]],
+        integrity: vec![],
+    }
+}
+
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
     let space = live.core.space_id();
     let home = peer.session.principal.0 == space

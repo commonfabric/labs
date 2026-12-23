@@ -13,6 +13,7 @@
 mod catalog;
 mod events;
 mod proposals;
+mod readers;
 mod views;
 
 use std::{
@@ -35,6 +36,8 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use catalog::{Catalog, effect};
+pub use readers::floor;
+use readers::reads;
 
 type Result<T> = client::Result<T>;
 
@@ -63,11 +66,24 @@ struct Engine {
     signer: String,
     scope: Scope,
     ceiling: Label,
+    settings: Settings,
+    bound: Vec<MlDsa65Did>,
+    /// The label of what governs the outcome of the call in progress: the
+    /// space it reads or changes, and the existence of the instance.
+    governed: Label,
+    /// A session with a public bound, for writes that need no floor.
+    writer: Option<Client>,
     target: Address,
     catalog: Catalog,
     others: BTreeMap<String, Described>,
     run: Option<RunId>,
 }
+
+/// The server gives one answer for an instance that is absent and for one the
+/// session may not see, so this names both.
+const PRIVATE_SPACE: &str = "The Fabric instance does not exist, or not everyone can read its \
+    space. A session with a public ceiling is shown nothing of such a space. To work there, name \
+    the person in the profile's `ceiling` and in the gateway's `service` label.";
 
 fn fault(class: Class, detail: impl ToString) -> Fault {
     Fault {
@@ -104,21 +120,6 @@ fn failure(error: Box<dyn std::error::Error + Send + Sync>) -> Fault {
         },
         error,
     )
-}
-
-/// IDENT-17 accepts a conjunction of user atoms. Refuse ceilings the
-/// session cannot express, including a disjunction or an opaque atom.
-fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
-    let mut bound = vec![];
-    for clause in &label.0.confidentiality {
-        let [Atom::User(user)] = clause.as_slice() else {
-            return Err("The ceiling is not an engine read bound".into());
-        };
-        bound.push(user.parse()?);
-    }
-    bound.sort();
-    bound.dedup();
-    Ok(bound)
 }
 
 fn export(base: &Address, name: &str) -> Result<Address> {
@@ -168,9 +169,10 @@ impl Fabric {
             }
             engine.run = Some(call.context.run.clone());
         }
+        let pending = engine.governed.clone();
         let result = tokio::select! {
             result = engine.execute(call, phase) => result,
-            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &engine.ceiling))),
+            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &pending))),
         };
         match result {
             Ok(out) => Ok(out),
@@ -186,7 +188,7 @@ impl Fabric {
                         // The message is the client's or this provider's own.
                         // It names an argument or a type, and holds no address
                         // and no value.
-                        let mut out = events::failed(Class::invalid(), true, &engine.ceiling);
+                        let mut out = events::failed(Class::invalid(), true, &engine.governed);
                         let message = status["message"].as_str().unwrap_or_default();
                         let view = out.view.get_or_insert_default();
                         view.text.push(Span::Text(message.into()));
@@ -342,9 +344,16 @@ impl Engine {
             issuer,
             delegate,
             signer,
-        } = settings.open(bound, opening.session.as_str()).await?;
-        let catalog = Catalog::open(&mut client, &target, &scope).await?;
+        } = settings
+            .open(bound.clone(), opening.session.as_str())
+            .await?;
+        let governed = readers::label_of(&mut client, &bound, &target, &issuer).await?;
+        let catalog = Catalog::open(&mut client, &target, &scope, &governed).await?;
         Ok(Self {
+            settings: settings.clone(),
+            bound,
+            governed,
+            writer: None,
             client,
             scope,
             issuer,
@@ -379,9 +388,20 @@ impl Provider for Fabric {
                 message: "The Fabric session cannot express this read ceiling.".into(),
                 detail: Some(e.to_string()),
             })?;
+            let public = bound.is_empty();
             let engine = Engine::connect(&self.settings, opening, bound)
                 .await
-                .map_err(failure)?;
+                .map_err(|error| {
+                    if public && readers::not_found(&*error) {
+                        return Fault {
+                            boundary: Boundary::Configuration,
+                            class: Class::configuration(),
+                            message: PRIVATE_SPACE.into(),
+                            detail: Some(error.to_string()),
+                        };
+                    }
+                    failure(error)
+                })?;
             let tools = engine.catalog.tools.values().cloned().collect();
             *self.engine.lock().await = Some(engine);
             Ok(tools)

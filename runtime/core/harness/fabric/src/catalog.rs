@@ -148,7 +148,6 @@ fn schema(t: &Type, path: &str, refs: &mut Vec<ReferencePosition>, indirect: boo
 pub(super) fn description(d: &Described) -> Result<Label> {
     match &d.existence {
         Some(observation) => Ok(observation.label.clone().into()),
-        None if d.lineage.0 == *b"commonfabric-space-instance-v001" => Ok(Label::default()),
         None => Err("Missing instance existence label".into()),
     }
 }
@@ -258,7 +257,14 @@ pub(super) fn other_tools(d: &Described, scope: &Scope) -> Vec<Value> {
 }
 
 impl Catalog {
-    pub async fn open(client: &mut Client, target: &Address, scope: &Scope) -> Result<Self> {
+    /// `governed` labels what the target's space governs, such as which verbs
+    /// the space offers here.
+    pub async fn open(
+        client: &mut Client,
+        target: &Address,
+        scope: &Scope,
+        governed: &Label,
+    ) -> Result<Self> {
         let space = space(target)?;
         let admin = client.describe_labeled(&space).await?;
         let mut catalog = Self {
@@ -342,7 +348,7 @@ impl Catalog {
                 continue;
             }
             let name = format!("fabric_{}", e.name);
-            let mut item = describe(e, &name, Label::default(), window)?;
+            let mut item = describe(e, &name, governed.clone(), window)?;
             if matches!(e.name.as_str(), "bind" | "remove" | "name") {
                 let field = if e.name == "name" {
                     "entity"
@@ -381,7 +387,9 @@ impl Catalog {
             }
             catalog.tools.insert(name, item);
         }
-        catalog.refresh(client, target, scope, true).await?;
+        catalog
+            .refresh(client, target, scope, governed, true)
+            .await?;
         Ok(catalog)
     }
 
@@ -392,6 +400,7 @@ impl Catalog {
         client: &mut Client,
         target: &Address,
         scope: &Scope,
+        governed: &Label,
         initial: bool,
     ) -> Result<Vec<DescribedTool>> {
         client.clear_cache();
@@ -403,7 +412,7 @@ impl Catalog {
             None,
         )?;
         let d = client.describe_labeled(&address).await?;
-        let label = description(&d)?;
+        let label = views::join(&description(&d)?, governed);
         self.address = address;
         self.plan = d.plan_hash.0;
         let mut changed = vec![];

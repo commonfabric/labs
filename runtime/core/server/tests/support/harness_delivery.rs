@@ -178,7 +178,20 @@ fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
     .unwrap()
 }
 
+/// Connects a client whose writes carry the floor `readers`. Not everyone can
+/// read the queue's space, so a delegate with a public floor reads it as the
+/// issuer, on a session of its own.
 async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
+    if signer == issuer || !readers.is_empty() {
+        return session(dir, addr, signer, issuer, readers).await;
+    }
+    let mut client = session(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = session(dir, addr, signer, issuer, readers).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
+}
+
+async fn session(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
     let start = commonfabric_core_client::now() - 1000;
     let (chain, scope) = if issuer == signer {
         (vec![], None)

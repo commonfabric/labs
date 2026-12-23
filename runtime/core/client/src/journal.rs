@@ -70,7 +70,7 @@ pub struct Journal(pub PathBuf);
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
 const MAX_INSTANCES: usize = 1024;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Entry {
     sent_generation: Option<u64>,
     client_event_id: Id,
@@ -898,7 +898,8 @@ impl Client {
             let previous = journal.0.join(&name);
             if previous.try_exists()? {
                 let old: Json = serde_json::from_reader(File::open(previous)?)?;
-                if old["status"] != "rejected" {
+                // Another session of the principal can be told more.
+                if old["status"] != "rejected" && old["status"] != "undisclosed" {
                     return Ok(());
                 }
             }
@@ -1140,6 +1141,15 @@ impl Client {
     }
 
     async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
+        if let Some(writer) = self.writer.as_mut() {
+            let sent = Box::pin(writer.transmit(entry.clone(), replay)).await?;
+            if sent.json["status"] != "undisclosed" {
+                return Ok(sent);
+            }
+            self.clear_cache();
+            let found = self.query_entry(&entry, entry.client_event_id).await?;
+            return self.record(entry, found).await;
+        }
         let address = parse_lenient(&entry.target, None)?;
         let id = entry.client_event_id;
         let bytes = &entry.request;

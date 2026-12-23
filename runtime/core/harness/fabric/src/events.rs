@@ -168,9 +168,35 @@ fn lost(error: &(dyn std::error::Error + 'static)) -> bool {
         )
 }
 
+/// Said where a verb needs a person's approval, which that person's home
+/// records.
+const PRIVATE_HOME: &str = "This verb needs the person's approval, which their home records. Only \
+    they can read it, so the profile's `ceiling` has to name them";
+
 impl Engine {
+    fn outcome(&self, reply: LabeledOutcome, save: bool, ty: Option<&Type>) -> Result<ToolOutcome> {
+        let mut out = outcome(reply, &self.ceiling, save, ty)?;
+        readers::govern(&mut out, &self.governed);
+        Ok(out)
+    }
+
+    /// Selects the session that sends the call `name` makes. A call that asks
+    /// a person is written into that person's home.
+    async fn aim_at(&mut self, call: Call<'_>, name: &str) -> Result<()> {
+        let subject = match name {
+            "fabric_save" | "fabric_instantiate" => return self.aim_at_space(None).await,
+            "fabric_name" => return self.aim_at_space(Some(instance(call, "entity")?)).await,
+            "fabric_bind" | "fabric_remove" => {
+                return self.aim_at_space(Some(instance(call, "instance")?)).await;
+            }
+            "fabric_call" => instance(call, "instance")?,
+            _ => self.catalog.address.clone(),
+        };
+        self.aim(call, &subject).await
+    }
+
     pub async fn changed(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
-        let mut out = failed(Class::plan_changed(), false, &self.ceiling);
+        let mut out = failed(Class::plan_changed(), false, &self.governed);
         self.invalidate(call, &mut out).await?;
         Ok(out)
     }
@@ -179,9 +205,16 @@ impl Engine {
         if call.tool.as_str() == "fabric_call" {
             self.others.remove(&instance(call, "instance")?.to_string());
         } else {
+            let governed = self.space_label(&self.target.clone()).await?;
             out.described = self
                 .catalog
-                .refresh(&mut self.client, &self.target, &self.scope, false)
+                .refresh(
+                    &mut self.client,
+                    &self.target,
+                    &self.scope,
+                    &governed,
+                    false,
+                )
                 .await?;
         }
         Ok(())
@@ -199,6 +232,11 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        self.client.submit_through(None)?;
+        if entry.is_some() {
+            // The call was sent before. A second time, it goes as it went.
+            self.aim_at(call, name).await?;
+        }
         let result = if let Some((_, verb, args)) = entry {
             if verb == "propose" && args["proposalId"] == hex::encode(id) {
                 proposal = Some(args);
@@ -206,6 +244,7 @@ impl Engine {
             None
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
+            self.aim_at(call, name).await?;
             Some(
                 self.client
                     .send_save(&base, save(call.input, id)?)
@@ -218,7 +257,11 @@ impl Engine {
         } else if name == "fabric_describe" {
             let address = instance(call, "instance")?;
             let d = self.client.describe_labeled(&address).await?;
-            let mut out = plain(Disposition::Ok, &catalog::description(&d)?);
+            let governed = self.space_label(&address).await?;
+            let mut out = plain(
+                Disposition::Ok,
+                &views::join(&catalog::description(&d)?, &governed),
+            );
             let fields = json!({"exports":catalog::other_tools(&d,&self.scope)});
             out.view = Some(ModelView {
                 fields: Some(fields.clone()),
@@ -264,6 +307,7 @@ impl Engine {
             if matches!(verb, "instantiate" | "bind") {
                 bindings(call, verb, &mut args)?;
             }
+            self.aim_at(call, name).await?;
             Some(
                 self.client
                     .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
@@ -295,7 +339,7 @@ impl Engine {
                 (address, fresh.plan_hash.0, e, origin)
             } else {
                 let Some(e) = self.catalog.exports.get(name).cloned() else {
-                    return Ok(Some(failed(Class::plan_changed(), false, &self.ceiling)));
+                    return Ok(Some(failed(Class::plan_changed(), false, &self.governed)));
                 };
                 let resolved = self.client.resolve(&self.target).await?;
                 if resolved["address"] != self.catalog.address.to_string()
@@ -335,16 +379,23 @@ impl Engine {
                     .map(Some);
             }
             if e.needs_person {
-                let (inbox, plan) = self.inbox().await?;
+                let (inbox, plan) = match self.inbox().await {
+                    Err(error) if self.bound.is_empty() && readers::not_found(&*error) => {
+                        return Err(client::usage(PRIVATE_HOME).into());
+                    }
+                    inbox => inbox?,
+                };
                 let offer = json!({"target":address.to_string(),"verb":e.name,"args":args.to_string(),
                     "delegate":self.signer,"summary":e.description.unwrap_or_else(||e.name.clone()),"proposalId":hex::encode(id)});
                 proposal = Some(offer.clone());
+                self.aim(call, &inbox).await?;
                 Some(
                     self.client
                         .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
                         .await,
                 )
             } else {
+                self.aim(call, &address).await?;
                 Some(
                     self.client
                         .call_pinned(&export(&address, &e.name)?, args, id, plan)
@@ -390,7 +441,7 @@ impl Engine {
             && let Some(offer) = proposal
         {
             if phase == Phase::Invoke {
-                return Ok(Some(pending(PendingOn::Person, &self.ceiling)));
+                return Ok(Some(pending(PendingOn::Person, &self.governed)));
             }
             out = self.decision(&offer, phase == Phase::Settle).await?;
         }
@@ -418,14 +469,14 @@ impl Engine {
             .is_some_and(|t| created < t);
         if let Some(reply) = reply {
             match reply.json["status"].as_str() {
-                Some("admitted") => return Ok(Some(pending(PendingOn::Provider, &self.ceiling))),
+                Some("admitted") => return Ok(Some(pending(PendingOn::Provider, &self.governed))),
                 Some("busy" | "not-recorded") => {}
-                _ => return outcome(reply, &self.ceiling, save, ty).map(Some),
+                _ => return self.outcome(reply, save, ty).map(Some),
             }
         }
         Ok(
             (trimmed || client::now() >= created.saturating_add(self.client.retry_window_ms))
-                .then(|| failed(Class::unknown_effect(), false, &self.ceiling)),
+                .then(|| failed(Class::unknown_effect(), false, &self.governed)),
         )
     }
 
@@ -444,7 +495,7 @@ impl Engine {
                 && let Some((created, _, _)) = self.client.journaled(id)?
                 && client::now() >= created.saturating_add(self.client.retry_window_ms)
             {
-                return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+                return Ok(failed(Class::unknown_effect(), false, &self.governed));
             }
             let reply = match response.take() {
                 Some(r) => r,
@@ -460,7 +511,7 @@ impl Engine {
                     self.client.reconnect().await?;
                     replay = save;
                     if client::now() >= until {
-                        return Ok(pending(PendingOn::Provider, &self.ceiling));
+                        return Ok(pending(PendingOn::Provider, &self.governed));
                     }
                     continue;
                 }
@@ -483,7 +534,7 @@ impl Engine {
                     replay = true;
                     0
                 }
-                _ => return outcome(reply, &self.ceiling, save, ty),
+                _ => return self.outcome(reply, save, ty),
             };
             let next = client::now().saturating_add(delay);
             if replay {
@@ -493,11 +544,11 @@ impl Engine {
                         .as_u64()
                         .is_some_and(|t| created < t)
                 {
-                    return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+                    return Ok(failed(Class::unknown_effect(), false, &self.governed));
                 }
             }
             if next >= until {
-                return Ok(pending(PendingOn::Provider, &self.ceiling));
+                return Ok(pending(PendingOn::Provider, &self.governed));
             }
             if delay > 0 {
                 sleep(Duration::from_millis(delay)).await;

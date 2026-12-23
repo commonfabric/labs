@@ -86,8 +86,11 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies, so a session reads public rows alone
-until you raise both labels.
+secret. The public ceiling still applies. A session under it is shown nothing of
+a space that not everyone can read, and the provider refuses to open there. To
+work in such a space, name the person in the profile's `ceiling` and in the
+gateway's `service` label. The second change sends that person's private data to
+the gateway's model provider.
 
 ## The harness's home
 
@@ -173,7 +176,11 @@ exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
 request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
-before opening the run and writing to the queue. A structured request supplies
+before opening the run and writing to the queue. In a space that not everyone
+can read, the worker reads the queue as the requester, and the prompt and inputs
+carry the space's readers. A profile with a public ceiling then fails a
+structured request before the first model request, and leaves a request of the
+direct protocol pending with a message in the log. A structured request supplies
 the schema that `submit_result` must satisfy.
 
 The requester can stop a request with the pattern's `cancel` verb or
@@ -218,9 +225,10 @@ and it goes in the profile's `providers`:
 ```
 
 `delegation` holds the link files in issuer order. The profile's `ceiling`
-bounds what the session reads. To read the person's own data, its
-confidentiality names that person. The entry can also allow the target's own
-exports by name. The harness reads these settings from the profile alone.
+bounds what the session reads. To read the person's own data, or anything in a
+space that not everyone can read, its confidentiality names that person. The
+local home is such a space. The entry can also allow the target's own exports by
+name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 

@@ -777,6 +777,16 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
             Resolved::NotFound
         ));
     }
+    // A public bound may name a target it was not sent (IDENT-17), and gets
+    // one answer for a private instance and for one that does not exist.
+    let mut open = stated(&server, 1, &[]).await;
+    for instance in [child, [9; 32]] {
+        let mut verb = remove(30, instance);
+        verb.instance = instance.to_vec();
+        verb.plan = Some([9; 32]);
+        let reply = invoke(&mut open, verb).await;
+        assert!(not_found(&reply), "{reply:?}");
+    }
     // A private name neither occupies the public slot nor authorizes
     // deletion of that slot after the private binding is released.
     let shared = event(
@@ -1783,6 +1793,61 @@ export const Notes=pattern((s:PatternState<State>)=>({
             break;
         }
     }
+    server.stop().await;
+}
+
+/// Whether the reply to an event says that its target was not found.
+fn not_found(frame: &FrameMessage) -> bool {
+    matches!(
+        &frame.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
+    )
+}
+
+/// The root is no exception to what a bounded session may write to. A person
+/// with no role is refused as before.
+#[tokio::test]
+async fn a_public_bound_writes_to_the_root_of_a_private_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={notes:Default<{text:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.notes.push({text:"note"});});
+export const Notes=pattern((s:PatternState<State>)=>({add:add(s),notes:s.notes.map(n=>n.text)}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let notes = lock.views.active["entry#Notes.notes"];
+    let mut owner = server.connect(1).await;
+    let add = unit_event(&mut owner, app, "add", 90).await;
+    let mut open = stated(&server, 1, &[]).await;
+    assert_hidden(&mut open, app, notes).await;
+    let frame = invoke(&mut open, add.clone()).await;
+    assert!(matches!(
+        receipt(&frame).disposition,
+        Disposition::Undisclosed
+    ));
+    assert_eq!(ids(&rows(&mut owner, app, notes, None).await).len(), 1);
+
+    // The verbs of the space itself still need a bound that names the person.
+    let mut name = unit_event(&mut owner, target, "leave", 91).await;
+    name.handler = SpaceVerbId::Name as u32;
+    let notebook = Value::text(&"notebook".into());
+    name.arguments = arguments(&[(1, notebook), (2, Value::Bytes(app.1.to_vec()))].into()).unwrap();
+    assert!(not_found(&invoke(&mut open, name).await));
+
+    let mut stranger = stated(&server, 7, &[]).await;
+    assert!(not_found(&invoke(&mut stranger, add).await));
     server.stop().await;
 }
 

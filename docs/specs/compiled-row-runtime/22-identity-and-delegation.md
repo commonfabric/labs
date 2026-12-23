@@ -455,7 +455,13 @@ to enter on a device, and IDENT-10 alone would let them link none.
   the bound names one of its readers or the session's own principal.
   This covers rows, interfaces, the space's own views and outcomes. An
   event is accepted below that, and its outcome is then `Undisclosed`
-  (CALL-16).
+  (CALL-16). Such an event names its target instance although the session
+  was not sent it, provided the instance's existence label is within the
+  bound. An instance above the bound gets the answer a missing one gets.
+  The verbs of the space instance need a bound that names the session's
+  own principal.
+  Every row or instance the event passes still has to have been sent to
+  the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in
   `open`, every argument of every event it submits carries at least that
   confidentiality, including nested values and captured session inputs.

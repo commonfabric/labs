@@ -4,6 +4,8 @@ use super::support::{LIMIT, World, calls, held, says};
 #[allow(dead_code)]
 #[path = "../../../../server/tests/support/installed.rs"]
 mod installed;
+#[path = "private_space.rs"]
+mod private_space;
 #[path = "../../../../server/tests/support/request_queue.rs"]
 mod request_queue;
 
@@ -41,7 +43,16 @@ fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
 }
 
 async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
-    scoped(dir, addr, signer, issuer, readers, Scope::ALL).await
+    scoped(dir, addr, signer, issuer, Some(readers), Scope::ALL).await
+}
+
+/// A client that reads as the issuer and writes with a public bound, as the
+/// harness does in a space that not everyone can read.
+async fn writes_openly(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8) -> Client {
+    let mut client = connect(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = connect(dir, addr, signer, issuer, &[]).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
 }
 
 async fn scoped(
@@ -49,7 +60,7 @@ async fn scoped(
     addr: SocketAddr,
     signer: u8,
     issuer: u8,
-    readers: &[u8],
+    readers: Option<&[u8]>,
     grant: Scope,
 ) -> Client {
     let start = commonfabric_core_client::now() - 1000;
@@ -66,15 +77,15 @@ async fn scoped(
             Some(start + 120_000),
         )
         .unwrap();
-        let mut reads = readers
-            .iter()
-            .map(|&n| key(n).did().clone())
-            .collect::<Vec<_>>();
-        reads.sort();
-        let scope = Scope {
-            reads: Some(reads),
-            ..grant
-        };
+        let reads = readers.map(|readers| {
+            let mut reads = readers
+                .iter()
+                .map(|&n| key(n).did().clone())
+                .collect::<Vec<_>>();
+            reads.sort();
+            reads
+        });
+        let scope = Scope { reads, ..grant };
         (vec![link], Some(scope))
     };
     Client::connect(
@@ -439,7 +450,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     ));
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
-    let mut worker = connect(dir, addr, 2, 1, readers).await;
+    // The space's readers are persons 1 and 4, so its queue is read as one.
+    let mut worker = connect(dir, addr, 2, 1, &[1]).await;
     use commonfabric_core_server::directory::system::HOME_ROOT;
     let requests = address(addr, instance, "requests");
     let base = owner.home_address().unwrap();
@@ -600,8 +612,12 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(!announcement.to_string().contains("Summarize"));
     // Both signing keys are configured workers. Neither a chain for
     // another writer nor an unnecessarily broad read bound may claim it.
-    for (signer, issuer, reads) in [(3, 4, &[][..]), (2, 1, &[1][..])] {
-        let mut denied = connect(dir, addr, signer, issuer, reads).await;
+    for (signer, issuer, open) in [(3, 4, true), (2, 1, false)] {
+        let mut denied = if open {
+            writes_openly(dir, addr, signer, issuer).await
+        } else {
+            connect(dir, addr, signer, issuer, &[issuer]).await
+        };
         let result = call(
             &mut denied,
             address(addr, instance, "claim"),
@@ -852,7 +868,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         if expected != "done" {
             if index == 0 {
-                let mut other = connect(dir, addr, 3, 1, &[]).await;
+                let mut other = writes_openly(dir, addr, 3, 1).await;
                 let late = call(
                     &mut other,
                     address(addr, instance, "recordProgress"),
@@ -1086,7 +1102,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         addr,
         2,
         6,
-        &[],
+        None,
         Scope {
             verbs: commonfabric_core_identity::Covered::Only(vec![(
                 plan.header.lineage.0,
