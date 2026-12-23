@@ -189,6 +189,10 @@ fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     };
     let summary = manifest(&out, compile(&entry, &out, &[]));
     assert_eq!(summary["entry"], "main.tsx");
+    assert_eq!(
+        summary["compilerVersion"],
+        commonfabric_core_compiler::VERSION
+    );
     assert_eq!(summary["links"], serde_json::json!([]));
     let root = &summary["root"];
     assert_eq!(root["root"], plan.root);
