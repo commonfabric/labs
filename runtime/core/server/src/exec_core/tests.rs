@@ -249,6 +249,7 @@ fn integrity_floors_preserve_each_required_atom() {
     };
     let terms = vec![
         term(atom_kind::AUTHORED_BY),
+        term(atom_kind::AUTHORED_FOR),
         term(atom_kind::REPRESENTS_PRINCIPAL),
     ];
     assert_eq!(
@@ -263,6 +264,9 @@ fn integrity_floors_preserve_each_required_atom() {
             IntegrityPattern::AuthoredBy {
                 sender: Some("viewer".into()),
                 message_id: None
+            },
+            IntegrityPattern::AuthoredFor {
+                principal: "viewer".into()
             },
             IntegrityPattern::RepresentsPrincipal {
                 subject: "viewer".into()
