@@ -1,6 +1,7 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  Backoff,
   browserDeployment,
   connectDevice,
   type Deployment,
@@ -219,8 +220,10 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  // An unavailable server is no end while the page tries again.
-  let recovering = false;
+  // An unavailable server is no end while the page tries again. Attempts can
+  // overlap when a new connection closes at once.
+  const recovering = new Set<symbol>();
+  const backoff = new Backoff();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -337,7 +340,7 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
-    if (recovering && message.reason === "unavailable") {
+    if (recovering.size && message.reason === "unavailable") {
       restartDelay = message.retryAfterMs;
       throw new DeviceHandshakeInterrupted("Server unavailable");
     }
@@ -370,19 +373,7 @@ async function browserRuntime(
     release();
     try {
       if (!await session.end(message)) {
-        document.body.replaceChildren(
-          element("p", "Session ended (" + message.reason + ")."),
-        );
-        if (current) {
-          action(document.body, "Reconnect", () => {
-            location.reload();
-            return Promise.resolve();
-          });
-        } else {
-          document.body.append(
-            element("p", "Reopen the invitation link to try again."),
-          );
-        }
+        showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
       document.body.append(
@@ -394,19 +385,34 @@ async function browserRuntime(
     }
   }
 
+  /** Replaces the page with why it ended and how to open it again. */
+  function showEnd(why: string) {
+    document.body.replaceChildren(element("p", why));
+    if (current) {
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    } else {
+      document.body.append(
+        element("p", "Reopen the invitation link to try again."),
+      );
+    }
+  }
+
   /** Rechecks the pinned deployment after the requested restart interval. */
   async function reconnect() {
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
-    let delay = restartDelay;
-    restartDelay = undefined;
-    let backoff = 250;
+    const attempt = Symbol();
     while (!stopped && !ending) {
       retire();
+      const delay = Math.max(backoff.next(), restartDelay ?? 0);
+      restartDelay = undefined;
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
-      recovering = true;
+      recovering.add(attempt);
       try {
         if (!await moveViews()) await session.boot();
         return;
@@ -417,11 +423,8 @@ async function browserRuntime(
         ) {
           throw error;
         }
-        delay = Math.max(backoff, restartDelay ?? 0);
-        restartDelay = undefined;
-        backoff = Math.min(10_000, backoff * 2);
       } finally {
-        recovering = false;
+        recovering.delete(attempt);
       }
     }
   }
@@ -453,7 +456,15 @@ async function browserRuntime(
           element("p", "Connection interrupted. Reconnecting…"),
         );
       }
-      reconnect().catch(report);
+      reconnect().catch((error) => {
+        // A newer connection decides what the page shows.
+        if (primary.socket !== socket || stopped || ending) {
+          return report(error);
+        }
+        release();
+        showEnd("Could not reconnect.");
+        report(error);
+      });
     }, { once: true });
   }
 
@@ -484,7 +495,18 @@ async function browserRuntime(
       const views = [pattern!, ...inlinePatterns].sort((a, b) =>
         a.subId - b.subId
       );
-      await Promise.all(views.map((view) => view.reconnect(next)));
+      await Promise.all(views.map(async (view) => {
+        try {
+          await view.reconnect(next);
+        } catch (error) {
+          if (
+            view === pattern || next.socket.readyState !== WebSocket.OPEN
+          ) throw error;
+          // An embedded view fails alone and offers to open again.
+          report(error);
+          view.withdraw();
+        }
+      }));
     } catch (error) {
       // The next attempt has begun when the connection closed again.
       // Otherwise draw the page from the start.
@@ -772,7 +794,7 @@ async function browserRuntime(
               );
             },
           },
-          async (root, sub, address) => {
+          async (root, sub, address, onWithdrawn) => {
             const active = await mountPattern(
               root,
               sub,
@@ -799,7 +821,13 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              viewCallbacks(),
+              {
+                ...viewCallbacks(),
+                onWithdrawn() {
+                  if (active) inlinePatterns.delete(active);
+                  onWithdrawn();
+                },
+              },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();

@@ -515,6 +515,7 @@ async function drive(page: Page) {
         for (const session of lost) session.page.close();
         await retried.promise;
         await counter("second", 3).click();
+        await counter("first", 3).focus();
         network.down = false;
         await kept(4);
         expect(sessions.filter((s) => s.open).length).toBe(2);

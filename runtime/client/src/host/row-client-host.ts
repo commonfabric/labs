@@ -117,7 +117,14 @@ export interface RowClientHostOptions {
 
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
-  readonly onSubscriptionRefused?: (subId: number) => void;
+  /**
+   * The server refused a request of a subscription. After a refused
+   * `subscribe` it sends nothing more for it.
+   */
+  readonly onSubscriptionRefused?: (
+    subId: number,
+    request: "subscribe" | "window",
+  ) => void;
 
   /** Reports whether a signed relay can still query installation receipts. */
   readonly recoverSaves?: () => boolean;
@@ -927,6 +934,15 @@ export class RowClientHost {
   }
 
   /**
+   * Applies an outcome that reached the journal on a connection this host no
+   * longer reads. The journal has removed the event, so nothing asks for the
+   * outcome again.
+   */
+  settle(outcome: EventOutcome): void {
+    this.#recovered(outcome, undefined, true);
+  }
+
+  /**
    * Gives a journal the events that wait here for a connection or a baseline.
    * It outlives this host and sends them on the next connection.
    */
@@ -1430,8 +1446,9 @@ export class RowClientHost {
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }
+        this.#journalUnsent();
         this.unmount(end.subId);
-        this.#options.onSubscriptionRefused?.(end.subId);
+        this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
       }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
@@ -2112,7 +2129,7 @@ export class RowClientHost {
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
-      this.#options.onSubscriptionRefused?.(message.subId);
+      this.#options.onSubscriptionRefused?.(message.subId, request.kind);
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);
       }

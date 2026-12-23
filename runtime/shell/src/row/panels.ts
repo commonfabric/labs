@@ -145,11 +145,15 @@ export interface IdentityControls {
   createPersona(): Promise<void>;
 }
 
-/** Mounts one cross-space view inline inside a host container. */
+/**
+ * Mounts one cross-space view inline inside a host container. It calls
+ * `onWithdrawn` when it has removed a view that can no longer be shown.
+ */
 export type MountInline = (
   root: HTMLElement,
   sub: ViewSubscription,
   address: string,
+  onWithdrawn: () => void,
 ) => Promise<(() => Promise<void>) | undefined>;
 
 /**
@@ -257,7 +261,12 @@ function watchInlineSpaces(
             showFailure(host, entry, token, "Inline space view unavailable.");
             return;
           }
-          const close = await mountInline(container, ui, address);
+          const close = await mountInline(
+            container,
+            ui,
+            address,
+            () => showFailure(host, entry, token, "Inline space unavailable."),
+          );
           if (disposed || active.get(host)?.token !== token) {
             await close?.();
             return;
@@ -698,7 +707,7 @@ export async function displayPanels(
             list.replaceChildren();
             notices.replaceChildren();
             await showProposals(connection);
-            if (await registrationReady()) await populateSidebar(true);
+            if (await registrationReady()) await populateSidebar(deferSidebar);
           },
         },
         async close() {

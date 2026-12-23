@@ -366,6 +366,9 @@ describe("directory instances", { ignore: unavailable }, () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
       async (page) => {
+        const draft = page.locator("cf-input input");
+        // The page has stored the identity once it shows the pattern.
+        await draft.waitFor();
         const sockets: WebSocketRoute[] = [];
         let online = Promise.resolve();
         await page.routeWebSocket(/\/ws$/, async (route) => {
@@ -374,7 +377,6 @@ describe("directory instances", { ignore: unavailable }, () => {
           sockets.push(route);
         });
         await page.reload();
-        const draft = page.locator("cf-input input");
         await draft.pressSequentially("Milk");
         const shown = page.locator('span:text-is("Milk")');
         await shown.waitFor();

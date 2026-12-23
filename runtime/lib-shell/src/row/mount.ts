@@ -35,6 +35,7 @@ import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
+import { Backoff } from "./backoff.ts";
 import {
   connectDevice,
   type DeviceConnection,
@@ -125,7 +126,15 @@ export async function mountPattern(
   ) => Promise<void>,
   callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
 ) {
+  // The events that this view has issued, on any of its connections.
+  const issued = new Set<string>();
+  let host: RowClientHost | undefined;
+  // An outcome can arrive on a connection just before the view leaves it.
   const settleDetached = (outcome: EventOutcome) => {
+    if (outcome.kind !== "busy") {
+      issued.delete(outcome.clientEventId);
+      host?.settle(outcome);
+    }
     session.settle(outcome).catch(report);
   };
   const { socket, engine } = connection;
@@ -135,7 +144,6 @@ export async function mountPattern(
   const live = new WebSocketRowTransport();
   let current = connection;
   let closed = false;
-  let moved = false;
   const startWorker = () =>
     openWorkerCore(
       new URL(assets.wasm, location.origin),
@@ -209,7 +217,7 @@ export async function mountPattern(
     let settleRecovered: Recovered | undefined;
     const forwardRecovered: Recovered = (outcome, problem) =>
       settleRecovered?.(outcome, problem);
-    const host = new RowClientHost({
+    const drawing = host = new RowClientHost({
       document,
       root: provider,
       sessionId,
@@ -278,6 +286,7 @@ export async function mountPattern(
             if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
+            issued.add(message.clientEventId);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined
@@ -302,6 +311,7 @@ export async function mountPattern(
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
+        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -315,15 +325,17 @@ export async function mountPattern(
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
-      onSubscriptionRefused() {
+      onSubscriptionRefused(_, request) {
         report(new Error("Pattern subscription refused"));
-        // The person may no longer read what the view shows.
-        if (!moved || closed) return;
-        host.unmount(sub.subId);
-        callbacks.onWithdrawn?.();
+        if (request === "subscribe" && !closed) withdraw();
       },
     });
-    host.subscribe(sub);
+    // The person may no longer read what the view shows.
+    const withdraw = () => {
+      drawing.unmount(sub.subId);
+      callbacks.onWithdrawn?.();
+    };
+    drawing.subscribe(sub);
     root.replaceChildren(provider);
     return {
       /** The socket of the session the view is on now. */
@@ -335,11 +347,11 @@ export async function mountPattern(
       /** The history branch the view shows, or nothing for the space itself. */
       branch: sub.branch,
       setTheme,
-      whenSettled: () => host.whenSettled(),
+      whenSettled: () => drawing.whenSettled(),
       close: () => {
         closed = true;
         // The host gives its waiting events to the journal first.
-        const closing = host.close();
+        const closing = drawing.close();
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
@@ -347,8 +359,10 @@ export async function mountPattern(
         provider.remove();
         return closing;
       },
+      /** Removes what the view has drawn, and calls `onWithdrawn`. */
+      withdraw,
       send: live.send.bind(live),
-      owns: (id: string) => view.owns(id),
+      owns: (id: string) => issued.has(id),
       matches: (space: string, instance: string) =>
         sub.space === space && sub.instance === instance,
       async reconnect(next: DeviceConnection) {
@@ -359,7 +373,6 @@ export async function mountPattern(
         next.engine.continueAfter(current.engine);
         view = next.engine.mount(sub.subId, settleDetached);
         guests.retire();
-        moved = true;
         current = next;
         live.connect(next.socket, view);
         await recovery;
@@ -533,6 +546,7 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unconfirmed: readonly UnconfirmedAction[] = [];
+  const backoff = new Backoff();
 
   function release() {
     const active = pattern;
@@ -585,8 +599,11 @@ export async function mountAddress(
     );
   }
 
-  /** A queued closing on a retired socket must not end its replacement. */
-  const connect = async () => {
+  /**
+   * Opens a session unless `wanted` has ended meanwhile. A queued closing on
+   * a retired socket must not end its replacement.
+   */
+  const connect = async (wanted = () => true) => {
     let retired = false;
     const connection = await connectDevice(
       deployment,
@@ -594,7 +611,7 @@ export async function mountAddress(
       space,
       (message) => retired ? Promise.resolve() : end(message),
     );
-    if (done || ending) {
+    if (done || ending || !wanted()) {
       connection.socket.close();
       throw new Error("Row session closed");
     }
@@ -618,6 +635,12 @@ export async function mountAddress(
         await session.boot();
         return;
       } catch (error) {
+        // The connection dropped while the journal checked its actions. The
+        // view is drawn, and moves to the next connection.
+        if (
+          pattern &&
+          (moving === pattern || pattern.socket.readyState !== WebSocket.OPEN)
+        ) return;
         if (restartDelay === undefined) throw error;
       }
     }
@@ -660,13 +683,14 @@ export async function mountAddress(
    * it tries again after intervals that grow.
    */
   async function reach(active: Mounted) {
-    for (let backoff = 250;; backoff = Math.min(10_000, backoff * 2)) {
+    const wanted = () => pattern === active;
+    while (true) {
+      const wait = backoff.next();
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
       await restarted();
-      if (pattern !== active || done || ending) {
-        throw new Error("Row session closed");
-      }
+      if (!wanted() || done || ending) throw new Error("Row session closed");
       try {
-        return await connect();
+        return await connect(wanted);
       } catch (error) {
         if (
           restartDelay === undefined &&
@@ -674,7 +698,6 @@ export async function mountAddress(
           !(error instanceof DeploymentUnavailable)
         ) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, backoff));
     }
   }
 
@@ -702,7 +725,7 @@ export async function mountAddress(
         // The new connection can drop while the journal checks its actions.
         if (
           active.socket !== socket &&
-          active.socket.readyState === WebSocket.CLOSED
+          active.socket.readyState !== WebSocket.OPEN
         ) return move(active);
         report(error);
         reopen();

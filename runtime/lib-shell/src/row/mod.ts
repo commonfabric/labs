@@ -1,5 +1,6 @@
 /** Compiled-row shell services. */
 
+export * from "./backoff.ts";
 export * from "./channels.ts";
 export * from "./connection.ts";
 export * from "./device-identity.ts";

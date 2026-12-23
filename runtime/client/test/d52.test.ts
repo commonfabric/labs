@@ -303,6 +303,35 @@ describe("D52 session-bound interactions", () => {
     generation: 1n,
     clientEventId: bytes(32, 4).toHex(),
   } as const;
+
+  it("sends the next action after an outcome that only the journal received", async () => {
+    const outcomes: EventOutcome[] = [];
+    // The journal has nothing left to ask for.
+    const { host, listener, event, sent, subscribe, click } = recoveryHost(
+      false,
+      {
+        recoverEvents: () => Promise.resolve(),
+        onOutcome: (outcome) => outcomes.push(outcome),
+      },
+    );
+    try {
+      subscribe();
+      host.submit(click);
+      const { clientEventId } = event;
+      listener.connected(false);
+      host.settle({ ...receipt, clientEventId });
+      listener.connected(true);
+      expect(outcomes).toEqual([{ ...receipt, clientEventId }]);
+      expect(host.accessForTestingOnly.pendingEventSpace(clientEventId))
+        .toBeUndefined();
+      event.clientEventId = bytes(32, 7).toHex();
+      host.submit(click);
+      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 3]);
+    } finally {
+      await host.close();
+    }
+  });
+
   const missing = { kind: "rejected", reason: { class: "not-found" } } as const;
   for (
     const [result, reply, expected] of [
