@@ -4187,10 +4187,41 @@ fn member_text_resolves_the_provider_reference_and_refuses_a_computed_string() {
 }
 
 #[test]
+fn a_guard_asks_whether_a_member_of_an_instance_is_syncing() {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    let source = r#"
+import {pattern,UI,isSyncing,isUnavailable,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Entry { target:InstanceRef<{name?:string}> }
+const label = (entry:Entry): string => isSyncing(entry.target.name) ? "Loading"
+    : isUnavailable(entry.target.name) ? "Unavailable" : entry.target.name ?? "Unnamed";
+export default pattern((s:PatternState<{xs:Entry[]; one:InstanceRef<{name:string}>}>)=>({[UI]:<div>
+    {s.xs.map(entry=><p>{label(entry)}</p>)}
+    <p>{isSyncing(s.one.name) ? "Loading" : "Settled"}</p>
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    for kind in [LibraryOpId::MEMBER_SYNCING, LibraryOpId::MEMBER_UNAVAILABLE] {
+        let reads = plan.functions.iter().any(|function| {
+            function.body.contains_op(|op| {
+                matches!(op, Operation::Library { op, .. }
+                    if op.member_parts().is_some_and(|(found, ..)| found == kind))
+            })
+        });
+        assert!(reads, "{kind:#x}");
+    }
+
+    // Only the runtime can give this reason, and only for another instance.
+    refused_with(
+        &request(&source.replace("isSyncing(s.one.name)", "isSyncing(s.xs.length)")),
+        "check a member of a referenced instance",
+        "a count of the pattern's own rows",
+    );
+}
+
+#[test]
 fn system_wished_list_guards_its_own_query() {
     use commonfabric_core_ir::plan::Operator;
     let source = r#"
-import {pattern,UI,isReady,isUnavailable,isRefused,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,UI,isReady,isUnavailable,isRefused,isSyncing,type PatternState,type Wish} from "@commonfabric/pattern-language";
 interface Piece { name:string }
 interface Input { xs:Wish<Piece[],"home","favorites"> }
 export default pattern((s:PatternState<Input>)=>({[UI]:<div>
@@ -4210,7 +4241,7 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
         ),
         "PLAN-61",
     );
-    for guard in ["isUnavailable", "isRefused"] {
+    for guard in ["isUnavailable", "isRefused", "isSyncing"] {
         let (_, plan) = accepted(&request(
             &source.replace("isUnavailable(s.xs)", &format!("{guard}(s.xs)")),
         ));

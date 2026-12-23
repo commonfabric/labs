@@ -69,6 +69,7 @@ These decisions govern the modules listed here.
 | Space membership in labels is evaluated by a point lookup against published space roles rather than by expanding member lists into per-principal disjunctions | The owner | LABEL-110, XSPACE-61 |
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
 | A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
+| An agent's access lasts 30 days by default | The owner, 2026-12-23 | IDENT-8, for a delegation of the kind `acts-for`. A deployment may set another bound. The lifetimes of the other kinds are not part of this ruling |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -166,7 +167,7 @@ and an implementer does not settle one silently.
 | Q15 | Where are patterns published and found, and how does that relate to successor versions? | 13 |
 | Q16 | May an owner read more of a space's past online than the times of its positions? | 19, 13 |
 | Q17 | Which services outside a space must the new deployment serve at its first release, and under which credential? | 24, 11 |
-| Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
+| Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation that is not an agent's, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
