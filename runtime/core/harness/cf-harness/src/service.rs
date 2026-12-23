@@ -640,7 +640,10 @@ impl Service {
     /// so (RUN-25). `only` names the one session concerned, for `run`. A
     /// child is resumed by its parent, and one whose parent has no run in
     /// flight any more is ended as interrupted.
-    pub async fn resume(self: &Arc<Self>, only: Option<&SessionId>) -> Result<(), String> {
+    ///
+    /// Returns the runs of the sessions concerned that are no child, each of
+    /// which was in flight at the call, whatever became of it since.
+    pub async fn resume(self: &Arc<Self>, only: Option<&SessionId>) -> Result<Vec<RunId>, String> {
         let in_flight = self
             .store
             .sessions_in_flight()
@@ -648,6 +651,7 @@ impl Service {
         // Each session opens its own providers, which may take as long as
         // what they connect to, so no session waits for another.
         let mut resumed = JoinSet::new();
+        let mut runs = Vec::new();
         for listed in &in_flight {
             if listed.parent.is_none()
                 && only.is_none_or(|only| *only == listed.id)
@@ -655,6 +659,7 @@ impl Service {
                     .worker_session(&listed.id)
                     .map_err(|error| error.message)?
             {
+                runs.extend(listed.run.clone());
                 let (service, session) = (self.clone(), listed.id.clone());
                 resumed.spawn(async move {
                     if let Err(refused) = service.resume_one(&session).await {
@@ -677,7 +682,7 @@ impl Service {
                 self.end_orphan(&listed.id).await;
             }
         }
-        Ok(())
+        Ok(runs)
     }
 
     async fn resume_one(self: &Arc<Self>, session: &SessionId) -> Refused<()> {
