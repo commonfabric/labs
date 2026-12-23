@@ -588,7 +588,8 @@ export const List = pattern((s:PatternState<State>)=>({
 
 #[tokio::test]
 async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
-    use commonfabric_core_store::{binding::Store, log::read_batch};
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), None, 99).await;
@@ -630,7 +631,8 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     drop((writer, owner));
     server.stop().await;
 
-    let server = Server::start(dir.path(), Some(addr), 99).await;
+    // The merge runs under a deployment that now records who wrote for whom.
+    let server = Server::recording(dir.path(), Some(addr), 99, true).await;
     let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
     let merge = owner
         .call(
@@ -649,6 +651,15 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     )
     .join("space.sqlite");
     let store = Store::open(&path).unwrap();
+    let written = Label {
+        integrity: vec![IntegrityAtom::AuthoredFor {
+            principal: key(1).did().to_string(),
+            delegate: key(2).did().to_string(),
+        }],
+        ..Label::default()
+    };
+    let labels = LabelStore::open(&store).unwrap();
+    assert!(labels.find_class(&written.try_into().unwrap()).is_some());
     let ingress = store
         .read(|s| {
             let head = s.image_positions()?;

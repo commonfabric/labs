@@ -1804,6 +1804,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_floor_for_writing_on_a_principals_behalf_names_that_principal() {
+        let floor = |kind| {
+            let atom = PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            };
+            let mut floor = vec![];
+            integrity(&IntegrityExpr::Atom { atom }, "viewer", &mut floor).map(|()| floor)
+        };
+        assert_eq!(
+            floor(atom_kind::AUTHORED_FOR),
+            Some(vec![IntegrityPattern::AuthoredFor {
+                principal: "viewer".into()
+            }])
+        );
+        assert_eq!(floor(atom_kind::HANDLER), None);
+    }
+
     fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,

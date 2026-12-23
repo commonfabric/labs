@@ -154,7 +154,7 @@ pub(crate) fn admit(
     store: Option<&Store>,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
-    let child = |d: &mut Datum| admit(d, (actor, author), store, labels);
+    let mut child = |d: &mut Datum| admit(d, (actor, author), store, labels);
     match Rc::make_mut(&mut datum.value) {
         Value::Record(fields) => fields.values_mut().try_for_each(child),
         Value::Array(items) | Value::Set(items) => items.iter_mut().try_for_each(child),
@@ -162,9 +162,7 @@ pub(crate) fn admit(
             .iter_mut()
             .flat_map(|(k, v)| [k, v])
             .try_for_each(child),
-        Value::Some(d) | Value::Union { payload: d, .. } => {
-            admit(d, (actor, author), store, labels)
-        }
+        Value::Some(d) | Value::Union { payload: d, .. } => child(d),
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
             file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));

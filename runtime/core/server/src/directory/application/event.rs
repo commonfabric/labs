@@ -1292,23 +1292,23 @@ impl Live {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        match self.core.branch_event_with_signer(
+                        let committed = self.core.branch_event_with_signer(
                             peer.session,
                             id,
                             queued,
                             overlay,
                             signed,
                             peer.provenance(),
-                        ) {
-                            Ok(()) => (),
-                            // A branch holds no row of a relation that declares
-                            // authorship or writers. The check precedes any write.
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                release(&mut self.application)?;
-                                return Ok((self, Some(rejected(ReasonClass::Policy)), None));
-                            }
-                            Err(_) => return Err("Branch commit failed".into()),
+                        );
+                        // A branch holds no row of a relation that declares
+                        // authorship or writers. The check precedes any write.
+                        if let Err(AdminError::History(HistoryError::PolicyUnavailable(_))) =
+                            committed
+                        {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                         }
+                        committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
                         let applied = applied(&receipt.disposition);

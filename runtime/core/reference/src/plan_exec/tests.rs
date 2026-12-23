@@ -305,6 +305,8 @@ struct Fixture {
     viewer: Clearance,
     world: World,
     row: RowKey,
+    origin: EventOrigin,
+    delegate: Option<&'static str>,
 }
 
 impl Fixture {
@@ -370,6 +372,8 @@ impl Fixture {
             viewer,
             world,
             row,
+            origin: EventOrigin::default(),
+            delegate: None,
         }
     }
 
@@ -416,8 +420,8 @@ impl Fixture {
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
         ]);
         let environment = Environment {
-            delegate: None,
-            origin: Default::default(),
+            delegate: self.delegate,
+            origin: self.origin,
             world,
             clearance: &self.reader,
             reader: Some(&TestReader),
@@ -2183,6 +2187,105 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                 } else {
                     assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn t_label_44_a_write_claims_only_what_its_origin_shows() {
+    let by = IntegrityAtom::AuthoredBy {
+        sender: "alice".into(),
+        message_id: None,
+    };
+    let for_alice = IntegrityAtom::AuthoredFor {
+        principal: "alice".into(),
+        delegate: "agent".into(),
+    };
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    };
+    for (origin, delegate, authored) in [
+        (EventOrigin::Session, None, Some(by)),
+        (EventOrigin::Delegate, Some("agent"), Some(for_alice)),
+        (EventOrigin::Delegate, None, None),
+        (EventOrigin::Engine, None, None),
+    ] {
+        for kind in [atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR] {
+            let mut fixture = Fixture::new();
+            fixture.origin = origin;
+            fixture.delegate = delegate;
+            let alice = fixture.public(Value::Principal(text("alice")));
+            fixture
+                .world
+                .context
+                .insert(ContextValue::Principal, alice.clone());
+
+            let mut plan = plan();
+            let claim = |kind| PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: BTreeMap::new(),
+                evidence: BTreeMap::new(),
+            };
+            plan.policies.insert(
+                PolicyId(0),
+                PolicyDef {
+                    integrity: IntegrityExpr::None,
+                    confidentiality: Confidentiality {
+                        clauses: BTreeSet::new(),
+                    },
+                    authorship: Some(claim(kind)),
+                    represented_principal: Some(claim(atom_kind::REPRESENTS_PRINCIPAL)),
+                    authorized_writers: None,
+                },
+            );
+            let principal = add_type(&mut plan, TypeDef::Principal);
+            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+                panic!()
+            };
+            fields.get_mut(&FIELD).unwrap().ty = principal;
+            let field = plan
+                .relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&FIELD)
+                .unwrap();
+            field.ty.ty = principal;
+            field.floor = Some(PolicyId(0));
+
+            let mut body = Body::new(&[ROW]);
+            let row = body.add(
+                Operation::RowCreate {
+                    relation: RELATION,
+                    site: SiteId([2; 32]),
+                    record: v(0),
+                },
+                Some(OTHER),
+            );
+            let create = handler(&mut plan, body.finish(ret(row.0)), &[]);
+            plan.handlers
+                .get_mut(&create)
+                .unwrap()
+                .effects
+                .creates
+                .insert(RELATION);
+
+            let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, alice)])));
+            let run = fixture.run(&plan, create, vec![record], 256);
+            assert!(run.result.is_ok(), "{origin:?}: {:?}", run.result);
+            let Change::Create(_, row) = &run.changes[0].change else {
+                panic!()
+            };
+            let represented = (origin != EventOrigin::Engine).then(|| represents.clone());
+            let expected: Vec<_> = authored.clone().into_iter().chain(represented).collect();
+            let label = fixture.labels.resolve(&row.fields[&FIELD].label).unwrap();
+            assert_eq!(label.integrity().len(), expected.len(), "{origin:?} {kind}");
+            for atom in &expected {
+                assert!(label.integrity().contains(atom), "{origin:?} {kind}");
             }
         }
     }
