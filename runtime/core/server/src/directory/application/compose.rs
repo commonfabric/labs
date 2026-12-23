@@ -17,14 +17,23 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
+/// What each provider asked for that could be read itself but was busy
+/// because a space behind it was.
+pub(in crate::directory) type Behind = BTreeMap<Space, std::collections::BTreeSet<Space>>;
+
+pub(in crate::directory) fn merge_behind(behind: &mut Behind, more: Behind) {
+    for (provider, spaces) in more {
+        behind.entry(provider).or_default().extend(spaces);
+    }
+}
+
 /// The spaces that the reads of a turn asked for.
 #[derive(Default)]
 pub(in crate::directory) struct Attempt {
     pub asked: std::collections::BTreeSet<Space>,
     /// The spaces that a read could not use.
     pub busy: std::collections::BTreeSet<Space>,
-    /// What each busy provider asked for itself.
-    pub behind: BTreeMap<Space, std::collections::BTreeSet<Space>>,
+    pub behind: Behind,
 }
 
 impl Attempt {
@@ -661,22 +670,20 @@ impl Live {
     }
 
     /// Marks a provider as busy if one of the spaces it asked for was, and
-    /// returns whether it did. Those spaces are busy as well, because whether
-    /// an event can wait depends on them too. A refresh reserves all that the
-    /// provider asked for before it reads the provider again.
+    /// returns whether it did. The spaces that were busy for the provider are
+    /// busy here too, because whether an event can wait depends on them. A
+    /// refresh reserves all that the provider asked for before it reads the
+    /// provider again.
     fn blocked_by(&self, provider: Space, mut attempt: Attempt) -> bool {
         if attempt.busy.is_empty() {
             return false;
         }
-        let own = self.core.space_id();
         let worker = &self.application;
-        worker
-            .behind
-            .borrow_mut()
-            .entry(provider)
-            .or_default()
-            .extend(attempt.all().filter(|&space| space != own));
-        attempt.busy.remove(&own);
+        let asked = attempt.all().collect();
+        let mut behind = worker.behind.borrow_mut();
+        merge_behind(&mut behind, attempt.behind);
+        merge_behind(&mut behind, [(provider, asked)].into());
+        attempt.busy.remove(&self.core.space_id());
         let mut busy = worker.busy_sources.borrow_mut();
         busy.insert(provider);
         busy.append(&mut attempt.busy);

@@ -2,8 +2,8 @@
 //! checked projections and durable receipts cross the socket boundary.
 
 mod compose;
-pub(in crate::directory) use compose::Attempt;
 pub use compose::Child;
+pub(in crate::directory) use compose::{Attempt, Behind, merge_behind};
 pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
@@ -102,8 +102,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The spaces that each busy provider asked for in the current turn.
-    pub behind: RefCell<BTreeMap<super::SpaceId, std::collections::BTreeSet<super::SpaceId>>>,
+    pub behind: RefCell<Behind>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,

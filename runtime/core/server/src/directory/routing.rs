@@ -2544,12 +2544,31 @@ impl Shared {
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
         let mut busy = std::mem::take(live.application.busy_sources.get_mut());
-        let behind = std::mem::take(live.application.behind.get_mut());
+        let mut behind = std::mem::take(live.application.behind.get_mut());
+        let id = live.core.space_id();
+        for spaces in behind.values_mut() {
+            spaces.remove(&id);
+        }
+        // The spaces that kept each source from being read. A provider with
+        // others behind it was not itself the obstacle.
+        let mut blockers: BTreeMap<SpaceId, BTreeSet<SpaceId>> = busy
+            .iter()
+            .map(|&source| {
+                let spaces = match behind.get(&source) {
+                    Some(asked) => asked
+                        .intersection(&busy)
+                        .filter(|&space| !behind.contains_key(space))
+                        .copied()
+                        .collect(),
+                    None => [source].into(),
+                };
+                (source, spaces)
+            })
+            .collect();
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
         let images = live.application.remote.take();
-        let id = live.core.space_id();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
         let candidates: Vec<_> = changes
             .iter()
@@ -2628,7 +2647,7 @@ impl Shared {
             self.catalog.replace_views(id, &edges)?;
             live.application.catalog_edges = edges;
         }
-        let mut retry = BTreeSet::new();
+        let mut retry = BTreeMap::new();
         live.application
             .foreign
             .get_mut()
@@ -2663,54 +2682,107 @@ impl Shared {
         }
         for (source, entries) in next {
             // Close the gap between pinning a cut and installing its watcher.
-            if busy.contains(&source) && !hidden(&source)
-                || images.changed(self.remote.as_ref(), source)
+            let changed = images.changed(self.remote.as_ref(), source)
                 || observed.get(&source).is_some_and(|old| {
                     old.cut.image().is_none()
                         && self
                             .heads
                             .get(source)
                             .is_none_or(|head| !old.cut.is_head(&head))
-                })
-            {
-                retry.insert(source);
+                });
+            if changed {
+                retry.insert(source, BTreeSet::new());
+            } else if busy.contains(&source) && !hidden(&source) {
+                retry.insert(source, blockers.remove(&source).unwrap_or_default());
             }
             live.application.watching.insert(source);
             watchers.entry(source).or_default().extend(entries);
         }
         drop(watchers);
-        for source in retry {
+        for (source, blockers) in retry {
             let mut spaces = dependencies.clone();
             spaces.extend(behind.get(&source).into_iter().flatten());
-            self.retry_source(id, source, spaces);
+            self.retry_source(id, source, spaces, &blockers);
         }
         Ok(())
     }
 
-    /// Refreshes the views of `id` that found `source` busy. The gate can
-    /// refuse one of `spaces`, which the refresh reserves. The next attempt
-    /// then follows the gate's next change.
-    fn retry_source(self: &Arc<Self>, id: SpaceId, source: SpaceId, spaces: BTreeSet<SpaceId>) {
-        let shared = self.clone();
-        self.tasks.spawn(async move {
-            loop {
-                let refresh = shared
-                    .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
-                    .await;
-                let Ok(Refreshed::Refused { space, changed, .. }) = refresh else {
-                    return;
+    /// Refreshes the views of `id` that read `source`, and reserves `spaces`
+    /// for them. `blockers` kept `source` from being read. While the gate
+    /// refuses all of them, another attempt would meet the same answer, so the
+    /// refresh follows the gate's next change for one of them.
+    fn retry_source(
+        self: &Arc<Self>,
+        id: SpaceId,
+        source: SpaceId,
+        spaces: BTreeSet<SpaceId>,
+        blockers: &BTreeSet<SpaceId>,
+    ) {
+        let mut refused = vec![];
+        for &space in blockers {
+            let changed = self.gate_changed(space);
+            if self.admit_local(space).is_ok() {
+                refused.clear();
+                break;
+            }
+            refused.push((space, changed));
+        }
+        // The caller holds the turn of `id`, so `id` has not departed yet.
+        let retry = |refused| {
+            let departed = self.departed_token(id);
+            self.tasks.spawn(self.clone().refresh_admitted(
+                id,
+                source,
+                spaces.clone(),
+                departed,
+                refused,
+            ));
+        };
+        if refused.is_empty() {
+            retry(None);
+        }
+        for (space, changed) in refused {
+            if self.gated.lock().unwrap().insert((id, source, space)) {
+                retry(Some((space, changed)));
+            }
+        }
+    }
+
+    /// Refreshes the views of `id` that read `source`, after the gate's next
+    /// change for the space in `refused`. The caller has added that wait to
+    /// `gated`. Ends when `id` departs.
+    async fn refresh_admitted(
+        self: Arc<Self>,
+        id: SpaceId,
+        source: SpaceId,
+        spaces: BTreeSet<SpaceId>,
+        departed: tokio_util::sync::CancellationToken,
+        mut refused: Option<(SpaceId, futures_util::future::BoxFuture<'static, ()>)>,
+    ) {
+        loop {
+            if let Some((space, changed)) = refused.take() {
+                let ended = tokio::select! {
+                    _ = self.stop.cancelled() => true,
+                    _ = departed.cancelled() => true,
+                    () = changed => false,
                 };
-                let retry = (id, source, space);
-                if !shared.gated.lock().unwrap().insert(retry) {
-                    return;
-                }
-                let stopped = shared.stop.run_until_cancelled(changed).await.is_none();
-                shared.gated.lock().unwrap().remove(&retry);
-                if stopped {
+                self.gated.lock().unwrap().remove(&(id, source, space));
+                if ended {
                     return;
                 }
             }
-        });
+            let refresh = self
+                .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
+                .await;
+            // Only `id` itself can be refused here.
+            let Ok(Refreshed::Refused { space, changed, .. }) = refresh else {
+                return;
+            };
+            if !self.gated.lock().unwrap().insert((id, source, space)) {
+                return;
+            }
+            refused = Some((space, changed));
+        }
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
@@ -3366,6 +3438,9 @@ impl Shared {
                     let changed = directory.gate_changed(space);
                     match directory.admit_local(space) {
                         Ok(permit) => turn.permit = permit,
+                        // Outside a wave a view can do without the space, or
+                        // finds that it is busy.
+                        Err(_) if ancestors.is_none() && space != id => continue,
                         Err(refusal) => {
                             let closed_unknown = matches!(
                                 refusal,
@@ -6609,6 +6684,79 @@ pub(super) mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A refresh leaves out a space that the gate refuses. A source that only
+    /// refused spaces keep from being read is read again after the gate
+    /// changes, also when they had left the host. The wait ends when the
+    /// reader leaves.
+    #[tokio::test]
+    async fn a_refresh_waits_for_the_gate_only_where_it_blocks_the_source() -> HostResult<()> {
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(crate::interconnect::GateTable::default());
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let shared = &directory.shared;
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        for n in [3, 5, 7] {
+            gate.open(&name(n), 1);
+        }
+        let (source, _) = create_seeded(&directory, &peer, 3)?;
+        let (reader, _) = create_seeded(&directory, &peer, 5)?;
+        let (other, _) = create_seeded(&directory, &peer, 7)?;
+        shared.tasks.close();
+        let settled = async || {
+            tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
+            assert!(shared.gated.lock().unwrap().is_empty());
+            HostResult::Ok(())
+        };
+        let retry = |blockers: &[SpaceId]| {
+            let blockers = blockers.iter().copied().collect();
+            shared.retry_source(reader, source, [source, other].into(), &blockers);
+        };
+
+        gate.seal(&name(3));
+        let refresh = shared.refresh_sources(
+            reader,
+            [source].into(),
+            None,
+            [source, other].into(),
+            false,
+            None,
+        );
+        assert!(matches!(refresh.await?, Refreshed::Done));
+        retry(&[source, other]);
+        settled().await?;
+
+        for leaves in [false, true] {
+            if leaves {
+                gate.forget(&name(3));
+                shared.evict(source).await?;
+            }
+            // One wait is enough for a space.
+            retry(&[source]);
+            retry(&[source]);
+            assert_eq!(
+                *shared.gated.lock().unwrap(),
+                [(reader, source, source)].into()
+            );
+            gate.open(&name(3), 2);
+            settled().await?;
+            gate.seal(&name(3));
+        }
+
+        retry(&[source]);
+        gate.seal(&name(5));
+        gate.forget(&name(5));
+        shared.evict(reader).await?;
+        settled().await
     }
 
     #[test]

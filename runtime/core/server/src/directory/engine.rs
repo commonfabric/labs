@@ -440,6 +440,7 @@ struct LinkReads {
     reserved: BTreeMap<SpaceId, super::create::Turn>,
     observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
     busy: std::collections::BTreeSet<SpaceId>,
+    behind: super::application::Behind,
     remote: super::remote::Pass,
 }
 
@@ -637,6 +638,7 @@ impl Live {
             .get_mut()
             .extend(&reads.busy);
         self.application.busy_sources.get_mut().extend(reads.busy);
+        super::application::merge_behind(self.application.behind.get_mut(), reads.behind);
     }
 }
 
@@ -868,6 +870,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         reads
             .busy
             .extend(attempt.busy.into_iter().filter(|&s| s != self.space));
+        super::application::merge_behind(&mut reads.behind, attempt.behind);
         for (space, cut) in observed {
             if cut.cut.image().is_some() {
                 continue;
