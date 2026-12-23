@@ -1309,6 +1309,32 @@ describe("calibrate", () => {
       });
     });
 
+    it("bounds each way of a suite neither of whose ways finished, where one way's stop raises nothing", () => {
+      // Run with coverage, the stop came before a correction of one would
+      // be passed; run without, it came after. A run with coverage then
+      // falls back on what a run without is charged, which its own stop
+      // does not raise.
+
+      const cut = (measured: boolean, stopped: number) => ({
+        suite: "s",
+        measured,
+        stopped,
+        units: 1,
+        passes: 1,
+        tests: 100,
+        floor: 0,
+      });
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [],
+        stopped: [cut(true, 5), cut(false, 300)],
+      }, TEST_DIALS);
+      expect(fitted.suites).toEqual({
+        s: { overhead: 0, correction: 3, unitOverhead: 0 },
+      });
+      expect(fitted.suitesWithCoverage).toEqual({});
+    });
+
     it("raises the other way's fit where a stopped batch run this way needs more", () => {
       const fitted = calibrate({
         setup: new Map(),

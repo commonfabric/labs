@@ -735,8 +735,8 @@ export function calibrate(
       // A fit of its own read from what tests took gives way to the bound.
       if (held !== base || (own !== undefined && own !== base)) {
         next.get(measured)!.set(suite, held);
+        nextPriced.add(key(measured, suite));
       }
-      nextPriced.add(key(measured, suite));
     }
     return { fits: next, priced: nextPriced };
   };
