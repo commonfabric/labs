@@ -26,6 +26,8 @@ pub enum Unreadable {
     /// The label of the reason (VIEW-83). It is public when the reader may
     /// not learn the reason.
     Refused(TimedLabel),
+    /// The label of the reason. The value can still arrive.
+    Syncing(TimedLabel),
     /// The space whose values an evaluation that can decide a commit may not
     /// read. This says nothing about the member itself.
     Withheld(WithheldSource),
@@ -39,6 +41,10 @@ pub(crate) fn transfer_export(
     audience: &TimedLabel,
 ) -> HostResult<MemberOutcome<Datum>> {
     use commonfabric_core_exec::across::transfer_observing;
+    let mut transfer = |reason| {
+        let reason = Datum::new(Value::Undefined, reason);
+        checked(transfer_observing(&reason, source, labels, audience)).map(|datum| datum.label)
+    };
     Ok(match export {
         Ok(export) => Ok(checked(transfer_observing(
             &export.datum,
@@ -46,12 +52,9 @@ pub(crate) fn transfer_export(
             labels,
             audience,
         ))?),
-        Err(Unreadable::Refused(reason)) => {
-            let reason = Datum::new(Value::Undefined, reason);
-            let reason = checked(transfer_observing(&reason, source, labels, audience))?;
-            Err(Unreadable::Refused(reason.label))
-        }
-        Err(withheld) => Err(withheld),
+        Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
+        Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
+        Err(Unreadable::Withheld(source)) => Err(Unreadable::Withheld(source)),
     })
 }
 
@@ -235,8 +238,8 @@ pub(crate) fn projected_member(
     let slot = (handle, interface, Some(export));
     world.member_values.get(&slot).cloned().or_else(|| {
         let mark = world.member_unavailable.get(&slot)?;
-        let reason = Value::Reason(UnavailableReason::Refused);
-        Some(Datum::new(reason, mark.label.clone()))
+        let reason = mark.reason().unwrap_or(UnavailableReason::Refused);
+        Some(Datum::new(Value::Reason(reason), mark.label.clone()))
     })
 }
 
@@ -475,6 +478,9 @@ impl Frame {
                 Err(Unreadable::Refused(reason)) => {
                     Err(Unreadable::Refused(labels.join_ids(&label, &reason)?))
                 }
+                Err(Unreadable::Syncing(reason)) => {
+                    Err(Unreadable::Syncing(labels.join_ids(&label, &reason)?))
+                }
                 value => value,
             };
             projected.push((slot, value));
@@ -506,6 +512,11 @@ impl Frame {
                 }
                 Err(Unreadable::Refused(reason)) => {
                     let missing = Datum::new(Value::Bool(true), reason);
+                    world.member_unavailable.insert(slot, missing);
+                    world.member_values.remove(&slot);
+                }
+                Err(Unreadable::Syncing(reason)) => {
+                    let missing = Datum::new(Value::Reason(UnavailableReason::Syncing), reason);
                     world.member_unavailable.insert(slot, missing);
                     world.member_values.remove(&slot);
                 }
@@ -625,7 +636,7 @@ impl Frame {
             return Err("Plan changed".into());
         }
         counters.take_failure_or_bound();
-        let mut output = match Evaluator::new(
+        let output = match Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -666,20 +677,6 @@ impl Frame {
             ),
             _ => None,
         };
-        match commonfabric_core_exec::eval::member::bare_fields(
-            decl.plan.executable(),
-            decl.plan.views[&view].query,
-            &mut output,
-            labels,
-            &mut 16_777_216,
-        ) {
-            Err(commonfabric_core_exec::Refusal::Limit) => {
-                report_export(decl, view, true);
-                let datum = self.over_limit(&output, floor, true, labels)?;
-                return self.projection(view, datum, labels);
-            }
-            value => checked(value)?,
-        }
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
@@ -715,13 +712,12 @@ impl Frame {
             })
             .ok_or("Unknown export")?;
         let mut datum = checked(row.field(column.field))?.clone();
+        // The reader gets the value whole, so it keeps its integrity (LABEL-116).
         for shape in [&row.record.label, &output.existence] {
-            if shape != &labels.public() {
-                datum.label = labels.join_ids(&datum.label, shape)?;
-            }
+            datum.label = labels.observe(&datum.label, shape)?;
         }
         if let Some(floor) = floor {
-            datum.label = labels.join_ids(&datum.label, floor)?;
+            datum.label = labels.declare(&datum.label, floor)?;
         }
         // A direct singleton copy carries the original field's evidence. Comparing
         // the resulting words alone cannot distinguish a copy from a computation.

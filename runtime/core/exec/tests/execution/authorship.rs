@@ -3125,6 +3125,75 @@ fn map_replacement_and_set_enumeration_keep_the_authors_of_keys_and_values() {
     assert_authored_row(&labels, &pair[&1], "replacement");
 }
 
+// The label of the presence stays on a value that the field holds, and the
+// evidence about the value stays valid.
+#[test]
+fn an_optional_field_of_a_record_holds_its_value_with_the_label_of_its_presence() {
+    let mut plan = fixture();
+    let optional = plan_type(&mut plan, TypeDef::Optional { value: INT });
+    let sparse = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    let record = TypeDef::Record {
+        fields: [(0, sparse)].into(),
+    };
+    let record = plan_type(&mut plan, record);
+    let both = record_type(&mut plan, &[record, record]);
+    let mut body = PureBody::new(vec![optional, optional]);
+    let built = body.record(record, &[ValueId(0)]);
+    let changed = Operation::RecordWith {
+        record: built,
+        fields: vec![RecordEntry {
+            field: 0,
+            value: ValueId(1),
+        }],
+    };
+    let changed = body.add(record, changed);
+    let result = body.record(both, &[built, changed]);
+    let function = body.finish(&mut plan, both, result);
+
+    let mut labels = LabelDictionary::new();
+    let secret = vec![vec![Atom::User("alice".into())]];
+    let evidence = vec![IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    }];
+    let [presence, content, expected] = [
+        (secret.clone(), vec![]),
+        (vec![], evidence.clone()),
+        (secret, evidence),
+    ]
+    .map(|(confidentiality, integrity)| {
+        let label = Label {
+            confidentiality,
+            integrity,
+        };
+        labels.intern(label).unwrap()
+    });
+    let present = |n| {
+        let value = Datum::new(Value::Int(n), content.clone());
+        Datum::new(Value::Some(value), presence.clone())
+    };
+    let absent = Datum::new(Value::Undefined, presence.clone());
+    for (args, held) in [
+        ([present(1), present(2)], [Some(1), Some(2)]),
+        ([absent.clone(), present(2)], [None, Some(2)]),
+        ([present(1), absent.clone()], [Some(1), None]),
+    ] {
+        let result = differential_result(&plan, function, args.into(), &mut labels);
+        for (index, held) in held.into_iter().enumerate() {
+            let Value::Record(records) = &*result.value else {
+                panic!("expected both records")
+            };
+            let Value::Record(fields) = &*records[&(index as u32)].value else {
+                panic!("expected a record")
+            };
+            let held = held.map(|n| Datum::new(Value::Int(n), expected.clone()));
+            assert_eq!(fields[&0], held.unwrap_or_else(|| absent.clone()));
+        }
+    }
+}
+
 #[test]
 fn a_pattern_reference_keeps_the_authors_of_its_bindings_through_a_list_and_record_with() {
     let mut plan = fixture();

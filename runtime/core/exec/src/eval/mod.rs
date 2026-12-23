@@ -576,9 +576,13 @@ impl<'a> Evaluator<'a> {
                 return Err(cfc::Cause::Policy.refused());
             }
         }
+        // Every way to call a handler ends here.
+        let mut args = args;
+        if let Some(event) = args.first_mut() {
+            types::event(self.plan(), definition.argument_row_type, event, labels)?;
+        }
         self.check_arguments(definition.function, &args)?;
         // Every dispatch path observes the event floor on the unchanged field.
-        let mut args = args;
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
             let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
             let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
