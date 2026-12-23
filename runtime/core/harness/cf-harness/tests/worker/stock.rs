@@ -905,6 +905,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             if index == 0 && change {
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
                 assert!(!saved.to_string().contains("acted"), "{saved}");
+                world.refused(1, "this turn holds no direct command");
                 let asked = String::from_utf8_lossy(&world.gateway.recorded()[0].body).into_owned();
                 assert_eq!(
                     asked.contains("material to read"),

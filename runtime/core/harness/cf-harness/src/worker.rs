@@ -396,10 +396,10 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
     })
 }
 
-/// The role of a prompt part labeled `label` in a run for `subject`. A label
-/// names who wrote a value and not what it was written for, so it never makes
-/// a direct command (AGENT-50, §18.3.1). Text of another person or of an
-/// outside source is quoted material.
+/// The role of a prompt part labeled `label` in a run for `subject`. The
+/// worker takes no stored text as a direct command because of its author: a
+/// label names who wrote a value and not what it was written for. Text of
+/// another person or of an outside source is quoted material.
 fn role(label: &Label, subject: &str) -> PromptRole {
     let another = label.0.integrity.iter().any(|atom| match atom {
         IntegrityAtom::AuthoredBy { sender, .. } => sender != subject,

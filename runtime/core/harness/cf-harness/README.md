@@ -155,8 +155,10 @@ A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
 other part is context. Under an enforcing mode, the run can make a changing call
 only to a tool whose provider declares a write sink. The mode must be
-`enforce-explicit`, and the sink must admit what the call carries. The built-in
-providers declare none.
+`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on

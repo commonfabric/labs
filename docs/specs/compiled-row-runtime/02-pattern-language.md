@@ -1355,8 +1355,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
-  somebody passes that person's words as a separate part, because a composed
-  part names no author. The spelling is a placeholder.
+  somebody stores that person's words in a field that declares authorship,
+  such as `AuthoredByCurrentUser<string>`, and passes the field as a separate
+  part. The label of any other field, or of a composed part, names no author.
+  The spelling is a placeholder.
 
   An invented example:
 

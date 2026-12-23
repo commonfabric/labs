@@ -106,6 +106,7 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     }));
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
+    world.refused(1, "this conversation may not be sent there");
     assert_eq!(world.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
     let event = turn_started(&world);
     let part = first_part(&event);
@@ -207,6 +208,7 @@ fn t_run_12_a_request_changes_no_order_whoever_wrote_its_prompt() {
         assert!(pattern.apply(&mut worker, &result, "done"));
         let event = turn_started(&world);
         assert_eq!(first_part(&event).role, role, "{author:?}");
+        world.refused(1, "this turn holds no direct command");
         assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
     }
 }
@@ -613,9 +615,10 @@ fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
 
 #[test]
 fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
-    // The call is still pending, or it returned while the worker was
+    // The call is still pending, or it took effect while the worker was
     // down. No provider is asked where another worker has claimed the request
-    // since, or where a changed profile refuses the restore.
+    // since, or where a changed profile refuses the restore. The declared sink
+    // lets a request place an order.
     for (resolved, taken, changed) in [
         (false, false, false),
         (true, false, false),
@@ -625,14 +628,20 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
         let asked = !taken && !changed;
         let mut pattern = Pattern::new();
         let mut script = bakery();
-        let list = script.calls.first_mut().unwrap();
-        list.then = Some(list.outcome.clone());
-        list.outcome = serde_json::from_value(json!({
+        script.tools.last_mut().unwrap().sink = Some(harness_records::Sink {
+            confidentiality: harness_records::Confidentiality(vec![]),
+            integrity: vec![],
+        });
+        let order = script.calls.last_mut().unwrap();
+        order.then = Some(order.outcome.clone());
+        order.outcome = serde_json::from_value(json!({
             "disposition": {"state": "pending", "on": "person"},
             "label": {"confidentiality": [], "integrity": []},
         }))
         .unwrap();
-        let mut world = World::with_endpoint(vec![calls("list_flavors", json!({}))], script, 0);
+        let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
+        world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        world.write_profiles();
         let worker = run_leased(&mut pattern, &world, LONG_LEASE);
         if changed {
             world.profile.loop_tools = vec![harness_records::LoopTool::ReportProgress];
@@ -668,7 +677,7 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
             )
             .unwrap();
         let expected = if resolved && asked {
-            "rye, spelt"
+            "placed"
         } else {
             "effect is unknown"
         };
