@@ -27,6 +27,10 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
+| 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | | | ☐ | | | ☐ | ☐ | not started; found while running SHOW-34 again |
+| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | | | ☐ | | | ☐ | ☐ | not started; still broken after #10874 |
+| 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
+| 28 | An ordinary page is not refused as too large (`SizeLimit`) | SHOW-45 | | | ☐ | | | ☐ | ☐ | being measured by the confirmer; free after that |
 
 ### Items that already have an owner
 
@@ -444,6 +448,74 @@ wish stores nothing, and the example under LANG-115 has a required home wish.
 - [ ] A root that is refused gets one error, and not `closing` on each try.
 - [ ] `PLAN_CHANGES` in `compiler/src/version.rs` has a line for the changed plan.
 
+### 25. A button can use an action of an instance of which the page shows nothing else
+
+Test patterns and steps: [`cases/25-action-only`](cases/25-action-only).
+
+**Fault.** A page holds a reference to another instance in the same space, and its button calls an action of that instance.
+When the page also shows a value of the instance, the press works. When it shows nothing of it, the press is refused with
+"This action is not allowed by the space's policy." `cf check`, `cf save` and `cf test` say nothing about it.
+
+**Cause.** Not found. The refusal is raised while the handler of the page runs (`report(…, "evaluate", …)` in
+`server/src/exec_core.rs`) and is an error of the host, not of a policy. My guess is that only an instance that the page
+reads is made ready for the event. Start with the callers of `compose_inputs` in `server/src/exec_core/provider.rs`.
+
+**Build.**
+- An action can be called through a reference that the page holds, whether or not the page reads anything else from it.
+- An error of the host is not reported to the person as a decision of the space's policy.
+
+**Confirm.**
+- [ ] `action-only` works like `reads`, right after the server starts and later.
+- [ ] It also works when the reference is a field of a list row, and when the instance has been replaced by another one since
+  the page was opened.
+- [ ] Somebody who may not write in the space is still refused.
+- [ ] An action that needs the owner is still refused for everybody else.
+- [ ] A reference to an instance that was removed gives one clear message, and the rest of the page stays.
+- [ ] `cf test` gives the same answer as the browser for both folders.
+
+### 26. A button in another view can use an action that also writes a tab value
+
+Test patterns: `verb-with-tab-state`, now in [`cases/26-tab-value`](cases/26-tab-value).
+
+**Fault.** The board's `finish` writes a shared field and clears a `PerSession` field. The board's own button, `cf call` and
+`cf test` can use it. A button in another view cannot: "This action is not allowed by the space's policy." Without the line
+that writes the `PerSession` field, the button works. I ran both on `eaf2a5ecd3`, which has #10874.
+
+**Build.** The person has a tab that shows the other view and may have none that shows the board. Decide which one `held`
+means, write it in the specification and make all four ways agree. My proposal: the value belongs to the tab in which the
+person pressed. If that is not possible, the compiler refuses to export such an action, with a message that names the field.
+
+**Confirm.**
+- [ ] The press in the view sets `free`, and the board says so.
+- [ ] A value that the same person has in another tab of the board does not change.
+- [ ] The board's own button and `cf call` do what they did before.
+- [ ] `cf test` finds the difference if there still is one.
+
+### 27. A refused press leaves the page as it is
+
+Test pattern and script: [`cases/27-refused-press`](cases/27-refused-press).
+
+**Fault.** Two people press at the same moment. The server refuses the later press with `evidence`, which is right, because the
+words on that person's screen have moved to another list. That person then loses the whole page: "Pattern subscription refused".
+Only loading the page again brings it back.
+
+**Where to look first,** from reading: `onSubscriptionRefused` in `lib-shell/src/row/mount.ts` treats every refused
+subscription as the end of the page, also when it is a later request of a page that is already open. I did not find which
+request is refused or why. The server's log does not say either. Smaller patterns, in which one row leaves a list or moves to
+a second one, keep the page (`one-paragraph.md`, case 1).
+
+**Build.**
+- Find the request that is refused, and correct its cause.
+- A page that is open stays when a later request for it is refused, and asks again from the current state. It is replaced only
+  when the person may no longer see it.
+- The server writes a line with the reason when it refuses a subscription.
+
+**Confirm.**
+- [ ] The script keeps the page in 5 of 5 runs, and shows the new words and one message about the refused press.
+- [ ] The person can press again at once, and what they typed elsewhere on the page is still there.
+- [ ] A person whose access is taken away still loses the page.
+- [ ] It also holds on a page that embeds another view, and for a refusal with `not-found`.
+
 ## Batch 2
 
 Not to be started yet. The confirmer writes a spec for each when batch 1 is under way.
@@ -485,19 +557,21 @@ same builder as batch 1.
 5. Every compiler error has a place in the source.
 6. The same component twice in one view says what to do, and not "use separate declarations".
 
-## To be run again by the confirmer
+## Run again by the confirmer
 
-What is still broken on `main` gets an item here.
+Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browser was Chrome.
 
-| Id | What | Known so far |
+| Id | What | Result |
 | - | - | - |
-| SHOW-4 | A verb that also writes a tab value is refused when a button in another view presses it | #10874 is merged |
-| SHOW-5 | A component that is given a list or an action fails in the browser | Actions: #10798, merged. Lists: #10908 |
-| SHOW-6 | Saving the previous source again is refused | Thought to be fixed by #10861 |
-| SHOW-27 | After about 30 installations a save is refused and the space is gone until a restart | Seen once |
-| SHOW-28 | `cf save` says only `fault` when compiling takes more than 10 seconds | |
-| SHOW-29 | A part of a page cannot call a verb without arguments | |
-| SHOW-32 | A refused signature replaces the page with an error | |
-| SHOW-33 | No waiting state inside labeled groups and in full-width pages | |
-| SHOW-34 | A board called from another view finds no profile of the caller | Compare with #10875 |
-| SHOW-35 | A reader's button cannot send a verb that `cf call` can | Compare with #10875 |
+| SHOW-4 | A verb that also writes a tab value, pressed in another view | **Still broken.** Item 26 |
+| SHOW-5 | A component that is given a list or an action | An action works. A list still fails with "Core ABI call failed"; #10908 is newer than this build, to be run again |
+| SHOW-6 | Saving the previous source again is refused | **Works.** Narrow, wide, narrow and wide again were all saved |
+| SHOW-27 | After about 30 installations a save is refused | **Not seen** with 42 installations in one space, and no WAL message in the log |
+| SHOW-28 | `cf save` says only `fault` when compiling takes too long | **Half done.** The server's log now names the deadline. `cf save` still says `"status":"fault"` with no reason |
+| SHOW-29 | A part of a page cannot call a verb without arguments | **Still broken,** in both spellings |
+| SHOW-32 | A refused signature replaces the page with an error | **Still broken.** Item 27 |
+| SHOW-33 | No waiting state inside labeled groups, lists and full-width pages | **Still broken,** in all three. A plain button on the same page shows it |
+| SHOW-34 | A board called from another view finds no profile of the caller | **Works** in the same space, three times right after a start of the server and once later. Calls into another space are #10875. Found on the way: item 25 |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | **Still broken:** `not-found`. `cf call` by the same person is committed |
+
+SHOW-28, 29, 33 and 35 are small and have no item yet. Whoever takes one adds a line to the status table.
