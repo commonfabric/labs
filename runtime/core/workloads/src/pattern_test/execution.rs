@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::{Session, resolve_readers},
+    cfc::{self, Session, resolve_readers},
     client::views,
     eval::{EventOrigin, OutputRow, QueryBindings},
     runtime::{
@@ -26,6 +26,28 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
+
+/// Starts the failure of a view with a declaration that no style can hold.
+pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
+
+/// Returns the first refused declaration that a computed style in `delivered`
+/// holds.
+fn refused_style(plan: &ExecutablePlan, delivered: &views::Delivered) -> Option<String> {
+    plan.templates.values().find_map(|template| {
+        let query = plan.views[&template.view].query;
+        let rows = delivered
+            .iter()
+            .filter(|((id, _), _)| *id == query)
+            .flat_map(|(_, output)| &output.rows);
+        rows.flat_map(|row| template.holes.values().map(move |hole| (row, hole)))
+            .filter(|(_, hole)| hole.sink == SinkClass::Style)
+            .find_map(|(row, hole)| {
+                let style = cfc::disclosure_text(plan, hole.ty, row.field(hole.field).ok()?)?;
+                let refused = commonfabric_core_verify::refused_declaration(&style)?;
+                Some(refused.trim().to_owned())
+            })
+    })
+}
 
 /// DATA-43 test creation accepts an empty Members input. Ordinary
 /// arrays carry their own membership labels, including when empty.
@@ -757,11 +779,33 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(views::Delivered, Snapshot)> {
+        let mut snap = self.readable(actor, index, view)?;
+        self.demand(actor, index, view, &mut snap)?;
+        let delivered = self.delivered(index, view, params, &snap)?;
+        Ok((delivered, snap))
+    }
+
+    /// Returns what the session of `actor` reads `view` from, if it can.
+    pub(super) fn readable(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: ViewId,
+    ) -> Result<Snapshot> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
-        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
+        self.snapshot_for_view(actor, index, Some(view))
+    }
+
+    /// Evaluates `view` over `snap` as the server delivers it.
+    pub(super) fn delivered(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -864,19 +908,23 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            views::check(
+            if let Err(error) = views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            )
-            .map_err(|e| format!("display refused: {e:?}"))?;
+            ) {
+                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+                return Err(match refused_style(&plan, &delivered) {
+                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
+                    None => format!("display refused: {error:?}"),
+                });
+            }
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(

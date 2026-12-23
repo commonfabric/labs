@@ -43,6 +43,94 @@ export const web = test("presses the web button",t=>{
 }
 
 #[test]
+fn a_refused_style_fails_a_test_that_never_looks_at_the_view() {
+    let source = r#"import {pattern, handler, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {css:Default<string,"color: red">; rows:Default<{css:string}[],[]>};
+const paint = handler<string,State>((css,s)=>{s.css=css;});
+const add = handler<string,State>((css,s)=>{s.rows.push({css});});
+export const Page = pattern((s:PatternState<State>)=>({
+    paint:paint(s),
+    add:add(s),
+    count:s.rows.length,
+    [UI]: <ul style={s.css}>{s.rows.map(row=><li style={`width: 1px; ${row.css}`}>a</li>)}</ul>
+}));"#;
+    let report = |step: &str, rows: u32| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("reads only an output",t=>{{
+    const ada=t.owner("Ada");
+    const page=Page({{}});
+    return [{step} ada.sees(page.count,{rows})];
+}});"#
+            ),
+        )
+    };
+    assert_eq!(report("", 0).kind, ResultKind::Passed);
+    let accepted = report(r#"ada.sends(page.paint,"color: blue"),"#, 0);
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let failure = |report: &commonfabric_core_workloads::pattern_test::Report| {
+        assert_eq!(report.kind, ResultKind::TestFailed);
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert_eq!(failure.step, "the end of the test");
+        assert!(failure.detail.contains("`float: left`"), "{report}");
+    };
+    failure(&report(
+        r#"ada.sends(page.paint,"color: red; float: left"),"#,
+        0,
+    ));
+    failure(&report(r#"ada.sends(page.add,"float: left"),"#, 1));
+}
+
+#[test]
+fn styles_are_checked_for_each_session_and_other_refusals_are_not() {
+    let source = r#"import {pattern, UI, type Confidential, type Default, type PatternState,
+  type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = {
+  css: string;
+  staff: Principal[];
+  names: Confidential<Default<string[], []>, readonly [UserRole<"staff">]>;
+};
+export const Page = pattern((s: PatternState<State>) => ({
+  shown: "yes",
+  [UI]: <ul style={s.css}>{s.names.map(name => <li>{name}</li>)}</ul>,
+}));"#;
+    let report = |css: &str, step: &str| {
+        list_test(
+            source,
+            &format!(
+                r#"import {{control, test}} from "@commonfabric/pattern-language/test";
+import {{Page}} from "./main.tsx";
+export const styles = test("shows names to staff",t=>{{
+  const ada = t.owner("Ada");
+  const lin = t.reader("Lin");
+  const sam = t.writer("Sam");
+  const page = Page({{css: "{css}", staff: [sam], names: ["Fig"]}});
+  return [{step}];
+}});"#
+            ),
+        )
+    };
+    // Only Sam can read the view.
+    let looks = report(
+        "color: red",
+        r#"lin.sees(control("li", "").textContent, "")"#,
+    );
+    let failure = looks.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.detail, "projection refused: Refused", "{looks}");
+
+    let reads = r#"lin.sees(page.shown, "yes")"#;
+    let accepted = report("color: red", reads);
+    assert_eq!(accepted.kind, ResultKind::Passed, "{accepted}");
+    let refused = report("float: left", reads);
+    let failure = refused.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, "the end of the test");
+    assert!(failure.detail.contains("`float: left`"), "{refused}");
+}
+
+#[test]
 fn provider_queries_read_the_current_argument_and_provider_rows() {
     let app = r#"import {handler, pattern, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
 type Board = InstanceRef<{

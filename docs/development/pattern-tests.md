@@ -108,7 +108,10 @@ It uses the core's admission, handler, commit, and labeled read paths.
   `ada.reviews(button("Reserve"), "Reserve", "Bakery", ["Bakery"])`
   to assert the exact declaration before signing. A control bound to the
   same handler without an action and a direct `sends` supply no evidence.
-  Layout, focus, styles, and host element behavior are outside the test.
+  Layout, focus, and host element behavior are outside the test. After the
+  last step, the runner renders the view of each instance that the test
+  created, for each session that can read it. The test fails if a computed
+  `style` holds a declaration that no style can hold.
   When a template maps an array field to controls, the runner reads the array
   for the acting principal at each step. Each occurrence keeps its own event
   arguments, even for repeated values. An empty array requires the same read

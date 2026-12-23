@@ -550,14 +550,11 @@ fn inline_style(css: &str, key: &str) -> Result<String> {
 }
 
 impl Runner<'_> {
-    fn control_projection(
-        &mut self,
-        actor: usize,
-        index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    /// Returns the view that shows the pattern in a browser.
+    fn presentation(&self, index: usize) -> Option<ViewId> {
         let source = self.instances[index].source;
         let root = &source.plans.last().unwrap().root;
-        let view = self.instances[index]
+        self.instances[index]
             .plan
             .verified()
             .interface
@@ -568,9 +565,46 @@ impl Runner<'_> {
                     .copied()
                     .map(ViewId)
             })
-            .ok_or("pattern has no view")?;
+    }
+
+    fn control_projection(
+        &mut self,
+        actor: usize,
+        index: usize,
+    ) -> Result<(ViewId, client::views::Delivered)> {
+        let view = self.presentation(index).ok_or("pattern has no view")?;
         let (projection, _) = self.projection(actor, index, view, None)?;
         Ok((view, projection))
+    }
+
+    /// Renders the view of every instance that computes a style, for each
+    /// session that can read it, and reports a declaration that no style can
+    /// hold. On a server, such a view shows nothing, which a test that reads
+    /// only outputs would miss. This starts no request that a view demands.
+    pub(super) fn check_styles(&mut self) -> Result<()> {
+        for index in 0..self.instances.len() {
+            let computed = self.instances[index]
+                .plan
+                .verified()
+                .templates
+                .values()
+                .flat_map(|template| template.holes.values())
+                .any(|hole| hole.sink == SinkClass::Style);
+            let Some(view) = self.presentation(index).filter(|_| computed) else {
+                continue;
+            };
+            for actor in 0..self.session_principals.len() {
+                // Another refusal, such as a missing role, is for a step to expect.
+                if let Err(error) = self
+                    .readable(actor, index, view)
+                    .and_then(|snap| self.delivered(index, view, None, &snap))
+                    && error.starts_with(execution::REFUSED_STYLE)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {

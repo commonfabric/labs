@@ -9,6 +9,7 @@ mod list;
 mod presence;
 mod selection;
 mod style;
+pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =
     "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
