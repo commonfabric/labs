@@ -607,7 +607,7 @@ impl Schema {
             Column::Owner => ("owner".into(), Kind::Ref),
         };
         let key = match column {
-            Column::Field(_) if kind == Kind::Number => format!("substr({name}, 1, 8)"),
+            Column::Field(_) => kind.order_expression(&name),
             _ => name.clone(),
         };
         (name, key, kind)
