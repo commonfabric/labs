@@ -1065,7 +1065,7 @@ it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
     );
     await writer(room);
     await open(room);
-    const guest = page.frameLocator("cf-iframe iframe").frameLocator("iframe");
+    const guest = page.frameLocator("cf-iframe iframe");
     await guest.getByText("true", { exact: true }).waitFor();
     const press = async (name: string) => {
       await page.getByRole("button", { name, exact: true }).click();

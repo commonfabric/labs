@@ -75,11 +75,8 @@ const PARTS: readonly {
   },
 ];
 
-/** The tests that drive the shell and its hosts in WebKit as well as Chrome. */
-const WEBKIT = [
-  "runtime/shell/test/row-entry.test.ts",
-  "runtime/shell/test/row-host-browser.test.ts",
-];
+/** The test that drives the shell's hosts in WebKit as well as Chrome. */
+const WEBKIT = "runtime/shell/test/row-host-browser.test.ts";
 
 /** The test of the harness console, which its own task builds for. */
 const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
@@ -164,12 +161,12 @@ export async function loadNativeSuites(root: string): Promise<Suite[]> {
     fileSuite({
       id: "native",
       needs: ["deno", "browser", "cargo", "binaryen"],
-      parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
+      parts: partsOf(files.filter((file) => file !== WEBKIT)),
     }),
     fileSuite({
       id: "native-webkit",
       needs: ["deno", "browser", "cargo", "binaryen", "webkit"],
-      parts: partsOf(files.filter((file) => WEBKIT.includes(file))),
+      parts: partsOf(files.filter((file) => file === WEBKIT)),
     }),
     commandSuite({
       id: "patterns",

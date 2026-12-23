@@ -1365,41 +1365,18 @@ presence.
   starts from `default-src 'none'`. It admits the one script by its hash, the
   compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
-  It admits no connection, no frame, and no form target. A `srcdoc` document
-  also runs under the policy of the document that embeds it. The shell's page
-  admits no inline script but its own (CLIENT-133), so the shell places each
-  guest inside a _holder_: a document the server serves at `/.guest`, which
-  the shell loads in a frame with the same `sandbox` attribute. The holder
-  makes the guest's frame from the message its embedder sends once and passes
-  it the bridge's port. It then takes only the color scheme of the page around
-  it, which keeps a transparent guest transparent. It accepts messages only
-  from its embedder, and only where that is a page of the server's own origin.
-  A host page on another origin embeds the guest itself. The holder's policy
-  has `frame-src 'none'`, and a host page that shows guests states it in its
-  own. This restricts where a guest can navigate its own frame: the browser
-  loads `about:srcdoc` under this policy and blocks HTTP navigation by
-  `location.href`, a refresh directive, or a link click before sending a
-  request, including to the shell's own origin. A guest has no network access.
-  The frame receives only the grants its guest node states (LANG-133). The
-  `pointer-lock` grant adds the `sandbox` token that allows it, `gamepad` lets
-  the frame read controllers, and `autoplay` lets media start with no gesture.
-  A frame whose node states none has none of them. No declaration grants
-  fullscreen, which would let a guest cover a surface the shell draws
-  (CLIENT-73), or a camera, a microphone, a location, or a read of the
-  clipboard.
-- **CLIENT-133.** The server sends the shell's page with a content security
-  policy that starts from `default-src 'none'`. It admits scripts from the
-  server's own origin, the inline scripts written in the page by their hashes,
-  and the compilation of WebAssembly. It admits no other inline script, no
-  event-handler attribute, no script from another origin or from a `data:` or
-  `blob:` location, and no JavaScript made from a string. Workers, frames, and
-  connections come from the server's own origin. Images and media come from
-  any location, because a pattern may show them, and a file a person uploads is
-  shown from a `blob:` location. The policy admits no plugin, no `base`
-  element that changes the page's address, and no form target. It names no
-  exception for a development server. A host that serves the shell's build from
-  its own origin sets its own policy. The policy does not protect the page
-  from a script the server itself serves.
+  It admits no connection, no frame, and no form target. The shell serves its
+  own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
+  where a guest can navigate its own frame: the browser loads `about:srcdoc`
+  under this policy and blocks HTTP navigation by `location.href`, a refresh
+  directive, or a link click before sending a request, including to the
+  shell's own origin. A guest has no network access. The frame receives only
+  the grants its guest node states (LANG-133). The `pointer-lock` grant adds
+  the `sandbox` token that allows it, `gamepad` lets the frame read
+  controllers, and `autoplay` lets media start with no gesture. A frame whose
+  node states none has none of them. No declaration grants fullscreen, which
+  would let a guest cover a surface the shell draws (CLIENT-73), or a camera,
+  a microphone, a location, or a read of the clipboard.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -1624,7 +1601,6 @@ presence.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
-| The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1757,18 +1733,6 @@ run in a native application in place of a browser.
   evidence. A guest whose declaration grants pointer lock, a gamepad, and
   autoplay uses each, and the same guest with no grants is refused each. A
   request for fullscreen is refused whatever the declaration states.
-  Each attempt to reach a location or another window is made both by a guest
-  its page embeds and by one in the server's holder document.
-- **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
-  added to the shell's page holds an inline script, an event-handler
-  attribute, a script from another origin, and one from a `data:` location,
-  and the page adds an inline script, a script from a `blob:` location, and a
-  `base` element while it runs. None of the scripts runs, no request reaches
-  the other origin, and the page's base address does not change. The same
-  markup runs on the same page sent with no policy. Under the policy, a person
-  signs in, a pattern with a guest frame is drawn and commits, and Members,
-  History, Inspector, an update of the build, and the embedded form of the
-  page work with no violation reported.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within

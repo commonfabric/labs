@@ -20,7 +20,6 @@ mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "ws"] }
-base64 = "0.22"
 commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-abi = { path = "../abi" }
