@@ -47,6 +47,18 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+If a function that computes a displayed value throws, that value shows nothing
+and the rest of the view stays. Use `isUnavailable` to show something in its
+place, as in `{isUnavailable(total) ? "Check the amounts" : total}`. A control
+that would send the failed value is refused, and a child that would receive it
+is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
+row's value is missing. An object keeps its other properties when one of them
+failed, and an array that holds a failed element, such as `orders.map(price)`,
+is unavailable as a whole. A list whose filter, order or
+number of rows cannot be computed makes the whole view unavailable. So does a
+statement that only checks something, such as `check(state.total)`. Inside the
+function of a row, such a statement makes only that row's values unavailable.
+
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
 compares with the row, runs for each row.
@@ -116,8 +128,8 @@ can grow past that.
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
-rest of the page. Without the test, the whole page is unavailable to that
-reader.
+rest of the page. Without the test, the whole page is unavailable to a reader
+who has no access. If the provider failed, only what shows the title is empty.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
@@ -183,7 +195,8 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field has another type, or a field without `?` is missing,
 the event is refused and changes nothing. The message names the place, for
-example `JSON.parse at [2].loaves: expected a number, found a string`.
+example `JSON.parse at [2].loaves: expected a number, found a string`. In a
+view, such a result is unavailable, and the other values stay.
 
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
@@ -202,6 +215,61 @@ more.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Read a response and its headers
+
+In a pattern's body, a GET request with `fetch` gives the status, the text and
+the headers of the response. A handler sends its request and gets no answer.
+List the headers that you read in the request. For example, a service that sends
+a long list in pages names the next page in `Link`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  fetch,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type State = { path: string };
+
+export default pattern((s: PatternState<State>) => {
+  const page = fetch({
+    url: s.path,
+    responseHeaders: ["Link", "Retry-After"],
+    freshness_interval_ms: 60_000,
+  });
+  const response = page.result;
+  return {
+    [UI]: (
+      <div>
+        {page.pending && <p>Loading</p>}
+        {page.error && <p>The request failed: {page.error}</p>}
+        {response && (response.ok ? <pre>{response.text}</pre> : (
+          <p>
+            The service answered {response.status}. Try again in{" "}
+            {response.headers.get("Retry-After") ?? "some"} seconds.
+          </p>
+        ))}
+        {response?.headers.get("Link") && <p>There are more pages.</p>}
+      </div>
+    ),
+  };
+});
+```
+
+`headers.get` takes a name from `responseHeaders`, written the same way, and
+gives `undefined` if the response has no such header. The server that runs the
+pattern has to allow each header for the destination. If it does not, `error` is
+`Destination`, nothing is sent, and the server prints the name of the header.
+Cookies and authentication headers never reach a pattern.
+
+A response is stored and used again, whatever its status is. This page asks
+again after a minute because it sets `freshness_interval_ms`.
+
+Use `fetchText` or `fetchJson` if you need only the body. They give an error for
+a status outside 200 to 299.
 
 ## Tell `null` from a missing value
 
@@ -228,9 +296,14 @@ string.
 `undefined`. If you have to tell a missing row from a missing note, check the
 row first.
 
-A stored field cannot hold `null` yet. If a missing value can stand for `null`,
-store it in an optional field: `issue.closed = closed === null ? undefined :
-closed`. The stored field then no longer tells the two apart.
+Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
+`Set` of the values of a field and a `===` on a stored field keep a missing
+value, `null` and a value apart. A view shows nothing for `null` and for a
+missing value. To sort by such a field, choose a value for `null` first.
+
+An update of an installed pattern cannot add `null` to the type of a stored
+field, or remove it. Add a new field instead. An iframe guest cannot receive or
+send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -282,6 +355,91 @@ menu while each tab keeps separate notes. Leave the notes out of the request.
 If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
+
+**Model requests for each row.** Call `generateText` or `generateObject` in a
+`map` over stored rows to ask one question for each row. To keep the answers,
+pass each one to `once`. The answers are then stored even when nobody has the
+pattern open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  generateText,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  topic?: string;
+}
+interface State {
+  reviews: Review[];
+}
+
+const setTopic = handler<{ review: Review; topic: string }, State>(
+  ({ review, topic }) => {
+    review.topic = topic;
+  },
+);
+
+export default pattern((s: PatternState<State>) => {
+  const save = setTopic(s);
+  return {
+    save,
+    waiting: s.reviews.map((review) => {
+      const answer = generateText({
+        system: "Name the topic of this review in one word.",
+        prompt: review.text,
+      });
+      const event = answer.result
+        ? { review, topic: answer.result }
+        : undefined;
+      return once(save, event, review.text).pending;
+    }),
+    [UI]: (
+      <ul>
+        {s.reviews.map((review) => <li>{review.topic ?? "Waiting"}</li>)}
+      </ul>
+    ),
+  };
+});
+```
+
+- Adding a review sends one request. Rows with equal prompts share one
+  request and its answer.
+- Editing the text sends a new request. The third argument of `once` lets the
+  new answer replace the stored topic. Without it, only the first answer is
+  stored. An answer to the old text that arrives later is not stored.
+- A failed request is not repeated. Store `answer.error` in the same way to
+  show it.
+- Each call site sends at most 64 requests per second for rows with the same
+  readers, or `maxRequests` if you set it. The rest follow in the next
+  seconds. Nothing limits the number of requests per day, so importing 5,000
+  reviews sends 5,000 requests.
+- Keep such a list to about 100 rows for now. The server goes through the whole
+  list again for each answer that it stores. Storing 100 answers took 3 seconds
+  of processor time, 250 took 12, and 1,000 took 105. The other events of the
+  space wait while it stores the answers that have arrived. One more review in
+  a list of 1,000 took 0.4 seconds.
+- Write the instruction in `system` and pass the stored text as `prompt`. The
+  rows of a long list share the work of one evaluation ("Send an event for each
+  row" below). With 1,000 reviews, a review of up to about 7,800 characters is
+  sent, and with 5,000 reviews one of up to about 1,400. A text that you build,
+  as in `` `Name the topic: ${review.text}` ``, costs four times as much. A
+  review that is too long sends nothing, and the server's log names the call.
+- Write the `map` directly over the stored list, or over its `filter`,
+  `toSorted` or `slice`. In a list that the pattern returns, as `waiting`
+  above, the callback cannot use a constant that is computed before the `map`.
+  Write that expression in the request.
+- In a test, each `mock("model", { ok: "price" })` supplies one reply. The rows
+  get the replies in the order of the list.
+- A pattern used as an element, such as `<Card text={review.text} />`, cannot
+  make a request. Make the request in the outer pattern and pass the answer to
+  the element.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,

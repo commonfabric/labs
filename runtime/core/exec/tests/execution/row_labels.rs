@@ -28,10 +28,12 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
-    fn source(list: &str) -> String {
+    fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, principalOf, type Default, type PatternState}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
+{functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
@@ -42,7 +44,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list`, an expression over the state `s` and the verb `send`.
     pub fn new(list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(list));
+        Self::with_functions("", list)
+    }
+
+    /// Compiles `list` with functions that it can call.
+    pub fn with_functions(functions: &str, list: &str) -> Self {
+        let compiled = compile_pattern(&Self::source(functions, list));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -107,9 +114,39 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.rows.get_mut(&key).unwrap().existence = label;
     }
 
+    /// Evaluates the list without the tasks that Alice may not read. Returns
+    /// it and those tasks.
+    pub fn skip(&mut self) -> (QueryOutput, Vec<Id>) {
+        let relation = self.relation();
+        let query = self.plan.views.values().next().unwrap().query;
+        self.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
+        self.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let skipped = std::cell::RefCell::new(vec![]);
+        let audit = |row: &RowKey| {
+            skipped.borrow_mut().push(row.id);
+            Ok(())
+        };
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        evaluator.audit = Some(&audit);
+        let mut counts = EvalCounters::default();
+        let output = evaluator.query(query, &[], &mut self.labels, 65536, &mut counts);
+        (output.unwrap(), skipped.into_inner())
+    }
+
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
     /// reference interpreter, which have to agree.
-    fn list(&mut self) -> Result<QueryOutput, Refusal> {
+    pub fn list(&mut self) -> Result<QueryOutput, Refusal> {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -158,6 +195,34 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             (direct, expected) => panic!("{:?} {:?}", direct.as_ref().err(), expected.err()),
         }
         direct
+    }
+
+    /// Reads the list as a view does, where a failed row fails by itself. In a
+    /// pattern with a user interface this is the list that it renders.
+    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        // The view of a model request has its row as a parameter.
+        let mut queries = self.plan.views.values().map(|view| view.query);
+        let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
+        let query = queries.rfind(is_list).unwrap();
+        Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .available_query(
+            query,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        )
     }
 
     /// Checks that `value` has every label that `expected` has.
@@ -476,6 +541,41 @@ fn a_fault_in_one_row_refuses_the_list() {
 }
 
 #[test]
+fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
+    // The private text decides whether the second row fails.
+    let list = r#"{ list: s.tasks.map((t) => ({ v: "x".repeat(t.text === "a" ? -1 : 1) })) }"#;
+    let mut shown = Vec::new();
+    for secret in ["a", "z"] {
+        let mut tasks = with_secret(list, secret);
+        let public = tasks.labels.public();
+        let rows = tasks.view().unwrap().rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].record.reason().is_some(), secret == "a");
+        assert_ne!(rows[1].record.label, public);
+        shown.push([0, 2, 3].map(|i| {
+            let record = &rows[i].record;
+            assert!(record.reason().is_none() && record.label == public);
+            let mut text = String::new();
+            show(record, &public, &mut text);
+            (rows[i].id, text)
+        }));
+    }
+    assert_eq!(shown[0], shown[1]);
+}
+
+#[test]
+fn a_view_that_a_row_ends_covers_the_rows_before_it() {
+    // The last row fails for a public reason, after the private text was read.
+    let list = r#"{ list: s.tasks.filter((t) => t.text !== "z" && "x".repeat(t.rank === 4 ? -1 : 1) === "x").map((t) => ({ v: t.rank })) }"#;
+    let mut tasks = with_secret(list, "a");
+    let public = tasks.labels.public();
+    let Err(unavailable) = tasks.view() else {
+        panic!("a failed filter has no result")
+    };
+    assert_ne!(unavailable.label, public);
+}
+
+#[test]
 fn a_fault_has_the_label_of_every_row_read() {
     for list in [
         "{ list: s.tasks.filter((t) => t.text !== \"z\").map((t) => ({ v: t.rank })) }",
@@ -544,40 +644,10 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     tasks.insert(1, PUBLIC, "a", None);
     tasks.insert(2, private(), "b", None);
     tasks.insert(3, bob, "c", None);
-    let relation = tasks.relation();
-    let query = tasks.plan.views.values().next().unwrap().query;
-    tasks.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
-    tasks.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
-    let verified = verify_plan(&tasks.plan).unwrap();
-    let alice = session(&tasks.labels, "alice", 1);
-    let identity = SpaceIdentity::new(&[8; 32]);
-    let (bindings, authority) = Default::default();
-    let skipped = std::cell::RefCell::new(vec![]);
-    let audit = |row: &RowKey| {
-        skipped.borrow_mut().push(row.id);
-        Ok(())
-    };
-    let mut evaluator = Evaluator::new(
-        &verified,
-        &tasks.world,
-        &alice,
-        &identity,
-        &bindings,
-        &authority,
-    );
-    evaluator.audit = Some(&audit);
-    let output = evaluator
-        .query(
-            query,
-            &[],
-            &mut tasks.labels,
-            65536,
-            &mut Default::default(),
-        )
-        .unwrap();
+    let (output, skipped) = tasks.skip();
     let own = tasks.labels.intern(private()).unwrap();
     let labels: Vec<_> = output.rows.iter().map(|row| &row.record.label).collect();
     assert_eq!(labels, [&tasks.labels.public(), &own]);
     assert_eq!(output.existence, own);
-    assert_eq!(skipped.into_inner(), [row_id(3)]);
+    assert_eq!(skipped, [row_id(3)]);
 }

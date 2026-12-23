@@ -774,6 +774,26 @@ impl Machine<'_, '_, '_> {
             Issue { .. } => {
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                if let Some(owner) = owner {
+                    self.arg(frame, *owner)?;
+                }
+                let query = self.plan.rules[rule].query;
+                let arguments = self.frozen_args(frame, arguments)?;
+                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                // No answer is stored here, so the request is pending. Which
+                // request it is depends on everything that it holds.
+                let mut parts = vec![&asked];
+                while let Some(part) = parts.pop() {
+                    self.operand(&part.label)?;
+                    parts.extend(part.children());
+                }
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
             Embedding { sink, text } => {
                 let mut input = self.arg(frame, *text)?;
                 let binding = self

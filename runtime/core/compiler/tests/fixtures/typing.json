@@ -129,19 +129,19 @@
   ],
   "storage": [
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; interface Row { a:{note:string|null} }"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; handler<{x:null},{}>(()=>{})"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{f:(n:null)=>number[]},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{}, {x:null}>(()=>({x:null}))"
     ],
     [
@@ -149,15 +149,15 @@
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{rows:(string|undefined)[]},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {pattern} from '@commonfabric/pattern-language'; pattern<{}, {x?:number|null}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {pattern} from '@commonfabric/pattern-language'; pattern<{n:number|null},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler} from '@commonfabric/pattern-language'; handler<{x:{y:(null|string)[]}},{}>(()=>{})"
     ],
     [
@@ -547,6 +547,22 @@
     [
       "ok",
       "const weights=[{n:1},{n:2}].filter(({n})=>n>0).map(function (item){return item.n})"
+    ],
+    [
+      "ok",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const link:string|undefined=page.result?.headers.get('Link'); const ok:boolean=page.result?.ok??false; const status:number=page.result?.status??0; return {out:ok?`${status}${link??''}`:page.result?.text??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('Link')}})"
+    ],
+    [
+      "EFFECT-75",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('ETag')??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const text:string|undefined=page.result; return {out:text??''}})"
     ]
   ],
   "substitutions_and_guards": [

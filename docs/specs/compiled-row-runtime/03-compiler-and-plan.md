@@ -412,7 +412,8 @@ an `Apply`.
   gets the same values as if it did the work itself, and every value
   keeps the evidence it would have there. A row's label joins the label
   of everything the shared work read. If that work fails, so does the
-  operator, and it reports this failure before one in a row. Work under a
+  operator, and it reports this failure before one in a row. In a view, only
+  the values that use the failed work are unavailable (VIEW-79). Work under a
   condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
@@ -539,7 +540,7 @@ The instructions, by group:
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
-| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, `request(rule, rows, owner)`, which reads the response to a request of a derived value (PLAN-121), and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `invalid_value`, `local.get`, `local.set`, `call(function, args)` |
 
@@ -813,6 +814,16 @@ know about a plan without reading its body.
   harness's sink (EFFECT-62). A plan in which any other rule runs as its
   writer, or in which a derived value requests from a sink that is not
   repeatable, is rejected.
+- **PLAN-121.** The value of a request in a derived position
+  ([LANG-65](02-pattern-language.md)) is an instruction, `request(rule,
+  rows, owner)`. It names the rule that sends the request, the stored rows
+  that the request is made from, and the row it belongs to where the call is
+  inside a `map` ([LANG-150](02-pattern-language.md)). The request's payload
+  is computed only by the rule's own query, whose parameters from a caller are
+  all references to stored rows. No instruction can state a payload. The
+  verifier checks the type of each row, that the result has the type of the
+  rule's responses, and that the function declares its read of the response
+  relation.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

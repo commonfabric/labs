@@ -601,18 +601,21 @@ timing the engine reports, and an audit record.
   same division: a field a row copies keeps its author, and a row never
   gains evidence that only another row carries.
 - **LABEL-119.** The label of a row covers every read that decided that the
-  row is present. That a filter left another row out is part of the label
-  of the whole result only, and nothing under a row's own label says so. A
+  row is present. That a filter left another row out is part of the label of
+  the whole result only, and nothing under a row's own label says so. A
   fault or a reached limit in one row refuses the whole list, and only the
-  label of the whole result covers that. A strict read (LABEL-39) still
-  refuses the whole list when a row of it is withheld. A list that a pattern
-  passes to a child pattern keeps the label of the whole list on each
-  element. So does a request that a row makes: where the list is refused, none
-  of its rows makes a request, so each request depends on all rows. An event
-  that `once` sends from inside a `map` has the label of its own row where the
-  rows are evaluated one at a time
-  ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of the whole
-  list elsewhere.
+  label of the whole result covers that. In a view, a fault in the function
+  of a `map` leaves only that row's value unavailable (VIEW-79), under the
+  label of that row. A strict read (LABEL-39) still refuses the whole list
+  when a row of it is withheld. A list that a pattern passes to a child
+  pattern keeps the label of the whole list on each element. A request that a
+  row makes ([LANG-150](02-pattern-language.md#effects-as-derived-values)) has
+  the label of that row. On a page, a refused list makes no requests, and only
+  the label of the whole result covers that. An event that `once` sends from
+  inside a `map` has the label of its own row where the rows are evaluated one
+  at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
+  the whole list elsewhere. So has a request that is made for such an event, and
+  a row that fails does not hold back the requests of the others.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -654,7 +657,9 @@ timing the engine reports, and an audit record.
   withheld row has its mode in the plan: filters, projections, windows,
   joins, distinct, and aggregates. The compiler checks the mode against the
   skip policy of the relation whose rows may be withheld, which in a join
-  is the joined relation's.
+  is the joined relation's. The response to a request that a row makes has the
+  label of that row (LABEL-119), so the policy of the row's own relation decides
+  there too.
 - **LABEL-84.** An audit record is written durably with the read it
   describes and is readable only by the audience the policy names.
 - **LABEL-85.** Whether a strict read is refused depends only on rows whose
@@ -1150,8 +1155,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   differ only in the private task give a reader of the public rows the same
   rows. The evaluator and the reference interpreter give the same labels. A
   copied field keeps its own author and gains no other row's. A fault in one
-  row's function refuses the list. An event that `once` sends for a row has
-  the label of the whole list.
+  row's function refuses the list, except in a view, where it leaves the
+  other rows and their labels as they were. A fault in a view's filter
+  refuses the list under a label that covers the rows before it. An event
+  that `once` sends for a row has the label of the whole list.
 
 ## Interfaces to other modules
 

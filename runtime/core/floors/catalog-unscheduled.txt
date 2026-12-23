@@ -52,3 +52,11 @@ T-XSPACE-19
 # Labels: what one row of a list reveals about another. Run by
 # exec/tests/execution/row_labels.rs.
 T-LABEL-44
+
+# Effects and agents: the answers to the requests of each row are stored with
+# no viewer. Run by server/tests/gesture_delivery.rs.
+T-EFFECT-23
+
+# Effects and agents: other events run between the responses that arrived. Run by
+# server/src/directory/engine.rs and server/tests/effects_outbox.rs.
+T-EFFECT-24

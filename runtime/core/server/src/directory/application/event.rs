@@ -60,7 +60,7 @@ pub(super) enum Input<'a> {
     ),
     Notice(&'a BTreeMap<u32, String>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
-    Demand(&'a Peer, &'a super::demand::Activation),
+    Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Response(&'a ResponseEvent),
 }
@@ -2784,6 +2784,8 @@ impl Execution<'_> {
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;
+        // A demand firing can send the requests of many rows in one commit.
+        let mut batch = vec![];
         let argument = match input {
             Input::Notice(fields) => Datum::new(
                 Value::Record(
@@ -2846,9 +2848,11 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::NotFound)?
                     .record
             }
-            Input::Demand(viewer, activation) => {
+            Input::Demand(reader, activation) => {
+                let mut remaining = plan.rules[&activation.id].budget.fuel;
+                batch = activation.arguments(self, reader, &mut labels, &mut remaining)?;
                 fuel = plan.rules[&activation.id].budget.fuel;
-                activation.argument(self, viewer, &mut labels, &mut fuel)?
+                batch.pop().ok_or(ReasonClass::Invalid)?
             }
             Input::Verb(..) => {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
@@ -2924,6 +2928,20 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        for argument in batch {
+            let (execution, _) = evaluator.invoke_labeled(
+                handler,
+                vec![argument],
+                event.ingress,
+                &mut labels,
+                fuel,
+                &display,
+            );
+            // The row reads as pending until a later projection asks again.
+            if let Ok((next, _)) = execution {
+                run.changes.extend(next.changes);
+            }
+        }
         let fetched = fetched.into_inner();
         world
             .rows
@@ -3879,7 +3897,7 @@ impl Response {
 }
 
 /// Resolves delayed inputs against the current instance, plan and clearance.
-fn installation(
+pub(super) fn installation(
     reader: &mut binding::Reader,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
@@ -4151,10 +4169,10 @@ impl Live {
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
                     super::demand::resolve(
+                        &self,
                         installed,
                         reply.target.instance,
                         id,
-                        registry,
                         reply.queued.admitted_at_ms,
                     )
                     .filter(|(site, installer, binding)| {

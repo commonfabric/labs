@@ -6,7 +6,7 @@ pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
     pub join_responses: bool,
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
@@ -99,9 +99,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if matches!(rule.trigger, RuleTrigger::Demand { .. })
-                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                {
+                if plan.reply(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -654,8 +652,9 @@ fn type_targets(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             } => instances = true,
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             TypeDef::Unit
+            | TypeDef::Null
             | TypeDef::Bool
             | TypeDef::Number
             | TypeDef::Int

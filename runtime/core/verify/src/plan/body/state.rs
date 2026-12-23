@@ -137,17 +137,28 @@ impl InstructionCheck<'_, '_, '_> {
                     OperandType,
                 )?;
                 require(s.plan.issue_key(self.value(*key)?.ty), OperandType)?;
-                if let Some(owner) = owner {
-                    require(
-                        matches!(
-                            self.ty(*owner)?,
-                            TypeDef::Reference {
-                                kind: RefKind::RowRef { .. }
-                            }
-                        ),
-                        OperandType,
-                    )?;
-                }
+                self.owner(owner)?;
+                0
+            }
+            Operation::Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                let output = s.plan.reply(*rule).ok_or(InvalidRule)?;
+                self.exact_result(Some(output))?;
+                let relation = RelationId(rule.0);
+                require(
+                    effects.reads.relations.contains(&relation)
+                        && effects.reads.fields.contains(&FieldUse {
+                            relation,
+                            field: ExecutablePlan::REPLY,
+                        }),
+                    UndeclaredRead,
+                )?;
+                self.query_arguments(s.plan.rules[rule].query, arguments)?;
+                self.owner(owner)?;
                 0
             }
             Operation::Embedding { sink, text } => {
@@ -878,7 +889,29 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(())
     }
 
+    /// A derived event or request belongs to at most one stored row.
+    fn owner(&self, owner: &Option<ValueId>) -> Check {
+        let Some(owner) = owner else { return Ok(()) };
+        require(
+            matches!(
+                self.ty(*owner)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            ),
+            OperandType,
+        )
+    }
+
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
+        self.query_arguments(query, arguments)?;
+        self.cardinality(
+            self.schema().strict_query(query)?.output.row_type,
+            cardinality,
+        )
+    }
+
+    fn query_arguments(&self, query: QueryId, arguments: &[ValueId]) -> Check {
         let def = self.schema().strict_query(query)?;
         self.schema().charge_scan(def.parameters.len())?;
         let params: Vec<_> = def
@@ -891,8 +924,7 @@ impl InstructionCheck<'_, '_, '_> {
         require(
             self.body.function.effects.reads.queries.contains(&query),
             UndeclaredRead,
-        )?;
-        self.cardinality(def.output.row_type, cardinality)
+        )
     }
 
     fn cardinality(&self, row: TypeId, cardinality: &Cardinality) -> Check {

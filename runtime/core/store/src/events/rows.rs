@@ -108,31 +108,29 @@ pub fn enqueue_internal(
     })
 }
 
+const PENDING: &str = "SELECT ingress, principal, target, batch, retry_key FROM events
+         WHERE outcome IS NULL";
+
 /// Recovers unexecuted internal events in ingress order from a durable snapshot.
 pub fn pending_internal(snapshot: &Snapshot<'_>) -> Result<Vec<PendingInternal>> {
     let mut pending = Vec::new();
-    snapshot.db().scan(
-        "SELECT ingress, principal, target, batch, retry_key FROM events
-         WHERE outcome IS NULL",
-        [],
-        |row| {
-            if row.get_ref(4)? != ValueRef::Null {
-                return Err(Error::Format(
-                    "A pending internal event must have a NULL retry key",
-                ));
-            }
-            let event = InternalEvent {
-                ingress: decode_ingress(row)?,
-                principal: decode_principal(row)?,
-                target: EventTarget::decode(row.get_ref(2)?)?,
-            };
-            pending.push(PendingInternal {
-                event,
-                causing_batch: decode_batch(row, 3)?,
-            });
-            Ok(true)
-        },
-    )?;
+    snapshot.db().scan(PENDING, [], |row| {
+        if row.get_ref(4)? != ValueRef::Null {
+            return Err(Error::Format(
+                "A pending internal event must have a NULL retry key",
+            ));
+        }
+        let event = InternalEvent {
+            ingress: decode_ingress(row)?,
+            principal: decode_principal(row)?,
+            target: EventTarget::decode(row.get_ref(2)?)?,
+        };
+        pending.push(PendingInternal {
+            event,
+            causing_batch: decode_batch(row, 3)?,
+        });
+        Ok(true)
+    })?;
     pending.sort_unstable_by_key(|pending| pending.event.ingress);
     Ok(pending)
 }
@@ -244,23 +242,32 @@ fn decode_principal(row: &Row<'_>) -> Result<PrincipalId> {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{Connection, params};
+    use rusqlite::{Connection, Params, params};
 
-    use super::RETRY_LOOKUP;
+    use super::{PENDING, RETRY_LOOKUP};
     use crate::schema::METADATA;
+
+    fn query_plan(sql: &str, arguments: impl Params) -> Vec<String> {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(METADATA).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut statement = connection.prepare(&sql).unwrap();
+        let steps = statement.query_map(arguments, |row| row.get(3)).unwrap();
+        steps.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// The events with an outcome grow with the age of the space.
+    #[test]
+    fn pending_events_are_read_without_the_events_that_have_an_outcome() {
+        assert_eq!(
+            query_plan(PENDING, []),
+            ["SCAN events USING INDEX events_pending"]
+        );
+    }
 
     #[test]
     fn retry_lookup_seeks_all_three_columns_of_the_partial_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("space.sqlite")).unwrap();
-        connection.execute_batch(METADATA).unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {RETRY_LOOKUP}");
-        let mut statement = connection.prepare(&sql).unwrap();
-        let plan: Vec<String> = statement
-            .query_map(params![&[0u8; 32], &[0u8; 36], &[0u8; 1]], |row| row.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
+        let plan = query_plan(RETRY_LOOKUP, params![&[0u8; 32], &[0u8; 36], &[0u8; 1]]);
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert!(
             plan[0].contains(

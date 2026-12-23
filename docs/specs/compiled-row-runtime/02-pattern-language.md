@@ -555,7 +555,8 @@ ends.
   a lookup by those values. The value can be a constant, the event or one
   of its fields, a variable, a destructured parameter, a field of a row,
   the caller's principal, or a reference to a row. The field can be
-  optional: a row without it does not match. The handler reads each value
+  optional: a row without it does not match. The field and the value can be
+  `null`, which matches only `null`. The handler reads each value
   once, before the lookup and also when the collection is empty. So a
   value that is read from a removed row fails the event, whatever the
   collection holds. The call is made on the collection itself, a field of
@@ -739,7 +740,8 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. No field, input,
+  children and binds no event handlers for that arm. A child whose value is
+  `null` or absent shows no text. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
@@ -1267,6 +1269,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. In a list that the
+  pattern returns, the callback does not use a value computed before the `map`
+  either; the request can hold that expression itself. The call stands in the
+  callback's own body, outside a helper, an inner loop, and an `if` statement.
+  A call in any other loop, helper, or `if` statement is a compile error that
+  says where to make the request. The value of a call can decide the event of
+  `once` (LANG-136). That is how a pattern stores each answer while nobody has
+  it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true
@@ -1556,7 +1573,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   authoring module (LANG-91, LANG-92). The first value of a `let` with a
   written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
-  the block has the narrowing of the other branch. What is narrowed is a
+  the block has the narrowing of the other branch. Where a test leaves no
+  case, as in the last `else` of a chain over every case, the code never
+  runs and the tested value has its declared type there. The records around
+  the value stay narrowed, unless only their declared types give it another
+  case. What is narrowed is a
   variable, a parameter, or a field read from one of these through constant
   property names. An assignment to the binding ends its narrowing, unless
   the assigned value has the narrowed type too. A function expression that
@@ -1693,7 +1714,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
-    value it is a fault, so the view that reads the value is unavailable. The
+    value it is a fault, so that value is unavailable (VIEW-79). The
     message gives the place in the value, the declared kind and the kind
     found, for example `JSON.parse at items[3].count: expected a number,
     found a string`. It lists at most 8 declared values and has at most 500
