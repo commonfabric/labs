@@ -218,18 +218,21 @@ decided by the person's access.
   A row, an instance, or an occurrence that a handler creates has an
   identifier that begins with the time of its event
   ([SERVER-16](11-server-host.md#sessions)). The first 5 bytes
-  are that time in whole seconds, with the most significant byte first. The
-  other 27 are the first 27 bytes of the keyed hash of the time and the
+  are that time in whole seconds, with the most significant byte first. A
+  time before 1970 counts as zero, and a time that needs more than 5 bytes as
+  the largest that fits. The other 27 are the first 27 bytes of the keyed hash of the time and the
   cause. The store keeps the rows of a relation in the order of their
-  identifiers, so the rows of new events go to one place, and a commit writes
-  as few pages to a large relation as to a small one. Every other identifier
-  is the whole hash.
+  identifiers, so the rows of new events go to one place in it, however many
+  rows the relation holds. Every other identifier is the whole hash.
 
 - **DATA-18.** The same event, delivered again, mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
   process restarted between them. This rests on the ingress identifier that
-  [Store and commit](06-store-and-commit.md#events) assigns durably, and on
-  the time of an event being fixed when it is admitted.
+  [Store and commit](06-store-and-commit.md#events) assigns durably. An event
+  that the store holds keeps its time, too. An event that is admitted again
+  because nothing of it was committed can have a later time, and then the
+  identifiers that begin with it differ from those of the lost run, which
+  nobody was given.
 - **DATA-19.** An identifier cannot be guessed by someone who cannot read
   the row, because the secret is not readable by patterns or clients and at
   least 27 bytes depend on it. Whoever holds the identifier of a row that a
@@ -237,6 +240,9 @@ decided by the person's access.
   if the row itself is refused to them. The identifier tells nothing about
   the ingress identifier, from which the holder could count the events of
   other principals ([CALL-13](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  A list shows rows that are equal in every order key in the order of their
+  identifiers (CORE-91), so whoever may read such a list can tell which of
+  two rows was created first, even if their fields do not say when.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
   encoding of each cause, one length, and one text encoding. The hashed
   message begins with its version. Version 1 is a cause alone, and version 2

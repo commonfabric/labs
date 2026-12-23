@@ -12,7 +12,7 @@ const TIME_BYTES: usize = 5;
 const TEXT_TAG: &str = "cfrow1:";
 
 /// An opaque row identity in the version 1 text form. Comparison orders its
-/// bytes, which puts the rows of earlier events first.
+/// bytes, which puts identities that begin with an earlier time first.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Id([u8; 32]);
 

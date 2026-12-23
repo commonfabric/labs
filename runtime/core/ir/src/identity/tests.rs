@@ -239,6 +239,10 @@ fn matches_independent_vectors_of_what_an_event_creates() {
     let mut ids = std::collections::BTreeSet::new();
     for (cause, fixture) in causes.iter().zip(expected) {
         let seconds = fixture["seconds"].as_i64().unwrap();
+        let time = seconds.clamp(0, (1 << 40) - 1).to_be_bytes();
+        let mut message = [EVENT_DOMAIN, &time[3..]].concat();
+        encode(cause, |bytes| message.extend_from_slice(bytes));
+        assert_eq!(fixture["messageHex"], hex(&message), "{}", fixture["name"]);
         let id = mint_in_event(&space, seconds, cause);
         assert_eq!(fixture["id"], id.to_string(), "{}", fixture["name"]);
         assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));

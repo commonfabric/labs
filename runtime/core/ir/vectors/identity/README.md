@@ -12,8 +12,9 @@ and the identity is its full 32-byte result.
 A row, an instance or an occurrence that a handler creates uses version 2
 instead. Its message starts with `cf-row-identity/v2` and one NUL. Then comes
 the time of the event in whole seconds, as an unsigned 40-bit big-endian
-integer, and then the cause. A time before 1970 counts as zero. The identity is
-those five bytes of time, followed by the first 27 bytes of the HMAC result.
+integer, and then the cause. A time before 1970 counts as zero, and a time past
+the largest 40-bit integer as that integer. The identity is those five bytes of
+time, followed by the first 27 bytes of the HMAC result.
 
 Each cause starts with a discriminant byte.
 

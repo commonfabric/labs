@@ -58,6 +58,7 @@ mod direct {
                 Value::Time(seconds) => seconds,
                 _ => unreachable!(),
             },
+            // A view runs outside of any event.
             None => 0,
         };
         let session = commonfabric_core_exec::cfc::Session::authenticated(
