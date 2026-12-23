@@ -1479,7 +1479,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
-            let ty = c.function(f)?;
+            let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
             // Only a local alias can capture these parameters. Recursive

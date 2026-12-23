@@ -101,11 +101,16 @@ impl<'a> Checker<'a, '_> {
                 rest(self)?;
                 Ok(Some(std::mem::take(&mut self.flow.facts)))
             });
-            let end = result.map_err(|error| self.changed_in_loop(error, &dropped))?;
+            let end = result.map_err(|error| self.changed_in_loop(error, span, &dropped))?;
             let before = start.len();
-            for (path, ty) in std::mem::take(&mut start) {
+            for (path, ty) in std::mem::take(&mut start.facts) {
                 let keeps = end.as_ref().is_none_or(|end| end.get(&path) == Some(&ty));
-                if keeps { &mut start } else { &mut dropped }.insert(path, ty);
+                if keeps {
+                    &mut start.facts
+                } else {
+                    &mut dropped
+                }
+                .insert(path, ty);
             }
             if start.len() == before {
                 break;
@@ -131,22 +136,42 @@ impl<'a> Checker<'a, '_> {
         Ok(())
     }
 
-    /// Explains an error on a line that uses something which the loop changes.
-    fn changed_in_loop(&self, mut error: Diagnostic, dropped: &FactMap) -> Diagnostic {
+    /// Explains an error at an expression that uses what the loop changes.
+    fn changed_in_loop(&self, mut error: Diagnostic, span: Span, dropped: &FactMap) -> Diagnostic {
         const ADVICE: &str = "Test it in the loop, or read it into a `const` before the loop.";
         let source = self.source();
         let text = source.program.source_text;
-        let line = text.lines().nth(error.line.saturating_sub(1));
-        let changed = dropped.keys().find_map(|((_, root), fields)| {
-            let (&start, _) = source.refs.iter().find(|(_, symbol)| *symbol == root)?;
-            let end = |c: char| !c.is_alphanumeric() && c != '_' && c != '$';
-            let mut name = text[start as usize..].split(end).next()?.to_owned();
-            for field in fields {
-                name = format!("{name}.{field}");
-            }
-            line?.contains(&name).then_some(name)
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let line = text.lines().nth(error.line.saturating_sub(1)).unwrap_or("");
+        let mut column = 1;
+        let start = line.find(|c: char| {
+            column += c.len_utf16();
+            column > error.column
         });
-        if let Some(name) = changed
+        let rest = &line[start.unwrap_or(line.len())..];
+        let assigned = source.assigned.range(span.start..span.end);
+        let assigned: Set<_> = assigned.map(|(_, symbol)| symbol).collect();
+        // The error starts at the expression, so the first name in it counts.
+        let changed = dropped
+            .keys()
+            .filter(|((file, root), fields)| {
+                *file == self.file && (!fields.is_empty() || assigned.contains(root))
+            })
+            .filter_map(|((_, root), fields)| {
+                let (&at, _) = source.refs.iter().find(|(_, symbol)| *symbol == root)?;
+                let mut name = text[at as usize..].split(|c| !word(c)).next()?.to_owned();
+                for field in fields {
+                    name = format!("{name}.{field}");
+                }
+                let place = rest.match_indices(&name).map(|(at, _)| at).find(|&at| {
+                    !rest[..at].ends_with(|c| word(c) || c == '.')
+                        && !rest[at + name.len()..].starts_with(word)
+                })?;
+                Some((place, name))
+            })
+            .min();
+        if let Some((_, name)) = changed
+            && error.file == self.file
             && !error.message.ends_with(ADVICE)
         {
             error.message = format!(
@@ -178,6 +203,7 @@ impl<'a> Checker<'a, '_> {
             ty == *v && matches!(v, T::Undefined | T::Null | T::Literal(_))
         };
         if excluded {
+            self.flow.facts.unreachable = true;
             self.forget_value(&path);
             ty = self.expr(e, None)?;
         }
@@ -319,6 +345,7 @@ impl<'a> Checker<'a, '_> {
                 if yes && let Some(p) = self.path(e) {
                     let mut ty = self.expr(e, None)?;
                     if matches!(ty, T::Undefined | T::Null) {
+                        self.flow.facts.unreachable = true;
                         self.forget_value(&p);
                         ty = self.expr(e, None)?;
                     }
@@ -462,6 +489,9 @@ impl<'a> Checker<'a, '_> {
         // An optional field on the continuing path needs its own guard.
         let mut optional = false;
         for link in links {
+            if self.loops > 0 && link.optional() && matches!(obj, T::Undefined | T::Null) {
+                return Ok(T::Undefined);
+            }
             if link.optional() && matches!(obj, T::Optional(_) | T::Nullable(_)) {
                 optional = true;
                 obj = obj.present();

@@ -82,18 +82,26 @@ impl<'a> Checker<'a, '_> {
                 if c.active.contains(&key) {
                     return Err(c.bad(s, "write an explicit return type for recursion"));
                 }
-                // A loop that is checked again does not check this again.
-                let loops = std::mem::take(&mut c.loops);
-                let ty = match c.source().decls.get(&id).copied() {
+                c.once(|c| match c.source().decls.get(&id).copied() {
                     Some(AstKind::Function(func)) => c.function(func),
                     Some(AstKind::VariableDeclarator(v)) => c.variable(v),
                     _ => Err(c.bad(s, "unresolved value declaration")),
-                };
-                c.loops = loops;
-                ty
+                })
             }),
             _ => Err(self.bad(s, "expected a value export")),
         }
+    }
+    /// Checks a declaration at its first use. The result serves every use, so
+    /// it depends on nothing that is known at this one, and errors are final.
+    pub(super) fn once(&mut self, check: impl FnOnce(&mut Self) -> Result<Ty>) -> Result<Ty> {
+        let flow = std::mem::take(&mut self.flow);
+        let loops = std::mem::take(&mut self.loops);
+        let comparisons = std::mem::take(&mut self.comparisons);
+        let ty = check(self);
+        self.flow = flow;
+        self.loops = loops;
+        self.comparisons = comparisons;
+        ty
     }
     fn bind(&mut self, p: &'a BindingPattern<'a>, ty: Ty) -> Result<()> {
         self.step(|c| {
@@ -393,7 +401,7 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<(Ty, Option<(Effect, Span)>)> {
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
-        for (path, ty) in &prior.facts {
+        for (path, ty) in prior.facts.iter() {
             let (root, fields) = path;
             if fields.is_empty() && self.sources[root.0.as_str()].stable.contains(&root.1)
                 || self.in_event(path)

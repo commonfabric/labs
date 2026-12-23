@@ -520,22 +520,46 @@ impl<'a> Source<'a> {
 /// The types that tests and assignments show for variables and fields.
 type FactMap = Map<Path, Ty>;
 
+/// What is known at one place in a function.
+#[derive(Default, Clone)]
+struct Known {
+    facts: FactMap,
+    /// Only a test that the facts exclude leads here.
+    unreachable: bool,
+}
+impl std::ops::Deref for Known {
+    type Target = FactMap;
+    fn deref(&self) -> &FactMap {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for Known {
+    fn deref_mut(&mut self) -> &mut FactMap {
+        &mut self.facts
+    }
+}
+
 /// Keeps what holds on both of two ways to the same place.
-fn meet(facts: &mut FactMap, other: &FactMap) {
-    facts.retain(|path, ty| other.get(path) == Some(ty));
+fn meet(known: &mut Known, other: &Known) {
+    if known.unreachable {
+        known.clone_from(other);
+    } else if !other.unreachable {
+        known.retain(|path, ty| other.get(path) == Some(ty));
+    }
 }
 
 /// Adds one more way to a place that several ways reach.
-fn arrive(place: &mut Option<FactMap>, facts: &FactMap) {
+fn arrive(place: &mut Option<Known>, from: &Known) {
     match place {
-        Some(known) => meet(known, facts),
-        None => *place = Some(facts.clone()),
+        _ if from.unreachable => {}
+        Some(known) => meet(known, from),
+        None => *place = Some(from.clone()),
     }
 }
 
 #[derive(Default, Clone)]
 struct Flow {
-    facts: FactMap,
+    facts: Known,
     /// The first change of the strongest kind.
     effect: Option<(Effect, Span)>,
 }
@@ -589,9 +613,9 @@ struct Checker<'a, 'b> {
     /// The number of loops around the code being checked.
     loops: usize,
     /// What holds at every `continue` of the innermost loop.
-    continues: Option<FactMap>,
+    continues: Option<Known>,
     /// What holds at every `break` of the innermost loop or `switch`.
-    breaks: Option<FactMap>,
+    breaks: Option<Known>,
     /// What held before a loop and not at the end of its rounds, by the
     /// position of the loop.
     dropped: Map<(String, u32), FactMap>,

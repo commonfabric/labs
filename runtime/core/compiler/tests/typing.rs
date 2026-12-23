@@ -380,139 +380,192 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
           const list = e.list;
           if (s.note === undefined) return;
     "#;
-    for (body, accepted) in [
-        ("for (const t of list) { use(s.note + t); }", true),
+    for (body, message) in [
+        ("for (const t of list) { use(s.note + t); }", None),
         (
             "for (const t of list) { use(s.note); s.items.push({ name: t }); }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { s.items.push({ name: t }); use(s.note); }",
-            false,
+            Some("Optional is not assignable to String"),
         ),
         (
             "const note = s.note; for (const t of list) { use(note); s.items.push({ name: t }); }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { for (const u of list) { use(s.note); } s.items.push({ name: t }); }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { use(s.note); for (const u of list) { s.items.push({ name: u }); } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { use(s.note); list.forEach((u) => { s.items.push({ name: u }); }); }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         // A change to a variable or an array of the handler changes no field.
         (
             "let out = ''; for (const t of list) { out += s.note + t; use(s.note); }",
-            true,
+            None,
         ),
         (
             "const out: string[] = []; for (const t of list) { out.push(s.note); use(s.note + t); }",
-            true,
+            None,
         ),
         (
             "const out: string[] = []; for (const t of list) { use(s.note); list.forEach((u) => { out.push(u); }); }",
-            true,
+            None,
         ),
         (
             "const a: { x?: string } = { x: list[0] }; const b = a; if (b.x === undefined) return; for (const t of list) { use(b.x); a.x = undefined; }",
-            false,
+            Some("The loop changes `b.x`"),
         ),
         // No round follows the write.
         (
             "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); return; } }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); break; } }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); continue; } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { use(s.note); s.items.push({ name: t }); break; }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { use(s.note); s.items.push({ name: t }); if (t === '') continue; break; }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { for (const u of list) { if (u === use(s.note)) { s.items.push({ name: t }); break; } } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { for (const u of list) { if (u === use(s.note)) { s.items.push({ name: t }); return; } } }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); return; } for (const u of list) { use(u); } }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { switch (s.mode) { case 'first': s.items.push({ name: use(s.note) }); return; case 'rest': break; } }",
-            true,
+            None,
         ),
         // Only one of two ways through a round writes.
         (
             "for (const t of list) { use(t === '' ? clear(s) : s.note); }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { use(t === '' ? s.note : clear(s)); }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { switch (s.mode) { case 'first': clear(s); break; case 'rest': use(s.note); break; } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         (
             "for (const t of list) { switch (s.mode) { case 'first': use(s.note); break; case 'rest': clear(s); break; } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
         // The place takes an absent value too, or a callback makes its own test.
         (
             "for (const t of list) { s.items.push({ name: t, note: s.note }); }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { const notes = list.map((u) => s.note === undefined ? u : use(s.note)); s.items.push({ name: notes.join(t) }); }",
-            true,
+            None,
         ),
         // Nothing can change the event.
         (
             "if (e.note === undefined || e.item.note === undefined) return; for (const t of list) { s.items.push({ name: use(e.note) + use(e.item.note) + t }); }",
-            true,
+            None,
         ),
         // The end of a round comes after a new test.
         (
             "for (const t of list) { s.items.push({ name: t }); if (s.note === undefined) return; use(s.note); }",
-            true,
+            None,
         ),
         (
             "for (const t of list) { use(s.note); switch (s.mode) { case 'first': s.mode = 'rest'; break; case 'rest': break; } }",
-            false,
+            Some("The loop changes `s.note`"),
         ),
     ] {
-        let result = check(&format!("{start} {body} }});"));
-        assert_eq!(
-            matches!(result, CompileResponse::Analyzed { .. }),
-            accepted,
-            "{body}: {result:?}"
-        );
-        if !accepted && !body.contains("name: t }); use(s.note)") {
-            assert!(
-                format!("{result:?}").contains("The loop changes `"),
-                "{body}: {result:?}"
-            );
+        match (check(&format!("{start} {body} }});")), message) {
+            (CompileResponse::Analyzed { .. }, None) => {}
+            (CompileResponse::Rejected(errors), Some(message)) => {
+                assert!(errors[0].message.contains(message), "{body}: {errors:?}")
+            }
+            (response, _) => panic!("{body}: {response:?}"),
         }
+    }
+}
+
+#[test]
+fn a_helper_first_checked_inside_a_loop_reports_only_its_own_errors() {
+    let main = r#"
+        const run = (list: string[]): string => {
+          let mode: "first" | "rest" = "first";
+          let out = "";
+          for (const t of list) {
+            if (mode === "rest") out += ",";
+            out += join([t, t]);
+            mode = "rest";
+          }
+          return out;
+        };
+        export const text = run(["a"]);
+    "#;
+    let join = r#"export function join(list: string[]): string {
+          let out = "";
+          for (const t of list) { out += TEXT; }
+          return out;
+        }"#;
+    // Files are checked in the order of their names.
+    let imported = format!("import {{ join }} from \"./z.ts\"; {main}");
+    let below = |join: &str| BTreeMap::from([("main.tsx".into(), format!("{main} {join}"))]);
+    let beside = |join: &str| {
+        BTreeMap::from([
+            ("main.tsx".into(), imported.clone()),
+            ("z.ts".into(), join.into()),
+        ])
+    };
+    let check = |modules| {
+        check_types(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules,
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Limits::default(),
+        })
+    };
+    let (good, bad) = (join.replace("TEXT", "t"), join.replace("TEXT", "1"));
+    for modules in [below(&good), beside(&good)] {
+        let response = check(modules);
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{response:?}"
+        );
+    }
+    for modules in [below(&bad), beside(&bad)] {
+        let CompileResponse::Rejected(errors) = check(modules) else {
+            panic!("the helper adds a number to a text");
+        };
+        let [error] = &errors[..] else {
+            panic!("expected one error: {errors:?}");
+        };
+        assert_eq!(error.message, "Number is not assignable to String");
     }
 }
 
@@ -704,6 +757,40 @@ fn a_loop_uses_the_declared_type_of_what_it_changes() {
             "let y: Available<string> | undefined = s.live;",
             "if (y === undefined || isUnavailable(y) || y === '') return; out += use(y);",
             None,
+        ),
+        // The message names the variable in the refused expression.
+        (
+            "let last: string | undefined = undefined; let word = e.given; if (word === undefined) return;",
+            "for (const t of list) { out += (last ?? '') + use(word); last = next(t); word = next(t); }",
+            Some(&changed("word")),
+        ),
+        // The first round knows more than the others.
+        (
+            "let last: string | undefined = undefined;",
+            "for (const t of list) { if ((last?.length ?? 0) > 1) out += t; last = t; }",
+            None,
+        ),
+        // The loop changes nothing, so the comparison has one result.
+        (
+            constant,
+            "for (const t of list) { out += use(x) + (x === undefined ? 'a' : t); }",
+            Some("invalid operands for ==="),
+        ),
+        (
+            "let mode: 'first' | 'rest' = 'first';",
+            "for (const t of list) { out += mode === 'rest' ? 'a' : t; }",
+            Some("compared literals have no overlap"),
+        ),
+        // A function declaration can be called before the test too.
+        (
+            "const x = e.given;",
+            "if (x !== undefined) { out += f(); } out += f(); function f(): string { return use(x); }",
+            Some("Optional is not assignable to String"),
+        ),
+        (
+            "",
+            "if (e.given !== undefined) { out += f(); } out += f(); function f(): string { return use(e.given); }",
+            Some("Optional is not assignable to String"),
         ),
         // Nothing can change the event.
         (
