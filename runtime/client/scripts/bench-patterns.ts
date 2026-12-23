@@ -10,15 +10,17 @@ import { z } from "zod";
 import { spread, summarize } from "./bench-stats.ts";
 import { buildRelease } from "./bench-workloads.ts";
 
-const usage = `deno task bench-patterns [--iterations 50] [--output FILE]
+const usage = `deno task bench-patterns [--iterations 50] [--source DIR]
+  [--output FILE]
 
 Compiles, checks and installs a small and a large pattern with release builds of
 cf and the compiler, each time in a new space of a local server. One round is
-discarded first. --output writes the timings as JSON.
+discarded first. --source names the directory that holds the patterns, which is
+patterns/ of this checkout by default. --output writes the timings as JSON.
 CF_RELEASE_DIR reuses release binaries.`;
 
 /** The measured patterns, by the size that the timings name. */
-const patterns = {
+export const patterns = {
   small: { entry: "apps/bookmarks/main.tsx", bindings: {} },
   large: { entry: "system/fabrichat/main.tsx", bindings: { attachments: [] } },
 };
@@ -26,7 +28,7 @@ const patterns = {
 type Size = keyof typeof patterns;
 
 /** What an author does with a pattern, in order. */
-const steps = ["compile", "check", "install"] as const;
+export const steps = ["compile", "check", "install"] as const;
 
 type Step = typeof steps[number];
 
@@ -159,7 +161,7 @@ async function round(
 
 async function main() {
   const flags = parseArgs(Deno.args, {
-    string: ["iterations", "output"],
+    string: ["iterations", "source", "output"],
     boolean: ["help"],
     default: { iterations: "50" },
     unknown() {
@@ -168,8 +170,11 @@ async function main() {
   });
   if (flags.help) return console.log(usage);
   const iterations = Number(flags.iterations);
-  if (!Number.isInteger(iterations) || iterations < 1) throw new Error(usage);
-  const root = fromFileUrl(new URL("../../../patterns", import.meta.url));
+  if (!Number.isInteger(iterations) || iterations < 1 || flags.source === "") {
+    throw new Error(usage);
+  }
+  const root = flags.source ??
+    fromFileUrl(new URL("../../../patterns", import.meta.url));
 
   const { binaries } = await buildRelease(false, false, true, false);
   const temp = await Deno.makeTempDir({ prefix: "bench-patterns-" });

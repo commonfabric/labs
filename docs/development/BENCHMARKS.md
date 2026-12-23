@@ -167,6 +167,10 @@ search for the cause and `--finding` work alike. These parts differ:
   operations of the `gate-a` program. Operations that take about a microsecond,
   the one that applies a single handler, and adding a favorite to a Home are left
   out, because copies of one program differ too much in them.
+- It compares compiling, checking and installing a small and a large pattern, the
+  steps that `deno task bench-patterns` times. Both versions use the baseline's
+  patterns, so a pattern that grows does not count as a slower compiler. Both are
+  timed by this checkout's `bench-patterns.ts`.
 - Each version's programs are built once. Both versions run each program at the
   same moment, four times, so that a change of the machine's speed reaches both.
   The check compares the middle of the four ratios. Between copies of one program
@@ -180,9 +184,11 @@ search for the cause and `--finding` work alike. These parts differ:
 - `runtime/client/bench/server-timing-baseline.json` names the baseline commit
   and the limit.
 
-The baseline commit runs its own copy of the benchmark. After a change to what an
-operation does, move the baseline to a commit that contains the change. A
-comparison stops when a version lacks an operation.
+The baseline commit runs its own copy of the Topics engine and `gate-a`
+programs. After a change to what an operation does, move the baseline to a commit
+that contains the change. A comparison stops when a version lacks an operation.
+Move the baseline too when its `cf` does not accept the commands that
+`bench-patterns.ts` runs, or when `main` cannot compile its patterns.
 
 ## Constraints on bench files
 
