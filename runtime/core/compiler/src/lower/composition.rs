@@ -958,7 +958,7 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
-    facts: &crate::types::Facts,
+    graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
@@ -967,9 +967,12 @@ pub(super) fn storage(
         let needs_owner = pattern
             .applications
             .keys()
-            .any(|key| facts.instance_args.contains_key(key));
+            .any(|key| graph.facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
+            .map_err(|message| {
+                let (file, start) = &pattern.origin;
+                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+            })?;
         for app in pattern.applications.values() {
             owners
                 .entry(app.target.clone())

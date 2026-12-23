@@ -11730,6 +11730,7 @@ interface Menu { title: string }
 interface Dish { text: string; menu?: Menu }
 interface Course { text: string; from?: { menus: Menu[] } }
 interface Reply { text: string; parent?: Reply }
+interface Rating { text: string; stars: Default<number, 3>; by?: string; at?: { place: string } }
 type Inner = { name: string; menus: Default<Menu[], []>; reviews: LIST };
 export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
 interface Kind { make: PatternRef<{ name: string; reviews: Review[] }, Shown> }
@@ -11868,6 +11869,80 @@ fn a_created_instance_takes_its_first_rows_as_a_record_of_its_collection() {
     }
 }
 
+// DATA-32, LANG-59. A list that the handler writes out travels as a record of
+// its collection. The handler's own collection travels as a reference.
+#[test]
+fn a_creation_takes_each_form_of_a_list() {
+    let ratings = "Default<Rating[], []>";
+    for (list, reviews, written) in [
+        (ratings, "[]", true),
+        (ratings, "[{ text }]", true),
+        (
+            ratings,
+            "[{ text, stars: 5, by: text, at: { place: text } }]",
+            true,
+        ),
+        (
+            ratings,
+            r#"[{ text, by: text === "" ? undefined : text }]"#,
+            true,
+        ),
+        (ratings, r#"text === "" ? [] : [{ text }]"#, true),
+        (ratings, r#"text === "" ? undefined : [{ text }]"#, true),
+        (ratings, "s.mine.map((row) => ({ text: row.text }))", true),
+        (
+            ratings,
+            r#"[{ text }, ...s.mine.filter((row) => row.text !== text).map((row) => ({ text: row.text }))]"#,
+            true,
+        ),
+        (
+            ratings,
+            r#"text.split(" ").map((text) => ({ text }))"#,
+            true,
+        ),
+        ("Rating[]", "[{ text }]", true),
+        ("Review[]", "s.mine", false),
+    ] {
+        let call = format!(
+            r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {reviews} }});
+  s.bakeries.push({{ bakery }});"#
+        );
+        let mut shop = bakery(list, &call);
+        if !written {
+            let source = shop.modules.values_mut().next().unwrap();
+            *source = source.replace("mine: Default<Review[], []>", "mine: Review[]");
+        }
+        let (compiled, plan) = linked(&shop);
+        let lock = &compiled.updated_lock;
+        let input =
+            commonfabric_core_ir::plan::InputId(lock.exports.active["input:entry#Bakery.reviews"]);
+        let types = plan
+            .functions
+            .iter()
+            .filter_map(|function| {
+                let instructions = &function.body.instructions;
+                instructions.iter().find_map(|step| match &step.operation {
+                    Operation::InstanceCreate { bindings, .. } => {
+                        Some((function, bindings[&input]))
+                    }
+                    _ => None,
+                })
+            })
+            .map(|(function, value)| {
+                // A shared collection is a parameter of the handler.
+                let step = (value.0 as usize).checked_sub(function.body.parameters.len())?;
+                function.body.instructions.get(step)?.result
+            })
+            .collect::<Vec<_>>();
+        let [argument] = types.as_slice() else {
+            panic!("{reviews}: {types:?}")
+        };
+        let record =
+            argument.is_some_and(|ty| matches!(plan.types[ty.0 as usize], TypeDef::Record { .. }));
+        assert_eq!(record, written, "{list} {reviews}");
+    }
+}
+
 #[test]
 fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let create = |reviews: &str| {
@@ -11956,8 +12031,18 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     ] {
         let diagnostic = refused(&bakery(list, &call), rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
-        assert_eq!(diagnostic.line, 17, "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 18, "{diagnostic:?}");
     }
+
+    // A list without a default takes the identity of the creator's list of the
+    // same row type, so there can be only one.
+    let mut shop = bakery("Review[]", &create("[{ text }]"));
+    let source = shop.modules.values_mut().next().unwrap();
+    *source = source.replace("mine: Default", "old: Default<Review[], []>; mine: Default");
+    let diagnostic = refused(&shop, "PLAN-50");
+    let message = "ambiguous row provider: `mine` and `old` hold rows of the same type";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 14, "{diagnostic:?}");
 }
 
 #[test]

@@ -294,7 +294,7 @@ pub(crate) fn build(
             }
         }
     }
-    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers

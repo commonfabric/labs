@@ -148,7 +148,8 @@ To share a collection instead, pass it by name, as in
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
-declare it as a list of the same `interface`.
+declare it as a list of the same `interface`. The creating pattern can have only
+one list of that `interface`.
 
 A new instance starts with public data only:
 
