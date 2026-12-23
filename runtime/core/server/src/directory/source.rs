@@ -265,7 +265,6 @@ impl Reply<'_> {
                     "The expected plan hash differs from the compiled plan",
                 );
             }
-            SaveRefusal::Downgrade => {}
         }
         self.failure(reason.class(), SaveResult::Refused)
     }

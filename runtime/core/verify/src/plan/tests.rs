@@ -6699,7 +6699,14 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
         mutation(&plan, InvalidConstant, |plan| types_at(plan, id, def));
     }
     // A principal, a reference or a policy has no JSON form.
-    for def in [TypeDef::Principal, TypeDef::Opaque, TypeDef::Bytes] {
+    for def in [
+        TypeDef::Principal,
+        TypeDef::Opaque,
+        TypeDef::Bytes,
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+    ] {
         mutation(&plan, InvalidConstant, |plan| {
             plan.types.push(def);
             plan.constants.push(Constant::Json {
@@ -6742,5 +6749,77 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
     });
     mutation(&plan, ResultType, |plan| {
         plan.functions[2].body.instructions[2].result = Some(NUMBER);
+    });
+    // An absent value has no text.
+    mutation(&plan, OperandType, |plan| {
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Optional { value: record });
+        plan.constants.push(Constant::Json {
+            ty,
+            shape: JsonShape::Optional { value: shape(3) },
+        });
+        let last = ConstantId(plan.constants.len() as u32 - 1);
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(last)));
+        plan.functions[2].body.instructions[1].result = Some(ty);
+        operation(plan, 2, call(LibraryOpId::JSON_STRINGIFY, 1, Some(last)));
+    });
+}
+
+#[test]
+fn decimal_operations_state_the_scale_of_their_result() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let cents = ty(TypeDef::Decimal { scale: 2 });
+    let mills = ty(TypeDef::Decimal { scale: 3 });
+    let product = ty(TypeDef::Decimal { scale: 5 });
+    let signature = ty(TypeDef::Signature {
+        parameters: vec![cents, mills],
+        result: UNIT,
+    });
+    let arithmetic = |op, scale, rounding| Operation::DecimalArithmetic {
+        op,
+        left: ValueId(0),
+        right: ValueId(1),
+        scale,
+        rounding,
+    };
+    let half = || Some(Rounding::HalfEven);
+    plan.functions.push(Function {
+        body: Block {
+            instructions: vec![
+                instruction(Some(mills), arithmetic(Arithmetic::Add, 3, None)),
+                instruction(Some(product), arithmetic(Arithmetic::Multiply, 5, None)),
+                instruction(Some(cents), arithmetic(Arithmetic::Divide, 2, half())),
+                instruction(Some(cents), Operation::DecimalNegate { value: ValueId(0) }),
+                instruction(
+                    Some(BOOL),
+                    Operation::DecimalCompare {
+                        op: Comparison::Less,
+                        left: ValueId(0),
+                        right: ValueId(4),
+                    },
+                ),
+            ],
+            ..function(signature, vec![cents, mills], FunctionKind::Pure).body
+        },
+        ..function(signature, vec![cents, mills], FunctionKind::Pure)
+    });
+    let last = plan.functions.len() - 1;
+    for (index, scale, wrong) in [
+        (0, cents, arithmetic(Arithmetic::Add, 2, None)),
+        (0, mills, arithmetic(Arithmetic::Add, 3, half())),
+        (1, product, arithmetic(Arithmetic::Multiply, 5, half())),
+        (2, cents, arithmetic(Arithmetic::Divide, 2, None)),
+        (2, cents, arithmetic(Arithmetic::Remainder, 2, None)),
+    ] {
+        mutation(&plan, InvalidNumericOperation, |plan| {
+            plan.functions[last].body.instructions[index] = instruction(Some(scale), wrong);
+        });
+    }
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[last].body.instructions[3].result = Some(mills);
     });
 }

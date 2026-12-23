@@ -623,7 +623,7 @@ impl Machine<'_, '_, '_> {
                         &label,
                         &mut self.fuel,
                     )?;
-                    return self.immutable_result(value);
+                    return self.library_result(value);
                 }
                 let regex = regex
                     .map(|id| {
@@ -633,13 +633,14 @@ impl Machine<'_, '_, '_> {
                             .ok_or(RunFault::InvalidPlan)
                     })
                     .transpose()?;
-                crate::eval::library::run(
+                let value = crate::eval::library::run(
                     *op,
                     &arguments,
                     regex,
                     &self.operation_label()?,
                     &mut self.fuel,
-                )?
+                )?;
+                return self.library_result(value);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));

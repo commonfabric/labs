@@ -424,6 +424,50 @@ fn json_writes_a_union_after_a_guard_leaves_some_cases() {
 }
 
 #[test]
+fn json_writes_a_guarded_union_that_a_name_declares_as_optional() {
+    let body = r#"
+        const mark: Mark = JSON.parse(text);
+        if (mark.kind === "round") { s.out = "round"; return; }
+        const left: { kind: "named"; name: string } | { kind: "bent"; name: string } | undefined = mark;
+        if (mark.kind === "bent") { s.out = JSON.stringify([left]); return; }
+        const one: { kind: "named"; name: string } | undefined = mark;
+        s.out = one === undefined ? "none" : one.name;
+    "#;
+    for (source, written) in [
+        (r#"{"kind":"named","name":"a"}"#, "a"),
+        (
+            r#"{"kind":"bent","name":"a"}"#,
+            r#"[{"kind":"bent","name":"a"}]"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+}
+
+#[test]
+fn a_handler_changes_the_array_that_json_parse_or_split_returns() {
+    for (body, source, written) in [
+        (
+            "const xs: number[] = JSON.parse(text); const same = xs; xs.push(3); same.push(4); s.out = JSON.stringify(xs);",
+            "[1,2]",
+            "[1,2,3,4]",
+        ),
+        (
+            "const xs: string[][] = JSON.parse(text); xs.push(['c']); s.out = JSON.stringify(xs.map((x) => x.length));",
+            r#"[["a","b"]]"#,
+            "[2,1]",
+        ),
+        (
+            "const xs = text.split(','); xs.push('c'); s.out = xs.join('');",
+            "a,b",
+            "abc",
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{body}");
+    }
+}
+
+#[test]
 fn a_handler_reads_a_page_of_a_thousand_records() {
     let page = |count: usize, record: &dyn Fn(usize) -> String| {
         format!("[{}]", (0..count).map(record).collect::<Vec<_>>().join(","))
