@@ -135,7 +135,7 @@ pub(crate) async fn describe(
             skills: child.profile.skills.clone(),
             limits: (&child.profile.limits).into(),
             return_schema: child.profile.owes.iter().find_map(|owed| match owed {
-                ProfileOwed::Result { schema } => Some(schema.clone()),
+                ProfileOwed::Result { schema, .. } => Some(schema.value().clone()),
                 ProfileOwed::Receipt { .. } => None,
             }),
         });

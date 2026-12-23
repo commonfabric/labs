@@ -126,8 +126,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     // tools of the loop are named in the records crate (AGENT-16), so the
     // source holds none of their names either.
     //
-    // The member of a `submit_result` input that the profile's schema is
-    // put in place of.
+    // The member of a `submit_result` input that holds the result.
     const INPUT_MEMBERS: &[&str] = &["result"];
     // The words of JSON Schema the check of an input reads.
     const SCHEMA_WORDS: &[&str] = &[

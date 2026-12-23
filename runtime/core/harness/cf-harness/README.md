@@ -182,7 +182,8 @@ request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
 before opening the run and writing to the queue. A structured request supplies
-the schema that `submit_result` must satisfy.
+the schema that `submit_result` must satisfy. The schema is the pattern's text,
+so the model reads it in a part of the prompt with the request's label.
 
 The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The

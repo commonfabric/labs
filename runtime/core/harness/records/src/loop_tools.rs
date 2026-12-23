@@ -98,9 +98,9 @@ impl LoopTool {
     /// The tool's descriptor. Its input schema is the schema of the tool's
     /// input written without a reference, so that a model service can be
     /// sent it whole, and it refuses a member it does not name, which the
-    /// record of the input tolerates as every record does. A session that
-    /// owes a result has the result's schema in place of
-    /// `/properties/result` of `submit_result`.
+    /// record of the input tolerates as every record does. The `result` of
+    /// `submit_result` takes any value here, and the loop checks it against
+    /// the schema of the result the run owes.
     pub fn descriptor(self) -> ToolDescriptor {
         let text = json!({ "type": "string" });
         let (title, description, input_schema, effect, references) = match self {

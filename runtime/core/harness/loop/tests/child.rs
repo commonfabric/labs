@@ -743,7 +743,8 @@ async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_leas
         if case == 1 {
             helper.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
             helper.owes = vec![ProfileOwed::Result {
-                schema: json!({ "type": "object", "required": ["count"] }),
+                schema: json!({ "type": "object", "required": ["count"] }).into(),
+                shown: None,
             }];
         }
         let mut tools = kit_tools();
@@ -800,7 +801,8 @@ async fn t_agent_10_a_return_that_does_not_match_its_schema_fails_the_call_and_s
     let mut helper = helper(&["peek"]);
     helper.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
     helper.owes = vec![ProfileOwed::Result {
-        schema: json!({ "type": "object", "required": ["count"] }),
+        schema: json!({ "type": "object", "required": ["count"] }).into(),
+        shown: None,
     }];
     let world = world(parent(), helper, kit_tools());
     world.script.push([
@@ -845,7 +847,8 @@ async fn agent_42_a_return_within_its_schema_is_the_outcome_and_one_over_its_bou
     let mut helper = helper(&["peek"]);
     helper.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
     helper.owes = vec![ProfileOwed::Result {
-        schema: json!({ "type": "object", "required": ["count"] }),
+        schema: json!({ "type": "object", "required": ["count"] }).into(),
+        shown: None,
     }];
     let world = World::with(parent(), kit_tools(), |config| {
         config.profiles.insert("helper".into(), helper);

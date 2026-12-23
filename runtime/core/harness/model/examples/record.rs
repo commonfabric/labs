@@ -209,6 +209,7 @@ mod record {
                     },
                     model: &request.model,
                     instructions: request.instructions.as_deref(),
+                    owed_result: None,
                     tools: &tools,
                     context: &context,
                     attribution: &request.attribution,

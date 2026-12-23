@@ -21,7 +21,7 @@ use crate::{
     provider::{Call, Progress, Reference},
     run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
-    session::{Source, Tool, enforcing, lock},
+    session::{Source, Tool, enforcing, lock, owed_result},
     signal::{BoxFuture, try_join_all},
 };
 
@@ -49,8 +49,19 @@ const TURN_ENDED: &str = "The turn has ended.";
 const OVERTAKEN: &str =
     "The turn did not end, because a message of the caller arrived first. The message follows.";
 const RESULT_ACCEPTED: &str = "The result was accepted.";
+const RESULT_REFUSED: &str = "The result does not match the schema of the result this run owes:";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
+
+/// `heading` and the first of what a check found, each in a line of its own.
+fn unmatched(heading: &str, found: &[String]) -> String {
+    let mut text = String::from(heading);
+    for line in found.iter().take(16) {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    text
+}
 
 /// An outcome whose text the loop wrote. It holds nothing of a provider's,
 /// so it has no label and passes no check.
@@ -613,11 +624,7 @@ impl Run {
         prepared.tool = Some(tool.clone());
         let descriptor = &tool.descriptor;
         if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.call.input) {
-            let mut text = String::from("The input does not match the tool's schema:");
-            for line in found.iter().take(16) {
-                text.push_str("\n- ");
-                text.push_str(line);
-            }
+            let text = unmatched("The input does not match the tool's schema:", &found);
             let shown = Shown::failed(Class::invalid(), true, text);
             return Ok(self.done(prepared, shown));
         }
@@ -1245,19 +1252,15 @@ impl Run {
                     _ => Shown::ok(TURN_ENDED),
                 }
             }
-            LoopTool::SubmitResult => {
-                let owes_result = self
-                    .live
-                    .profile()
-                    .owes
-                    .iter()
-                    .any(|owed| matches!(owed, harness_records::ProfileOwed::Result { .. }));
-                if owes_result {
-                    Shown::ok(RESULT_ACCEPTED)
-                } else {
-                    Shown::failed(Class::invalid(), true, NO_RESULT_OWED)
-                }
-            }
+            LoopTool::SubmitResult => match owed_result(self.live.profile()) {
+                None => Shown::failed(Class::invalid(), true, NO_RESULT_OWED),
+                Some((schema, _)) => match schema_check::check(schema.value(), &input["result"]) {
+                    Ok(()) => Shown::ok(RESULT_ACCEPTED),
+                    Err(found) => {
+                        Shown::failed(Class::invalid(), true, unmatched(RESULT_REFUSED, &found))
+                    }
+                },
+            },
             LoopTool::ReportProgress => {
                 if let Ok(report) = serde_json::from_value::<ReportProgressInput>(input.clone()) {
                     self.progress(prepared).report(&report.message);

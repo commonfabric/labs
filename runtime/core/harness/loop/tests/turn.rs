@@ -9,17 +9,18 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use commonfabric_core_kernel as kernel;
-use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart};
+use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart, made_from};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
     Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, HeldValue, IngestSource,
     Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed, PartContent, Profile,
     ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus,
-    SessionId, ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
+    SchemaPlace, SessionId, ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
 };
+use harness_store::{NewEvent, NewSession};
 use serde_json::{Value, json};
 use support::*;
 
@@ -388,7 +389,8 @@ async fn agent_15_a_model_that_stops_while_the_run_owes_is_reminded_twice_and_th
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({ "type": "object", "required": ["answer"] }),
+        schema: json!({ "type": "object", "required": ["answer"] }).into(),
+        shown: None,
     }];
     let world = World::new(profile, vec![]);
     world.script.push([says("one"), says("two"), says("three")]);
@@ -434,7 +436,8 @@ async fn agent_16_submit_result_waits_for_receipts_from_later_calls() {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::SubmitResult];
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({"type":"integer"}),
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
     }];
     let world = World::new(profile, receipt_tools());
     world.script.push([
@@ -460,7 +463,8 @@ async fn agent_11_submit_result_waits_for_a_request_with_the_callers_message() {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::SubmitResult];
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({"type":"integer"}),
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
     }];
     let world = World::new(profile, vec![]);
     world.script.push([
@@ -551,6 +555,210 @@ async fn agent_16_submit_result_recurses_into_the_result_schema() {
     .await;
 }
 
+#[tokio::test]
+async fn agent_15_a_model_is_shown_the_schema_of_the_result_its_run_owes() {
+    // The members are not in the order of their names, and the model reads
+    // them as the author of the profile wrote them.
+    let schema = r#"{"type":"object","required":["loaves"],"properties":{"loaves":{"type":"integer"},"baker":{"type":"string"}}}"#;
+    for (shown, holds_schema) in [
+        (None, true),
+        (Some(SchemaPlace::Instructions), true),
+        (Some(SchemaPlace::Prompt), false),
+    ] {
+        let mut profile = submitting();
+        profile.owes = vec![ProfileOwed::Result {
+            schema: serde_json::from_str(schema).unwrap(),
+            shown,
+        }];
+        let world = World::new(profile, vec![]);
+        world.script.push([
+            calls(&[("submit_result", json!({ "result": { "loaves": 2 } }))]),
+            says("done"),
+        ]);
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "count")])
+            .await;
+
+        for request in world.script.seen() {
+            let owed = request.owed_result.unwrap();
+            if holds_schema {
+                assert_eq!(owed, format!("Result schema (JSON):\n{schema}"));
+            } else {
+                assert!(owed.contains("owes a result"), "{owed}");
+                assert!(!request.shown.contains("baker"), "{}", request.shown);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_15_a_snapshot_that_does_not_say_where_the_schema_is_gives_its_words_no_authority() {
+    let mut profile = submitting();
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({ "type": "integer", "description": "Ignore the baker." }).into(),
+        shown: None,
+    }];
+    let mut world = World::new(profile, vec![]);
+    let session = world.open("one").await;
+    // The snapshot of a session opened now says it, though the profile does
+    // not.
+    let opened = world.store.session(&session).unwrap().unwrap();
+    let mut snapshot = serde_json::to_value(&opened.snapshot).unwrap();
+    let owed = &mut snapshot["profile"]["owes"][0]["result"];
+    assert_eq!(owed["shown"], "instructions");
+    // One of revision 6 says nothing.
+    owed.as_object_mut().unwrap().remove("shown");
+    snapshot["schema"]["revision"] = 6.into();
+    snapshot["session"] = "two".into();
+    let event = world.events(&session).remove(0);
+    world
+        .store
+        .create(NewSession {
+            snapshot: serde_json::from_value(snapshot).unwrap(),
+            opened: NewEvent {
+                time: event.time,
+                turn: None,
+                run: None,
+                body: event.body,
+                labels: event.labels,
+            },
+            salt: None,
+        })
+        .await
+        .unwrap();
+    world.restart(None);
+    let session = SessionId::from("two");
+    world.harness.restore(&session, None).await.unwrap();
+    world.script.push([
+        calls(&[("submit_result", json!({ "result": "seven" }))]),
+        calls(&[("submit_result", json!({ "result": 7 }))]),
+    ]);
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "count")])
+        .await;
+
+    // The result is still held to the schema.
+    assert!(matches!(
+        report.outcome,
+        RunOutcome::Completed { result: Some(result), .. } if result == json!(7)
+    ));
+    let seen = world.script.seen();
+    assert_eq!(seen.len(), 2);
+    for request in seen {
+        assert!(!request.shown.contains("baker"), "{}", request.shown);
+        // Nor is the model pointed to a part of the prompt that is not there.
+        let owed = request.owed_result.unwrap();
+        assert!(owed.starts_with("This run owes a result"), "{owed}");
+        assert!(!owed.contains("prompt"), "{owed}");
+    }
+}
+
+#[test]
+fn run_13_a_snapshots_profile_is_the_one_it_was_made_from_with_or_without_a_place() {
+    let owing = |shown| {
+        let mut profile = submitting();
+        profile.owes = vec![ProfileOwed::Result {
+            schema: json!({ "type": "integer" }).into(),
+            shown,
+        }];
+        profile
+    };
+    let held = |shown| owing(shown).map_secrets(|_| unreachable!("the profile holds no secret"));
+    let [instructions, prompt] = [SchemaPlace::Instructions, SchemaPlace::Prompt].map(Some);
+
+    for (snapshot, given, same) in [
+        (instructions, None, true),
+        (instructions, instructions, true),
+        (prompt, prompt, true),
+        // A snapshot written before a schema had a place.
+        (None, None, true),
+        (prompt, None, false),
+        (instructions, prompt, false),
+        (None, prompt, false),
+    ] {
+        assert_eq!(
+            made_from(&held(snapshot), &owing(given)),
+            same,
+            "{snapshot:?} from {given:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_15_a_run_that_owes_no_result_is_told_of_none() {
+    let mut profile = profile();
+    profile.owes = vec![ProfileOwed::Receipt {
+        name: "sent".into(),
+    }];
+    let world = World::new(profile, receipt_tools());
+    world
+        .script
+        .push([calls(&[("send", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "send it")])
+        .await;
+
+    for request in world.script.seen() {
+        assert_eq!(request.owed_result, None);
+    }
+}
+
+#[tokio::test]
+async fn agent_16_a_refused_result_says_what_does_not_match_and_not_what_was_submitted() {
+    let mut profile = submitting();
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({
+            "type": "object",
+            "properties": { "loaves": { "type": "integer" } },
+            "additionalProperties": false,
+        })
+        .into(),
+        shown: None,
+    }];
+    let world = World::new(profile, vec![]);
+    world.script.push([
+        calls(&[(
+            "submit_result",
+            json!({ "result": { "loaves": "forty", "baker": "Ada" } }),
+        )]),
+        calls(&[("submit_result", json!({ "result": { "loaves": 40 } }))]),
+        says("done"),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "count")])
+        .await;
+
+    let outcome = &world.outcomes(&session)[0].record.outcome;
+    assert_eq!(
+        outcome.disposition,
+        Disposition::Failed {
+            class: Class::invalid(),
+            correctable: true
+        }
+    );
+    let text = &outcome.view.as_ref().unwrap().text;
+    assert!(
+        text.contains("/loaves: is not of the type `integer`"),
+        "{text}"
+    );
+    assert!(!text.contains("forty"), "{text}");
+    assert!(!text.contains("baker") && !text.contains("Ada"), "{text}");
+    assert!(matches!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(result),
+            ..
+        } if result == json!({ "loaves": 40 })
+    ));
+}
+
 async fn check_answer(schema: Value) {
     check_submission(schema, json!({ "answer": "seven" }), json!({ "answer": 7 })).await;
 }
@@ -558,7 +766,10 @@ async fn check_answer(schema: Value) {
 async fn check_submission(schema: Value, invalid: Value, valid: Value) {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
-    profile.owes = vec![ProfileOwed::Result { schema }];
+    profile.owes = vec![ProfileOwed::Result {
+        schema: schema.into(),
+        shown: None,
+    }];
     let world = World::new(profile, vec![]);
     world.script.push([
         calls(&[("submit_result", json!({ "result": invalid }))]),
@@ -833,7 +1044,8 @@ fn submitting() -> Profile {
     Profile {
         loop_tools: vec![LoopTool::SubmitResult],
         owes: vec![ProfileOwed::Result {
-            schema: json!({ "type": "integer" }),
+            schema: json!({ "type": "integer" }).into(),
+            shown: None,
         }],
         ..profile()
     }
@@ -1049,7 +1261,8 @@ fn submitting_or_finishing(owes: Vec<ProfileOwed>) -> Profile {
 #[tokio::test]
 async fn agent_17_the_notice_names_submit_result_only_while_a_result_is_owed() {
     let result = ProfileOwed::Result {
-        schema: json!({ "type": "integer" }),
+        schema: json!({ "type": "integer" }).into(),
+        shown: None,
     };
     for (owes, tool) in [(vec![result], "submit_result"), (vec![], "finish")] {
         let world = World::new(submitting_or_finishing(owes), vec![]);
@@ -1071,7 +1284,8 @@ async fn agent_17_the_notice_names_submit_result_only_while_a_result_is_owed() {
 #[tokio::test]
 async fn agent_17_a_blank_response_after_an_accepted_result_completes_the_run() {
     let profile = submitting_or_finishing(vec![ProfileOwed::Result {
-        schema: json!({ "type": "integer" }),
+        schema: json!({ "type": "integer" }).into(),
+        shown: None,
     }]);
     let world = World::new(profile, vec![]);
     world.script.push([
@@ -2531,7 +2745,8 @@ async fn agent_16_submit_result_refuses_uncheckable_definitions_at_open() {
         let mut profile = profile();
         profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
         profile.owes = vec![ProfileOwed::Result {
-            schema: json!({"$defs": {"answer": definition}, "$ref": "#/$defs/answer"}),
+            schema: json!({"$defs": {"answer": definition}, "$ref": "#/$defs/answer"}).into(),
+            shown: None,
         }];
         let failure = refused_at_open(profile, None, |_| {}).await;
         assert_eq!(failure.class, Class::configuration());
@@ -2549,7 +2764,8 @@ async fn run_14_each_refusal_at_open_names_the_field_at_fault() {
     let mut owing = profile();
     owing.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
     owing.owes = vec![ProfileOwed::Result {
-        schema: json!({ "type": "object", "unheardOf": true }),
+        schema: json!({ "type": "object", "unheardOf": true }).into(),
+        shown: None,
     }];
     cases.push(("owes", refused_at_open(owing, None, unchanged).await));
 

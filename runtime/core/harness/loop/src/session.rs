@@ -15,10 +15,10 @@ use harness_records::{
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
     NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
     PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
-    ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed, SessionId,
-    SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport,
-    ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict,
-    run::ComparedLabel,
+    ReducedAssurance, ResultSchema, RunId, RunStatus, SchemaPlace, SecretDigest, SecretValue,
+    SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp,
+    Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
+    TurnStarted, Verdict, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -1205,7 +1205,7 @@ impl Harness {
             .child_profiles
             .iter()
             .filter_map(|(name, held)| {
-                let given = given.get(name).filter(|given| digests(given) == *held);
+                let given = given.get(name).filter(|given| made_from(held, given));
                 Some((
                     name.clone(),
                     given.cloned().or_else(|| without_secrets(held))?,
@@ -1238,7 +1238,7 @@ impl Harness {
         }
         let configured = self.setup().profiles.profile(name)?;
         match live.snapshot.child_profiles.get(name) {
-            Some(held) => (digests(&configured) == *held).then_some((configured, true)),
+            Some(held) => made_from(held, &configured).then_some((configured, true)),
             None => Some((configured, false)),
         }
     }
@@ -1866,12 +1866,30 @@ fn without_secrets(held: &SnapshotProfile) -> Option<Profile> {
     (!secret).then_some(profile)
 }
 
-/// A profile with the digest of each secret in the secret's place, as a
-/// snapshot holds it (AGENT-7).
-pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
+/// A profile with the digest of each secret in the secret's place (AGENT-7).
+fn without_place(profile: &Profile) -> SnapshotProfile {
     profile.clone().map_secrets(|secret| SecretDigest {
         digest: digest(secret.value.as_bytes()),
     })
+}
+
+/// A profile as the snapshot of a session opened with it holds it: with the
+/// digest of each secret in the secret's place, and with the place where the
+/// schema of an owed result is shown (AGENT-15).
+pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
+    let mut stated = without_place(profile);
+    for owed in &mut stated.owes {
+        if let ProfileOwed::Result { shown, .. } = owed {
+            shown.get_or_insert(SchemaPlace::Instructions);
+        }
+    }
+    stated
+}
+
+/// Whether `held`, which a snapshot holds, was made from `profile`. A
+/// snapshot written before a schema had a place states none.
+pub fn made_from(held: &SnapshotProfile, profile: &Profile) -> bool {
+    *held == digests(profile) || *held == without_place(profile)
 }
 
 /// The place of the first provider that opened when the session was accepted
@@ -1997,33 +2015,27 @@ impl Gateway for NoGateway {
     }
 }
 
-fn result_schema(profile: &SnapshotProfile) -> Option<&serde_json::Value> {
+/// The schema of the result that a run of `profile` owes, and where the
+/// model reads it, which a snapshot written before a schema had a place does
+/// not say.
+pub(crate) fn owed_result(
+    profile: &SnapshotProfile,
+) -> Option<(&ResultSchema, Option<SchemaPlace>)> {
     profile.owes.iter().find_map(|owed| match owed {
-        ProfileOwed::Result { schema } => Some(schema),
+        ProfileOwed::Result { schema, shown } => Some((schema, *shown)),
         ProfileOwed::Receipt { .. } => None,
     })
 }
 
-/// The loop's tools that a profile offers (AGENT-16). The input of
-/// `submit_result` takes the schema of the result the profile owes, so the
-/// model is shown the schema and the check of the call's input is the check
-/// of the result.
+/// The loop's tools that a profile offers (AGENT-16).
 fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
     LoopTool::ALL
         .into_iter()
         .filter(|tool| profile.loop_tools.contains(tool))
-        .map(move |tool| {
-            let mut descriptor = tool.descriptor();
-            if tool == LoopTool::SubmitResult
-                && let Some(schema) = result_schema(profile)
-            {
-                schema_check::embed_result(&mut descriptor.input_schema, schema);
-            }
-            Tool {
-                descriptor,
-                source: Source::Loop(tool),
-                offered: true,
-            }
+        .map(|tool| Tool {
+            descriptor: tool.descriptor(),
+            source: Source::Loop(tool),
+            offered: true,
         })
 }
 
@@ -2172,6 +2184,15 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
             });
         }
     }
+    // Without a schema the loop can apply, no submission could be accepted.
+    if let Some((schema, _)) = owed_result(profile)
+        && schema_check::unsupported(schema.value()).is_some()
+    {
+        return Err(configuration_at(
+            "owes",
+            "The loop cannot check the schema of the result the profile owes.",
+        ));
+    }
     for tool in loop_tools(profile) {
         if tools
             .iter()
@@ -2179,19 +2200,6 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
         {
             return Err(configuration(
                 "A provider of the profile describes a tool with the name of one of the loop's.",
-            ));
-        }
-        // A dangling reference in the result could name a field of the
-        // wrapper. Check it in its own document as well as the offered tool.
-        let unsupported_result = matches!(tool.source, Source::Loop(LoopTool::SubmitResult))
-            && result_schema(profile)
-                .and_then(schema_check::unsupported)
-                .is_some();
-        if unsupported_result || schema_check::unsupported(&tool.descriptor.input_schema).is_some()
-        {
-            return Err(configuration_at(
-                "owes",
-                "The loop cannot check the schema of the result the profile owes.",
             ));
         }
         tools.push(tool);

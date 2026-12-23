@@ -77,6 +77,9 @@ fn messages(request: &ModelRequest<'_>) -> Result<Vec<Value>, GatewayFailure> {
     if let Some(instructions) = request.instructions {
         messages.push(json!({ "role": "system", "content": instructions }));
     }
+    if let Some(owed) = request.owed_result {
+        messages.push(json!({ "role": "system", "content": owed }));
+    }
     let user = |text: String| json!({ "role": "user", "content": text });
     let mut call_ids: HashMap<&CallId, String> = HashMap::new();
     // The format wants the outputs of one response's calls next to each

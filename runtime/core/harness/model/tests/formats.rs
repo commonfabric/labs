@@ -290,6 +290,31 @@ async fn a_step_and_the_step_after_its_call_are_written_and_read_in_each_format(
 }
 
 #[tokio::test]
+async fn what_a_run_owes_follows_the_instructions_as_a_message_of_their_authority() {
+    for way in WAYS {
+        let pair = pair(way, vec![message("Done.")], json!({})).await;
+        let mut ask = Ask {
+            owed_result: Some("Result schema (JSON):\n{}".into()),
+            ..Ask::default()
+        };
+        ask.context = vec![command("List the files.")];
+        ask.send(&*pair.gateway).await.unwrap();
+
+        let view = pair.kit.recorded()[0].view(NameTable::same()).unwrap();
+        let chat = way.format == WireFormat::ChatCompletions;
+        let role = if chat { "system" } else { "developer" };
+        let owed = Item::Message {
+            role: role.into(),
+            text: "Result schema (JSON):\n{}".into(),
+            images: Vec::new(),
+            other_parts: 0,
+        };
+        let items = &view.items[usize::from(chat)..];
+        assert_eq!(items, [owed, user("List the files.")], "{way:?}");
+    }
+}
+
+#[tokio::test]
 async fn each_counter_of_a_usage_is_reported_or_absent_as_the_response_has_it() {
     let whole = ScriptedUsage {
         input_tokens: Some(50),
