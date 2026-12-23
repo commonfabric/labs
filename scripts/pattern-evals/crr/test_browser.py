@@ -109,7 +109,7 @@ class BrowserChecks(unittest.TestCase):
         target = labs / "runtime/core/target"
         with patch.object(browser, "browser_batch") as run:
             browser.run_browser_smoke(self.root, labs_dir=labs)
-        self.assertEqual(run.call_args.args[1:3], (target / "debug/cf", target / "row-assets"))
+        self.assertEqual(run.call_args.args[1:3], (target / "debug/cf", target / "shell-assets"))
 
     def test_only_empty_default_user_role_rosters_receive_the_owner(self):
         (self.item / "main.tsx").write_text("""
@@ -349,7 +349,7 @@ class BrowserChecks(unittest.TestCase):
                     return
                 self.end_headers()
                 self.wfile.write(b"""
-                <dialog class="row-auth" open>
+                <dialog class="cf-shell-auth" open>
                   <input aria-label="Identity key file" type=file onchange="this.parentNode.remove()">
                 </dialog>
                 """)
@@ -378,7 +378,7 @@ class BrowserChecks(unittest.TestCase):
     def test_chrome_checks_full_initial_text_at_each_width_before_clicks(self):
         markup = b"""
             <style>@media (max-width: 500px) { .wide { display: none } }</style>
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <p></p><p>Linseed</p><p class="wide">Salt Lines</p>
               <button>Harbor Glass</button><span>Mystery</span>
               <cf-button style="display:inline-block">Winter Tracks</cf-button><span>Nature</span>
@@ -401,7 +401,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <button>Count</button>
               <output>Zero ready</output>
             </cf-theme></main></div>
@@ -440,7 +440,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_fills_only_exact_unambiguous_component_fields(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <cf-input role="textbox" aria-label="Visitor name"></cf-input>
               <cf-textarea role="textbox" aria-label="Notes"></cf-textarea>
               <input aria-label="Code">
@@ -477,7 +477,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_selects_by_native_value_or_exact_component_option_label(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <cf-select role="combobox" aria-label="Bench"></cf-select>
               <select aria-label="Rack"><option>None</option><option value="n">North</option></select>
               <output>Waiting</output>
@@ -514,7 +514,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_requires_the_declared_guest_lifecycle_and_a_new_outcome(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <button>Count</button><p></p>
             </cf-theme></main></div>
             <script>
@@ -576,7 +576,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_verifies_a_guest_reply_after_the_host_settles(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <cf-iframe style="display:block;width:260px;height:150px">
                 <iframe sandbox="allow-scripts"></iframe>
               </cf-iframe>
@@ -646,7 +646,7 @@ class BrowserChecks(unittest.TestCase):
 
     def test_chrome_distinguishes_a_painted_guest_from_an_empty_frame(self):
         markup = b"""
-            <div class="row-shell"><main><cf-theme>
+            <div class="cf-shell"><main><cf-theme>
               <cf-iframe style="display:block;width:260px;height:150px"><iframe></iframe></cf-iframe>
             </cf-theme></main></div>
             <script>

@@ -57,8 +57,8 @@ row makes cleanup a no-op. A rejoin can therefore commit before a delayed
 cleanup, even with identical metadata. Calling leave again after a rejoin starts
 a new leave for the current membership.
 
-The [shell adapter](../../../runtime/shell/src/row/leave.ts) exports
-`leaveRowSpace(target, home)` from `@commonfabric/shell/row`. Use full-authority
+The [shell adapter](../../../runtime/shell/src/leave.ts) exports
+`leaveRowSpace(target, home)` from `@commonfabric/shell`. Use full-authority
 sessions for the same principal on both verified deployments. Give each endpoint
 a dedicated authenticated binary WebSocket, the verified welcome principal and
 the hex space and instance IDs. Use the reserved space instance on the target
@@ -83,7 +83,7 @@ target resolves, its `me` view must report `fromOwnEntry` false.
 From the repository root with the pinned Rust toolchain and cached crates, run
 
 ```sh
-deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/home-protocols/protocols.test.ts runtime/shell/test/row-shell-live.test.ts
+deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/home-protocols/protocols.test.ts runtime/shell/test/shell-live.test.ts
 ```
 
 The native case requires subprocess permission. It builds

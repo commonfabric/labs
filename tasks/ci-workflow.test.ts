@@ -157,8 +157,8 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
     new URL("../.github/actions/deno-install/action.yml", import.meta.url),
   );
   const expectedEntrypoints = [
-    "runtime/shell/scripts/row-assets.ts",
-    "runtime/shell/src/row/start.ts",
+    "runtime/shell/scripts/shell-assets.ts",
+    "runtime/shell/src/start.ts",
     "runtime/client/src/worker/core-worker.ts",
   ];
   const listedEntrypoints = installAction.match(
@@ -1873,7 +1873,7 @@ test("runtime releases pin both binaries while Watershed consumes Linux", async 
     const commands = job.steps!.map((step) => step.run).join("\n");
     for (
       const command of [
-        "deno task row-assets",
+        "deno task shell-assets",
         "cargo build --locked --release -p commonfabric-core-cf --features embed-assets",
         "SOURCE_COMMIT",
         "shasum -a 256 cf",

@@ -168,7 +168,7 @@ const path = ["x-root", "#shadow-root", "cf-input", "#shadow-root", "input"];
 ```
 
 For a browser test that exercises the shell, see
-`runtime/shell/test/row-shell-browser.test.ts`.
+`runtime/shell/test/shell-browser.test.ts`.
 
 ## Waiting Until the UI Is Interactive
 
@@ -190,7 +190,7 @@ condition that a stale view cannot satisfy.
 
 ## Running the Tests Locally
 
-Run `deno task integration shell row-shell-browser` for a focused reload
+Run `deno task integration shell shell-browser` for a focused reload
 test. The integration task builds the assets and binaries. For a direct
 harness run, set the environment before importing the test modules.
 

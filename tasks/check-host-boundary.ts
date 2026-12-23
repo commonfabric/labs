@@ -31,7 +31,7 @@ const packageRoots = [
   ...crates.map((crate) => `runtime/core/${crate}/src`),
   "runtime/client/src",
 ];
-const shellRoots = ["runtime/lib-shell/src/row", "runtime/shell/src/row"];
+const shellRoots = ["runtime/lib-shell/src", "runtime/shell/src"];
 
 // A pattern reference's home and a renderer's list are generic concepts.
 // Match the distinctive names and literal application keys.

@@ -12,7 +12,7 @@ export async function buildCli(root: string) {
     {
       command: Deno.execPath(),
       cwd: root,
-      args: ["task", "row-assets"],
+      args: ["task", "shell-assets"],
     },
     {
       command: "cargo",

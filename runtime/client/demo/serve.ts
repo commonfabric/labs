@@ -762,7 +762,7 @@ export async function serve(argv = Deno.args) {
   server.listen(Number(match[1]), "127.0.0.1", () => {
     const address = server.address();
     if (address && typeof address === "object") {
-      console.error("Row shell listening on 127.0.0.1:" + address.port);
+      console.error("Shell listening on 127.0.0.1:" + address.port);
     }
   });
   resources.defer(() => {

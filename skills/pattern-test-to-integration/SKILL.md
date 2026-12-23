@@ -12,9 +12,9 @@ participant, action, visible change and refusal that the browser must cover. Use
 Read `docs/development/TESTING.md` and `docs/development/waiting-in-tests.md`.
 For controls over a compiled plan, follow
 `runtime/client/integration/rust-compiled.browser.test.ts`. For a workflow in
-the shipped shell, follow `runtime/shell/test/row-shell-live.test.ts`. Keep the
-test beside the corresponding browser suite. Use its native server fixture,
-isolated storage and browser launcher.
+the shipped shell, follow `runtime/shell/test/shell-live.test.ts`. Keep the test
+beside the corresponding browser suite. Use its native server fixture, isolated
+storage and browser launcher.
 
 Use the controls a person sees. Await the relevant rendered change or
 acknowledgment before moving to the next action. Use separate browser sessions

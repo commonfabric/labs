@@ -7,7 +7,7 @@ if [[ $# != 1 ]]; then
   exit 2
 fi
 
-# The browser suites use the module published by row-assets in this job.
+# The browser suites use the module published by shell-assets in this job.
 # Each fixture owns its copy, including tests that replace browser assets.
 if [[ -n ${CF_TEST_BROWSER_WASM:-} ]]; then
   cp "$CF_TEST_BROWSER_WASM" "$1"

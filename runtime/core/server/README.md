@@ -10,7 +10,7 @@ From the repository root, build a standalone binary with the browser files
 embedded. Deno is a build dependency only.
 
 ```sh
-deno task row-assets
+deno task shell-assets
 (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --features embed-assets)
 export PATH="$PWD/runtime/core/target/release:$PATH"
 cf keygen owner.key

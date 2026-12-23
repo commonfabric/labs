@@ -4,7 +4,7 @@ Run from this directory with Python 3.10+ and the sibling `../judge` scripts.
 Use `--labs DIR` to select the checkout under test. The Chrome driver uses the
 script checkout's Deno workspace and lockfile for Playwright, even if the
 runtime checkout predates the driver. By default `browser_smoke.py` uses
-`runtime/core/target/debug/cf` and `runtime/core/target/row-assets` from the
+`runtime/core/target/debug/cf` and `runtime/core/target/shell-assets` from the
 selected checkout. To use pinned builds, pass `--cf-bin` and `--assets`. The
 runner loads the tested checkout's `docs/plans/pattern-creation-eval/curriculum`
 by default. Pass `--curriculum DIR` for a different tree or `--curriculum FILE`
@@ -208,9 +208,9 @@ inspection. These observations cover the native test connector. They cannot
 establish what an external provider received or what a guest sent.
 
 For `t2-inventory-evolution`, enable evolution and supply the shell assets with
-`--row-assets` or build them in the checkout with `deno task row-assets`. The
-live check needs Chrome and the same cached dependencies as browser smoke. It
-runs after all five steps pass, even without `--browser-smoke`. The final
+`--shell-assets` or build them in the checkout with `deno task shell-assets`.
+The live check needs Chrome and the same cached dependencies as browser smoke.
+It runs after all five steps pass, even without `--browser-smoke`. The final
 evaluator maps verb names and payload fields in `eval_notes.json` as described
 in [its instructions](eval_prompt.md). The runner controls the actors, fixture
 values and observations. It uses a temporary local deployment to exercise the
@@ -292,10 +292,10 @@ the cached dependencies of the scripts workspace.
 
 ```sh
 root=$(mktemp -d "$HOME/pattern-evals.XXXXXXXX")
-(cd ../../.. && deno task row-assets --out "$root/assets")
+(cd ../../.. && deno task shell-assets --out "$root/assets")
 python3 run_crr.py --id t1-greenhouse-tally --no-run-evolution \
   --max-builder-iters 3 --eval-model gpt-6.3-astra --eval-reasoning medium \
-  --visual-judge --row-assets "$root/assets" --out "$root/astra"
+  --visual-judge --shell-assets "$root/assets" --out "$root/astra"
 ```
 
 - `--browser-smoke` opens fresh instances in Chrome, checks desktop and mobile

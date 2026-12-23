@@ -1177,5 +1177,5 @@ If the new package needs registry dependencies, follow
 ### Running Integration Tests
 
 Run `deno task integration` or narrow the run to a package and file, for
-example `deno task integration shell row-shell-browser`. [Testing](TESTING.md)
+example `deno task integration shell shell-browser`. [Testing](TESTING.md)
 covers browser prerequisites, the Rust suites and pattern verification.

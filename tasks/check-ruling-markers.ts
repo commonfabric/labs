@@ -12,8 +12,8 @@ const roots = [
   "base/identity/src/",
   "runtime/core/",
   "runtime/client/",
-  "runtime/lib-shell/src/row/",
-  "runtime/shell/src/row/",
+  "runtime/lib-shell/src/",
+  "runtime/shell/src/",
   "base/pattern-language/",
 ];
 

@@ -198,7 +198,7 @@ export const awaitViewSettled = async (page: Page): Promise<boolean> => {
   return await page.evaluate(settleViewIfReady);
 };
 
-/** Waits for the row shell to finish rendering the current view. */
+/** Waits for the shell to finish rendering the current view. */
 export async function waitForRuntimeIdle(page: Page): Promise<void> {
   await waitForCondition(page, settleViewIfReady);
 }

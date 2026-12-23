@@ -579,7 +579,7 @@ def run_browser_smoke(
     run_dir = Path(run_dir).resolve()
     target = Path(labs_dir).resolve() / "runtime/core/target"
     cf_bin = Path(cf_bin).resolve() if cf_bin else target / "debug/cf"
-    assets_dir = Path(assets_dir).resolve() if assets_dir else target / "row-assets"
+    assets_dir = Path(assets_dir).resolve() if assets_dir else target / "shell-assets"
 
     items = discover_items(run_dir, curriculum_dir)
     if not items:

@@ -167,7 +167,7 @@ if (import.meta.main) {
       "runtime/client/integration/source.rs",
       "runtime/client/scripts/rust-compiler.rs",
       "runtime/core/server/tests/driver.rs",
-      "runtime/shell/test/row-interface.rs",
+      "runtime/shell/test/interface.rs",
       "base/pattern-language/fabrichat/members.rs",
     ]
   ) {

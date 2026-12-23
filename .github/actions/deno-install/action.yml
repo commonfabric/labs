@@ -28,8 +28,8 @@ runs:
         fi
 
         binary_entrypoints=(
-          runtime/shell/scripts/row-assets.ts
-          runtime/shell/src/row/start.ts
+          runtime/shell/scripts/shell-assets.ts
+          runtime/shell/src/start.ts
           runtime/client/src/worker/core-worker.ts
         )
 

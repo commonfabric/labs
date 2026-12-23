@@ -67,11 +67,11 @@ builds.
 **1. Per-request server work log (`CF_WORK_LOG`).** Documented in
 `runtime/core/server/README.md` and implemented in
 `runtime/core/server/src/directory/work.rs`. From the checkout root, for a
-deployment initialized in `.cf/dev` and assets built by `deno task row-assets`,
-run
+deployment initialized in `.cf/dev` and assets built by
+`deno task shell-assets`, run
 
 ```sh
-CF_WORK_LOG=/tmp/work.jsonl bin/cf serve .cf/dev --assets runtime/core/target/row-assets
+CF_WORK_LOG=/tmp/work.jsonl bin/cf serve .cf/dev --assets runtime/core/target/shell-assets
 ```
 
 `bin/cf dev` handles local setup and interactive diagnosis. The checkout

@@ -17,7 +17,7 @@ address and first failing command with the report. Omit private keys.
    [reply recovery](../cf.md#recover-a-lost-reply) before repeating a write.
 4. **Rendering.** If the view has the expected data, check the template
    and [destination](../../../runtime/client/src/render/sinks.ts). Run
-   `deno task integration shell row-shell-browser` for a reload test. Inspect
+   `deno task integration shell shell-browser` for a reload test. Inspect
    [accessible names](../UI_TESTING.md) when a locator misses a control.
    When the server's read reaches a limit, or the browser reaches one while it
    draws sub-patterns, the page shows the limit's name and value. `rows`,

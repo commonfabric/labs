@@ -2292,7 +2292,7 @@ pub(crate) fn publish_embedded(dir: &std::path::Path) -> HostResult<()> {
     macro_rules! embed {
         ($($name:literal),+) => {
             $(
-                let bytes = include_bytes!(concat!("../../target/row-assets/", $name));
+                let bytes = include_bytes!(concat!("../../target/shell-assets/", $name));
                 publish(&dir.join("assets").join(digest(bytes)).join($name), bytes)?;
                 publish(&dir.join($name), bytes)?;
             )+

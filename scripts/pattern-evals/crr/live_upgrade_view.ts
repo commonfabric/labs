@@ -35,12 +35,12 @@ try {
     const page = await context.newPage();
     let error = false;
     page.on("pageerror", () => error = true);
-    const main = page.locator(".row-shell > main");
+    const main = page.locator(".cf-shell > main");
     const refusal = page.locator(
-      "body > dialog.row-auth [role=alert], body > p, body > .row-shell ~ p",
+      "body > dialog.cf-shell-auth [role=alert], body > p, body > .cf-shell ~ p",
     ).filter({ visible: true });
     await page.goto(input.url, { waitUntil: "domcontentloaded" });
-    await page.locator("body > dialog.row-auth").getByLabel(
+    await page.locator("body > dialog.cf-shell-auth").getByLabel(
       "Identity key file",
       { exact: true },
     ).setInputFiles(key);

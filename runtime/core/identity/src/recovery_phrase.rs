@@ -1,6 +1,6 @@
 //! The English BIP39 encoding of a 32-byte identity seed: 24 words that the
 //! person writes down and that restore the same key. The shell encodes it in
-//! TypeScript with `@scure/bip39` (`runtime/lib-shell/src/row/recovery-phrase.ts`),
+//! TypeScript with `@scure/bip39` (`runtime/lib-shell/src/recovery-phrase.ts`),
 //! this module with the `bip39` crate, and the shared vectors in
 //! `tests/vectors/recovery-phrases.json` hold the two equal. No passphrase is
 //! used, so the words are the seed and nothing else.

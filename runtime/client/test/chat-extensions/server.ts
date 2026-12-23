@@ -160,9 +160,9 @@ export async function deployment(
     ? await cliBinary()
     : resolve(release, "cf");
   const assets = bin !== undefined
-    ? join(bin, "row-assets")
+    ? join(bin, "shell-assets")
     : release !== undefined
-    ? resolve(release, "../row-assets")
+    ? resolve(release, "../shell-assets")
     : await packagedAssets(join(dir, "assets"));
   const actors: Person[] = [];
   for (const index of people.keys()) actors.push(await proxy(resources, index));

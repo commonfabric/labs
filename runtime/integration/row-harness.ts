@@ -86,7 +86,7 @@ export async function acquireRowServer() {
         "8",
       ]);
       const child = new Deno.Command(join(target(), "debug/cf"), {
-        args: ["serve", data, "--assets", join(target(), "row-assets")],
+        args: ["serve", data, "--assets", join(target(), "shell-assets")],
         clearEnv: true,
         stderr: "piped",
         stdout: "null",
@@ -539,7 +539,7 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   }
   await page.goto(url, { waitUntil: "load" });
   if (await page.evaluate(() => location.href) !== url) {
-    throw new Error("The row shell left the requested address before sign-in");
+    throw new Error("The shell left the requested address before sign-in");
   }
   if (linked !== did) {
     const selector = 'input[type="file"][aria-label="Identity key file"]';
@@ -577,10 +577,10 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
     state.text === undefined
   ) {
     throw new Error(
-      `Row shell did not mount ${address}: ${JSON.stringify(state)}`,
+      `The shell did not mount ${address}: ${JSON.stringify(state)}`,
     );
   }
   console.log(
-    `Row shell mounted ${address} as ${did}: ${JSON.stringify(state.text)}`,
+    `The shell mounted ${address} as ${did}: ${JSON.stringify(state.text)}`,
   );
 }

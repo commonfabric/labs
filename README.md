@@ -94,7 +94,7 @@ Test the compiled [patterns](./patterns/README.md) with `bin/cf test patterns/`.
 Use `patterns-legacy/` only as a read-only porting reference.
 
 **UI Components ([runtime/ui](./runtime/ui))**: Lit controls registered by the
-row shell.
+shell.
 
 **Examples & Patterns ([patterns](./patterns))**: Example patterns for building
 with Common Fabric.

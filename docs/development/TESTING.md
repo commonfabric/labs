@@ -334,7 +334,7 @@ to every `deno test` it builds whatever the task says.
 empty. `HEADLESS=1` and `HEADLESS=true` also select headless mode. Use
 `HEADLESS=0` or `HEADLESS=false` to watch a test that uses `ShellIntegration`.
 
-The shell reload test in `runtime/shell/test/row-shell-browser.test.ts` uses
+The shell reload test in `runtime/shell/test/shell-browser.test.ts` uses
 the Playwright `chrome()` helper in `runtime/client/integration/browser.ts`.
 That helper ignores `HEADLESS` and defaults to headless mode. Its third
 argument controls the mode. Pass `false` to show the browser.
@@ -503,7 +503,7 @@ Deno's V8 coverage profile.
 
 Use `deno task integration [package] [file filter]`. The shell and client
 suites build the native binaries and browser assets, then manage their own
-test servers. For example, `deno task integration shell row-shell-browser`
+test servers. For example, `deno task integration shell shell-browser`
 runs the Chrome reload test. When invoking the harness directly, set
 `CF_INTEGRATION_ENGINE=row` and supply the visiting identity to
 `ShellIntegration.goto`. See [UI testing](UI_TESTING.md).

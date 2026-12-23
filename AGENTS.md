@@ -25,8 +25,8 @@ two packages import each other.
 Inside `runtime/`, `core/` holds the Rust engine, server and CLI. Use `bin/cf`
 to start a deployment or test entries in `patterns/`. The browser shell in
 `runtime/shell/` uses `runtime/lib-shell/` and `runtime/ui/`. It builds URLs in
-`runtime/shell/src/row/location.ts` with `rowPath()` from the client. The shell
-and `runtime/fuse/` use `runtime/client/` for row sessions. Patterns construct
+`runtime/shell/src/location.ts` with `rowPath()` from the client. The shell and
+`runtime/fuse/` use `runtime/client/` for row sessions. Patterns construct
 views. The client renders their templates through handles and services. Use
 `runtime/state-inspector/` for state inspection and `runtime/harness-console/`
 for agent runs.

@@ -353,4 +353,4 @@ The [publication workflow](../../.github/workflows/compiled-row-publish.yml)
 builds the browser assets and compiles `commonfabric-core-cf` with
 `embed-assets`. Verify the downloaded commit and binary digest before
 starting the server. A local checkout can serve assets from a directory
-with `cf serve DIR --assets runtime/core/target/row-assets`.
+with `cf serve DIR --assets runtime/core/target/shell-assets`.

@@ -1,0 +1,290 @@
+import { expect } from "@std/expect";
+
+import {
+  type DeviceConnection,
+  type DeviceIdentity,
+  didFromDigest,
+  type RowDriver,
+} from "@commonfabric/lib-shell";
+import type { Bytes, ResultValue } from "@commonfabric/client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { membersPanel } from "../src/members.ts";
+import { openDirectory } from "../src/membership.ts";
+import { installGlobals } from "./browser-globals.ts";
+
+const owner = new Uint8Array(32).fill(1);
+const principal = didFromDigest(owner);
+
+function row(id: number, values: Record<string, ResultValue>) {
+  return {
+    kind: "update",
+    id: new Uint8Array(32).fill(id).toHex(),
+    fields: new Map(
+      Object.entries(values).map(([name, value], index) => [
+        index + 1,
+        { field: { name }, value },
+      ]),
+    ),
+  };
+}
+
+/** Drives the panel up to the device review, which cancels the action. */
+async function review(
+  button: string,
+  listing: "pages" | "absent" | "empty" | "failed",
+  role = 3,
+) {
+  const nodes: ReturnType<typeof createElement>[] = [];
+  function createElement(tag: string) {
+    return {
+      tag,
+      textContent: "",
+      value: tag === "input" ? principal : "1",
+      onclick: (_event: { isTrusted: boolean }) => Promise.resolve(),
+      setAttribute() {},
+      add() {},
+      append() {},
+      replaceChildren() {},
+    };
+  }
+  const restore = installGlobals({
+    document: {
+      createElement(tag: string) {
+        const node = createElement(tag);
+        nodes.push(node);
+        return node;
+      },
+    },
+    Option: class {},
+  });
+  try {
+    let details = "";
+    const order: string[] = [];
+    const device = {
+      reviewSpace(_action: unknown, describe: () => string) {
+        order.push("review");
+        details = describe();
+        throw new Error("Review canceled");
+      },
+    };
+    const driver = {
+      spaceInstance: () => "space",
+      describe: () => ({
+        exports: listing === "absent"
+          ? [{ name: "members" }]
+          : [{ name: "members" }, { kind: "view", name: "follows", id: 42 }],
+      }),
+      read(view: number, { window }: { window: { cursor: Bytes } }) {
+        if (view === 3) {
+          return {
+            edits: [
+              row(1, {
+                subject: { kind: "bytes", value: owner },
+                role: { kind: "enum", value: role },
+              }),
+            ],
+          };
+        }
+        if (view === 6) return { edits: [] };
+        if (view !== 42) throw new Error("Unexpected view");
+        order.push("follows");
+        if (listing === "failed") throw new Error("Unavailable follows");
+        if (listing === "empty") return { edits: [] };
+        const issuer = { kind: "bytes", value: owner } as const;
+        const lineage = (n: number): ResultValue => ({
+          kind: "bytes",
+          value: new Uint8Array(32).fill(n),
+        });
+        if (window.cursor.length) {
+          if (window.cursor.toHex() !== "04".repeat(32)) {
+            throw new Error("Wrong cursor");
+          }
+          return { edits: [row(5, { issuer, lineage: lineage(5) })] };
+        }
+        return {
+          hasMore: true,
+          edits: [
+            row(1, {
+              issuer,
+              lineage: lineage(1),
+              active: { kind: "bool", value: true },
+            }),
+            row(2, { issuer: lineage(9), lineage: lineage(2) }),
+            row(3, {
+              issuer,
+              lineage: lineage(3),
+              active: { kind: "bool", value: false },
+            }),
+            row(6, {
+              issuer,
+              lineage: lineage(6),
+              holds: { kind: "bool", value: false },
+            }),
+            row(4, { issuer, sourceSpace: lineage(7), publisher: lineage(8) }),
+            { kind: "place", id: "04".repeat(32), at: 3 },
+          ],
+        };
+      },
+    };
+    await membersPanel(
+      createElement("section") as unknown as HTMLElement,
+      device as unknown as DeviceIdentity,
+      { driver, nextRequest: () => 1 } as unknown as DeviceConnection,
+      principal,
+      () => {
+        throw new Error("Unexpected directory read");
+      },
+    );
+    const action = nodes.find((node) => node.textContent === button);
+    if (!action) throw new Error("Missing action");
+    await action.onclick({ isTrusted: true });
+    return {
+      details,
+      order,
+      output: nodes.filter((n) => n.tag === "output").map((n) => n.textContent),
+    };
+  } finally {
+    restore();
+  }
+}
+
+describe("openDirectory()", () => {
+  for (const inheritedList of [true, false]) {
+    const test = inheritedList
+      ? "reads the inherited list and submits the local verb to the wrapper"
+      : "reads the local list and pins the inherited verb to the provider";
+    it(test, async () => {
+      const provider = {
+        instance: "provider",
+        planHash: "page",
+        lineage: "line",
+      };
+      const local = { instance: "wrapper", planHash: "shell" };
+      const list = inheritedList ? provider : local;
+      const verb = inheritedList ? local : provider;
+      const description = {
+        planHash: local.planHash,
+        delegated: true,
+        exports: [
+          {
+            kind: "output",
+            name: "spaces",
+            id: 2,
+            origin: inheritedList ? provider : undefined,
+            rows: { kind: "record", fields: [{ id: 1 }] },
+          },
+          {
+            kind: "verb",
+            name: "acknowledgeSpaceAct",
+            id: 2,
+            origin: inheritedList ? undefined : provider,
+          },
+        ],
+      };
+      const fields = new Map<number, ResultValue>(
+        [principal, "membership", "Home", "owner"].map((value, i) => [
+          i,
+          { kind: "text", value },
+        ]),
+      );
+      // Neither of the first two answers settles the event.
+      const answers = [
+        { kind: "busy", retryAfterMs: 1 },
+        { kind: "rejected", reason: { class: "unavailable" } },
+        { kind: "committed" },
+      ];
+      const sent: unknown[] = [];
+      const driver = {
+        describe(instance: string) {
+          expect(instance).toBe(local.instance);
+          return description;
+        },
+        list(view: unknown, options: unknown, api: unknown) {
+          expect(view).toBe(description.exports[0]);
+          expect(options).toEqual({ instance: list.instance });
+          expect(api).toBe(description);
+          return [{ kind: "record", fields }];
+        },
+        event(
+          handler: number,
+          _args: Bytes,
+          eventId: string,
+          binding: unknown,
+        ) {
+          return { handler, eventId, binding };
+        },
+        invoke(event: unknown) {
+          expect(event).toEqual({
+            handler: 2,
+            eventId: "event",
+            binding: { instance: verb.instance, planHash: verb.planHash },
+          });
+          sent.push(event);
+          return answers.shift();
+        },
+      };
+      const directory = await openDirectory(
+        driver as unknown as RowDriver,
+        principal,
+        local.instance,
+      );
+      expect(await directory.spaces()).toEqual([{
+        did: principal,
+        membershipId: "membership",
+        name: "Home",
+        role: "owner",
+      }]);
+      expect((await directory.acknowledge("run", "step", "event")).kind).toBe(
+        "committed",
+      );
+      expect(sent.length).toBe(3);
+      expect(new Set(sent).size).toBe(1);
+    });
+  }
+});
+
+describe("membersPanel()", () => {
+  for (const button of ["Revoke", "Grant"]) {
+    it(
+      "lists the owner's active follows across pages before " + button,
+      async () => {
+        const { details, order } = await review(button, "pages");
+        expect(order).toEqual(["follows", "follows", "review"]);
+        expect(details).toContain(principal);
+        expect(details).toContain("Current role: owner");
+        expect(details).toContain(
+          button === "Grant" ? "New role: reader" : "Remove membership",
+        );
+        expect(details).toContain("continue running");
+        expect(details).toContain("unfollows");
+        expect(details).toContain("Standing follow");
+        expect(details).toContain(
+          "Source " + didFromDigest(new Uint8Array(32).fill(7)),
+        );
+        expect(details).toContain(
+          "Publisher " + didFromDigest(new Uint8Array(32).fill(8)),
+        );
+        expect(details).toContain("01".repeat(32));
+        expect(details).toContain("05".repeat(32));
+        expect(details).not.toContain("02".repeat(32));
+        expect(details).not.toContain("03".repeat(32));
+        expect(details).not.toContain("06".repeat(32));
+      },
+    );
+  }
+  it("distinguishes an empty view from an unavailable export", async () => {
+    expect((await review("Revoke", "empty")).details).toContain(
+      "No active follows",
+    );
+    expect((await review("Revoke", "absent")).details).toContain(
+      "does not list follows",
+    );
+    expect((await review("Revoke", "pages", 1)).order).toEqual(["review"]);
+  });
+  it("stops before review when the advertised view fails", async () => {
+    const { order, output } = await review("Grant", "failed");
+    expect(order).toEqual(["follows"]);
+    expect(output).toContain("Unavailable follows");
+  });
+});

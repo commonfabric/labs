@@ -19,11 +19,11 @@ Build the worktree's debug binary and matching assets from the repository root.
 
 ```sh
 (cd runtime/core && cargo build --locked --bin cf)
-deno task row-assets
+deno task shell-assets
 deno test -A --frozen runtime/client/test/chat-extensions/
 ```
 
-`CF_RELEASE_DIR` can select another binary directory with sibling `row-assets`.
+`CF_RELEASE_DIR` can select another binary directory with sibling `shell-assets`.
 The harness starts a fresh signed deployment on 8381 per profile and four
 loopback relays on 8382–8385. Ada owns the space. Bea, Cy and Dan are writers.
 Garden includes all four. Lunch excludes Dan. Bea's relay applies 30, 60, 90 or

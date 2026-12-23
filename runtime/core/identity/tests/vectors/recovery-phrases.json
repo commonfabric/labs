@@ -1,5 +1,5 @@
 {
-  "description": "English BIP39 recovery phrases of 32-byte ML-DSA-65 identity seeds. The shell (runtime/lib-shell/src/row/recovery-phrase.ts) and the Rust identity crate each decode and encode them alike.",
+  "description": "English BIP39 recovery phrases of 32-byte ML-DSA-65 identity seeds. The shell (runtime/lib-shell/src/recovery-phrase.ts) and the Rust identity crate each decode and encode them alike.",
   "encodings": [
     {
       "seed": "0000000000000000000000000000000000000000000000000000000000000000",
