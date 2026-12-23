@@ -6,15 +6,15 @@
 //! while it waits for the network. The embedding server supplies the streams,
 //! and says which server has each space, through a [`PeerConnector`].
 
-mod cache;
+mod images;
 mod link;
 
 use super::{Reader, Writer};
 use crate::directory::remote::{Arrivals, ImageKey, RemoteLookup, RemoteView};
-use cache::{Cache, Start};
 use commonfabric_core_abi::peer::ForwardedSession;
 use commonfabric_core_exec::space_instance::PrincipalId;
 use futures_util::{future::BoxFuture, stream::BoxStream};
+use images::{Cache, Start};
 use std::{
     io,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -22,7 +22,7 @@ use std::{
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-pub use cache::{LEASE, Limits};
+pub use images::{LEASE, Limits};
 
 type SpaceId = [u8; 32];
 

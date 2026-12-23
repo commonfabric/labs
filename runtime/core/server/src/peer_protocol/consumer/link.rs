@@ -8,7 +8,7 @@
 use super::{
     super::imports,
     Reader, Route, Shared, Writer,
-    cache::{Arrived, LEASE, RENEW, Start, StreamKey},
+    images::{Arrived, LEASE, RENEW, Start, StreamKey},
 };
 use crate::{
     directory::{
@@ -135,7 +135,7 @@ pub(super) async fn run(shared: Arc<Shared>, start: Start) {
 impl Link {
     /// What to watch, or `None` once nobody reads it. The stream then no
     /// longer exists.
-    fn wanted(&self) -> Option<super::cache::Wanted> {
+    fn wanted(&self) -> Option<super::images::Wanted> {
         let (viewer, authority) = self.name.viewer;
         let watched = self
             .shared
