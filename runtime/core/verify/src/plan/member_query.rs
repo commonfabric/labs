@@ -12,6 +12,8 @@ pub enum Translation {
     OptionalColumn(Box<Self>),
     Array(Box<Self>),
     Record(Vec<Column>),
+    /// The translation of each case. Both sides give a case the same tag.
+    Union(PlanTable<u32, Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +31,7 @@ impl Translation {
         match self {
             Self::Copy => true,
             Self::Array(value) => value.direct(),
+            Self::Union(cases) => cases.values().all(Self::direct),
             Self::Optional(_) | Self::OptionalColumn(_) | Self::Record(_) => false,
         }
     }
@@ -360,6 +363,22 @@ fn translate(
                 depth + 1,
                 budget,
             )?)))
+        }
+        // The type of a plain case tells it from the others, as `null` from a
+        // record. Two cases that need names could have changed places.
+        (TypeDef::Union { cases: a }, TypeDef::Union { cases: b }) => {
+            if !a.keys().eq(b.keys()) {
+                return None;
+            }
+            let cases = a
+                .iter()
+                .zip(b.values())
+                .map(|((&tag, &a), &b)| {
+                    Some((tag, translate(target, a, source, b, depth + 1, budget)?))
+                })
+                .collect::<Option<PlanTable<_, _>>>()?;
+            let named = cases.values().filter(|case| !case.direct()).count();
+            (named < 2).then_some(Translation::Union(cases))
         }
         // These shapes need their own name and identity translation.
         // Ordinal equality alone cannot establish a record's meaning.
