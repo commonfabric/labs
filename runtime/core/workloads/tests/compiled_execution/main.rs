@@ -23,6 +23,7 @@ use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_impo
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
 mod lists;
+mod shared_rows;
 
 #[test]
 fn counter_writes_render_and_confidential_events_cannot_write_public_state() {

@@ -705,7 +705,14 @@ Two rules force a test in.
   such commit, so the whole corpus stays mandatory there.
 - **What the change touches must run.** A changed test file's identities
   are mandatory, and so are those of every unit whose suite says it runs
-  that file, such as a unit holding a directory's tests and run whole.
+  that file, such as a unit holding a directory's tests and run whole. A
+  unit whose tests are written in several files, as a Rust target's are
+  written in its modules' files, has its suite say which file each test is
+  written in, and only the identities written in a changed file are
+  mandatory. A changed file holding tests that no identity of the unit is
+  written in may hold tests nothing has recorded, which run only where the
+  unit does, so where nothing else of the unit is mandatory it makes the
+  unit's cheapest identity mandatory.
   Everything else a change forces in goes through one
   rule, and there is no second rule beside it: a declaration names the
   paths a change reaches something by, and what a change reaches is what
@@ -789,9 +796,12 @@ A suite's three figures are fitted to what the lanes' own batches of it
 spent, by least squares with none of them below zero: what each batch
 spent against `overhead` times its passes, `unitOverhead` times the units
 it opened, and `correction` times what the tests of its units and their
-hooks took. The fit takes no account of the longest-unit figure. So a batch is charged what a batch of its shape spends on
-average, and the safety margin `LANE_SAFETY_SECONDS` absorbs a lane that
-spends more than its batches' average.
+hooks were priced at, each pass counted whole, which is what the packer
+multiplies the correction by. A batch that does not say what its tests
+were priced at is fitted against what they took. The fit takes no account
+of the longest-unit figure. So a batch is charged what a batch of its
+shape spends on average, and the safety margin `LANE_SAFETY_SECONDS`
+absorbs a lane that spends more than its batches' average.
 
 - What a batch's tests took counts only the records its suite places in
   a unit. A record placed in no unit, such as one a wrapper writes for a
@@ -803,11 +813,31 @@ spends more than its batches' average.
   them holds. A unit whose results hold no such test, such as one whose
   tests do not register through `@commonfabric/test-support/test`, has no
   hooks, and what it spends beyond its tests is in the per-unit charge.
-- The correction is fitted only over at least `MIN_CORRECTION_SAMPLES`
-  batches whose tests' times span at least `MIN_CORRECTION_SPAN_SECONDS`,
-  and only where it comes out above zero. Otherwise the correction is
-  one, which is the reading that needs no evidence, and `overhead` and
-  `unitOverhead` are fitted to what the batches spent beyond their tests.
+- The correction is fitted only over at least `MIN_CORRECTION_SAMPLES` batches
+  whose tests' prices span at least `MIN_CORRECTION_SPAN_SECONDS`, and only
+  where it comes out above zero. Otherwise the correction is one, which is the
+  reading that needs no evidence, and `overhead` and `unitOverhead` are fitted
+  to what the batches spent beyond their tests' prices. A suite is fitted on
+  the batches that say what their tests were priced at wherever any does, and
+  on what its tests took only where none does.
+- A batch the lane's stop cut short is a lower bound, not a batch that
+  finished: the passes it made, the one cut short counted whole, take at least
+  as long as it had run, and a pass the stop came before it started a command
+  is none it made. It bounds nothing where one of its commands failed by
+  itself, and its tests are priced as the manifest it was packed by priced
+  them. It bounds a suite run its way only where it is larger in its tests'
+  prices than every finished batch of the suite run that way, by more than
+  `MIN_CORRECTION_SPAN_SECONDS`. The bound is in its tests' prices, so it
+  starts from a charge read from prices that such a run makes: the fit of its
+  finished batches where it read their prices, or else the fit run the other
+  way where that one did, as that way is charged with its own bounds in, or
+  else the fit of no batch at all. The correction is raised to the least at
+  which each such stopped batch is charged at least what it had run, its tests
+  charged as above at the larger of the corrected tests and their floor, and
+  the result is the suite's fit for that way of running it. A bound that
+  raises nothing leaves a fit read from prices as it was, and replaces one
+  read from what tests took, and a stopped batch whose tests are priced at
+  nothing bounds nothing.
 - Where the batches cannot tell a charge per pass from a charge per unit,
   as when every batch opens one unit in one pass, `unitOverhead` carries
   it.
