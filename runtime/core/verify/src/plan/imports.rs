@@ -22,7 +22,17 @@ impl<'a> Schema<'a> {
         imported: &ExecutablePlan,
         remote: TypeId,
     ) -> Check<bool> {
-        compatible(self.budget, self.plan, local, imported, remote)
+        // A stored plan can come from a compiler that gave a tuple and a record
+        // one type. It is only compared, so its names need not match.
+        let named = !self.predecessor;
+        let mut seen = TypePairs::new();
+        compatible_unless(
+            &mut seen,
+            self.budget,
+            (self.plan, local),
+            (imported, remote),
+            named,
+        )
     }
 
     /// Checks the first rows that a creation writes into a list of the new
@@ -149,18 +159,18 @@ fn compatible(
     remote: TypeId,
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, plan, local, imported, remote)
+    compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all.
+/// compares are added there, also when it does not accept them all. The names
+/// of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
     budget: &schema::Budget,
-    plan: &ExecutablePlan,
-    local: TypeId,
-    imported: &ExecutablePlan,
-    remote: TypeId,
+    (plan, local): (&ExecutablePlan, TypeId),
+    (imported, remote): (&ExecutablePlan, TypeId),
+    named: bool,
 ) -> Check<bool> {
     let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
@@ -175,7 +185,7 @@ pub(super) fn compatible_unless(
             &plan.interface.record_names,
             &imported.interface.record_names,
         );
-        if !ours.is_empty() && !theirs.is_empty() {
+        if named && !ours.is_empty() && !theirs.is_empty() {
             let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
             budget.charge(ours.map_or(0, |names| names.len()))?;
             if ours != theirs {

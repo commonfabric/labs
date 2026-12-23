@@ -3975,7 +3975,7 @@ impl Response {
 
 /// What work that was admitted earlier finds on its instance.
 enum Delayed {
-    Ready(InstancePlan),
+    Ready(Box<InstancePlan>),
     /// This build refuses the plan. The work waits, because a later build can
     /// accept it.
     Refused,
@@ -3986,7 +3986,7 @@ enum Delayed {
 impl Delayed {
     fn ready(self) -> Option<InstancePlan> {
         match self {
-            Self::Ready(installed) => Some(installed),
+            Self::Ready(installed) => Some(*installed),
             Self::Refused | Self::Gone => None,
         }
     }
@@ -4055,14 +4055,14 @@ fn delayed(
         .read(|s| s.source_bundle(hash))?
         .and_then(|b| b.files)
         .map(|f| f.lock);
-    Ok(Delayed::Ready(InstancePlan {
+    Ok(Delayed::Ready(Box::new(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
         hash,
         lock,
         branch: None,
-    }))
+    })))
 }
 
 impl Live {

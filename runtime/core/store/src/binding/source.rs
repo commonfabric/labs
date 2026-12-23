@@ -450,7 +450,7 @@ fn has_history(db: &Database) -> Result<bool> {
 /// Migrates on the first source write so opening a space never reads history.
 /// Only a unique retained version identifies a legacy predecessor unambiguously.
 /// A plan that this build cannot decode can belong to any lineage, and then no
-/// version is known to be unique.
+/// version is known to be unique. The predecessors stay unknown after that.
 pub(super) fn prepare_history(db: &Database) -> Result<()> {
     if has_history(db)? {
         return Ok(());

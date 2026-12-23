@@ -327,11 +327,14 @@ fn fires_for_space(plan: &ExecutablePlan) -> bool {
 }
 
 /// When a queued rule that did not finish runs again.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 pub(in crate::directory) enum RuleRetry {
     At(u64),
     /// An instance of the space runs a plan that this build refuses (LIFE-98).
-    Reopened,
+    /// `pinned` says that events of the rule wait in the store of its space.
+    Reopened {
+        pinned: bool,
+    },
 }
 
 impl Live {
@@ -365,6 +368,7 @@ impl Live {
             return Ok((self, None));
         }
         let mut retry = None;
+        let mut waiting = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -376,7 +380,7 @@ impl Live {
                     let plan = self.core.executable_bytes(row.plan)?;
                     let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
                     if plan.is_none_or(|plan| fires_for_space(&plan)) {
-                        retry = retry.into_iter().chain([RuleRetry::Reopened]).min();
+                        waiting.insert(*id.as_bytes());
                     }
                     continue;
                 }
@@ -397,16 +401,23 @@ impl Live {
                 (None, Some(cause.id)),
                 settings,
             )?;
-            retry = retry.into_iter().chain(deferred.map(RuleRetry::At)).min();
+            retry = retry.into_iter().chain(deferred).min();
             if changed {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() {
-            // A newer projection may have withdrawn a deferred candidate.
-            let remaining = self.core.store().queued_issues(cause.id)?;
-            self = self.refuse_issues(writer, remaining, settings)?;
+        if let Some(at) = retry {
+            return Ok((self, Some(RuleRetry::At(at))));
         }
+        // A newer projection may have withdrawn a deferred candidate. One of
+        // an instance that did not run stays.
+        let remaining = self.core.store().queued_issues(cause.id)?.into_iter();
+        let (kept, withdrawn): (Vec<_>, Vec<_>) =
+            remaining.partition(|target| waiting.contains(&target.instance));
+        self = self.refuse_issues(writer, withdrawn, settings)?;
+        let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened {
+            pinned: !kept.is_empty(),
+        });
         Ok((self, retry))
     }
 

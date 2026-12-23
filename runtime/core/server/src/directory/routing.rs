@@ -1180,9 +1180,15 @@ pub(super) struct Waves {
     pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
     /// The queued rules that a wave runs, retries later, or failed to run.
     owned: BTreeSet<i64>,
-    /// The writer's session for each rule that a fenced space kept from
-    /// running, to resume it while that session lasts.
-    stalled: BTreeMap<i64, Weak<Peer>>,
+    /// The rules that a fenced space or a refused plan kept from running.
+    stalled: BTreeMap<i64, Stalled>,
+}
+
+struct Stalled {
+    /// The writer's session, to resume the rule while that session lasts.
+    peer: Weak<Peer>,
+    /// Whether a later change of the same source can take the rule's place.
+    replaceable: bool,
 }
 
 impl Waves {
@@ -1201,10 +1207,13 @@ impl Waves {
     }
 
     /// Leaves `rule` in the durable queue for when its spaces reopen.
-    fn stall(&mut self, rule: i64, peer: Option<&Arc<Peer>>) {
+    fn stall(&mut self, rule: i64, peer: Option<&Arc<Peer>>, replaceable: bool) {
         self.owned.remove(&rule);
-        self.stalled
-            .insert(rule, peer.map(Arc::downgrade).unwrap_or_default());
+        let stalled = Stalled {
+            peer: peer.map(Arc::downgrade).unwrap_or_default(),
+            replaceable,
+        };
+        self.stalled.insert(rule, stalled);
     }
 }
 
@@ -2850,7 +2859,8 @@ impl Shared {
             waves.stalled.retain(|id, _| queued.contains(id));
             for item in pending {
                 if !waves.owned.contains(&item.id) && !cuts.iter().any(|(c, _)| *c == item.cut) {
-                    let peer = waves.stalled.get(&item.id).and_then(Weak::upgrade);
+                    let stalled = waves.stalled.get(&item.id);
+                    let peer = stalled.and_then(|rule| rule.peer.upgrade());
                     cuts.push((item.cut, peer));
                 }
             }
@@ -2906,7 +2916,7 @@ impl Shared {
     ) {
         if self.fenced(home) {
             for item in &pending {
-                waves.stall(item.id, peer.as_ref());
+                waves.stall(item.id, peer.as_ref(), false);
             }
             return;
         }
@@ -2925,7 +2935,7 @@ impl Shared {
         pending.retain(|item| {
             let runs = !blocked.contains(&item.consumer);
             if !runs {
-                waves.stall(item.id, peer.as_ref());
+                waves.stall(item.id, peer.as_ref(), false);
             }
             runs
         });
@@ -3149,11 +3159,20 @@ impl Shared {
                 // blocks.
                 let deferred = deferred.lock().unwrap();
                 for id in owned.into_iter().filter(|_| !failed) {
-                    let refused = deferred.get(&id) == Some(&RuleRetry::Reopened);
+                    let pinned = match deferred.get(&id) {
+                        Some(&RuleRetry::Reopened { pinned }) => Some(pinned),
+                        _ => None,
+                    };
+                    let refused = pinned.is_some();
                     if refused {
                         // Only the last change can still fire the rule. The
-                        // plan can stay refused for many changes.
-                        let older: Vec<_> = waves.stalled.range(..id).map(|(&id, _)| id).collect();
+                        // plan can stay refused for many changes. A rule with
+                        // pinned events has to run once more to refuse them.
+                        let older = waves.stalled.range(..id);
+                        let older: Vec<_> = older
+                            .filter(|(_, rule)| rule.replaceable)
+                            .map(|(&id, _)| id)
+                            .collect();
                         match directory.catalog.supersede_rules(id, &older) {
                             Ok(removed) => waves.stalled.retain(|id, _| !removed.contains(id)),
                             Err(e) => crate::auth::log_error("Cannot drop superseded rules", e),
@@ -3167,7 +3186,7 @@ impl Shared {
                     if finished.contains(&id) {
                         waves.owned.remove(&id);
                     } else if blocks {
-                        waves.stall(id, peer.as_ref());
+                        waves.stall(id, peer.as_ref(), pinned == Some(false));
                     }
                 }
                 token.cancel();
@@ -14353,6 +14372,7 @@ export const Marks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_change_in_another_space_waits_for_a_rule_whose_plan_is_refused() -> HostResult<()> {
         use commonfabric_core_ir::plan::{PlanHash, RulePrincipal, Scope};
+        use commonfabric_core_store::events::EventTarget;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -14389,14 +14409,17 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         let source = RuleSpace::install_in(5, &directory, &first, code, |_| ()).await?;
         let path = super::super::sharded_path(&dir.path().join("data"), source.id);
         let path = path.join("space.sqlite");
+        let pinned = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let pinned = pinned.join("space.sqlite");
         let writer = RuleWriter::new(first.session.principal, None);
         let targets = [space.id].into();
         let queue = &shared.catalog;
         let refused = &commonfabric_core_verify::REFUSED;
         refused.lock().unwrap().insert(PlanHash(space.hash));
-        // A later change of the same source replaces the one that waits.
+        // A later change of the same source replaces the one that waits, unless
+        // that one has an event in the store of the rule's space.
         let mut cuts = Vec::new();
-        for n in 1..=2 {
+        for (n, kept) in [(1, &[0][..]), (2, &[0, 1]), (3, &[0, 2])] {
             let mut turn = shared.turn(source.id).await?;
             turn.slot.wake(shared, source.id)?;
             source.submit(shared, &mut turn, n, &first, "add")?;
@@ -14412,11 +14435,32 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
             assert!(!cuts.contains(&cut));
             cuts.push(cut);
             queue.queue_rules(source.id, position, &writer, &targets)?;
+            if n == 1 {
+                let target = EventTarget {
+                    instance: space.instance,
+                    handler: 0,
+                    owning_row: Some([7; 32]),
+                };
+                let cause = queue.pending_rules(None)?[0].id;
+                let pins = [target].into_iter();
+                super::super::restore::issue_writers(
+                    &pinned,
+                    None,
+                    Some(cause),
+                    (&writer, 0),
+                    pins,
+                )?;
+            }
             shared.resume_cut(cut, None)?;
             reservation_ends(shared, space.id).await;
-            let waiting = queue.pending_rules(None)?;
-            assert_eq!(waiting.iter().map(|r| r.cut).collect::<Vec<_>>(), [cut]);
+            let waiting = queue.pending_rules(None)?.into_iter().map(|r| r.cut);
+            assert!(waiting.eq(kept.iter().map(|&n: &usize| cuts[n])));
         }
+        let pins = || -> HostResult<usize> {
+            let db = rusqlite::Connection::open(&pinned)?;
+            Ok(db.query_row("SELECT count(*) FROM queued_issues", [], |r| r.get(0))?)
+        };
+        assert_eq!(pins()?, 1);
 
         // A change that can have installed another plan takes up the rule.
         refused.lock().unwrap().remove(&PlanHash(space.hash));
@@ -14431,7 +14475,8 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         let completed = cuts
             .into_iter()
             .map(|cut| shared.completed_rule_count(cut, space.id));
-        assert!(completed.eq([0, 1]));
+        assert!(completed.eq([1, 0, 1]));
+        assert_eq!(pins()?, 0);
         Ok(())
     }
 

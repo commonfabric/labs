@@ -260,7 +260,7 @@ impl Schema<'_> {
                     self.view(*view)?;
                     // A consumer selects the stored rows a prompt is made
                     // from. It cannot supply any part of the prompt itself.
-                    if self.plan.reply(id).is_some() {
+                    if !self.predecessor && self.plan.reply(id).is_some() {
                         for parameter in &query.parameters {
                             require(
                                 parameter.source != ParameterSource::Caller

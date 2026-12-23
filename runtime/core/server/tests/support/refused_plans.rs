@@ -475,7 +475,7 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root f")).await;
     let old = desk.install(&PAGE.replace("NAME", "old f")).await;
     // The neighbor also asks the root for a value that it does not export.
-    let source = PAGE
+    let with_wish = PAGE
         .replace("type PerSession}", "type PerSession,type Wish}")
         .replace("draft:", "alias?:Wish<string,\"space\",\"alias\">; draft:")
         .replace(
@@ -483,7 +483,7 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
             "handler<void,{items:Default<{title:string}[],[]>}>",
         )
         .replace("NAME", "neighbor f {s.alias}");
-    let neighbor = desk.install(&source).await;
+    let neighbor = desk.install(&with_wish).await;
     let parent = desk.install(&PARENT.replace("NAME", "parent f")).await;
     let import = linked(&desk, &parent);
     for app in [&root, &neighbor, &parent, &old] {
@@ -497,6 +497,28 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     desk.withheld(&old).await;
     desk.withheld(&root).await;
     desk.withheld(&parent).await;
+    // The address of an export names the instance that is unavailable.
+    let deployment = format!("cf://{}", desk.server.addr);
+    let count = |app: &App| {
+        use commonfabric_core_address::{Address, Entity, parse_strict};
+        Address::new(
+            parse_strict(&deployment).unwrap().authority().clone(),
+            Some(did(&app.address.0)),
+            Some(Entity::Row(app.address.1)),
+            vec!["count".into()],
+        )
+        .unwrap()
+        .to_string()
+    };
+    for app in [&old, &root] {
+        for person in [1, 3] {
+            let mut tab = desk.tab(person).await;
+            let found = lookup_address(&mut tab, count(app)).await;
+            let named = matches!(found, Resolved::Found { entity, .. } if entity == app.address.1);
+            assert_eq!(named, person == 1, "{found:?}");
+            assert!(named || matches!(found, Resolved::NotFound), "{found:?}");
+        }
+    }
     // Nothing can show what a new version would change.
     let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
     assert_unavailable(&saved);
@@ -506,6 +528,8 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
         .replace("<b>{s.total}</b>", "<i>{s.total}</i>");
     let saved = replace(&mut desk, &parent, &source).await;
     assert_unavailable(&saved);
+    let fresh = desk.install(&PAGE.replace("NAME", "fresh f")).await;
+    desk.works(&fresh, 0).await;
     desk.works(&neighbor, 1).await;
 
     // The history of the space stays usable.
@@ -515,11 +539,14 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let outcome = desk.undo(before).await;
     assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
     let branch = desk.branch().await;
-    let page = desk.on_branch(&neighbor, branch).await;
+    let page = desk.on_branch(&fresh, branch).await;
     assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
     let branch = desk.branch().await;
     let page = desk.on_branch(&old, branch).await;
     assert_shown_unavailable(&page);
+    let corrected = with_wish.replace("neighbor f", "neighbor f, corrected");
+    let saved = replace(&mut desk, &neighbor, &corrected).await;
+    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
     desk.works(&neighbor, 1).await;
 
     let decodes = |plan: &PlanHash| ![old.plan, root.plan, import].contains(plan);

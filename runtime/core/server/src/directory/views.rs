@@ -793,7 +793,24 @@ impl Live {
                     }
                     return Some(resolved);
                 }
-                Resolved::Unavailable { .. } => return Some(resolved),
+                Resolved::Unavailable { .. } => {
+                    // No name can be looked up in a plan that does not decode.
+                    let instance = Address::new(
+                        target.authority().clone(),
+                        target.space().map(str::to_owned),
+                        target.entity().cloned(),
+                        vec![],
+                    )
+                    .ok()?;
+                    if !target.tokens().is_empty()
+                        && let Resolved::Found { entity, .. } =
+                            resolver.resolve(self.core.store(), &instance.to_string())
+                        && let Some(row) = self.withheld(peer, entity, None)
+                    {
+                        return self.found(address, entity, unavailable(&row));
+                    }
+                    return Some(resolved);
+                }
                 _ if matches!(address.entity(), Some(Entity::Name(_))) => return None,
                 _ => {}
             }
