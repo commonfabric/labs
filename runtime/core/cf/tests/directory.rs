@@ -4787,7 +4787,7 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
     for (n, damage) in [
         "",
         "UPDATE plans SET has_files=0 WHERE hash=?",
-        "UPDATE plans SET executable=x'00' WHERE hash=?",
+        "DELETE FROM plans WHERE hash=?",
     ]
     .into_iter()
     .enumerate()

@@ -547,10 +547,10 @@ declared input and result types.
   each release of the pattern that the deployment had published when the
   server started, since a Home can run an earlier one. The deployment's own
   release can differ from the plan that the server compiles, because it keeps
-  the numbers of the release before it. Where the server cannot read the lock
-  of a release, it refuses proposals, and no gesture confirms a decision.
-  Where it cannot read the plan, it refuses every verb. It logs both, and
-  starts.
+  the numbers of the release before it. Where the deployment has lost the lock
+  of a release, the server refuses proposals, and no gesture confirms a
+  decision. Where it has lost the plan, the server refuses every verb. It logs
+  both, and starts.
 
 ### The agent harness
 

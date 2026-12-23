@@ -221,11 +221,15 @@ fn open(root: &std::path::Path, key: &SigningKey) -> Directory {
     Directory::open(root, policy).unwrap()
 }
 
-/// Compiles the Proposals pattern with `from` replaced by `to`.
+/// Compiles the Proposals pattern with the first text of each edit replaced by
+/// the second.
 #[cfg(test)]
-pub(super) fn edited((from, to): (&str, &str)) -> Pattern {
-    let source = super::PROPOSALS_SOURCE.replace(from, to);
-    assert_ne!(source, super::PROPOSALS_SOURCE);
+pub(super) fn edited(edits: &[(&str, &str)]) -> Pattern {
+    let mut source = super::PROPOSALS_SOURCE.to_string();
+    for (from, to) in edits {
+        assert!(source.contains(from), "{from}");
+        source = source.replace(from, to);
+    }
     Pattern::compile(
         &[("main.tsx", &source)],
         Some(PROPOSALS.plan.header.lineage.0),
@@ -253,9 +257,9 @@ async fn startup_recognizes_every_release_of_the_proposals() {
             "  {\n    category: string;\n    proposalId: string;",
         ),
     ]
-    .map(edited);
+    .map(|edit| edited(&[edit]));
     let delegates = [1, 1, 2, 1];
-    let other = edited(("Agent proposals", "Requests"));
+    let other = edited(&[("Agent proposals", "Requests")]);
     {
         let dir = open(root.path(), &key);
         for pattern in &earlier {
@@ -298,7 +302,10 @@ async fn startup_recognizes_the_plan_that_it_publishes() {
     let key = SigningKey::from_seed(&[12; 32]);
     let id = key.did().digest();
     let dir = open(root.path(), &key);
-    let earlier = edited(("    reject: reject(state),\n", ""));
+    let source = super::PROPOSALS_SOURCE;
+    let position = |text: &str| source.find(text).unwrap();
+    let handler = &source[position("const approve =")..position("const reject =")];
+    let earlier = edited(&[(handler, ""), ("    approve: approve(state),\n", "")]);
     publish_patterns(&dir, &key, &[&earlier]).unwrap();
     drop(dir);
     let dir = open(root.path(), &key);
@@ -319,8 +326,8 @@ async fn startup_recognizes_the_plan_that_it_publishes() {
     assert!(policy.supplied.proposals(hash).unwrap().delegate.is_some());
 }
 
-/// EFFECT-54. The server starts where a release is damaged, and refuses what
-/// it cannot check. A Home can have an intact copy of the same plan.
+/// EFFECT-54. The server starts where a part of a release is lost, and refuses
+/// what it cannot check. A Home can have its own copy of the same plan.
 #[tokio::test]
 async fn startup_keeps_a_release_that_it_cannot_read() {
     use commonfabric_core_ir::plan::VerbId;
@@ -329,7 +336,7 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
     let key = SigningKey::from_seed(&[13; 32]);
     let id = key.did().digest();
     let patterns = ["Lost statement", "Lost plan", "Lost lock", "Intact"]
-        .map(|title| edited(("Agent proposals", title)));
+        .map(|title| edited(&[("Agent proposals", title)]));
     let [statement, plan, lock, intact] = &patterns;
     let dir = open(root.path(), &key);
     for pattern in &patterns {
@@ -344,10 +351,7 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
              WHERE lineage=? AND release_number=x'0000000000000001'",
             PROPOSALS.plan.header.lineage.0,
         ),
-        (
-            "UPDATE plans SET executable=x'00' WHERE hash=?",
-            plan.hash().0,
-        ),
+        ("DELETE FROM plans WHERE hash=?", plan.hash().0),
         ("UPDATE plans SET has_files=0 WHERE hash=?", lock.hash().0),
     ] {
         assert_eq!(db.execute(change, [key]).unwrap(), 1, "{change}");

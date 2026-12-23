@@ -794,8 +794,11 @@ fn baseline(seq: u64, sub: SubscribeMessage, rows: Vec<Vec<(u32, Data)>>) -> Vec
         w.byte(2).unwrap();
         w.bytes(&[row; 32]).unwrap();
         w.byte(1).unwrap();
+        // The first use of a label sends it, and the others give its number.
         w.u32(0).unwrap();
-        evidence::encode(&mut w, &commonfabric_core_kernel::Label::default()).unwrap();
+        if row == 8 {
+            evidence::encode(&mut w, &commonfabric_core_kernel::Label::default()).unwrap();
+        }
         w.u32(fields.len() as u32).unwrap();
         for (id, value) in fields {
             w.u32(id).unwrap();

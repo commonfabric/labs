@@ -250,15 +250,13 @@ impl Proposals {
         .find_map(|(part, message)| part.is_none().then_some(message))
     }
 
-    /// Reads release `number` from the deployment's own space. A Home has a
-    /// copy of the plan and can run it where the deployment's copy is damaged,
-    /// so a release that cannot be read is still recognized.
+    /// Reads release `number` from the deployment's own space. A Home has its
+    /// own copy of the plan and can run it where the deployment has lost its
+    /// copy, so such a release is still recognized. A plan that does not decode
+    /// does not come here, because its space does not open.
     fn read(core: &SpaceInstance, hash: PlanHash, number: u64) -> Self {
         let plan = || -> HostResult<_> {
             let bytes = core.executable_bytes(hash)?.ok_or("Missing plan")?;
-            if content_hash(&bytes) != hash.0 {
-                return Err("Damaged plan".into());
-            }
             Ok(decode_executable(&bytes)?)
         };
         let lock = || -> HostResult<_> {
@@ -350,7 +348,7 @@ impl Supplied {
 /// reviewed. Its gesture still signs a nonce from the server.
 #[test]
 fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
-    let earlier = publication::edited(("    expire: expire(", "    withdraw: expire("));
+    let earlier = publication::edited(&[("    expire: expire(", "    withdraw: expire(")]);
     let releases = [&*PROPOSALS, &earlier];
     assert_ne!(releases[0].hash(), releases[1].hash());
     let propose = releases.map(|pattern| Surface {
@@ -397,7 +395,7 @@ fn a_release_without_a_part_of_the_interface_says_what_is_missing() {
             "Missing view proposals",
         ),
     ] {
-        let pattern = publication::edited((from, to));
+        let pattern = publication::edited(&[(from, to)]);
         let lock = &pattern.compiled.updated_lock;
         let release = Proposals::new(pattern.hash(), Some(&pattern.plan), Some(lock));
         assert_eq!(release.missing(), Some(message));
