@@ -604,6 +604,7 @@ impl ExecSpaceCore {
             let seed = install::bindings(
                 store,
                 assets.entries[&root.plan].installed.verified().executable(),
+                root.plan,
             )?;
             self.configure_directory(assets, vec![PrincipalId(space)], seed);
             self.bind_directory_instances(core)?;

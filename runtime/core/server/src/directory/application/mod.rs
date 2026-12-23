@@ -730,7 +730,7 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+            Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };
@@ -1310,12 +1310,20 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            crate::exec_core::user_singletons(
+            let stored = |key: RelationKey, id: &[u8; 32]| {
+                if let Some(render) = &historical {
+                    let rows = render.state.rows.get(&key);
+                    return Ok(rows.is_some_and(|rows| rows.contains_key(id)));
+                }
+                Ok(reader.read(|s| Ok(s.get(key, id)?.is_some()))?)
+            };
+            crate::exec_core::missing_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
                 actor,
                 &store,
+                stored,
                 &mut rows,
             )
             .ok()?;
@@ -1995,19 +2003,24 @@ pub(crate) fn bind_resolved_inputs(
                 .rules
                 .values()
                 .any(|r| matches!(r.trigger, RuleTrigger::Demand { .. })))
-            || !plan.inputs.values().any(|i| {
-                matches!(
-                    plan.types[i.ty.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::Writable { .. }
-                    }
-                )
-            }))
+            || !writes_inputs(plan))
     {
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
     bind_columns(plan, &lock, policy, bindings, references, rows, public)
+}
+
+/// Whether a handler of the plan can write one of its singleton inputs.
+pub(crate) fn writes_inputs(plan: &ExecutablePlan) -> bool {
+    plan.inputs.values().any(|i| {
+        matches!(
+            plan.types[i.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Writable { .. }
+            }
+        )
+    })
 }
 
 pub(crate) fn bind_locked_inputs(
@@ -2029,6 +2042,43 @@ pub(crate) fn bind_locked_inputs(
     )
 }
 
+/// The column each singleton input and each writable slot stands for, as the
+/// lock names them. An unbound wish reads the designated root. A synthetic
+/// singleton containing undefined would shadow that lookup.
+pub(crate) fn input_columns(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, FieldUse>> {
+    let mut columns = BTreeMap::new();
+    for (root, number, relation, def) in cursor::singletons(plan, lock) {
+        for (name, &field) in &lock.fields.get(&number)?.active {
+            let field = FieldId(field);
+            def.fields.get(&field)?;
+            let input = input_slot(lock, "input", root, name)?;
+            if let Some(writable) = input_slot(lock, "state", root, name) {
+                let state = plan.inputs.get(&writable)?;
+                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, field: f }
+                } if row_type == def.row_type && f == field)
+                {
+                    return None;
+                }
+                columns.insert(writable, FieldUse { relation, field });
+            }
+            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
+                columns.insert(input, FieldUse { relation, field });
+            }
+        }
+    }
+    Some(columns)
+}
+
+fn input_slot(lock: &PlanLock, prefix: &str, root: &str, name: &str) -> Option<InputId> {
+    let export = format!("{prefix}:{root}.{name}");
+    lock.exports.active.get(&export).copied().map(InputId)
+}
+
 fn bind_columns(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2038,35 +2088,14 @@ fn bind_columns(
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
+    policy.inputs.extend(input_columns(plan, lock, bindings)?);
     let mut resolved = 0;
     for (root, number, relation, def) in cursor::singletons(plan, lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
-                policy.inputs.insert(writable, FieldUse { relation, field });
-            }
-            // An unbound wish reads the designated root. A synthetic
-            // singleton containing undefined would shadow that lookup.
-            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
-                policy.inputs.insert(input, FieldUse { relation, field });
-            }
+            let input = input_slot(lock, "input", root, name)?;
             if let Some(binding) = bindings.get(&input) {
                 let (value, label) = match &binding.source {
                     Source::Reference(_) if references.contains_key(&input) => {
@@ -2133,7 +2162,9 @@ fn bind_columns(
             });
         }
     }
-    (resolved == bindings.len()).then_some(())
+    // A binding stays with the instance when a later plan removes its input.
+    let bound = bindings.keys().filter(|id| plan.inputs.contains_key(id));
+    (resolved == bound.count()).then_some(())
 }
 
 #[cfg(test)]
