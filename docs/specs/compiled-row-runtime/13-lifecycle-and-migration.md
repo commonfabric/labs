@@ -48,7 +48,10 @@ permanent identifiers, and a reader and a writer agree by identifier
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
   Moving or reformatting code does not change a site's identifier. Changing
-  an identifier's spelling in the source does not either.
+  an identifier's spelling in the source does not either, unless the
+  recorded name contains it, as the name of a request contains the constant
+  that holds the request (PLAN-12). The compiler then asks for the decision
+  of LIFE-3, and a rename keeps the site's identifier.
 - **LIFE-5.** A compiler change never renumbers an unchanged pattern. A
   repository check compiles every pattern and compares against its
   lock.
@@ -850,8 +853,10 @@ an outcome, a retry key, and a place in the batch log
 
 ## Tests
 
-- **T-LIFE-1. Baselines.** Renaming every identifier and reordering every
-  declaration of a pattern leaves its lock unchanged. Removing a
+- **T-LIFE-1. Baselines.** Renaming every identifier that no name in the lock
+  contains, and reordering every declaration of a pattern, leaves its lock
+  unchanged. A new name for the constant that holds a request fails until the
+  author decides, and as a rename it keeps the request's identifiers. Removing a
   lock entry fails the repository check. A removed field's identifier is
   not given to a new field. A compiler change that would renumber an
   unchanged pattern fails the check.

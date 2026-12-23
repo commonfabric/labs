@@ -2,7 +2,7 @@
 //! children that it applies through a reference (PLAN-12).
 
 use super::*;
-use crate::LockMode;
+use crate::{LockMode, ast_lib::AstKind};
 
 /// A call or an element that owns stored state.
 pub(super) struct Site {

@@ -228,6 +228,7 @@ pub(super) fn declarations<'a>(
     for (site, used) in owners {
         let module = &site.0;
         let (call, _, types) = &graph.facts.calls[&site];
+        let call = *call;
         let root = path(graph, module, call);
         let (body_file, body) = graph.resolved_callback(module, call)?;
         if graph
@@ -1028,6 +1029,11 @@ pub(super) fn storage(
 /// can hold the shorter name for an output, from before the stored field had a
 /// policy or from an earlier compiler. The output keeps that name, because a
 /// lock never gives a name to another ID (LIFE-2).
+///
+/// If an output has the shorter name beside a public field, and the field then
+/// becomes private, the field takes the name with the output's ID. The lock is
+/// the same as after an output beside a private field became private, so the
+/// compiler cannot tell the two apart. The output gets a new ID.
 pub(super) fn output_policies(
     graph: &Graph,
     patterns: &Map<String, Pattern>,
