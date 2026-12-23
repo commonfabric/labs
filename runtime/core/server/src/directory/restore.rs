@@ -1281,6 +1281,24 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     Ok(())
 }
 
+/// Gives up the pin of an event that runs as the creator where a server stored
+/// it that ran such an event as the person who caused it. Only the scan of that
+/// person's act could send the event, and that scan can have ended. Returns the
+/// depth of the event.
+fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<Option<u32>> {
+    use rusqlite::OptionalExtension;
+    let pin = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = tx.query_row(pin, [key], |r| r.get(0)).optional()?;
+    let pin = pin.map(|bytes| rmp_serde::from_slice::<IssueWriter>(&bytes));
+    let Some(pin) = pin.transpose()?.filter(|pin| !pin.creator) else {
+        return Ok(None);
+    };
+    for table in ["issue_sources", "queued_issues", "issue_writers"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+    }
+    Ok(Some(pin.depth))
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
 /// observe the same key but cannot substitute their own authority.
 pub(super) fn issue_writers(
@@ -1293,12 +1311,16 @@ pub(super) fn issue_writers(
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
-    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth, creator))?;
     for target in targets {
         let key = target.encode();
+        let older = match creator {
+            true => release_older_pin(&tx, &key)?,
+            false => None,
+        };
+        let pin = IssueWriter::new(writer, older.unwrap_or(depth), creator);
         if tx.execute(
             "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
-            params![key, bytes],
+            params![key, rmp_serde::to_vec(&pin)?],
         )? == 1
         {
             if let Some(batch) = batch {
@@ -1365,12 +1387,45 @@ pub(super) fn record_causes(
             new.push(request);
         }
     }
-    if new.is_empty() {
-        return Ok(());
+    write_causes(store, &new, Some(began))
+}
+
+/// As `record_causes`, for `requests` that have not been made. What an earlier
+/// attempt recorded under the same names is removed, because its commit failed.
+/// `began` is None where only a view reads the request.
+pub(super) fn replace_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    began: Option<Began>,
+) -> HostResult<()> {
+    let mut stale = Vec::new();
+    for request in requests {
+        if store.request_causes(request)? != began.as_slice() {
+            stale.push(request);
+        }
     }
+    if !stale.is_empty() {
+        let mut connection = space_writer(store.path())?;
+        let tx = connection.transaction()?;
+        for request in &stale {
+            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        }
+        tx.commit()?;
+    }
+    write_causes(store, &stale, began)
+}
+
+fn write_causes(
+    store: &binding::Store,
+    requests: &[&[u8; 32]],
+    began: Option<Began>,
+) -> HostResult<()> {
+    let Some(began) = began.filter(|_| !requests.is_empty()) else {
+        return Ok(());
+    };
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
-    for request in new {
+    for request in requests {
         tx.execute(
             "INSERT INTO request_causes(request,person,by_time) VALUES(?,?,?)
              ON CONFLICT(request,person) DO UPDATE SET by_time=min(by_time,excluded.by_time)",
@@ -2034,6 +2089,29 @@ mod tests {
             assert_eq!(revoked(link), Some(true), "start {start}");
             assert_eq!(revoked([5; 16]), Some(false), "start {start}");
         }
+        Ok(())
+    }
+
+    /// A request that was not made leaves its record behind. The next attempt to
+    /// make one with the same content starts it anew.
+    #[test]
+    fn a_new_request_replaces_who_waited_for_one_that_was_not_made() -> HostResult<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = binding::Store::open(temp.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        let [first, second, third] = [3, 1, 2].map(|n| Began {
+            person: PrincipalId([n; 32]),
+            by_time: false,
+        });
+        let request = [7; 32];
+        let requests = BTreeSet::from([request]);
+        replace_causes(&store, &requests, Some(first))?;
+        replace_causes(&store, &requests, Some(second))?;
+        record_causes(&store, &requests, third)?;
+        record_causes(&store, &requests, second)?;
+        assert_eq!(store.request_causes(&request)?, [second, third]);
+        replace_causes(&store, &requests, None)?;
+        assert!(store.request_causes(&request)?.is_empty());
         Ok(())
     }
 

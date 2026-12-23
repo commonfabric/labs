@@ -420,6 +420,11 @@ impl Runner<'_> {
     /// Runs the rules after a commit of `actor`, or the user-scope rules that
     /// `view` reads when `actor` reads it.
     pub(super) fn fire(&mut self, actor: usize, index: usize, view: Option<ViewId>) -> Result<()> {
+        // A change of somebody who may not write starts nothing. The next one of a
+        // person who may finds what is due.
+        if view.is_none() && !self.role(actor).is_some_and(space::Role::can_write) {
+            return Ok(());
+        }
         let plan = self.instances[index].plan.verified();
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }

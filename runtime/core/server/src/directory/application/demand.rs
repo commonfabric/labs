@@ -687,9 +687,7 @@ impl Live {
             }
             if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
-                if let Some(began) = reader.cause {
-                    crate::directory::restore::record_causes(&store, &unanswered, began)?;
-                }
+                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),

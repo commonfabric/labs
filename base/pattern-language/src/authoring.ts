@@ -643,10 +643,12 @@ interface IssueOptions {
 
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
- * runs as the creator of the instance, or as each person with
- * `once<PerUser<Result>>`. That person has not written what the handler stores:
- * an `AuthoredByCurrentUser` field keeps the author of a value that is stored
- * unchanged, and otherwise has none.
+ * runs as the creator of the instance. With `once<PerUser<Result>>` each person
+ * who may write has an event of their own, which runs as that person. Their own
+ * change or first read sends it, and not one of somebody else. The person it
+ * runs as has not written what the handler stores: an `AuthoredByCurrentUser`
+ * field keeps the author of a value that is stored unchanged, and otherwise has
+ * none.
  */
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },
