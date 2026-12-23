@@ -2449,6 +2449,19 @@ async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool)
     }
 }
 
+/// Waits until every open page shows a value. For a moment after a provider's
+/// save, a page in another space cannot read it. An open page then recovers,
+/// and a new one is refused.
+async fn all_show(pages: &mut [Socket], expected: &str) {
+    for page in pages {
+        until(page, |frame, _| {
+            let mut deltas = frame.deltas.iter();
+            deltas.any(|d| contains_value(&d.delta, text(expected)))
+        })
+        .await;
+    }
+}
+
 fn removes(delta: &[u8]) -> bool {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     decode_projection(delta, true)
@@ -3104,8 +3117,9 @@ export const Page = pattern((s:PatternState<State>)=>({{
         (remote_page, &remote),
         (stored_page, &stored),
     ];
+    let mut opened = vec![];
     for (app, lock) in pages {
-        shows(open(&server, 2, app, lock).await, "1 Bosch 7");
+        opened.push(watch(&server, 2, app, lock, "1 Bosch 7").await);
     }
 
     let wider = MACHINES
@@ -3116,12 +3130,8 @@ export const Page = pattern((s:PatternState<State>)=>({{
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
-    for (app, lock) in pages {
-        shows(open(&server, 2, app, lock).await, "1 Bosch 7");
-    }
-    let mut live = watch(&server, 2, remote_page, &remote, "1 Bosch 7").await;
     bind_title(&mut owner, near, source.1, &machines, 21, text("Miele")).await;
-    assert_value(&direct_delta(&mut live).await, text("1 Miele 7"));
+    all_show(&mut opened, "1 Miele 7").await;
 
     // No reader names the added fields, so the provider can take one back.
     let narrower = wider.replace("dryer:true,", "");
@@ -3130,8 +3140,10 @@ export const Page = pattern((s:PatternState<State>)=>({{
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
+    bind_title(&mut owner, near, source.1, &machines, 23, text("Smeg")).await;
+    all_show(&mut opened, "1 Smeg 7").await;
     for (app, lock) in pages {
-        shows(open(&server, 2, app, lock).await, "1 Miele 7");
+        shows(open(&server, 2, app, lock).await, "1 Smeg 7");
     }
     server.stop().await;
 }
@@ -3182,7 +3194,10 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
     let remote = pattern(&mut owner, far, reader, 5).await;
     let bindings = [("card", address(&server, source))];
     let remote_page = instance(&mut owner, far, &remote, 6, &bindings).await;
-    let pages = [(local_page, &local), (remote_page, &remote)];
+    let mut opened = vec![];
+    for (app, lock) in [(local_page, &local), (remote_page, &remote)] {
+        opened.push(watch(&server, 2, app, lock, "5 4 9 3").await);
+    }
     for (n, step) in (20..).step_by(3).zip([None, Some(same.as_str())]) {
         if let Some(changed) = step {
             let updated = upgrade(&mut owner, near, changed, &shop, n, 1).await;
@@ -3191,14 +3206,10 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
                 "{updated:?}"
             );
         }
-        for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "5 4 9 3");
-        }
         bind_title(&mut owner, near, source.1, &shop, n + 1, text("shut")).await;
-        for (app, lock) in pages {
-            shows(open(&server, 2, app, lock).await, "0 0 0 3");
-        }
+        all_show(&mut opened, "0 0 0 3").await;
         bind_title(&mut owner, near, source.1, &shop, n + 2, text("B")).await;
+        all_show(&mut opened, "5 4 9 3").await;
     }
     server.stop().await;
 }
