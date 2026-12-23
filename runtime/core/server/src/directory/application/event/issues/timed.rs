@@ -269,7 +269,10 @@ impl Live {
                 {
                     Some(Peer::detached(user)?)
                 }
-                _ => None,
+                Some(_) => None,
+                // No person's act started these. What they cause runs as the
+                // creator too.
+                None => self.creator(instance)?.map(|(_, peer)| peer),
             };
             let person = person.as_deref().map(|p| (p.session.principal, Some(p)));
             let mut scan = LocalScan {

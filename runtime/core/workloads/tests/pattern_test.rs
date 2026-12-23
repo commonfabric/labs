@@ -2271,3 +2271,69 @@ fn an_event_with_a_time_runs_as_the_creator_whoever_changed_it() {
         task_test(event, &format!("{change}, {runs}"));
     }
 }
+
+/// `check` returns how often it ran, and `told` shows whose event it was.
+/// `EVENT` stands for the event of the call.
+const CHECKS: &str = r#"import {every, handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { on: Default<boolean, true>; runs: Default<number, 0>; seen: Default<number, 0>; told: PerUser<Default<string, "">> };
+const turn = handler<{}, State>((_, s) => { s.on = !s.on; });
+const check = handler<{}, State, number>((_, s) => { s.runs = s.runs + 1; s.told = s.told + "x"; return s.runs; });
+const see = handler<{ runs: number }, State>(({ runs }, s) => { s.seen = runs; });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const seeRuns = see(s);
+  return { turn: turn(s), checkAll, seeRuns, told: s.told, runs: s.runs, seen: s.seen,
+    last: every<number>({ hours: 1, minutes: 30 }, checkAll, EVENT),
+    follows: once(seeRuns, s.runs > 1 ? { runs: s.runs } : undefined, { key: s.runs }).pending };
+});"#;
+
+fn check_test(event: &str, steps: &str) {
+    let tests = format!(
+        r#"import {{test, wait}} from "@commonfabric/pattern-language/test";
+import Checks from "./main.tsx";
+export const checks = test("checks", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Checks({{}});
+  return [{steps}];
+}});"#
+    );
+    let report = list_test(&CHECKS.replace("EVENT", event), &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{steps}: {report}");
+}
+
+#[test]
+fn an_event_with_a_period_is_sent_at_each_multiple_as_the_creator() {
+    check_test(
+        "{}",
+        r#"
+    ada.sees(app.last, { pending: true }),
+    wait({ hours: 1, minutes: 29 }), ada.sees(app.runs, 0),
+    ben.sends(app.turn, {}), ada.sees(app.runs, 0),
+    wait({ minutes: 1 }), ada.sees(app.last, { pending: false, result: 1 }),
+    ben.sees(app.last, { pending: false, result: 1 }),
+    wait({ hours: 3 }), ada.sees(app.last, { pending: false, result: 3 }),
+    ada.sees(app.told, "xxx"), ben.sees(app.told, "")"#,
+    );
+}
+
+#[test]
+fn an_event_that_a_period_causes_is_sent_too() {
+    check_test(
+        "{}",
+        r#"wait({ hours: 1, minutes: 30 }), ada.sees(app.seen, 0),
+    wait({ hours: 1, minutes: 30 }), ada.sees(app.seen, 2)"#,
+    );
+}
+
+#[test]
+fn a_period_without_an_event_sends_nothing_and_keeps_its_times() {
+    check_test(
+        "s.on ? {} : undefined",
+        r#"ben.sends(app.turn, {}), wait({ hours: 1, minutes: 30 }),
+    ada.sees(app.last, { pending: true }),
+    wait({ hours: 1 }), ben.sends(app.turn, {}), ada.sees(app.runs, 0),
+    wait({ minutes: 29 }), ada.sees(app.runs, 0),
+    wait({ minutes: 1 }), ada.sees(app.runs, 1)"#,
+    );
+}

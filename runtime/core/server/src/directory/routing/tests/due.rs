@@ -25,6 +25,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  tasks:s.tasks.map(task=>({pending:once(send,{task,list:task.list},{at:task.due}).pending}))};
 });"#;
 
+/// `check` runs once in each hour while `on` is true.
+const CHECKS: &str = r#"
+import {pattern,handler,every,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {on:Default<boolean,true>; told:Default<{note:string}[],[]>}
+const turn=handler<void,State>((_,s)=>{s.on=!s.on;});
+const check=handler<{},State>((_,s)=>{s.told.push({note:"checked"});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=check(s);
+ return {turn:turn(s),send,last:every({hours:1},send,s.on?{}:undefined).pending};
+});"#;
+const HOUR: u64 = 3_600_000;
+
 fn time(ms: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms)
 }
@@ -42,6 +54,10 @@ struct Reminders {
 
 impl Reminders {
     async fn new() -> HostResult<Self> {
+        Self::with(REMINDERS).await
+    }
+
+    async fn with(code: &str) -> HostResult<Self> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (lease, first, out) = connect(&host);
         let (other, second, other_out) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -50,7 +66,7 @@ impl Reminders {
         std::mem::forget((lease, out, other, other_out));
         let dir = tempfile::tempdir()?;
         let directory = Self::open(dir.path())?;
-        let space = RuleSpace::install(&directory, &first, REMINDERS, |_| ()).await?;
+        let space = RuleSpace::install(&directory, &first, code, |_| ()).await?;
         let this = Self {
             _dir: dir,
             _host: host,
@@ -274,5 +290,77 @@ async fn a_time_that_changed_while_the_creator_had_no_access_is_kept() -> HostRe
     assert!(r.told()?.is_empty());
     r.wake(AT + 1_000)?;
     assert_eq!(r.told()?, ["home a"]);
+    Ok(())
+}
+
+/// Returns the space, parked after its installation, and the time at which its
+/// first check is due.
+async fn checks() -> HostResult<(Reminders, u64)> {
+    let before = crate::lifecycle::now();
+    let r = Reminders::with(CHECKS).await?;
+    let at = r.earliest()?.expect("a period starts with its instance");
+    let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    assert!((before + HOUR..=crate::lifecycle::now() + HOUR).contains(&at));
+    Ok((r, at))
+}
+
+#[tokio::test]
+async fn a_parked_space_sends_the_event_of_a_period_at_each_of_its_times() -> HostResult<()> {
+    let (r, at) = checks().await?;
+    r.wake(at - 1)?;
+    assert!(r.told()?.is_empty());
+    r.wake(at)?;
+    assert_eq!(r.told()?.len(), 1);
+    assert_eq!(r.earliest()?, Some(time(at + HOUR)));
+    // The times that passed while no server ran send one event.
+    r.wake(at + 5 * HOUR + 10)?;
+    assert_eq!(r.told()?.len(), 2);
+    assert_eq!(r.earliest()?, Some(time(at + 6 * HOUR)));
+    // Without an event the times go on.
+    r.call(&r.second, "turn").await?;
+    r.wake(at + 6 * HOUR)?;
+    assert_eq!(r.told()?.len(), 2);
+    assert_eq!(r.earliest()?, Some(time(at + 7 * HOUR)));
+    r.call(&r.second, "turn").await?;
+    r.wake(at + 7 * HOUR)?;
+    assert_eq!(r.told()?.len(), 3);
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.sent_by()?, [(first, false)]);
+    Ok(())
+}
+
+/// The server can stop after it sent the event and before it moved the time.
+#[tokio::test]
+async fn an_event_of_a_period_is_sent_once_for_each_of_its_times() -> HostResult<()> {
+    let (r, at) = checks().await?;
+    r.wake(at)?;
+    let mut store = Store::open(r.path())?;
+    let rule = r.space.plan.rules.keys().next().unwrap().0;
+    let [due] = &store.due_events(r.space.instance, rule)?[..] else {
+        panic!("one period")
+    };
+    let mut due = due.clone();
+    assert_eq!(due.at as u64, at + HOUR);
+    due.at = at as i64;
+    store.set_due_events(&[due], &[])?;
+    store.park()?;
+    r.wake(at + 1)?;
+    assert_eq!(r.told()?.len(), 1);
+    assert_eq!(r.earliest()?, Some(time(at + HOUR)));
+    r.wake(at + HOUR)?;
+    assert_eq!(r.told()?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_period_waits_for_the_access_of_the_creator() -> HostResult<()> {
+    let (r, at) = checks().await?;
+    r.set_role(&r.second, Some(Role::Owner))?;
+    r.set_role(&r.first, None)?;
+    r.wake(at)?;
+    assert!(r.told()?.is_empty());
+    r.set_role(&r.first, Some(Role::Writer))?;
+    r.wake(at + HOUR)?;
+    assert_eq!(r.told()?.len(), 1);
     Ok(())
 }

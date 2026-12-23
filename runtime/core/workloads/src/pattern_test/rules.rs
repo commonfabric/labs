@@ -35,6 +35,8 @@ pub(super) struct Rules {
     held: Map<(usize, Id), Held>,
     /// Events that are sent at a time, by instance and marker.
     timed: Map<(usize, Id), Timed>,
+    /// The calls with a period, by instance and rule.
+    periods: Map<(usize, RuleId), Period>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
@@ -66,7 +68,46 @@ struct Timed {
     next: i64,
 }
 
+struct Period {
+    marker: Id,
+    length: i64,
+    at: i64,
+    /// When it is tried next, as for a timed event.
+    next: i64,
+}
+
 impl Rules {
+    /// Starts the periods of the instances of a test at `time`.
+    pub(super) fn new(
+        instances: &[Instance<'_>],
+        identity: &SpaceIdentity,
+        time: i64,
+    ) -> Result<Self> {
+        let mut periods = Map::new();
+        for (index, instance) in instances.iter().enumerate() {
+            let id = commonfabric_core_ir::identity::Id::from_bytes(instance.id);
+            for (&rule, definition) in &instance.plan.verified().rules {
+                if let (RuleTrigger::Schedule { minutes }, RulePrincipal::Writer { site, .. }) =
+                    (&definition.trigger, &definition.principal)
+                {
+                    let marker = issues::periodic(identity, id, *site).map_err(debug)?;
+                    let length = i64::try_from(minutes * 60_000).map_err(debug)?;
+                    let period = Period {
+                        marker: *marker.as_bytes(),
+                        length,
+                        at: time + length,
+                        next: time + length,
+                    };
+                    periods.insert((index, rule), period);
+                }
+            }
+        }
+        Ok(Self {
+            periods,
+            ..Default::default()
+        })
+    }
+
     pub(super) fn note(&mut self, note: String) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
@@ -91,7 +132,8 @@ impl Rules {
     pub(super) fn next_due(&self, end: i64) -> Option<i64> {
         let held = self.held.values().map(|h| h.due);
         let timed = self.timed.values().map(|t| t.next);
-        held.chain(timed).filter(|&d| d <= end).min()
+        let periods = self.periods.values().map(|p| p.next);
+        held.chain(timed).chain(periods).filter(|&d| d <= end).min()
     }
 }
 
@@ -343,13 +385,22 @@ impl Runner<'_> {
                 came.push((cause, marker, timed.rule));
             }
         }
+        for (&(index, rule), period) in &mut self.rules.periods {
+            if period.next <= self.time {
+                period.next = i64::MAX;
+                came.push(((0, index, None), period.marker, rule));
+            }
+        }
         for (cause, marker, rule) in came {
             // Nobody acts at that time, so where the creator or the member of
             // the event may not write, a later commit finds and refuses it.
             let plan = self.instances[cause.1].plan.verified();
-            let runner = self.runner(cause.0, cause.1, &plan.rules[&rule].principal);
-            let writes = |r| self.role(r).is_some_and(space::Role::can_write);
-            if runner.is_some_and(writes) {
+            // What the event causes runs as its principal too, because no
+            // person's act started it.
+            if let Some(runner) = self.runner(cause.0, cause.1, &plan.rules[&rule].principal)
+                && self.role(runner).is_some_and(space::Role::can_write)
+            {
+                let cause = (runner, cause.1, cause.2);
                 due.entry(cause).or_default().insert(marker);
             }
         }
@@ -367,7 +418,9 @@ impl Runner<'_> {
                 let key = (index, marker);
                 let held = self.rules.held.get_mut(&key);
                 let held = held.map(|held| held.due = i64::MAX).is_some();
+                let mut periods = self.rules.periods.iter();
                 held || self.rules.timed.contains_key(&key)
+                    || periods.any(|(&(at, _), p)| at == index && p.marker == marker)
             });
             if markers.is_empty() {
                 continue;
@@ -421,20 +474,42 @@ impl Runner<'_> {
         sessions.find(is_creator).filter(writes)
     }
 
+    /// Runs `rule`, unless it has a period whose time has not come.
     fn run_rule(
+        &mut self,
+        cause: (usize, usize, Option<ViewId>),
+        rule: RuleId,
+        passes: &mut Passes,
+        held: Option<&BTreeSet<Id>>,
+    ) -> Result<()> {
+        let key = (cause.1, rule);
+        let period = self.rules.periods.get(&key).map(|period| period.at);
+        if period.is_some_and(|at| at > self.time) {
+            return Ok(());
+        }
+        let done = self.send_events(cause, rule, passes, held)?;
+        if let Some(period) = self.rules.periods.get_mut(&key).filter(|_| done) {
+            period.at += ((self.time - period.at) / period.length + 1) * period.length;
+            period.next = period.at;
+        }
+        Ok(())
+    }
+
+    /// Returns false where a later evaluation still has to send an event.
+    fn send_events(
         &mut self,
         (cause, index, view): (usize, usize, Option<ViewId>),
         rule: RuleId,
         passes: &mut Passes,
         held: Option<&BTreeSet<Id>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
         let runner = self.runner(cause, index, principal);
         // A sender's act refuses nothing. A writer's later one does.
         let writes = || self.role(cause).is_some_and(space::Role::can_write);
         let Some(actor) = runner.or_else(|| writes().then_some(cause)) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
@@ -450,12 +525,12 @@ impl Runner<'_> {
             &mut self.labels,
         ) {
             Ok(sent) => sent,
-            Err(Failure::Waiting) => return Ok(()),
+            Err(Failure::Waiting) => return Ok(true),
             // Another member's commit can still send this event.
             Err(failure @ Failure::Clearance) => {
                 self.rules
                     .note(format!("{name} sent no event because {failure}"));
-                return Ok(());
+                return Ok(true);
             }
             Err(failure) => return Err(format!("{name} could not run because {failure}")),
         };
@@ -495,6 +570,8 @@ impl Runner<'_> {
             let person = personal.then_some(self.session_principals[actor]);
             self.withdraw_timed((person, index), rule, (&events, &failed));
         }
+        let repeats = matches!(definition.trigger, RuleTrigger::Schedule { .. });
+        let mut done = true;
         for mut event in events {
             let marker = *event.marker.as_bytes();
             let excluded = held.is_some_and(|due| passes.excludes(marker, due.contains(&marker)));
@@ -504,7 +581,7 @@ impl Runner<'_> {
                 .map_err(debug)?
                 .read(|s| s.get(relation, &marker))
                 .map_err(debug)?;
-            if sent.is_some()
+            if sent.is_some() && !repeats
                 || !self.time_came((cause, index, view), rule, excluded, &mut event)?
             {
                 continue;
@@ -520,10 +597,9 @@ impl Runner<'_> {
             if waiting.is_some_and(|held| {
                 personal && self.session_principals[held.actor] != self.session_principals[cause]
             }) || excluded
+                || passes.leaves(depth)
             {
-                continue;
-            }
-            if passes.leaves(depth) {
+                done = false;
                 continue;
             }
             let class = self.labels.resolve(firing.label()).map_err(debug)?.clone();
@@ -540,6 +616,7 @@ impl Runner<'_> {
                     due,
                 });
                 held.due = due;
+                done = false;
                 continue;
             }
             *used += 1;
@@ -586,7 +663,7 @@ impl Runner<'_> {
             let outcome = |label| Outcome::Failed(reason, label);
             self.record_refusal(actor, index, &firing, outcome)?;
         }
-        Ok(())
+        Ok(done)
     }
 
     /// Forgets the timed events of `rule` that the trigger query no longer
@@ -700,11 +777,15 @@ pub(super) fn call(plan: &ExecutablePlan, rule: RuleId) -> String {
     if agent(plan, rule).is_some() {
         return "an `agent` call".into();
     }
+    let name = match plan.rules[&rule].trigger {
+        RuleTrigger::Schedule { .. } => "every",
+        _ => "once",
+    };
     plan.handlers[&plan.rules[&rule].handler]
         .exported_verb
         .and_then(|verb| plan.interface.verbs.get(&verb))
         .map_or_else(
-            || "a `once` call".into(),
-            |verb| format!("`once({})`", text(&verb.name.current)),
+            || format!("a call of `{name}`"),
+            |verb| format!("`{name}({})`", text(&verb.name.current)),
         )
 }
