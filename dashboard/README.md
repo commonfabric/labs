@@ -1283,23 +1283,23 @@ behind an orange one when it has lost its stream of GitHub's webhook deliveries
 (`GitHub stream lost`), is in observe-only mode, has fewer than 1,500 requests
 left of its GitHub allowance, or made notes in its latest pass, which mark
 something amiss, such as a queue count that could not read a repository. The
-line names the notes by the first one's words up to its first colon, such as
-`queue count incomplete`. Pointing at it says more, one line for each of those,
-with each note word for word, or the time of its latest pass and `Success`. The
-dashboard counts as connected while a connection to the controller is open and
-its latest pass ended, by its own clock, within the last five minutes, or eleven
-for a controller that only observes: twice the longest two passes can end apart,
-as a pass starts at most a minute after the last, or four minutes while the
-controller observes, and takes at most 90 seconds. It opens each connection with
-a report of its last pass that succeeded, which may be long past, so it is when
-the pass ended that counts, and that report changes nothing when its pass ended
-before the one the server holds. The server tells pages on its tick once that
-time has passed. A connection that cannot be opened, or that ends, is opened
-again on the next tick, and one that has carried nothing for as long as the
-controller may go without reporting is ended. A report longer than a mebibyte
-shows that the stream is not the controller's, and ends the connection. An empty
-`CI_RUNNER_CONTROLLER_STATUS` follows no controller, and the status line then
-says nothing of one.
+line names the notes by the first one's words up to its first colon that a space
+follows, such as `queue count incomplete`. Pointing at it says more, one line
+for each of those, with each note word for word, or the time of its latest pass
+and `Success`. The dashboard counts as connected while a connection to the
+controller is open and its latest pass ended, by its own clock, within the last
+five minutes, or eleven for a controller that only observes: twice the longest
+two passes can end apart, as a pass starts at most a minute after the last, or
+four minutes while the controller observes, and takes at most 90 seconds. It
+opens each connection with a report of its last pass that succeeded, which may
+be long past, so it is when the pass ended that counts, and that report changes
+nothing when its pass ended before the one the server holds. The server tells
+pages on its tick once that time has passed. A connection that cannot be opened,
+or that ends, is opened again on the next tick, and one that has carried nothing
+for as long as the controller may go without reporting is ended. A report longer
+than a mebibyte shows that the stream is not the controller's, and ends the
+connection. An empty `CI_RUNNER_CONTROLLER_STATUS` follows no controller, and
+the status line then says nothing of one.
 
 #### Run colors
 

@@ -1197,8 +1197,8 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
  * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
  * connected to the relay, only observes, has fewer than
  * `CONTROLLER_REQUESTS_LOW` GitHub requests left, or made notes in its latest
- * pass, which the line names by the first note up to its first colon. Pointed
- * at, it says more, with each note word for word.
+ * pass, which the line names by the first note up to its first colon that a
+ * space follows. Pointed at, it says more, with each note word for word.
  */
 export function showController(elements: RunnersElements, state: ControllerState | null): void {
   const shown = elements.controller;

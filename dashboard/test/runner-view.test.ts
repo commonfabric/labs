@@ -1633,7 +1633,7 @@ describe("runner-view", () => {
       ]);
     });
 
-    it("shows an orange dot, named by its first note up to its first colon, for a pass that succeeded with notes, and each note when pointed at", () => {
+    it("shows an orange dot, named by its first note up to its first colon that a space follows, for a pass that succeeded with notes, and each note when pointed at", () => {
       const elements = mount();
       const queue = "queue count incomplete: commonfabric/common-cluster: Error: 404 Not Found";
 
