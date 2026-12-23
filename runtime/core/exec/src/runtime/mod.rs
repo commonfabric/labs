@@ -42,6 +42,7 @@ pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
+pub(crate) use value::join_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;

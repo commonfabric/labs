@@ -653,7 +653,7 @@ impl Frame {
                 Err(commonfabric_core_exec::Refusal::Limit) => {
                     report_export(decl, view, true);
                     let label = commonfabric_core_exec::eval::member::failure_label(
-                        &output, floor, true, labels,
+                        shape, &output, floor, true, labels,
                     )?;
                     Datum::new(Value::Reason(UnavailableReason::Error), label)
                 }

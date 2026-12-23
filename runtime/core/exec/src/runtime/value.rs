@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fmt,
     rc::{Rc, Weak},
 };
@@ -335,13 +336,7 @@ impl Datum {
         &self,
         labels: &mut LabelDictionary,
     ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
-        let mut label = self.label.clone();
-        let mut parts: Vec<_> = self.children().collect();
-        while let Some(part) = parts.pop() {
-            label = labels.join_ids(&label, &part.label)?;
-            parts.extend(part.children());
-        }
-        Ok(label)
+        join_labels(self.label.clone(), self.children(), labels)
     }
 
     /// Whether this value is a failed computation, which a view goes on
@@ -466,6 +461,24 @@ impl Value {
 /// per-node charge includes the child pointers, metadata, and alignment.
 pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
     (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
+}
+
+/// Joins to `label` the labels of `values` and of every value that they hold.
+pub(crate) fn join_labels<'a>(
+    mut label: TimedLabel,
+    values: impl IntoIterator<Item = &'a Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, KernelFault> {
+    let mut pending = Vec::from_iter(values);
+    // A list can hold one value many times. What that holds is read once.
+    let mut shared = BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        label = labels.join_ids(&label, &value.label)?;
+        if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {
+            pending.extend(value.children());
+        }
+    }
+    Ok(label)
 }
 
 /// Portable function values. An optional carries its shape separately from its payload.

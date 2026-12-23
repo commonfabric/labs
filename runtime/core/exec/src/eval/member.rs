@@ -2,10 +2,7 @@
 //! and results cross a dictionary boundary independently.
 
 use super::*;
-use crate::{
-    across::transfer_observing,
-    outbox::native::{disclosure, disclosures},
-};
+use crate::{across::transfer_observing, runtime::join_labels};
 use commonfabric_core_verify::{MemberResult, Translation};
 use std::{cell::RefCell, rc::Rc};
 
@@ -93,30 +90,65 @@ impl<'a> Window<'a> {
     }
 }
 
+/// A read of what another instance has that gives no value.
+#[derive(Debug)]
+pub(crate) struct FailedRead {
+    pub refusal: Refusal,
+    /// The label of what was read before, if anything was. The failure depends
+    /// on it. It is an error if the label cannot be computed.
+    pub label: Result<Option<TimedLabel>, Refusal>,
+}
+
+/// A refusal before anything is read.
+impl From<Refusal> for FailedRead {
+    fn from(refusal: Refusal) -> Self {
+        let label = Ok(None);
+        Self { refusal, label }
+    }
+}
+
+impl FailedRead {
+    fn after(refusal: Refusal, read: Result<TimedLabel, Refusal>) -> Self {
+        let label = read.map(Some);
+        Self { refusal, label }
+    }
+
+    /// Carries the label to the reader's dictionary. The failure also has the
+    /// audience of its source.
+    fn across(
+        self,
+        from: &LabelDictionary,
+        to: &mut LabelDictionary,
+        audience: &TimedLabel,
+    ) -> Self {
+        let read = self.label.and_then(|label| {
+            let label = label.unwrap_or_else(|| from.public());
+            let label = Datum::new(Value::Undefined, label);
+            Ok(transfer_observing(&label, from, to, audience)?.label)
+        });
+        Self::after(self.refusal, read)
+    }
+}
+
 /// Reads a window of an array the reader already holds whole. A mounted child
-/// does so, because its parent projects the instance for both of them. A
-/// failure leaves the label of the array in `read`.
+/// does so, because its parent projects the instance for both of them.
 pub(crate) fn window(
     array: &Datum,
     args: &[Datum],
     labels: &mut LabelDictionary,
     remaining: &mut u64,
-    read: &mut Option<TimedLabel>,
-) -> Result<(Datum, usize), Refusal> {
-    let result = window_of(array, args, labels, remaining);
-    if result.is_err() {
-        *read = disclosure(array, labels);
-    }
-    result
+) -> Result<(Datum, usize), FailedRead> {
+    let window = Window::new(args)?;
+    window_of(array, &window, labels, remaining)
+        .map_err(|refusal| FailedRead::after(refusal, read_label(array, labels)))
 }
 
 fn window_of(
     array: &Datum,
-    args: &[Datum],
+    window: &Window<'_>,
     labels: &mut LabelDictionary,
     remaining: &mut u64,
 ) -> Result<(Datum, usize), Refusal> {
-    let window = Window::new(args)?;
     let items = match &*array.value {
         Value::Array(items) => items,
         Value::Reason(_) => return Ok((array.clone(), array.value.allocation_bytes())),
@@ -184,6 +216,10 @@ fn join(
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
     labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+}
+
+fn read_label(value: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
+    value.joined_label(labels).map_err(|_| Refusal::Refused)
 }
 
 fn translate(
@@ -264,6 +300,7 @@ pub fn result(
 /// that was counted. Too many rows for a whole list end the count before it
 /// reaches their contents.
 pub fn failure_label(
+    shape: &MemberResult,
     output: &QueryOutput,
     floor: Option<&TimedLabel>,
     whole: bool,
@@ -273,14 +310,17 @@ pub fn failure_label(
     if let Some(floor) = floor {
         label = join(labels, &label, floor)?;
     }
-    let records = output.rows.iter().map(|row| &row.record);
+    for row in &output.rows {
+        label = join(labels, &label, &row.record.label)?;
+    }
     if whole && output.rows.len() > MAX_ROWS {
-        for record in records {
-            label = join(labels, &label, &record.label)?;
-        }
         return Ok(label);
     }
-    disclosures(label, records, labels).ok_or(Refusal::Refused)
+    let read = output.rows.iter().filter_map(|row| match shape.column {
+        Some(column) => row.field(column).ok(),
+        None => Some(&row.record),
+    });
+    join_labels(label, read, labels).map_err(|_| Refusal::Refused)
 }
 
 /// Converts the column of a singleton export that another host evaluated.
@@ -447,8 +487,8 @@ impl QuerySource {
         self.world.withheld.read()
     }
 
-    /// Evaluates a query of another instance. Whether it fails depends on what
-    /// it reads, so a failure leaves the label of that in `read`.
+    /// Evaluates a query of another instance for the reader, who pays for it
+    /// whether or not it fails.
     pub(crate) fn call(
         &self,
         reader: &Evaluator<'_>,
@@ -457,14 +497,13 @@ impl QuerySource {
         args: &[Datum],
         labels: &mut LabelDictionary,
         remaining: &mut u64,
-        read: &mut Option<TimedLabel>,
-    ) -> Result<(Datum, usize), Refusal> {
+    ) -> Result<(Datum, usize), FailedRead> {
         if reader.session.principal_key() != self.session.principal_key()
             || args
                 .iter()
                 .any(|a| cfc::readable(a, reader.session.clearance(), labels) != Ok(true))
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Refused.into());
         }
         let plan = self.plan.plan();
         let (shape, argument, window) = match member {
@@ -520,28 +559,29 @@ impl QuerySource {
                 *remaining,
                 &mut counters,
             );
-            // The reader pays for a failed query too.
             *remaining = remaining.saturating_sub(counters.fuel_used);
             let output = match result {
                 Ok(output) => output,
-                Err(error) => {
+                Err(refusal) => {
                     let observed = counters.query_fault_label.clone();
-                    let mut failed = counters
+                    let failed = counters
                         .take_failure_or_bound()
-                        .filter(|_| reader.isolated && error != Refusal::Limit);
-                    let mut label = failed.as_ref().map(|value| value.label.clone());
-                    label = label.or(observed);
-                    if let (Some(label), Some(floor)) = (&mut label, floor) {
-                        *label = join(dictionary, label, floor)?;
-                    }
-                    if let (Some(failed), Some(label)) = (&mut failed, &label) {
-                        failed.label = label.clone();
-                    }
-                    *read = label;
-                    return failed.map(|failed| (failed, 0)).ok_or(error);
+                        .filter(|_| reader.isolated && refusal != Refusal::Limit);
+                    let label = failed.as_ref().map(|value| value.label.clone());
+                    let label = label.or(observed).map(|label| match floor {
+                        Some(floor) => join(dictionary, &label, floor),
+                        None => Ok(label),
+                    });
+                    return match (failed, label.transpose()) {
+                        (Some(mut value), Ok(Some(label))) => {
+                            value.label = label;
+                            Ok((value, 0))
+                        }
+                        (_, label) => Err(FailedRead { refusal, label }),
+                    };
                 }
             };
-            let answer = window_result(
+            window_result(
                 &shape,
                 &output,
                 floor,
@@ -552,11 +592,12 @@ impl QuerySource {
             .and_then(|answer| {
                 let bytes = transfer_size(&answer)?;
                 Ok((answer, bytes))
-            });
-            if answer.is_err() {
-                *read = Some(failure_label(&output, floor, window.is_none(), dictionary)?);
-            }
-            answer
+            })
+            .map_err(|refusal| {
+                let whole = window.is_none();
+                let label = failure_label(&shape, &output, floor, whole, dictionary);
+                FailedRead::after(refusal, label)
+            })
         };
         let (value, bytes) = if let Some(source) = &self.labels {
             let mut dictionary = source.try_borrow_mut().map_err(|_| Refusal::Limit)?;
@@ -564,29 +605,21 @@ impl QuerySource {
                 .as_ref()
                 .map(|value| crate::across::transfer(value, labels, &mut dictionary))
                 .transpose()?;
-            let result = evaluate(arg, &mut dictionary).and_then(|(value, bytes)| {
-                let observed = transfer_observing(&value, &dictionary, labels, &self.audience);
-                if observed.is_err() {
-                    *read = disclosure(&value, &mut dictionary);
-                }
-                Ok((observed?, bytes))
-            });
-            if result.is_err() {
-                // A failure also has the audience of the source.
-                let label = read.take().unwrap_or_else(|| dictionary.public());
-                let label = Datum::new(Value::Undefined, label);
-                let label = transfer_observing(&label, &dictionary, labels, &self.audience)?;
-                *read = Some(label.label);
-            }
-            result?
+            evaluate(arg, &mut dictionary)
+                .and_then(|(value, bytes)| {
+                    transfer_observing(&value, &dictionary, labels, &self.audience)
+                        .map(|value| (value, bytes))
+                        .map_err(|refusal| {
+                            FailedRead::after(refusal, read_label(&value, &mut dictionary))
+                        })
+                })
+                .map_err(|failed| failed.across(&dictionary, labels, &self.audience))?
         } else {
             evaluate(argument, labels)?
         };
-        if !cfc::readable(&value, reader.session.clearance(), labels)
-            .map_err(|_| Refusal::Refused)?
-        {
-            *read = disclosure(&value, labels);
-            return Err(Refusal::Refused);
+        if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
+            let label = read_label(&value, labels);
+            return Err(FailedRead::after(Refusal::Refused, label));
         }
         Ok((value, bytes))
     }
@@ -652,14 +685,58 @@ mod tests {
             integrity,
         };
         let private = labels.intern(label).unwrap();
-        let item = Datum::new(Value::Text("cake".into()), private.clone());
-        let array = Datum::new(Value::Array(vec![item; 3]), public.clone());
-        let count = [Datum::new(Value::Int(3), public)];
-        for (fuel, expected) in [(3, None), (2, Some(private))] {
-            let mut read = None;
-            let result = window(&array, &count, &mut labels, &mut { fuel }, &mut read);
-            assert_eq!(result.is_err(), expected.is_some());
-            assert_eq!(read, expected);
+        let too_large = MAX_VALUE_BYTES / 3 + 1;
+        // Three items with this many bytes each, the fuel, and what is read.
+        for (count, bytes, fuel, read) in [
+            (3, 4, 3, None),
+            (3, 4, 2, Some(Some(&private))),
+            (3, too_large, 3, Some(Some(&private))),
+            // The arguments alone decide this.
+            (-1, 4, 3, Some(None)),
+        ] {
+            let text = Value::Text("x".repeat(bytes).as_str().into());
+            let item = Datum::new(text, private.clone());
+            let array = Datum::new(Value::Array(vec![item; 3]), public.clone());
+            let count = [Datum::new(Value::Int(count), public.clone())];
+            let failed = window(&array, &count, &mut labels, &mut { fuel }).err();
+            let label = failed.map(|failed| failed.label.unwrap());
+            assert_eq!(label.as_ref().map(Option::as_ref), read);
+        }
+    }
+
+    #[test]
+    fn a_failure_to_make_one_column_has_the_label_of_that_column() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let [first, second] = ["alice", "bob"].map(|name| {
+            let label = commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        });
+        let text = |label: &TimedLabel| Datum::new(Value::Text("".into()), label.clone());
+        let fields = [(1, text(&first)), (2, text(&second))].into();
+        let output = QueryOutput {
+            rows: vec![OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(Value::Record(fields), public.clone()),
+                order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+            }],
+            existence: public,
+            cursors: Default::default(),
+        };
+        let both = labels.join_ids(&first, &second).unwrap();
+        for (column, expected) in [(Some(FieldId(1)), first), (None, both)] {
+            let shape = MemberResult {
+                view: ViewId(0),
+                sequence: false,
+                wrap: false,
+                column,
+                value: Translation::Copy,
+            };
+            let label = failure_label(&shape, &output, None, true, &mut labels);
+            assert_eq!(label, Ok(expected));
         }
     }
 
@@ -730,35 +807,49 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
         let method = *contract.queries.keys().next().unwrap();
         let world = World::default();
         let (bindings, authority) = Default::default();
-        let mut call = |text: &str| {
-            let text = Datum::new(Value::Text(text.into()), public.clone());
+        let private = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        // A rule of the reader is not isolated.
+        let mut call = |text: &str, isolated: bool| {
+            let text = Datum::new(Value::Text(text.into()), private.clone());
             let args = [Datum::new(
                 Value::Record([(0, text)].into()),
                 public.clone(),
             )];
             let mut fuel = 1_000_000;
             let evaluator = Evaluator {
-                isolated: true,
+                isolated,
                 ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
             };
-            let (value, _) = source
-                .call(
-                    &evaluator,
-                    contract,
-                    Member::Method(method),
-                    &args,
-                    &mut labels,
-                    &mut fuel,
-                )
-                .unwrap();
-            (value.reason().is_some(), 1_000_000 - fuel)
+            let answer = source.call(
+                &evaluator,
+                contract,
+                Member::Method(method),
+                &args,
+                &mut labels,
+                &mut fuel,
+            );
+            let failure = match answer {
+                Ok((value, _)) => value.reason().map(|_| value.label),
+                Err(failed) => {
+                    assert_eq!(failed.refusal, Refusal::Refused);
+                    failed.label.unwrap()
+                }
+            };
+            (failure, 1_000_000 - fuel)
         };
-        let (failed, answered) = call("a b c d");
-        assert!(!failed);
-        // It throws after the same work on one word more.
-        let (failed, spent) = call("aa bb cc dd");
-        assert!(failed);
-        assert!(spent * 2 > answered, "{spent} of {answered}");
+        for isolated in [true, false] {
+            let (failure, answered) = call("a b c d", isolated);
+            assert_eq!(failure, None);
+            // It throws after the same work on longer words.
+            let (failure, spent) = call("aa bb cc dd", isolated);
+            assert_eq!(failure.as_ref(), Some(&private));
+            assert!(spent * 2 > answered, "{spent} of {answered}");
+        }
     }
 
     #[test]

@@ -12,7 +12,6 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
-use std::{collections::HashSet, rc::Rc};
 
 /// Check the producer in the verified handler before the outbox joins
 /// branch and payload labels. Only slot zero carries event arguments.
@@ -116,25 +115,7 @@ pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
 
 /// Includes the presence of every optional and every nested author value.
 pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
-    disclosures(data.label.clone(), [data], labels)
-}
-
-/// Joins to `label` the labels of `data` and of everything that they hold.
-pub(crate) fn disclosures<'a>(
-    mut label: TimedLabel,
-    data: impl IntoIterator<Item = &'a Datum>,
-    labels: &mut LabelDictionary,
-) -> Option<TimedLabel> {
-    let mut pending = Vec::from_iter(data);
-    // A list can hold one value many times. Its content is read once.
-    let mut shared = HashSet::new();
-    while let Some(data) = pending.pop() {
-        label = labels.join_ids(&label, &data.label).ok()?;
-        if Rc::strong_count(&data.value) == 1 || shared.insert(Rc::as_ptr(&data.value)) {
-            pending.extend(data.children());
-        }
-    }
-    Some(label)
+    data.joined_label(labels).ok()
 }
 
 fn public_data(data: &Datum, labels: &LabelDictionary) -> bool {
