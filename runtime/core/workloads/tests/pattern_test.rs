@@ -515,6 +515,67 @@ export const select = test("reads the selected board", t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// Ada wrote the note in one instance. A call of another passes it on, as a single
+/// value and from a row of a list, to a field that takes only a text by Ada.
+#[test]
+fn a_call_passes_on_the_text_of_another_instance_with_its_author() {
+    let board = r#"import {handler, pattern, type AuthoredByCurrentUser, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Note { text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>> }
+type State = { notes: Default<Note[], []> };
+const add = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+export const Board = pattern((s: PatternState<State>) => ({
+  add: add(s),
+  notes: s.notes.map(note => ({ text: note.text })),
+  latest: s.notes.at(0)?.text,
+}));"#;
+    let app = r#"import {handler, once, pattern, type CurrentPrincipal, type Default, type InstanceRef, type PatternState, type RequiresIntegrity} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{ notes: { text: string }[]; latest?: string }>;
+type Own = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+type State = { boards: Default<{ board: Board }[], []>; kept: Default<{ text: RequiresIntegrity<string, Own> }[], []> };
+const link = handler<{ board: Board }, State>(({ board }, s) => { s.boards.push({ board }); });
+const keep = handler<{ text: string }, State>(({ text }, s) => { s.kept.push({ text }); });
+export const App = pattern((s: PatternState<State>) => {
+  const keepText = keep(s);
+  return {
+    link: link(s), keepText,
+    kept: s.kept.map(row => row.text),
+    field: s.boards.map(({ board }) => once(keepText, board.latest ? { text: board.latest } : undefined).error ?? "none"),
+    row: s.boards.map(({ board }) => once(keepText, { text: board.notes.at(0)?.text ?? "none" }).error ?? "none"),
+  };
+});"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const kept = test("keeps the author of a text of another instance", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({});
+  return [
+    ada.sends(board.add, { text: "note" }),
+    ada.sends(app.link, { board }),
+    ada.sees(app.field, ["none"]),
+    ada.sees(app.row, ["none"]),
+    ada.sees(app.kept, ["note", "note"]),
+  ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // XSPACE-47. An instance that a handler creates answers the same reads as one
 // bound at setup.
 #[test]
