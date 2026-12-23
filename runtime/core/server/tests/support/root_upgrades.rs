@@ -381,10 +381,9 @@ enum First {
 
 /// Binds the optional input that the second revision adds, before any page of
 /// that revision opens. A shared scalar of the first revision already has a
-/// row, which the bind writes. Otherwise opening the page stores the row, which
-/// has to keep the bound instance, and so does a verb that writes to the row
-/// `first`. `scalar` is in the first revision, and `added` and `shown` are in
-/// the second one.
+/// row, which the bind writes. Otherwise the page or a verb stores the row, as
+/// `first` says, and the row has to keep the bound instance. `scalar` is in the
+/// first revision, and `added` and `shown` are in the second one.
 async fn check_bound(first: First, scalar: &str, added: &str, shown: &str) {
     let source = LIST.replace("SCALAR", scalar);
     let linked_source = LINKED.replace("SCALAR", added).replace("SHOWN", shown);
