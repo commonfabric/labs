@@ -12,7 +12,7 @@ use super::{
     SpaceId,
     create::{Live, Shared, checkpoint},
 };
-use crate::{HostResult, lifecycle::now};
+use crate::{HostResult, compile::CompilePool, lifecycle::now};
 use commonfabric_core_exec::space_instance::{
     PrincipalId,
     following::{self as api, Follow, Status},
@@ -25,7 +25,10 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{LineageId, PlanHash},
 };
-use commonfabric_core_store::space::follow::{FollowHistory, RecordedStatement};
+use commonfabric_core_store::{
+    binding::StoredSourceBundle,
+    space::follow::{FollowHistory, RecordedStatement},
+};
 use commonfabric_core_verify::InstalledPlan;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -171,7 +174,7 @@ struct Runtime {
     handle: tokio::runtime::Handle,
     config: exchange::Config,
     workers: Arc<Semaphore>,
-    compiler: compare::Pool,
+    compiler: compare::Compiler,
 }
 
 struct Mirror {
@@ -180,15 +183,12 @@ struct Mirror {
     changed: Notify,
     requested: std::sync::atomic::AtomicU64,
     completed: watch::Sender<u64>,
-    /// The revision last given to a comparison of its source, by space.
-    compared: Mutex<BTreeMap<SpaceId, u64>>,
 }
 
 pub(super) struct Subscription(Arc<Mirror>, SpaceId);
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.0.compared.lock().unwrap().remove(&self.1);
         let mut spaces = self.0.spaces.lock().unwrap();
         spaces.remove(&self.1);
         if spaces.is_empty() {
@@ -198,13 +198,11 @@ impl Drop for Subscription {
 }
 
 impl Service {
-    /// Without a compiler, releases are installed and never compared with
-    /// their source.
     pub(crate) fn start(
         &self,
         shared: &Arc<Shared>,
         key: Arc<SigningKey>,
-        compiler: compare::Pool,
+        compiler: Weak<CompilePool>,
     ) -> HostResult<()> {
         let config = exchange::Config::open(shared, key.clone())?;
         let runtime = Runtime {
@@ -213,7 +211,7 @@ impl Service {
             handle: tokio::runtime::Handle::current(),
             workers: Arc::new(Semaphore::new(config.workers)),
             config,
-            compiler,
+            compiler: compare::Compiler::new(compiler),
         };
         self.runtime
             .set(runtime)
@@ -267,7 +265,6 @@ impl Service {
                     changed: Notify::new(),
                     requested: Default::default(),
                     completed: watch::channel(0).0,
-                    compared: Default::default(),
                 });
                 *entry = Arc::downgrade(&m);
                 if !directory.stop.is_cancelled() {
@@ -283,6 +280,7 @@ impl Service {
         for s in &live.consumers {
             s.0.changed.notify_one();
         }
+        compare::start(&directory, live);
         Ok(())
     }
 
@@ -337,28 +335,19 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
         };
         let ticket = mirror.requested.load(std::sync::atomic::Ordering::Acquire);
         let m = mirror.clone();
-        let dir = directory.clone();
         (delay, gated) = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            stage::refresh(&dir, &m)
+            stage::refresh(&directory, &m)
         })
         .await
         {
-            Ok(Ok(again)) => {
-                for release in again.uncompared {
-                    directory
-                        .tasks
-                        .spawn(compare::run(directory.clone(), mirror.clone(), release));
-                }
-                (again.delay, again.gated.into_iter().collect())
-            }
+            Ok(Ok(again)) => (again.delay, again.gated.into_iter().collect()),
             error => {
                 let error = error.map(|result| result.err());
                 crate::auth::log_error("Release refresh failed", format!("{error:?}"));
                 (Duration::from_secs(2), FuturesUnordered::new())
             }
         };
-        drop(directory);
         mirror.completed.send_replace(ticket);
     }
 }

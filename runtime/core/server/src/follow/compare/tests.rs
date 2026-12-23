@@ -87,22 +87,52 @@ impl Host {
         commonfabric_core_client::space(&parse_lenient(instance, None).unwrap()).unwrap()
     }
 
-    async fn compiler(&mut self, space: SpaceId, plan: Hash) -> String {
+    /// Follows release 1 of `source` and keeps its source.
+    async fn follow(&mut self, space: SpaceId, source: &Source, mode: Mode, event: u8) {
+        let settings = Settings {
+            mode,
+            hold_ms: 0,
+            keeps_source: true,
+        };
         let address = self.address(space);
-        let source = self.client.source(&address, plan).await.unwrap();
-        source["compiler_version"].as_str().unwrap().to_owned()
+        let reply = self
+            .client
+            .follow_releases(&address, Some(source), settings, [event; 32]);
+        committed(reply.await.unwrap());
     }
 
-    /// Waits until the server has compiled a release's source.
+    /// The compiler that the source record of an installed plan names.
+    async fn compiler(&mut self, space: SpaceId, plan: Hash) -> Option<String> {
+        let address = self.address(space);
+        let source = self.client.source(&address, plan).await.unwrap();
+        source["compiler_version"].as_str().map(str::to_owned)
+    }
+
+    async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
+        let named = async {
+            while self.compiler(space, plan).await.as_deref() != Some(version) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), named)
+            .await
+            .unwrap();
+    }
+
+    /// Waits until this server has compiled a release, and returns its
+    /// compiler if that gave `plan`.
     async fn compared(&self, plan: Hash) -> Option<String> {
         let result = async {
             loop {
-                let compared = self.shared.following.compared.lock().await;
-                let mut entries = compared.entries.iter();
-                if let Some((_, version)) = entries.find(|((p, _), _)| *p == plan) {
-                    return version.clone();
+                {
+                    let compared = self.shared.following.compared.lock().unwrap();
+                    let mut entries = compared.entries.iter();
+                    if let Some((_, result)) = entries.find(|((p, _), _)| *p == plan)
+                        && let Some(version) = result.get()
+                    {
+                        return version.clone();
+                    }
                 }
-                drop(compared);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -168,43 +198,34 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
             }
         }
     });
-    let follower = host.create(Some(id), 13).await;
-    let publisher = Source {
+    let mut publisher = Source {
         address,
         lineage: id,
         publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
     };
-    let settings = Settings {
-        mode: Mode::Review,
-        hold_ms: 0,
-        keeps_source: true,
-    };
-    let address = host.address(follower);
-    let follow = host
-        .client
-        .follow_releases(&address, Some(&publisher), settings, [14; 32]);
-    committed(follow.await.unwrap());
-    let apply = host
-        .client
-        .apply(&address, id, Apply::Release(1), [15; 32]);
+    let reviewed = host.create(Some(id), 13).await;
+    host.follow(reviewed, &publisher, Mode::Review, 14).await;
+    let address = host.address(reviewed);
+    let apply = host.client.apply(&address, id, Apply::Release(1), [15; 32]);
     committed(apply.await.unwrap());
     assert_eq!(host.compared(plan).await, None);
-    assert_eq!(host.compiler(follower, plan).await, "release");
+    let recorded = host.compiler(reviewed, plan).await;
+    assert_eq!(recorded.as_deref(), Some("release"));
+    let unfollow = host.client.unfollow(&address, Some(id), [16; 32]);
+    committed(unfollow.await.unwrap());
     host.stop().await;
 
-    // Another build compares again, and this one gives the release's plan.
+    // Another build compares again when it wakes the space, and this one gives
+    // the release's plan. The space no longer follows the lineage.
     other_compiler::clear(&lineage);
     let mut host = Host::start(root.path()).await;
-    host.compiler(follower, plan).await;
     let version = commonfabric_core_compiler::VERSION.to_string();
-    assert_eq!(host.compared(plan).await.as_ref(), Some(&version));
-    let recorded = async {
-        while host.compiler(follower, plan).await != version {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), recorded)
-        .await
-        .unwrap();
+    host.wait_for_compiler(reviewed, plan, &version).await;
+    assert_eq!(host.compared(plan).await, Some(version.clone()));
+
+    publisher.address = host.address(source);
+    let automatic = host.create(Some(id), 17).await;
+    host.follow(automatic, &publisher, Mode::Auto, 18).await;
+    host.wait_for_compiler(automatic, plan, &version).await;
     host.stop().await;
 }

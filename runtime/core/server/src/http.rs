@@ -1221,15 +1221,11 @@ pub async fn serve(
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
-    state
-        .directory
-        .shared
-        .following
-        .start(
-            &state.directory.shared,
-            state.auth.deployment.key.clone(),
-            Arc::downgrade(&state.compiler),
-        )?;
+    state.directory.shared.following.start(
+        &state.directory.shared,
+        state.auth.deployment.key.clone(),
+        Arc::downgrade(&state.compiler),
+    )?;
     let router = Router::new()
         .route(
             "/operator/wake-followers",

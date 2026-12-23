@@ -55,6 +55,14 @@ fn interrupt_on_stop(
 }
 
 impl Config {
+    /// Returns true if the releases of `space` come from another server.
+    pub fn is_peer_source(&self, space: SpaceId) -> bool {
+        let space = MlDsa65Did::from_digest(space);
+        self.peers
+            .iter()
+            .any(|link| link.sources.contains(space.as_str()))
+    }
+
     pub fn open(shared: &Arc<Shared>, key: Arc<SigningKey>) -> HostResult<Self> {
         let path = shared.root.join("follow.json");
         let mut config: Self = if path.try_exists()? {
@@ -633,7 +641,9 @@ async fn offline_rule_consumer_receives_pending_revocation_on_reconnect() -> Hos
     std::fs::write(root.path().join("follow.json"), config.to_string())?;
     let directory = Directory::open(root.path(), Default::default())?;
     let shared = &directory.shared;
-    shared.following.start(shared, Arc::new(keys), Default::default())?;
+    shared
+        .following
+        .start(shared, Arc::new(keys), Default::default())?;
     let address = shared.following.runtime().config.peers[0].listen.unwrap();
     let remote = Arc::new(remote);
     let connect = || {
@@ -702,7 +712,10 @@ async fn directory_shutdown_interrupts_a_stalled_peer_handshake() {
     std::fs::write(root.path().join("follow.json"), config.to_string()).unwrap();
     let directory = crate::directory::Directory::open(root.path(), Default::default()).unwrap();
     let shared = &directory.shared;
-    shared.following.start(shared, Arc::new(keys), Default::default()).unwrap();
+    shared
+        .following
+        .start(shared, Arc::new(keys), Default::default())
+        .unwrap();
     let address = shared.following.runtime().config.peers[0].listen.unwrap();
     let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();
     // The worker has sent its hello and is waiting for this peer to answer.
@@ -730,7 +743,11 @@ async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
     let shared = directory.shared.clone();
     shared
         .following
-        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])), Default::default())
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Default::default(),
+        )
         .unwrap();
     let mut genesis = Genesis {
         space_id: source_id,

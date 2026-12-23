@@ -5,130 +5,193 @@
 
 use super::*;
 use crate::{
+    auth::log_error,
     compile::{CompileError, CompilePool},
-    directory::create::Turn,
     source::compiled_plan,
 };
 use commonfabric_core_exec::space_instance::Saved;
+use tokio::sync::OnceCell;
 
-/// An installed release whose source this server has not compiled yet.
-#[derive(Clone, Copy)]
-pub(super) struct Uncompared {
-    pub(super) space: SpaceId,
-    pub(super) release: Saved,
+/// How often a compile may fail to finish before the server gives up on a
+/// release until it restarts, and how long it waits after the first failure.
+const ATTEMPTS: u32 = 3;
+const RETRY: Duration = Duration::from_secs(30);
+
+/// The compiler that releases are compared with. The server owns it, and
+/// where it has none, releases are not compared.
+pub(super) struct Compiler {
+    pool: Weak<CompilePool>,
+    /// Held during a compile, which leaves the pool's other workers to users.
+    turn: Semaphore,
 }
 
-/// For a plan and a bundle, the version of this server's compiler if it gives
-/// that plan from that bundle. Spaces that follow one release share the entry.
-/// It ends with the process, so another build compares again.
-pub(super) type Compared = tokio::sync::Mutex<Cache<(Hash, Hash), Option<String>, 128>>;
-
-impl Mirror {
-    /// Returns the release that a space runs if it is still to be compared.
-    /// Each installation is returned once.
-    pub(super) fn uncompared(&self, live: &Live) -> HostResult<Option<Uncompared>> {
-        let lineage = LineageId(self.key.lineage);
-        let Some(running) = live.core.running(lineage) else {
-            return Ok(None);
-        };
-        let space = live.core.space_id();
-        let seen = self
-            .compared
-            .lock()
-            .unwrap()
-            .insert(space, running.revision);
-        if seen == Some(running.revision) {
-            return Ok(None);
+impl Compiler {
+    pub(super) fn new(pool: Weak<CompilePool>) -> Self {
+        Self {
+            pool,
+            turn: Semaphore::new(1),
         }
-        let release = live.core.uncompared_release(lineage)?;
-        Ok(release.map(|release| Uncompared { space, release }))
     }
 }
 
-/// Runs `work` on a space that is awake and that the gate admits.
+/// For a plan and a bundle, the version of this server's compiler if it gives
+/// that plan from that bundle. Spaces that run one release share the entry.
+/// It ends with the process, so another build compares again.
+pub(super) type Compared = Mutex<Cache<(Hash, Hash), Arc<OnceCell<Option<String>>>, 128>>;
+
+/// Why a comparison could not reach its space.
+enum Stopped {
+    /// The space is parked or runs another release, and starts again itself.
+    Gone,
+    /// The gate refused the space and may admit it later.
+    Refused,
+    Failed(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Starts to compare each release that an awake space runs and that is still
+/// to be compared. Never fails, because a space works the same without it.
+pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
+    let Some(rt) = dir.following.runtime.get() else {
+        return;
+    };
+    let Some(pool) = rt.compiler.pool.upgrade() else {
+        return;
+    };
+    let space = live.core.space_id();
+    let releases = live.core.running_with_source().collect::<Vec<_>>();
+    for release in releases {
+        let seen = live.compared.insert(release.lineage, release.revision);
+        if seen == Some(release.revision) {
+            continue;
+        }
+        let wanted = || -> HostResult<bool> {
+            Ok(live.core.uncompared_release(&release)?
+                && (pool.is_isolated() || !from_peer(rt, live, release.lineage)?))
+        };
+        match wanted() {
+            Ok(false) => {}
+            Ok(true) => {
+                dir.tasks
+                    .spawn_on(run(dir.clone(), space, release), &rt.handle);
+            }
+            Err(error) => log_error("Reading a release's source failed", error),
+        }
+    }
+}
+
+/// Returns true if the bundle may have been written on another server. A
+/// compile in this process needs an operator who trusts it (SERVER-50).
+fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
+    let follows = live.core.store().list_follows()?;
+    Ok(follows
+        .iter()
+        .filter(|f| f.target.lineage == lineage.0)
+        .any(|f| rt.config.is_peer_source(f.target.source_space)))
+}
+
+/// Waits for a space's turn and runs `work` if the space is still awake.
 async fn with_space<T: Send + 'static>(
     dir: &Arc<Shared>,
     space: SpaceId,
     work: impl FnOnce(&mut Live) -> HostResult<T> + Send + 'static,
-) -> HostResult<Option<T>> {
-    let Ok(mut turn): Result<Turn, _> = dir.turn(space).await else {
-        return Ok(None);
-    };
-    tokio::task::spawn_blocking(move || {
-        let live = turn.slot.live.as_mut();
-        live.map(|live| work(live)).transpose()
-    })
-    .await?
+) -> Result<T, Stopped> {
+    let mut turn = dir.turn(space).await.map_err(|_| Stopped::Refused)?;
+    dir.tasks
+        .spawn_blocking(move || match turn.slot.live.as_mut() {
+            Some(live) => work(live).map_err(Stopped::Failed),
+            None => Err(Stopped::Gone),
+        })
+        .await
+        .unwrap_or_else(|error| Err(Stopped::Failed(error.into())))
 }
 
-/// Compiles one release and records the compiler if it gives the release's
-/// plan. Where the space was not reachable, its next refresh tries again.
-pub(super) async fn run(dir: Arc<Shared>, mirror: Arc<Mirror>, item: Uncompared) {
+async fn run(dir: Arc<Shared>, space: SpaceId, release: Saved) {
     let stop = dir.stop.clone();
-    let result = tokio::select! {
-        _ = stop.cancelled() => return,
-        result = compare(&dir, item) => result,
-    };
-    match result {
-        Ok(true) => {}
-        Ok(false) => {
-            mirror.compared.lock().unwrap().remove(&item.space);
+    let work = async {
+        loop {
+            let changed = dir.gate_changed(space);
+            match compare(&dir, space, release).await {
+                Ok(()) | Err(Stopped::Gone) => return,
+                Err(Stopped::Refused) => changed.await,
+                Err(Stopped::Failed(error)) => {
+                    return log_error("Comparing a release with its source failed", error);
+                }
+            }
         }
-        Err(error) => crate::auth::log_error("Release source comparison failed", error),
+    };
+    tokio::select! {
+        _ = stop.cancelled() => {}
+        _ = work => {}
     }
 }
 
-/// Returns false if the space was parked or the gate refused it.
-async fn compare(dir: &Arc<Shared>, item: Uncompared) -> HostResult<bool> {
-    let Uncompared { space, release } = item;
-    let Some(bundle) = release.bundle_id else {
-        return Ok(true);
+/// Compiles one release and records the compiler if it gives the release's
+/// plan.
+async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<(), Stopped> {
+    let (plan, Some(bundle)) = (release.plan_hash, release.bundle_id) else {
+        return Ok(());
     };
-    let plan = release.plan_hash;
-    // Held during the compile, so the server compiles each release once and
-    // leaves the pool's other workers to its users.
-    let mut compared = dir.following.compared.lock().await;
-    let version = match compared.get(&(plan.0, bundle)) {
-        Some(version) => version.clone(),
-        None => {
-            let read = move |live: &mut Live| Ok(live.core.installed_source(plan)?);
-            let Some(source) = with_space(dir, space, read).await? else {
-                return Ok(false);
-            };
-            // Another release took this one's place.
-            let Some(source) = source.filter(|s| s.bundle_hash == bundle) else {
-                return Ok(true);
-            };
-            let rt = dir.following.runtime();
-            let server = PrincipalId(rt.key.did().digest());
-            let version = loop {
-                let Some(pool) = rt.compiler.upgrade() else {
-                    return Ok(true);
-                };
-                let result = compiled_plan(&pool, server, &source, plan).await;
-                drop(pool);
-                match result {
-                    Err(CompileError::Busy { retry_after_ms }) => {
-                        let wait = Duration::from_millis(retry_after_ms);
-                        tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
-                    }
-                    // The pool has logged a compile that did not finish.
-                    result => break result.unwrap_or(None),
-                }
-            };
-            compared.insert((plan.0, bundle), version.clone());
-            version
+    let result = {
+        let mut compared = dir.following.compared.lock().unwrap();
+        match compared.get(&(plan.0, bundle)) {
+            Some(result) => result.clone(),
+            None => {
+                let result = Arc::<OnceCell<_>>::default();
+                compared.insert((plan.0, bundle), result.clone());
+                result
+            }
         }
     };
-    drop(compared);
-    let Some(version) = version else {
-        return Ok(true);
-    };
-    let record = move |live: &mut Live| Ok(live.core.record_compiler(release, &version)?);
-    Ok(with_space(dir, space, record).await?.is_some())
+    let version = result
+        .get_or_try_init(|| async {
+            let read = move |live: &mut Live| Ok(live.core.installed_source(plan)?);
+            let source = with_space(dir, space, read).await?;
+            let source = source.filter(|source| source.bundle_hash == bundle);
+            let source = source.ok_or(Stopped::Gone)?;
+            Ok::<_, Stopped>(compile(dir.following.runtime(), &source, plan).await)
+        })
+        .await?;
+    if let Some(version) = version.clone() {
+        let record =
+            move |live: &mut Live| Ok(live.core.record_compiler(plan, bundle, &version)?);
+        with_space(dir, space, record).await?;
+    }
+    Ok(())
 }
 
-pub(super) type Pool = Weak<CompilePool>;
+/// Returns the version of this server's compiler if it gives `plan` from
+/// `source`.
+async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> Option<String> {
+    let server = PrincipalId(rt.key.did().digest());
+    let mut failures = 0;
+    loop {
+        let turn = rt.compiler.turn.acquire().await.ok()?;
+        let pool = rt.compiler.pool.upgrade()?;
+        let result = compiled_plan(&pool, server, source, plan).await;
+        drop((pool, turn));
+        let wait = match result {
+            Ok(version) => return version,
+            Err(CompileError::Busy { retry_after_ms }) => {
+                Duration::from_millis(retry_after_ms).max(Duration::from_secs(1))
+            }
+            Err(error) => {
+                failures += 1;
+                log_error("Compiling a release's source failed", format!("{error:?}"));
+                let limit = matches!(
+                    error,
+                    CompileError::Forbidden
+                        | CompileError::InvalidRequest
+                        | CompileError::SizeLimit
+                );
+                if limit || failures == ATTEMPTS {
+                    return None;
+                }
+                RETRY * failures
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
 
 #[cfg(test)]
 #[path = "compare/tests.rs"]

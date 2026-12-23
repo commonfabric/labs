@@ -220,12 +220,13 @@ source with the plan.
   record names no version.
 
   The install does not wait for this. It happens afterwards, outside the
-  space's turn, and also for a release that was installed earlier or
-  restored from the log. A difference refuses nothing and is no evidence
-  against the publisher, whose compiler may be older or newer. A later
-  build of the server compares again. The server compiles each pair of plan
-  and bundle once in a process, for all spaces that run it, one at a time
-  and with its own share of the compile pool (SERVER-53).
+  space's turn. It also happens when a space wakes that runs a release
+  installed earlier, whether the space still follows the lineage or not. A
+  difference refuses nothing and is no evidence against the publisher,
+  whose compiler may be older or newer. A later build of the server
+  compares again. Spaces that run one release share the result of one
+  compile. The server runs these compiles one at a time, under its own
+  principal's bounds (SERVER-53).
 - **LIFE-91.** A pattern's source, or an owner for an instance, may state
   that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
@@ -257,11 +258,12 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  them is built, apart from the comparison of LIFE-97. LIFE-90 also needs a change in how an upgrade tightens a
-  label. It joins the new clauses into the labels that each row stores, and
-  a later correction cannot tell them there from labels of other data. The
-  upgrade has to keep the two apart, or a correction does not reach the rows
-  that a mistaken compiler tightened.
+  the four is built. LIFE-97 is, and nothing uses its result yet. LIFE-90
+  also needs a change in how an upgrade tightens a label. It joins the new
+  clauses into the labels that each row stores, and a later correction
+  cannot tell them there from labels of other data. The upgrade has to keep
+  the two apart, or a correction does not reach the rows that a mistaken
+  compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
@@ -966,9 +968,11 @@ an outcome, a retry key, and a place in the batch log
   its source, and installs a release. A server whose compiler gives another
   plan for the release's bundle installs the release all the same, and the
   plan's source record names no version. After a restart with a compiler
-  that gives the release's plan, the record names that compiler. The same
-  plan installed again with a later release is compared again. A release
-  whose bundle the space does not keep is not compared.
+  that gives the release's plan, the record names that compiler, also where
+  the space has stopped following the lineage in the meantime. A later
+  release with the same plan and another bundle names none until that
+  bundle is compiled. A release whose bundle the space does not keep is not
+  compared.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

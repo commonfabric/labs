@@ -577,8 +577,6 @@ pub(super) struct Again {
     pub(super) delay: Duration,
     /// The gate's next change for each space it refused.
     pub(super) gated: Vec<BoxFuture<'static, ()>>,
-    /// Installed releases to compare with what their source compiles to.
-    pub(super) uncompared: Vec<compare::Uncompared>,
 }
 
 /// The space's turn, or `None` if the gate refused it, whose next change
@@ -603,7 +601,6 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
     let key = mirror.key;
     let mut ids = mirror.spaces.lock().unwrap().clone();
     let mut gated = vec![];
-    let mut uncompared = vec![];
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
     for id in ids.clone() {
@@ -771,17 +768,13 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
         if changed || installed {
             live.publication_changed(installed)?;
         }
-        uncompared.extend(mirror.uncompared(live)?);
+        compare::start(dir, live);
         if installed && matches!(&dest, Destination::Automatic(Some(_))) {
             dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
     }
-    Ok(Again {
-        delay,
-        gated,
-        uncompared,
-    })
+    Ok(Again { delay, gated })
 }
 
 #[cfg(test)]
@@ -798,7 +791,11 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     let shared = directory.shared.clone();
     shared
         .following
-        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])), Weak::new())
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
         .unwrap();
     let [sealed, open] = [[1; 32], [2; 32]];
     for id in [sealed, open] {
