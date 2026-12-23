@@ -2479,3 +2479,71 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
 }
+
+#[test]
+fn an_unknown_item_decodes_or_gives_the_reason_with_the_label_of_the_text() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let unknown = add_type(&mut plan, TypeDef::Opaque);
+    let mut record = |second| {
+        let field = |ty| FieldType {
+            ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let fields = [(0, field(TEXT)), (1, field(second))].into();
+        add_type(&mut plan, TypeDef::Record { fields })
+    };
+    let cases = [(0, record(NUMBER)), (1, record(TEXT))].into();
+    let outcome = add_type(&mut plan, TypeDef::Union { cases });
+    let base = plan.constants.len() as u32;
+    let shape = |ty| Constant::Json {
+        ty,
+        shape: JsonShape::Scalar,
+    };
+    plan.constants.extend([unknown, NUMBER].map(shape));
+    let call = |op, argument, shape| Operation::Library {
+        op,
+        arguments: vec![argument],
+        regex: Some(ConstantId(base + shape)),
+    };
+    let mut reader = |op, shape, ty| {
+        let mut body = Body::new(&[TEXT]);
+        let item = body.add(call(LibraryOpId::JSON_PARSE, v(0), 0), Some(unknown));
+        let read = body.add(call(op, item, shape), Some(ty));
+        handler(&mut plan, body.finish(ret(read.0)), &[])
+    };
+    let decode = reader(LibraryOpId::JSON_DECODE, 1, outcome);
+    let write = reader(LibraryOpId::JSON_STRINGIFY, 0, TEXT);
+    let secret = fixture.secret.clone();
+    let result = |tag, first: &str, second| {
+        let datum = |value| Datum::new(value, secret.clone());
+        let fields = [(0, datum(Value::Text(text(first)))), (1, datum(second))];
+        let payload = datum(Value::Record(fields.into()));
+        Value::Union { tag, payload }
+    };
+    let reason = "decode: expected a number, found a string";
+    for (handler, source, expected) in [
+        (
+            decode,
+            " 7.0",
+            result(0, "fulfilled", Value::Number(Number::new(7.0))),
+        ),
+        (
+            decode,
+            r#""a""#,
+            result(1, reason, Value::Text(text("rejected"))),
+        ),
+        (
+            write,
+            r#"{"b": 1.0, "a": [ ]}"#,
+            Value::Text(text(r#"{"a":[],"b":1}"#)),
+        ),
+    ] {
+        let event = fixture.hidden(Value::Text(text(source)));
+        let run = fixture.run(&plan, handler, vec![event], 100_000);
+        let found = run.result.unwrap();
+        assert_eq!(*found.value, expected);
+        assert_eq!(found.label, secret);
+    }
+}

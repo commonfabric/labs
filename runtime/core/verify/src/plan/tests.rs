@@ -7144,6 +7144,24 @@ fn decode_reads_an_opaque_value_and_gives_two_records() {
         plan.functions[2].body.instructions[2].operation =
             call(LibraryOpId::JSON_DECODE, 0, scalar);
     });
+    // It can be asked for whether it is there, without a shape.
+    for (regex, expected) in [(None, None), (Some(scalar), Some(OperandType))] {
+        let mut plan = plan.clone();
+        let asks = Operation::Library {
+            op: LibraryOpId::UNAVAILABLE,
+            arguments: vec![ValueId(1)],
+            regex,
+        };
+        plan.functions[2].body.instructions[2] = instruction(Some(BOOL), asks);
+        match (verify_plan(&plan), expected) {
+            (result, None) => drop(result.expect("the question is valid")),
+            (result, Some(expected)) => assert_rejection(result.unwrap_err(), expected),
+        }
+    }
+    let absent = FieldType {
+        optional: true,
+        ..field(STRING)
+    };
     mutation(&plan, ResultType, |plan| {
         plan.functions[2].body.instructions[2].result = Some(NUMBER);
     });
@@ -7156,6 +7174,18 @@ fn decode_reads_an_opaque_value_and_gives_two_records() {
             rejected,
             TypeDef::Record {
                 fields: [(0, field(STRING))].into(),
+            },
+        ),
+        (
+            rejected,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (1, absent)].into(),
+            },
+        ),
+        (
+            result,
+            TypeDef::Union {
+                cases: [(0, fulfilled), (1, STRING)].into(),
             },
         ),
         (
