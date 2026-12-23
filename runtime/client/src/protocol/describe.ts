@@ -122,6 +122,8 @@ export interface Described extends Session {
   readonly requestId: number;
   readonly lineage: string;
   readonly planHash: string;
+  /** The server supplies this plan and enforces rules of its own for it. */
+  readonly system?: true;
   readonly exports: readonly InterfaceExport[];
   /** Provider upgrades can change this interface without changing planHash. */
   readonly delegated?: true;
@@ -365,6 +367,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
       );
       fields.push([8, inherited.finish()]);
     }
+    if (m.system) fields.push([9, new Uint8Array()]);
     if (m.spaceKey) fields.push([16, m.spaceKey]);
   }
   return w.finishMessage(fields, m.session);
@@ -386,7 +389,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
       if (b.length !== PUBLIC_KEY_LENGTH) {
         throw new TypeError("Invalid space key");
       }
-    } else if (tag < 1 || tag > (kind === 23 ? 8 : 3)) return;
+    } else if (tag < 1 || tag > (kind === 23 ? 9 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -434,6 +437,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     unique(exports, (e) => e.name);
   }
   unique(exports, exportKey);
+  if (fields.get(9)?.length) throw new TypeError("Invalid system mark");
   const declarations = fields.get(7);
   const reads = declarations && new FrameReader(declarations, "payload");
   const indexes = reads?.list(() => ({
@@ -455,6 +459,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     seq,
     lineage: a.toHex(),
     planHash: b.toHex(),
+    ...(fields.has(9) && { system: true as const }),
     ...(indexes && { indexes }),
     ...(inherited && { delegated: true as const }),
     exports,
