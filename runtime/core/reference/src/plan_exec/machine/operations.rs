@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::vector;
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
@@ -327,7 +328,11 @@ impl Machine<'_, '_, '_> {
                     self.environment.clearance,
                     fields.iter().map(|v| &v.label),
                     &observed,
-                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                    match *kind {
+                        atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
+                        atom_kind::AUTHORED_FOR => PrincipalClaim::AuthoredFor,
+                        _ => PrincipalClaim::AuthoredBy,
+                    },
                 )?;
                 let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
                     Value::Reason(r) => Some(r),
