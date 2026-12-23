@@ -2595,7 +2595,7 @@ async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResul
     // The interval starts at time zero and ends a few seconds from now. A slow
     // host can reach the end before the page is open. The next attempt has more
     // time.
-    for seconds in [5, 20, 80] {
+    for seconds in [10, 40, 160] {
         let end = (now() / 1000 + seconds) * 1000;
         let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -3859,23 +3859,29 @@ export default Page;
         // The last whole second in this bucket still uses the cached answer.
         tokio::time::sleep(left(end - 1000)).await;
         let warm = exchange(&mut socket, window.clone()).await;
+        let late = now() >= end;
+        drop(held);
+        if late {
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
         assert!(
             matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
             "{warm:?}"
         );
-        drop(held);
 
-        // The open page issues the request again with no message from its client
-        // (EFFECT-27), and shows the name until the next answer arrives.
-        let update = socket::receive(&mut reader).await;
-        assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
-        assert!(now() >= end);
-        let reply = exchange(&mut socket, window.clone()).await;
-        assert!(
-            matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
-            "{reply:?}"
-        );
-        assert!(deadline(&shared.turn(consumer).await?) > end);
+        // The source issues the request again with no message from a client
+        // (EFFECT-27). Its page and the page that reads its export show the name
+        // until the next answer arrives.
+        for page in [&mut reader, &mut socket] {
+            let wait = left(end) + std::time::Duration::from_secs(30);
+            let update = tokio::time::timeout(wait, socket::receive(page))
+                .await
+                .expect("an update with no message from a client");
+            assert!(matches!(update, ServerMessage::Frame(_)), "{update:?}");
+            assert!(now() >= end);
+        }
         stop.cancel();
         server.await??;
         return Ok(());

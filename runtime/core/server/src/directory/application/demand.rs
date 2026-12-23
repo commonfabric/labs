@@ -496,10 +496,7 @@ impl Live {
                 call_site: call.site.call_site,
                 digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
                 label_class: request.request_label,
-                freshness_bucket: call
-                    .site
-                    .freshness_interval_ms
-                    .map_or(0, |n| time as u64 / n.get()),
+                freshness_bucket: call.site.freshness_bucket(time as u64),
             };
             let row = key.row_id(&self.application.identity);
             if self
@@ -558,13 +555,6 @@ impl Live {
 fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
     let start = time_ms - time_ms % interval_ms;
     ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
-}
-
-/// The end of the freshness interval of a request. A plan from another compiler
-/// can state a shorter interval than ours accepts. Time alone then issues its
-/// request once per minute.
-fn freshness_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
-    bucket_expiry(time_ms, interval_ms.max(MIN_PERIOD_SECONDS * 1000))
 }
 
 /// The end of the interval in which a request over `budget` is refused. A
@@ -676,8 +666,8 @@ impl Responses<'_> {
             };
             request.label = label;
             let key = request.key(&site, binding.sink_id, class, time as u64);
-            if let Some(interval) = site.freshness_interval_ms {
-                expiry.include(freshness_expiry(time as u64, interval.get()));
+            if let Some(period) = site.freshness_period_ms() {
+                expiry.include(bucket_expiry(time as u64, period));
             }
             let error =
                 at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
@@ -706,13 +696,6 @@ fn demand_expiry_includes_only_seconds_in_the_current_bucket() {
     assert_eq!(bucket_expiry(20_000, 10_000).0, Some(29));
     assert_eq!(bucket_expiry(3_000, 2_250).0, Some(4));
     assert_eq!(bucket_expiry(3_000, 250).0, Some(3));
-}
-
-#[test]
-fn time_alone_ends_a_freshness_interval_at_most_once_per_minute() {
-    assert_eq!(freshness_expiry(61_000, 1).0, Some(119));
-    assert_eq!(freshness_expiry(61_000, 60_000).0, Some(119));
-    assert_eq!(freshness_expiry(61_000, 90_000).0, Some(89));
 }
 
 #[test]

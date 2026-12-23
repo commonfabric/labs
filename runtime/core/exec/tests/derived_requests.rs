@@ -6,7 +6,9 @@ use commonfabric_core_exec::{
     demand::Consumer,
     outbox::{Failure, OutboxCheck, OutboxResponse, RequestId, SinkSpec, State, derived::*},
 };
-use commonfabric_core_ir::plan::decode_hashed_executable;
+use commonfabric_core_ir::plan::{
+    Constant, ExecutablePlan, Literal, decode_hashed_executable, executable_hash,
+};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, make_principal,
 };
@@ -126,7 +128,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let (p, hash) = decode_hashed_executable(plan()).unwrap();
+        let f = Self::install(decode_hashed_executable(plan()).unwrap().0);
+        assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 60_000);
+        f
+    }
+
+    fn install(p: ExecutablePlan) -> Self {
+        let hash = executable_hash(&p).unwrap();
         let verified = commonfabric_core_verify::verify_plan(&p).unwrap();
         let site = Site::from_plan(
             &verified,
@@ -135,7 +143,6 @@ impl Fixture {
             "encoder",
         )
         .unwrap();
-        assert_eq!(site.freshness_interval_ms.unwrap().get(), 60_000);
         let dir = Temp::new();
         let mut store = Store::open(dir.0.join("space")).unwrap();
         store.install_plan(&p).unwrap();
@@ -312,6 +319,36 @@ impl Fixture {
             1
         );
     }
+}
+
+#[test]
+fn a_shorter_interval_of_an_installed_plan_counts_as_one_minute() {
+    let (mut p, _) = decode_hashed_executable(plan()).unwrap();
+    let interval = p.constants.iter_mut().find_map(|constant| match constant {
+        Constant::Value {
+            value: Literal::Int { value },
+            ..
+        } if *value == 60_000 => Some(value),
+        _ => None,
+    });
+    *interval.unwrap() = 1000;
+    let mut f = Fixture::install(p);
+    assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 1000);
+    assert_eq!(f.site.freshness_period_ms(), Some(60_000));
+
+    // The answer arrives three seconds after the request. The page shows it, and
+    // the request is not issued again before the minute ends.
+    f.ask(1, 1, b"query", 61_000);
+    let id = f.fire(61_000).outbox[0].idempotency_key;
+    f.settle(id, OutboxResponse::Ok(b"answer".to_vec()), 64_000);
+    for time in [64_000, 119_999] {
+        assert!(matches!(
+            f.read(1, 1, time),
+            Some(DerivedState::Ready { .. })
+        ));
+        assert!(f.fire(time as i64).outbox.is_empty());
+    }
+    assert_eq!(f.fire(120_000).outbox.len(), 1);
 }
 
 #[test]

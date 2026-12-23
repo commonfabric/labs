@@ -660,7 +660,7 @@ ends.
   minute. The bucket is an input of the view, so the view is recomputed when
   the bucket changes
   ([Queries, views, and rules](07-queries-views-and-rules.md)). An open view
-  is recomputed and sent once per period, with no write, so the period sets
+  is recomputed at the end of each period, with no write, so the period sets
   its cost.
 - **LANG-48.** The compiler gives a derived value a better evaluation where
   it recognizes the expression's shape: a `filter` on a field becomes an
