@@ -409,6 +409,20 @@ impl ReadAdmission {
         )
     }
 
+    /// Assigns an ID to an event that a later transaction enqueues. Returns
+    /// `None` when a new block from the writer is needed.
+    pub fn reserve_internal(
+        &mut self,
+        principal: PrincipalId,
+        target: EventTarget,
+    ) -> Option<InternalEvent> {
+        Some(InternalEvent {
+            ingress: self.ingress.allocate()?,
+            principal,
+            target,
+        })
+    }
+
     /// Counts the consecutive IDs available without another reservation.
     pub fn remaining_ingress(&self) -> IngressId {
         self.ingress.remaining()

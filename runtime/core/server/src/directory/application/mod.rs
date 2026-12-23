@@ -99,6 +99,11 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// What the calls of each instance read of others, or `None` where they can
+    /// read none. An instance without an entry was not looked at yet.
+    pub(super) call_reads: BTreeMap<[u8; 32], Option<event::CallReads>>,
+    /// The chains of the scans that the change of another instance queued.
+    pub(super) chains: BTreeMap<u64, event::Chain>,
     /// Each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Creator>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -467,6 +472,8 @@ impl Worker {
             response_writer: None,
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            call_reads: Default::default(),
+            chains: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),

@@ -863,8 +863,20 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space
   that has nothing in memory.
-- **VIEW-72.** A trigger query can read another space, as
-  [Across spaces and servers](12-across-spaces-and-servers.md) describes.
+- **VIEW-72.** A trigger query can read other instances of its space, and
+  another space, as [Across spaces and
+  servers](12-across-spaces-and-servers.md) describes. A commit makes the
+  server evaluate the calls (LANG-136) of the instance that it changed, and the
+  space-scope calls of every instance that reads this one, also where it does
+  so through what a third instance shows. For this the server keeps, for each
+  space-scope call, the instances that its last evaluation read. It evaluates a
+  call that has not run since the space was loaded as if the call read every
+  instance, so a restart loses no event. An instance that reads several changed
+  instances is evaluated after them, and once. What an event of such an
+  evaluation changes is followed in the same way. These events belong to one
+  chain across the instances (VIEW-70), and the person who began it stays the
+  same (VIEW-90). Past the limit of VIEW-70 the next commit finds the events
+  that are due.
 
 ### Counts
 

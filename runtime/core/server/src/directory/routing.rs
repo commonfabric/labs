@@ -5890,6 +5890,7 @@ fn install_pre_select_refused_hook(
 #[cfg(test)]
 pub(super) mod tests {
     mod creator;
+    mod readers;
 
     use super::*;
     use crate::{
